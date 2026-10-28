@@ -4,6 +4,41 @@
 
 **Task:** 01-rust-core-migration
 
+## Scope amendment — 2026-10-27
+
+The user now requires a full Rust backend: the primary process, APIs, gateways,
+CLI, workers, storage and operational owners, with no shipping Go runtime,
+subprocess, Cgo or required Go build tooling at completion. This overrides the
+earlier API/gateway exclusions and narrower core-only completion criteria below;
+those sections remain historical. The accepted boundary is zero Go in the
+product repository, backend artifacts (including production binaries/images),
+and required build/test/codegen/release tooling. External infrastructure may
+remain with an explicit dependency inventory; external Go SDK
+clients remain protocol-supported. Vendored Go SDK code and Go conformance
+tooling must leave the final repository. Private cloud coverage remains unknown.
+
+The [full Rust backend roadmap](references/full-rust-backend-roadmap.md) is an
+**accepted roadmap for implementation planning only**, after independent Luna
+review found no architecture/plan blockers and parent acceptance on 2026-10-27.
+It proposes standalone Rust product composition first, then a complete
+event-to-result milestone through coherent PRs. SQLite + Valkey is the first
+local profile; Postgres is required before parity completion. Private-cloud
+inventory, supported SDK policy, and performance acceptance remain open. The
+roadmap preserves the source snapshot and old core-only plan history. Collector
+work is STOPPED. Acceptance does not authorize deployment, traffic, or cutover.
+This docs-only amendment performs no implementation, tests, builds, capture,
+benchmarking, commit or PR action.
+
+- [x] Incorporate both accepted inventories and the accepted zero-Go boundary.
+- [x] Complete independent Luna review and record parent acceptance (2026-10-27); collector remains STOPPED.
+- [ ] Qualify foundation contracts and PR packages; resolve remaining product/cloud gates.
+
+## Historical core-only plan
+
+The original plan below is retained as history. The scope amendment and roadmap
+override its API exclusions, bridge-first sequencing and Go migration ownership
+at completion. Its completed baseline evidence retains its original scope.
+
 ## Objective
 
 Migrate the Inngest execution core from Go to Rust in behavior-preserving stages, retaining persisted-state and SDK replay compatibility. Completion means the covered runtime has no Go execution or queue algorithm owner.
@@ -40,6 +75,7 @@ Use dedicated worktrees and small stacked PRs. Verify and record the first layer
 
 ## References
 
+- [Full Rust backend roadmap — accepted for implementation planning](references/full-rust-backend-roadmap.md) — controlling scope amendment, ownership matrix, seven product milestones, five M2 PR packages, pre-coding gates and explicit zero-Go completion criteria.
 - [Runtime map and proposed boundary](references/runtime-map.md) — ownership, bridge scope, and decision boundary.
 - [Behavior and persistence contracts](references/behavior-contracts.md) — observable replay, CEL, lifecycle, queue, and storage behavior.
 - [SDK and deployment matrix](references/sdk-deployment-matrix.md) — configured CI/build coverage, first Linux bridge targets, and deferred gates.
