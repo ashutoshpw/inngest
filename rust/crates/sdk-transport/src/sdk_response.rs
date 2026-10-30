@@ -25,6 +25,9 @@ pub enum SdkDisposition {
     /// step.sleep / step.sleepUntil. The duration was validated at decode;
     /// callers compute the wake time with `GeneratorOpcode::sleep_duration`.
     Sleep(GeneratorOpcode),
+    /// step.waitForEvent. Options were validated at decode; callers read them
+    /// with `GeneratorOpcode::wait_for_event`.
+    WaitForEvent(GeneratorOpcode),
     RunComplete(ParsedOutput),
 }
 
@@ -119,6 +122,8 @@ pub enum SdkResponseError {
     InvalidGenerator,
     /// A Sleep opcode whose duration Go's SleepDuration rejects.
     InvalidSleep,
+    /// A WaitForEvent opcode whose options Go's WaitForEventOpts rejects.
+    InvalidWaitForEvent,
     MissingStepError,
     UnsupportedOpcode(String),
     UnsupportedParallel,
@@ -153,6 +158,7 @@ impl SdkResponseFailure {
             | SdkResponseError::RetryAt
             | SdkResponseError::InvalidGenerator
             | SdkResponseError::InvalidSleep
+            | SdkResponseError::InvalidWaitForEvent
             | SdkResponseError::MissingStepError => FailureClass::Request,
             SdkResponseError::UnsupportedJsonRepresentation
             | SdkResponseError::ProfileSizeLimit => FailureClass::Unrepresentable,
@@ -205,7 +211,7 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
             }
             if !matches!(
                 op.op.as_str(),
-                "StepRun" | "StepError" | "StepFailed" | "Sleep"
+                "StepRun" | "StepError" | "StepFailed" | "Sleep" | "WaitForEvent"
             ) {
                 return Err(SdkResponseError::UnsupportedOpcode(op.op));
             }
@@ -218,6 +224,16 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
                 op.sleep_duration(now_ms)
                     .map_err(|_| SdkResponseError::InvalidSleep)?;
                 return Ok(SdkDisposition::Sleep(op));
+            }
+            if op.op == "WaitForEvent" {
+                // Go handleGeneratorWaitForEvent returns an error (the request
+                // is retried) when the opts or timeout do not parse.
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                op.wait_for_event(now_ms)
+                    .map_err(|_| SdkResponseError::InvalidWaitForEvent)?;
+                return Ok(SdkDisposition::WaitForEvent(op));
             }
             if opcode_output(&op).len() > MAX_M2_OUTPUT_SIZE {
                 return Err(SdkResponseError::ProfileSizeLimit);

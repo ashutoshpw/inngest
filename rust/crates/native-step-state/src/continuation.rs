@@ -29,6 +29,16 @@ pub struct SleepStep<'a> {
     pub run_at_ms: i64,
     pub negotiated_request_version: i64,
 }
+/// A WaitForEvent opcode: the step is saved with a null placeholder and the
+/// successor edge is enqueued but held (queue score `hold_until_ms`) until the
+/// wait times out. A matching event rewrites the step output and lowers the score
+/// to now. Go enqueues a KindPause timeout item at the pause expiry instead.
+#[derive(Clone, Copy)]
+pub struct HoldStep<'a> {
+    pub id: &'a str,
+    pub hold_until_ms: i64,
+    pub negotiated_request_version: i64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CurrentItemV1 {
@@ -81,12 +91,17 @@ pub(crate) struct GeneratedV1 {
     /// Sleep wake time; absent for an immediately runnable successor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_at_ms: Option<i64>,
+    /// WaitForEvent timeout: the successor is runnable now but its queue score
+    /// (and pointer) is this time, so it is not scanned as due before then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_until_ms: Option<i64>,
 }
 struct ContinuationParams {
     negotiated_rv: i64,
     metadata_delta: i64,
     version: u32,
     run_at_ms: Option<i64>,
+    hold_until_ms: Option<i64>,
 }
 impl QueueClient {
     pub async fn prepare_continue(
@@ -125,6 +140,40 @@ impl QueueClient {
                 metadata_delta: facts.metadata_delta,
                 version: 2,
                 run_at_ms: None,
+                hold_until_ms: None,
+            },
+        )
+        .await
+    }
+
+    /// Go handleGeneratorWaitForEvent: the pause is written and the run waits for
+    /// an event or the timeout. The step is saved as `{"data":null}` (the timeout
+    /// result) and the successor is held until `hold_until_ms`.
+    pub async fn prepare_hold_continue(
+        &mut self,
+        latest_owner: &OwnerLease,
+        facts: HoldStep<'_>,
+    ) -> Result<PreparedQueueOperation, PrepareError> {
+        let output = prepare_step_run_output(
+            facts.id,
+            Some(b"null"),
+            StepOutputLimits {
+                max_step_output_bytes: MAX_ORDINARY_OUTPUT_BYTES,
+                loaded_state_bytes: 0,
+                state_limit: None,
+            },
+        )
+        .map_err(|_| PrepareError::Invalid)?;
+        self.prepare_continuation(
+            latest_owner,
+            facts.id,
+            output,
+            ContinuationParams {
+                negotiated_rv: facts.negotiated_request_version,
+                metadata_delta: 0,
+                version: 2,
+                run_at_ms: None,
+                hold_until_ms: Some(facts.hold_until_ms),
             },
         )
         .await
@@ -156,6 +205,7 @@ impl QueueClient {
                 metadata_delta: 0,
                 version: 2,
                 run_at_ms: Some(facts.run_at_ms),
+                hold_until_ms: None,
             },
         )
         .await
@@ -177,6 +227,7 @@ impl QueueClient {
                 metadata_delta: facts.metadata_delta,
                 version: 3,
                 run_at_ms: None,
+                hold_until_ms: None,
             },
         )
         .await
@@ -194,6 +245,7 @@ impl QueueClient {
             metadata_delta,
             version,
             run_at_ms,
+            hold_until_ms,
         } = params;
         if latest_owner.state.phase != "scheduled"
             || id.is_empty()
@@ -236,6 +288,7 @@ impl QueueClient {
             prepared_at_ms: now,
             // A wake time in the past runs immediately.
             run_at_ms: run_at_ms.map(|at| at.max(now)),
+            hold_until_ms: hold_until_ms.map(|at| at.max(now)),
         };
         let enqueue = encode_successor(&source, metadata_key, &output, &generated, version == 3)
             .map_err(|_| PrepareError::Invalid)?;
@@ -312,6 +365,7 @@ fn encode_successor(
             event_id: source.internal_event_id(),
             event_ids: std::slice::from_ref(source.internal_event_id()),
             run_at_ms: generated.run_at_ms,
+            hold_until_ms: generated.hold_until_ms,
         },
         &mut || Ok(std::time::Duration::from_millis(pinned_ms)),
     )

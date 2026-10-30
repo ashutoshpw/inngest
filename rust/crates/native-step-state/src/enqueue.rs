@@ -55,6 +55,9 @@ pub(crate) struct DiscoveryEncoding<'a> {
     /// Go queue.Enqueue `at` for a delayed item (sleep): the item's at, wall
     /// time and score become this time instead of `now_ms`.
     pub run_at_ms: Option<i64>,
+    /// Keeps a runnable item (at/wall time are `now_ms`) out of the ready scan
+    /// until this time by using it as the score and pointer (WaitForEvent).
+    pub hold_until_ms: Option<i64>,
 }
 
 pub struct EnqueueRequest {
@@ -446,6 +449,7 @@ impl EnqueueRequest {
                 event_id: &d.event_id,
                 event_ids: &d.event_ids,
                 run_at_ms: None,
+                hold_until_ms: None,
             },
             clock,
         )
@@ -512,14 +516,19 @@ impl EnqueueRequest {
             .map_err(|_| PreparationError::InvalidConfiguration)?;
         // Go QueueItem.Score: an item more than 2s out keeps its run time as the
         // score. Sleeps always do here, so a short sleep is not scanned as due.
-        let score =
-            if d.run_at_ms.is_some() || start == 0 || d.now_ms > producer_ms.saturating_add(2000) {
-                run_at
-            } else {
-                start
-                    .checked_sub(priority)
-                    .ok_or(PreparationError::InvalidConfiguration)?
-            };
+        let score = if let Some(hold) = d.hold_until_ms {
+            if hold < d.now_ms {
+                return Err(PreparationError::InvalidConfiguration);
+            }
+            hold
+        } else if d.run_at_ms.is_some() || start == 0 || d.now_ms > producer_ms.saturating_add(2000)
+        {
+            run_at
+        } else {
+            start
+                .checked_sub(priority)
+                .ok_or(PreparationError::InvalidConfiguration)?
+        };
         // Bound to Lua's exact integer domain; this experiment does not accept
         // overflow/float-rounded scores. Standalone clock admission is above.
         if at == 0

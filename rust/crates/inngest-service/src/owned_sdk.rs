@@ -235,10 +235,13 @@ impl EffectDispatcher {
                 // StepRun saves data; an exhausted StepError / StepFailed saves the
                 // error (Go handleStepFailed) and enqueues an edge-error item.
                 // Sleep saves null and enqueues the next edge at the wake time
-                // (Go handleGeneratorSleep).
+                // (Go handleGeneratorSleep). WaitForEvent writes a pause, saves
+                // null (the timeout result) and holds the next edge until the
+                // timeout (Go handleGeneratorWaitForEvent; see pause.rs).
                 let (opcode, is_error) = match &response.disposition {
                     sdk_response::SdkDisposition::StepRun(opcode)
-                    | sdk_response::SdkDisposition::Sleep(opcode) => (opcode, false),
+                    | sdk_response::SdkDisposition::Sleep(opcode)
+                    | sdk_response::SdkDisposition::WaitForEvent(opcode) => (opcode, false),
                     sdk_response::SdkDisposition::StepFailed(opcode)
                     | sdk_response::SdkDisposition::StepError(opcode) => (opcode, true),
                     _ => return Err(DispatchError::Invariant),
@@ -262,7 +265,37 @@ impl EffectDispatcher {
                     }
                     _ => None,
                 };
-                let raw_data = if sleep_until.is_some() {
+                let hold_until = match &response.disposition {
+                    sdk_response::SdkDisposition::WaitForEvent(opcode) => {
+                        let wait = opcode
+                            .wait_for_event(system_now_ms())
+                            .map_err(|_| DispatchError::Invariant)?;
+                        let identity = facts.retained.source.identity();
+                        let trigger_event = snapshot
+                            .events
+                            .first()
+                            .and_then(|event| std::str::from_utf8(event).ok())
+                            .ok_or(DispatchError::Invariant)?;
+                        let expires_at_ms = crate::pause::create(
+                            &state.pool,
+                            &crate::pause::NewPause {
+                                run_id: &identity.run_id,
+                                step_id: &opcode.id,
+                                function_id: &identity.function_id,
+                                account_id: &identity.account_id,
+                                event_name: &wait.event,
+                                expression: wait.expression.as_deref(),
+                                trigger_event,
+                                expires_at_ms: wait.expires_at_ms,
+                            },
+                        )
+                        .await
+                        .map_err(|_| DispatchError::Store)?;
+                        Some(expires_at_ms)
+                    }
+                    _ => None,
+                };
+                let raw_data = if sleep_until.is_some() || hold_until.is_some() {
                     Some(b"null".as_slice())
                 } else {
                     opcode.data.as_deref().map(|v| v.get().as_bytes())
@@ -282,6 +315,18 @@ impl EffectDispatcher {
                                 raw_error: raw_error.as_deref(),
                                 negotiated_request_version: response.source.request_version,
                                 metadata_delta: 0,
+                            },
+                        )
+                        .await
+                } else if let Some(hold_until_ms) = hold_until {
+                    state
+                        .queue
+                        .prepare_hold_continue(
+                            &authority.owner.native,
+                            native_step_state::continuation::HoldStep {
+                                id: &opcode.id,
+                                hold_until_ms,
+                                negotiated_request_version: response.source.request_version,
                             },
                         )
                         .await

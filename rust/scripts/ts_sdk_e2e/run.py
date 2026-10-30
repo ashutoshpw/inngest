@@ -100,6 +100,11 @@ def slept_at_least_1s(output: object) -> bool:
     return ok and 1000 <= waited < 20000
 
 
+def wait_for_pause(db: sqlite3.Connection, rid: str) -> None:
+    wait_for(lambda: db.execute("SELECT 1 FROM native_pauses WHERE run_id = ?", (rid,)).fetchone(),
+             "waitForEvent pause", 20)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--valkey-server", type=pathlib.Path, default=VALKEY_DEFAULT)
@@ -173,18 +178,37 @@ def main() -> int:
         def run_ids() -> dict[str, str]:
             return {ulid(r[0]): r[1] for r in db.execute("SELECT run_id, status FROM native_run_status")}
 
+        def release_waiter(rid: str) -> None:
+            """A non-matching event must not resume the run; the matching one does."""
+            wait_for_pause(db, rid)
+            for name, data in (("e2e/other", {"id": "w-123"}), ("e2e/continue", {"id": "someone-else"}),
+                               ("e2e/continue", {"id": "w-123", "extra": 1})):
+                status, raw = http("POST", f"{svc}/e/{EVENT_KEY}", {"name": name, "data": data}, key=None)
+                if status != 200:
+                    raise RuntimeError(f"continue event POST {status} {raw[:200]!r}")
+                if data.get("extra") is None:
+                    time.sleep(0.5)
+                    state = db.execute("SELECT state FROM native_pauses WHERE run_id = ?", (rid,)).fetchone()
+                    if state != ("pending",):
+                        raise RuntimeError(f"non-matching event changed the pause: {state}")
+
         cases = [
             ("multi-step", {"name": "e2e/multi", "data": {"n": 20}}, "completed",
              {"first": {"doubled": 40}, "second": {"total": 41}, "done": True}),
             ("caught-step-error", {"name": "e2e/caught", "data": {}}, "completed",
              {"caught": True, "message": "boom"}),
             ("sleeper", {"name": "e2e/sleep", "data": {}}, "completed", slept_at_least_1s),
+            ("waiter", {"name": "e2e/wait", "data": {"id": "w-123"}}, "completed",
+             {"a": {"ran": True}, "got": {"name": "e2e/continue", "data": {"id": "w-123", "extra": 1}}},
+             release_waiter),
+            ("waiter-timeout", {"name": "e2e/wait-timeout", "data": {"id": "t-1"}}, "completed",
+             {"timedOut": True}),
         ]
         if args.with_retry:
             cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",
                       {"out": {"attempt": 1}}))
 
-        for name, event, want, expect in cases:
+        for name, event, want, expect, *follow in cases:
             before = set(run_ids())
             status, raw = http("POST", f"{svc}/e/{EVENT_KEY}", event, key=None)
             if status != 200:
@@ -192,6 +216,8 @@ def main() -> int:
                 continue
             try:
                 rid = wait_for(lambda: next(iter(set(run_ids()) - before), None), "run creation", 15)
+                for step in follow:
+                    step(rid)
                 timeout = 90 if name == "retry-then-ok" else 30
 
                 def terminal():

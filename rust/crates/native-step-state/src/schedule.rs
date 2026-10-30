@@ -758,6 +758,7 @@ pub trait BlockingPolicy: Send {
 /// Authenticated loopback, standalone, noncluster only.
 /// Connect/auth and each command have total deadlines (2s / 1s).
 /// No DNS, TLS, failover, transport retries, or worker activation here.
+#[derive(Clone)]
 pub struct ScheduleStoreConfig {
     pub address: SocketAddr,
     pub username: Option<String>,

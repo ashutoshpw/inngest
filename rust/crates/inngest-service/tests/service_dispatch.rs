@@ -514,7 +514,7 @@ async fn unsupported_opcode_fails_the_run_without_redelivery() {
                 (
                     axum::http::StatusCode::PARTIAL_CONTENT,
                     SDK_HEADERS,
-                    r#"[{"op":"WaitForEvent","id":"wait","name":"wait","opts":{"event":"x","timeout":"1m"}}]"#,
+                    r#"[{"op":"InvokeFunction","id":"invoke","name":"invoke","opts":{"function_id":"other"}}]"#,
                 )
             }
         }),
@@ -880,5 +880,180 @@ async fn retry_after_header_delays_the_next_attempt() {
         "retried at {} before Retry-After {earliest}",
         calls[1].0
     );
+    harness.shutdown().await;
+}
+
+/// The opcode the TS SDK sends for `step.waitForEvent("wait", {event: "svc/continue",
+/// timeout, if})`: the event as the name, `{timeout, if}` as opts.
+fn wait_opcode(timeout: &str) -> String {
+    format!(
+        r#"[{{"id":"wait","op":"WaitForEvent","name":"svc/continue","opts":{{"timeout":"{timeout}","if":"event.name == 'svc/event' && async.data.ok == true"}},"userland":{{"id":"wait"}}}}]"#
+    )
+}
+
+/// First call: `opcode`; later calls: the function result `{"done":true}`.
+fn wait_stub(
+    bodies: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>>,
+    opcode: String,
+) -> Router {
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let (bodies, opcode) = (bodies.clone(), opcode.clone());
+            async move {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let index = {
+                    let mut bodies = bodies.lock().unwrap();
+                    bodies.push((now, serde_json::from_slice(&body).unwrap()));
+                    bodies.len() - 1
+                };
+                let (status, text) = if index == 0 {
+                    (axum::http::StatusCode::PARTIAL_CONTENT, opcode)
+                } else {
+                    (axum::http::StatusCode::OK, r#"{"done":true}"#.to_owned())
+                };
+                let mut response = (status, text).into_response();
+                for (name, value) in sdk_headers() {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    )
+}
+
+impl Harness {
+    /// Waits until the run's pause row exists (the opcode was handled).
+    async fn wait_pause(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM native_pauses")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pause never created"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn pause_state(&self) -> String {
+        sqlx::query_scalar("SELECT state FROM native_pauses")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn send(&self, name: &str, data: serde_json::Value) {
+        http_post(
+            self.addr,
+            "/e/event-key",
+            json!({"name": name, "data": data}),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn matching_event_resumes_the_run_with_the_event_as_step_output() {
+    // Go: HandlePauses -> Resume saves the event as the step output and enqueues
+    // the next edge now; the pause timeout later finds the pause consumed.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("3s"))).await;
+    harness.wait_pause().await;
+    let sent_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    harness
+        .send("svc/continue", json!({"ok": true, "n": 5}))
+        .await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"done":true}));
+    assert_eq!(harness.pause_state().await, "consumed");
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let wait = &calls[1].1["steps"]["wait"];
+        assert_eq!(wait["name"], "svc/continue", "{wait}");
+        assert_eq!(wait["data"], json!({"ok": true, "n": 5}), "{wait}");
+        assert!(wait["id"].is_string() && wait["ts"].is_number(), "{wait}");
+        assert_eq!(calls[1].1["ctx"]["stack"]["stack"], json!(["wait"]));
+        assert!(
+            calls[1].0 - sent_at < 2_500,
+            "resumed {}ms after the event, not before the 3s timeout",
+            calls[1].0 - sent_at
+        );
+    }
+    // The timeout must be a no-op once the event resumed the run.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn timeout_resumes_the_run_with_null_step_output() {
+    // Go: the KindPause timeout item resumes with null data.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("2s"))).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.pause_state().await, "timed_out");
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].1["steps"]["wait"], json!({"data":null}));
+        assert!(
+            calls[1].0 - calls[0].0 >= 2_000,
+            "second call after {}ms, before the 2s timeout",
+            calls[1].0 - calls[0].0
+        );
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_matching_events_do_not_resume_the_run() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("4s"))).await;
+    harness.wait_pause().await;
+    // Different event name, then the right name with the expression false or
+    // not evaluable (missing field).
+    harness.send("svc/other", json!({"ok": true})).await;
+    harness.send("svc/continue", json!({"ok": false})).await;
+    harness.send("svc/continue", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(calls.lock().unwrap().len(), 1, "run resumed early");
+    assert_eq!(harness.pause_state().await, "pending");
+    // It then resumes at the timeout with null.
+    harness.wait_status("completed").await;
+    assert_eq!(
+        calls.lock().unwrap()[1].1["steps"]["wait"],
+        json!({"data":null})
+    );
+    assert_eq!(harness.pause_state().await, "timed_out");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn event_after_the_timeout_does_not_resume_again() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("1s"))).await;
+    harness.wait_status("completed").await;
+    harness.send("svc/continue", json!({"ok": true})).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "late event resumed the run again"
+    );
+    assert_eq!(harness.pause_state().await, "timed_out");
+    assert_eq!(harness.finish_output().await, json!({"done":true}));
     harness.shutdown().await;
 }

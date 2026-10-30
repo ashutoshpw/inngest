@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 6] = [
+const NATIVE_MIGRATIONS: [Migration; 7] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -54,6 +54,10 @@ const NATIVE_MIGRATIONS: [Migration; 6] = [
     Migration {
         version: 6,
         source: include_str!("../native_migrations/000006_runtime_accounting.sql"),
+    },
+    Migration {
+        version: 7,
+        source: include_str!("../native_migrations/000007_pauses.sql"),
     },
 ];
 
@@ -296,17 +300,7 @@ async fn migrate_native_locked(
                 )
             })?;
     }
-    validate_schema(
-        transaction,
-        5,
-        Some(
-            NATIVE_MIGRATIONS
-                .last()
-                .expect("nonempty native migrations")
-                .version,
-        ),
-    )
-    .await?;
+    validate_schema(transaction, 5, Some(latest_native_version())).await?;
     crate::terminal_retention::validate_storage(transaction).await?;
     crate::runtime_accounting::validate_storage(transaction).await?;
     validate_prepared_witnesses(transaction).await?;
@@ -315,6 +309,14 @@ async fn migrate_native_locked(
         .map_err(|error| {
             format!("invalid native operation storage; offline repair is required: {error}")
         })
+}
+
+/// The newest native migration version this binary applies.
+pub(crate) fn latest_native_version() -> i64 {
+    NATIVE_MIGRATIONS
+        .last()
+        .expect("nonempty native migrations")
+        .version
 }
 
 // Compare the actual schema against an independently constructed database at
@@ -593,7 +595,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(native_before, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(native_before, vec![1, 2, 3, 4, 5, 6, 7]);
 
         let schemas_before: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name",
@@ -730,7 +732,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7]);
         let existing: (String, String, String) = sqlx::query_as(
             "SELECT dedupe_key, kind, payload FROM native_outbox WHERE dedupe_key = 'existing'",
         )
@@ -1044,7 +1046,7 @@ mod tests {
                 "native_operation_intents",
             ),
             (
-                "INSERT INTO native_schema_version (version) VALUES (7)",
+                "INSERT INTO native_schema_version (version) VALUES (8)",
                 "newer than this binary",
             ),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
@@ -1240,7 +1242,7 @@ mod tests {
         assert_eq!(&native_after[..3], native_before);
         assert_eq!(
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6]
+            [1, 2, 3, 4, 5, 6, 7]
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM native_operation_intents")

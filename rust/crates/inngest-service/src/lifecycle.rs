@@ -1,3 +1,4 @@
+use crate::pause::Resumer;
 use crate::{
     Config, SHUTDOWN_DRAIN_TIMEOUT, ServiceSession, initialize_resources,
     schedule_dispatch::effect_dispatch::{
@@ -340,6 +341,7 @@ impl SharedDispatcher {
 /// Moves accepted outbox rows into Valkey state/queue until shutdown. Errors are
 /// logged and retried; cancellation drops the in-flight future.
 async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext) {
+    let mut pauses = Resumer::new(shared.pool.clone(), shared.config.clone());
     let work = async {
         loop {
             let generation = match shared.get().await {
@@ -358,6 +360,10 @@ async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext)
             if let Some(generation) = generation {
                 // Reconnect rather than reuse a possibly broken connection.
                 shared.reset(generation).await;
+            }
+            // Go: Resume for events matched at intake (step.waitForEvent).
+            if let Err(error) = pauses.resume_consumed().await {
+                eprintln!("inngest-service: pause resume: {error}");
             }
             tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
         }
@@ -388,13 +394,20 @@ async fn worker_loop(
     backoff_divisor: u32,
     shutdown: ShutdownContext,
 ) {
+    let mut pauses = Resumer::new(shared.pool.clone(), shared.config.clone());
     let work = async {
         let mut last_scavenge = Instant::now();
         loop {
             match shared.get().await {
                 Ok((generation, dispatcher)) => {
-                    if let Err(error) =
-                        worker_once(&dispatcher, &sdk, backoff_divisor, &mut last_scavenge).await
+                    if let Err(error) = worker_once(
+                        &dispatcher,
+                        &sdk,
+                        backoff_divisor,
+                        &mut last_scavenge,
+                        &mut pauses,
+                    )
+                    .await
                     {
                         eprintln!("inngest-service: queue worker: {error}");
                         // A failed unit closes its dispatcher; rebuild it.
@@ -418,6 +431,7 @@ async fn worker_once(
     sdk: &SdkExecutionConfig,
     backoff_divisor: u32,
     last_scavenge: &mut Instant,
+    pauses: &mut Resumer,
 ) -> Result<(), String> {
     // Reclaim expired leases (Go: queue scavenger) so crashed work is retried.
     if last_scavenge.elapsed() >= SCAVENGE_INTERVAL {
@@ -438,6 +452,9 @@ async fn worker_once(
             } => {
                 // execute_owned_sdk renews the lease while the call is in flight.
                 let run_id = owner.run_id().to_owned();
+                // A held waitForEvent edge firing is the pause timeout, unless an
+                // event consumed the pause first; settle that before replaying.
+                pauses.settle_claimed(&run_id).await?;
                 let outcome = dispatcher
                     .execute_owned_sdk_outcome(&owner, sdk)
                     .await
@@ -487,6 +504,19 @@ async fn handle_outcome(
             // the queue does not hand it out before then.
             SdkDisposition::Sleep(opcode) => {
                 eprintln!("inngest-service: run {run_id} step {} sleeping", opcode.id);
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
+            // Go: handleGeneratorWaitForEvent writes the pause and the timeout
+            // item; the run resumes on a matching event or at the timeout.
+            SdkDisposition::WaitForEvent(opcode) => {
+                eprintln!(
+                    "inngest-service: run {run_id} step {} waiting for event",
+                    opcode.id
+                );
                 dispatcher
                     .continue_owned_sdk(*proposal)
                     .await

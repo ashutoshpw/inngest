@@ -1182,7 +1182,12 @@ impl Store {
     ) -> Result<sqlx::Transaction<'a, sqlx::Sqlite>> {
         let mut tx = c.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
 
-        crate::migrations::validate_schema(&mut tx, 5, Some(6)).await?;
+        crate::migrations::validate_schema(
+            &mut tx,
+            5,
+            Some(crate::migrations::latest_native_version()),
+        )
+        .await?;
 
         Ok(tx)
     }
@@ -2037,7 +2042,7 @@ expected_owner:None,owner_expiry_ms:None,predecessor_lineage:json!({
             if exclude_new
                 && matches!(
                     name.as_str(),
-                    "native_runtime_windows" | "native_send_claims"
+                    "native_runtime_windows" | "native_send_claims" | "native_pauses"
                 )
             {
                 continue;
@@ -2898,7 +2903,7 @@ let archived=StoredOperation::new(e).unwrap();
 
             assert_eq!(
                 after.iter().map(|r| r.0).collect::<Vec<_>>(),
-                [1, 2, 3, 4, 5, 6]
+                [1, 2, 3, 4, 5, 6, 7]
             );
 
             for (name, sql) in ddl {

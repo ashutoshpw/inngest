@@ -81,7 +81,7 @@ fn parse_date_ms(text: &str) -> Option<i64> {
 
 /// Port of str2duration.ParseDuration, returning nanoseconds. Units: ns, us,
 /// µs, μs, ms, s, m, h, d, w; optional sign; decimal fractions.
-fn parse_duration_ns(orig: &str) -> Option<i128> {
+pub(crate) fn parse_duration_ns(orig: &str) -> Option<i128> {
     let mut s = orig;
     let mut neg = false;
     if let Some(rest) = s.strip_prefix(['-', '+']) {

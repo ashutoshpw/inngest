@@ -148,6 +148,21 @@ pub async fn accept(
     .await
     .map_err(|_| error(500, "could not persist event"))?;
 
+    // Go: executor.HandlePauses. Resume step.waitForEvent pauses this event
+    // satisfies, in the transaction that accepts it.
+    let mut async_event = Map::new();
+    async_event.insert("name".into(), Value::String(event.name.clone()));
+    async_event.insert("data".into(), event.data.clone());
+    async_event.insert("user".into(), event.user.clone());
+    async_event.insert("id".into(), Value::String(event.external_id.clone()));
+    async_event.insert("ts".into(), Value::Number(event.timestamp_ms.into()));
+    if let Some(version) = &event.version {
+        async_event.insert("v".into(), Value::String(version.clone()));
+    }
+    crate::pause::match_event(&mut transaction, &Value::Object(async_event), now_ms)
+        .await
+        .map_err(|_| error(500, "could not match event against waiting runs"))?;
+
     // An outbox becomes eligible at receipt time. The immutable source keeps
     // future scheduling separately, so state can exist before its queue is due.
     let available_at = sqlite_timestamp(now_ms);

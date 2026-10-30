@@ -58,7 +58,35 @@ const sleeper = inngest.createFunction(
   },
 );
 
-export const functions = [multiStep, retryThenOk, caught, sleeper];
+// step.waitForEvent: WaitForEvent opcode -> pause matched against later events
+// by name and the `if` expression (event = this run's trigger, async = the
+// incoming event). The step result is the matched event, or null on timeout.
+const waiter = inngest.createFunction(
+  { id: "waiter", triggers: [{ event: "e2e/wait" }] },
+  async ({ step }) => {
+    const a = await step.run("a", () => ({ ran: true }));
+    const got = await step.waitForEvent("wait", {
+      event: "e2e/continue",
+      timeout: "30s",
+      if: "event.data.id == async.data.id",
+    });
+    return { a, got: got && { name: got.name, data: got.data } };
+  },
+);
+
+const waiterTimeout = inngest.createFunction(
+  { id: "waiter-timeout", triggers: [{ event: "e2e/wait-timeout" }] },
+  async ({ step }) => {
+    const got = await step.waitForEvent("wait", {
+      event: "e2e/never",
+      timeout: "2s",
+      match: "data.id",
+    });
+    return { timedOut: got === null };
+  },
+);
+
+export const functions = [multiStep, retryThenOk, caught, sleeper, waiter, waiterTimeout];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 
 const port = Number(process.env.PORT);

@@ -1,11 +1,13 @@
 mod auth;
 mod config;
+mod expression;
 mod intake;
 pub mod internal_child;
 mod internal_source;
 mod lifecycle;
 mod migrations;
 pub mod operation_store;
+mod pause;
 mod registration_url;
 mod run_status;
 mod runtime_accounting;
