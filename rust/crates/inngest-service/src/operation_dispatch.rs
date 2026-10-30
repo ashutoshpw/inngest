@@ -294,6 +294,7 @@ impl State {
                     | OperationKind::Scavenge
                     | OperationKind::MarkStarted
                     | OperationKind::Continue
+                    | OperationKind::Retry
             ) {
                 return Err(self.stop_operation(&snapshot).await);
             }
@@ -526,6 +527,20 @@ impl State {
         self.arm_operation_inner(prepared, facts, Some(invocation))
             .await
     }
+    /// Go: queue Requeue after a retryable execution error. Journals and sends
+    /// the same-item Retry, then releases the invocation like a Continue.
+    pub(super) async fn arm_retry(
+        &mut self,
+        prepared: PreparedQueueOperation,
+        facts: &TrustedRunFacts,
+        invocation: &mut super::owned_sdk::SdkInvocationGuard,
+    ) -> Result<OperationDispatchResult, DispatchError> {
+        if prepared.stored().envelope().kind != OperationKind::Retry {
+            return Err(DispatchError::Invariant);
+        }
+        self.arm_operation_inner(prepared, facts, Some(invocation))
+            .await
+    }
     async fn arm_operation_inner(
         &mut self,
         prepared: PreparedQueueOperation,
@@ -618,8 +633,10 @@ impl State {
                     _ => return Err(self.stop_operation(snapshot).await),
                 };
                 let owner = self.confirm_operation(snapshot, &proof).await?;
-                if proof.operation().envelope().kind == OperationKind::Continue
-                    && let Some(invocation) = invocation
+                if matches!(
+                    proof.operation().envelope().kind,
+                    OperationKind::Continue | OperationKind::Retry
+                ) && let Some(invocation) = invocation
                 {
                     invocation.consume_reconciled(ReconciledContinue(()));
                 }
@@ -696,7 +713,10 @@ impl State {
         let kind = snapshot.operation().envelope().kind;
         if matches!(
             kind,
-            OperationKind::Renew | OperationKind::MarkStarted | OperationKind::Continue
+            OperationKind::Renew
+                | OperationKind::MarkStarted
+                | OperationKind::Continue
+                | OperationKind::Retry
         ) {
             // from_bytes validated the native catalog's exact expected owner,
             // expiry and deadline. Expiring a shorter send window does not make
@@ -719,9 +739,10 @@ impl State {
             OperationKind::Claim | OperationKind::Scavenge => {
                 self.queue.prepare_carry(&old, proof).await
             }
-            OperationKind::Renew | OperationKind::MarkStarted | OperationKind::Continue => {
-                self.queue.prepare_retirement(&old, proof).await
-            }
+            OperationKind::Renew
+            | OperationKind::MarkStarted
+            | OperationKind::Continue
+            | OperationKind::Retry => self.queue.prepare_retirement(&old, proof).await,
             _ => return Err(self.stop_operation(&snapshot).await),
         };
         let replacement = match replacement {
@@ -861,12 +882,16 @@ fn safe_to_send(operation: &store::StoredOperation, now: i64) -> bool {
             | OperationKind::Scavenge
             | OperationKind::MarkStarted
             | OperationKind::Continue
+            | OperationKind::Retry
     ) {
         return false;
     }
     let minimum = if matches!(
         operation.envelope().kind,
-        OperationKind::Renew | OperationKind::MarkStarted | OperationKind::Continue
+        OperationKind::Renew
+            | OperationKind::MarkStarted
+            | OperationKind::Continue
+            | OperationKind::Retry
     ) {
         7000
     } else {

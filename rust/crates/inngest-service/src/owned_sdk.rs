@@ -274,6 +274,42 @@ impl EffectDispatcher {
         .await
         .map_err(OwnedSdkError::Dispatch)
     }
+    /// Go: queue process retry path (Requeue with attempt+1 at the backoff or
+    /// Retry-After time). Requeues the SAME claimed item and releases its lease.
+    pub async fn retry_owned_sdk(
+        &self,
+        authority: OwnedSdkAuthority,
+        facts: native_step_state::retry::RetryFacts,
+    ) -> Result<OperationDispatchResult, OwnedSdkError> {
+        let (owner, mut invocation) = authority.into_parts();
+        self.bounded_http(move |state| {
+            Box::pin(async move {
+                if !Arc::ptr_eq(&invocation.closed, &state.policy.closed)
+                    || !state
+                        .sdk_invocations
+                        .get(owner.run_id())
+                        .and_then(std::sync::Weak::upgrade)
+                        .is_some_and(|r| Arc::ptr_eq(&r, &invocation._reservation))
+                {
+                    return Err(DispatchError::Closed);
+                }
+                let authority = state.http_authority(owner).await?;
+                let (run, running) = state.http_facts(authority.owner.run_id()).await?;
+                if !running {
+                    return Err(DispatchError::Closed);
+                }
+                let authority = state.http_authority(authority.owner).await?;
+                let prepared = state
+                    .queue
+                    .prepare_retry(&authority.owner.native, facts)
+                    .await;
+                let prepared = state.preparation(prepared)?.ok_or(DispatchError::Closed)?;
+                state.arm_retry(prepared, &run, &mut invocation).await
+            })
+        })
+        .await
+        .map_err(OwnedSdkError::Dispatch)
+    }
     // Fence belongs INSIDE the shared mutex lifetime. Original A cancellation
     // remains inspectable; only these new HTTP units close on cancellation or
     // any unconfirmed/error result, before another handle can acquire State.
@@ -805,7 +841,18 @@ fn snapshot_from_redis(
         .and_then(Value::as_str)
         .unwrap_or("");
     let (edge_step, max_attempts) = match (data["kind"].as_str(), incoming) {
+        // A requeued start item (Go: executor Execute rewrites the edge to the
+        // step on retry) keeps kind "start" with attempt > 0; a StepError retry
+        // has already negotiated a request version (rv >= 0).
         (Some("start"), "$trigger") if rv == -1 && attempt == 0 => (
+            source.function().step_id.clone(),
+            source
+                .function()
+                .retries
+                .checked_add(1)
+                .ok_or_else(invariant)?,
+        ),
+        (Some("start"), step) if attempt > 0 && step == source.function().step_id => (
             source.function().step_id.clone(),
             source
                 .function()

@@ -870,6 +870,7 @@ pub async fn reconcile_proven(
             | OperationKind::Renew
             | OperationKind::Scavenge
             | OperationKind::MarkStarted
+            | OperationKind::Retry
     ) {
         return Err(StoreError::InvalidProof);
     }

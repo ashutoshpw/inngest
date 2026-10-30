@@ -5,8 +5,14 @@ use crate::{
         OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome, SdkExecutionConfig,
     },
 };
-use native_step_state::schedule::ScheduleStoreConfig;
-use sdk_transport::{sdk_http::AddressPolicy, sdk_response::SdkDisposition};
+use native_step_state::{
+    retry::{RetryFacts, RetryReason},
+    schedule::ScheduleStoreConfig,
+};
+use sdk_transport::{
+    sdk_http::AddressPolicy,
+    sdk_response::{SdkDisposition, StepErrorAction},
+};
 use sqlx::SqlitePool;
 use std::{
     future::{Future, IntoFuture},
@@ -75,6 +81,7 @@ impl ServiceSession {
             schedule: None,
             dispatcher: None,
             worker: None,
+            retry_backoff_divisor: 1,
             incomplete: false,
         }
     }
@@ -113,6 +120,13 @@ impl ServiceSession {
         }
     }
 
+    /// Shortens the default retry backoff table by `divisor`; for tests only.
+    /// Go has no such knob (backoff.DefaultBackoff is fixed), so the default 1
+    /// keeps Go's schedule. A Retry-After header is never scaled.
+    pub fn set_retry_backoff_divisor(&mut self, divisor: u32) {
+        self.retry_backoff_divisor = divisor.max(1);
+    }
+
     /// Spawns the queue worker: claim, call the SDK, finalize. Go: the executor
     /// queue consumer (queue.Run -> executor.Execute). Call after `initialize`.
     pub fn start_worker(
@@ -132,6 +146,7 @@ impl ServiceSession {
         self.worker = Some(tokio::spawn(worker_loop(
             shared.clone(),
             sdk,
+            self.retry_backoff_divisor,
             self.shutdown.clone(),
         )));
         Ok(())
@@ -370,6 +385,7 @@ async fn dispatch_once(dispatcher: &Dispatcher) -> Result<(), DispatchError> {
 async fn worker_loop(
     shared: Arc<SharedDispatcher>,
     sdk: SdkExecutionConfig,
+    backoff_divisor: u32,
     shutdown: ShutdownContext,
 ) {
     let work = async {
@@ -377,7 +393,9 @@ async fn worker_loop(
         loop {
             match shared.get().await {
                 Ok((generation, dispatcher)) => {
-                    if let Err(error) = worker_once(&dispatcher, &sdk, &mut last_scavenge).await {
+                    if let Err(error) =
+                        worker_once(&dispatcher, &sdk, backoff_divisor, &mut last_scavenge).await
+                    {
                         eprintln!("inngest-service: queue worker: {error}");
                         // A failed unit closes its dispatcher; rebuild it.
                         shared.reset(generation).await;
@@ -398,6 +416,7 @@ async fn worker_loop(
 async fn worker_once(
     dispatcher: &Dispatcher,
     sdk: &SdkExecutionConfig,
+    backoff_divisor: u32,
     last_scavenge: &mut Instant,
 ) -> Result<(), String> {
     // Reclaim expired leases (Go: queue scavenger) so crashed work is retried.
@@ -423,7 +442,7 @@ async fn worker_once(
                     .execute_owned_sdk_outcome(&owner, sdk)
                     .await
                     .map_err(|error| format!("run {run_id}: {error}"))?;
-                handle_outcome(dispatcher, &run_id, outcome).await?;
+                handle_outcome(dispatcher, &run_id, outcome, backoff_divisor).await?;
             }
             _ => return Ok(()),
         }
@@ -431,16 +450,25 @@ async fn worker_once(
 }
 
 /// Go: executor.Execute -> handleGeneratorResponse. StepRun saves the output
-/// and enqueues the next edge; a final result finalizes the run.
+/// and enqueues the next edge; a final result finalizes the run; retryable
+/// errors requeue the item (queue process.go) until attempts are exhausted.
 async fn handle_outcome(
     dispatcher: &Dispatcher,
     run_id: &str,
     outcome: OwnedSdkOutcome,
+    backoff_divisor: u32,
 ) -> Result<(), String> {
     let finalize = |what: &'static str, result: Result<_, OwnedSdkError>| {
         result
             .map(|result| eprintln!("inngest-service: run {run_id} {what}: {result:?}"))
             .map_err(|error| format!("finalize run {run_id}: {error}"))
+    };
+    let retry = |authority, facts| async move {
+        dispatcher
+            .retry_owned_sdk(authority, facts)
+            .await
+            .map(|result| eprintln!("inngest-service: run {run_id} retry queued: {result:?}"))
+            .map_err(|error| format!("retry run {run_id}: {error}"))
     };
     match outcome {
         OwnedSdkOutcome::Response(proposal) => match &proposal.response().disposition {
@@ -471,25 +499,83 @@ async fn handle_outcome(
                     dispatcher.fail_owned_sdk(authority, message).await,
                 )
             }
-            // Retry with attempt+1 (Go: queue Requeue + backoff) has no service
-            // glue; leave the item to lease expiry and scavenging.
-            SdkDisposition::StepError(opcode) => Err(format!(
-                "run {run_id}: step {} errored; retry unsupported",
-                opcode.id
-            )),
+            // Go: handleGeneratorStepError retries the step while attempts
+            // remain (queue requeue with attempt+1).
+            SdkDisposition::StepError(opcode) => {
+                let (attempt, max) = (proposal.attempt(), proposal.max_attempts());
+                let source = &proposal.response().source;
+                let rv = source.request_version;
+                let at = retry_at(
+                    source.retry_after.as_deref(),
+                    now_ms(),
+                    attempt,
+                    backoff_divisor,
+                );
+                let retrying =
+                    opcode.step_error_action(attempt, max) == Some(StepErrorAction::RetryCurrent);
+                let message = format!(
+                    "step {} errored: {}",
+                    opcode.id,
+                    opcode.error.as_ref().map_or("", |e| e.message.as_str())
+                );
+                let (_, authority) = (*proposal).into_authority();
+                match at.filter(|_| retrying) {
+                    Some(requested_at_ms) => {
+                        retry(
+                            authority,
+                            RetryFacts {
+                                reason: RetryReason::StepError,
+                                requested_at_ms,
+                                negotiated_request_version: Some(rv),
+                            },
+                        )
+                        .await
+                    }
+                    // TODO(port): Go handleStepError saves the error and
+                    // enqueues an edge-error so user code can catch it; until
+                    // that path exists, an exhausted/no-retry step error ends
+                    // the run as Failed.
+                    None => {
+                        eprintln!("inngest-service: run {run_id}: {message}");
+                        finalize(
+                            "failed",
+                            dispatcher.fail_owned_sdk(authority, message).await,
+                        )
+                    }
+                }
+            }
         },
         OwnedSdkOutcome::Failure(failed) => {
             let OwnedSdkFailure {
-                failure, authority, ..
+                failure,
+                authority,
+                attempt,
+                max_attempts,
             } = failed;
-            if failure.retryable() {
-                return Err(format!(
-                    "run {run_id}: retryable SDK failure {:?}; retry unsupported",
-                    failure.error
-                ));
+            // Go: queue.ShouldRetry -> (attempt+1) < max for retryable errors.
+            let at = (failure.retryable() && attempt.saturating_add(1) < max_attempts)
+                .then(|| {
+                    retry_at(
+                        failure.source.retry_after.as_deref(),
+                        now_ms(),
+                        attempt,
+                        backoff_divisor,
+                    )
+                })
+                .flatten();
+            if let Some(requested_at_ms) = at {
+                return retry(
+                    authority,
+                    RetryFacts {
+                        reason: RetryReason::Request,
+                        requested_at_ms,
+                        negotiated_request_version: None,
+                    },
+                )
+                .await;
             }
-            // Non-retriable (x-inngest-no-retry) or an unsupported opcode:
-            // finalize as failed instead of redelivering.
+            // Non-retriable (x-inngest-no-retry), exhausted attempts or an
+            // unsupported opcode: finalize as failed instead of redelivering.
             let message = format!(
                 "SDK response not supported or not retriable: {:?}",
                 failure.error
@@ -501,6 +587,40 @@ async fn handle_outcome(
             )
         }
     }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Next run time for a retried item. Go: queue process.go uses
+/// backoff.DefaultBackoff(attempt) (TableBackoff: 15s..2h plus 0-30s jitter)
+/// unless the error carries Retry-After (RetryAtError). `divisor` only shrinks
+/// the table path for tests.
+fn retry_at(retry_after: Option<&str>, now: i64, attempt: u32, divisor: u32) -> Option<i64> {
+    let mut jitter = [0u8; 4];
+    getrandom::fill(&mut jitter).ok()?;
+    let jitter = u32::from_le_bytes(jitter) % 30_000;
+    retry_at_with_jitter(retry_after, now, attempt, divisor, jitter)
+}
+
+fn retry_at_with_jitter(
+    retry_after: Option<&str>,
+    now: i64,
+    attempt: u32,
+    divisor: u32,
+    jitter: u32,
+) -> Option<i64> {
+    let at = sdk_transport::retry::retry_at_ms(retry_after, now, attempt, jitter)?;
+    let honoured =
+        retry_after.is_some_and(|v| sdk_transport::retry::parse_retry_after_ms(v, now).is_some());
+    Some(if honoured || divisor <= 1 {
+        at
+    } else {
+        now + (at - now) / i64::from(divisor)
+    })
 }
 
 fn incomplete() -> io::Error {
@@ -519,4 +639,44 @@ async fn finish_server(server: &mut Option<crate::ServerFuture>) -> io::Result<(
     // cannot cause a completed server frame to be polled again.
     *server = None;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_at_with_jitter;
+
+    #[test]
+    fn backoff_matches_go_table_backoff() {
+        // pkg/backoff.BackoffTable, indexed by the 0-based attempt, capped at
+        // the last entry; jitter 0..30s is added.
+        let now = 1_800_000_000_000;
+        let table_s = [15, 30, 60, 120, 300, 600, 1200, 2400, 3600, 7200];
+        for (attempt, secs) in table_s.iter().enumerate() {
+            assert_eq!(
+                retry_at_with_jitter(None, now, attempt as u32, 1, 0),
+                Some(now + secs * 1000)
+            );
+        }
+        assert_eq!(
+            retry_at_with_jitter(None, now, 50, 1, 29_999),
+            Some(now + 7_200_000 + 29_999)
+        );
+        // Jitter outside Go's rand.Int31n(30_000) range is rejected.
+        assert_eq!(retry_at_with_jitter(None, now, 0, 1, 30_000), None);
+    }
+
+    #[test]
+    fn retry_after_replaces_backoff_and_is_not_scaled() {
+        let now = 1_800_000_000_500;
+        // Numeric delay is relative to the whole-second clock.
+        assert_eq!(
+            retry_at_with_jitter(Some("120"), now, 0, 1000, 7),
+            Some(1_800_000_000_000 + 120_000)
+        );
+        // Invalid value falls back to backoff; the divisor scales only that.
+        assert_eq!(
+            retry_at_with_jitter(Some("soon"), now, 0, 1000, 0),
+            Some(now + 15)
+        );
+    }
 }

@@ -113,6 +113,7 @@ pub struct ServiceSession {
     schedule: Option<Arc<lifecycle::SharedDispatcher>>,
     dispatcher: Option<tokio::task::JoinHandle<()>>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    retry_backoff_divisor: u32,
     incomplete: bool,
 }
 

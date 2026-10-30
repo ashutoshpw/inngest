@@ -283,6 +283,12 @@ struct Harness {
 
 impl Harness {
     async fn start(stub: Router) -> Self {
+        Self::start_with(stub, None, 1).await
+    }
+
+    /// `retries` is the registered function retry count; `backoff_divisor`
+    /// shrinks the default retry backoff table so tests need not wait 15s.
+    async fn start_with(stub: Router, retries: Option<i64>, backoff_divisor: u32) -> Self {
         let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sdk_addr = sdk_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
@@ -313,6 +319,7 @@ impl Harness {
                 .unwrap()
         );
         session.start_dispatcher();
+        session.set_retry_backoff_divisor(backoff_divisor);
         session
             .start_worker(&config, AddressPolicy::AllowLoopback)
             .unwrap();
@@ -326,13 +333,17 @@ impl Harness {
                 .unwrap();
             session.close().await
         });
+        let mut function = json!({"id":"svc-function", "name":"Svc Function", "triggers":[{"event":"svc/event"}],
+            "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk_addr}/serve")}}}});
+        if let Some(retries) = retries {
+            function["retries"] = json!(retries);
+        }
         let url = format!("http://{sdk_addr}/serve");
         http_post(
             addr,
             "/fn/register",
             json!({"v":"1", "url":url, "deployType":"ping", "sdk":"js:v3.0.0", "framework":"test", "appName":"svc",
-                "functions":[{"id":"svc-function", "name":"Svc Function", "triggers":[{"event":"svc/event"}],
-                    "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":url}}}}],
+                "functions":[function],
                 "headers":{}, "capabilities":{}}),
         )
         .await;
@@ -530,5 +541,151 @@ async fn step_failed_opcode_fails_the_run_once() {
     assert_eq!(harness.finish_status().await, "Failed");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+/// Records each SDK call's wall-clock ms and `ctx.attempt`, then answers with
+/// `respond(call_index)`.
+type Seen = Arc<std::sync::Mutex<Vec<(u128, i64)>>>;
+fn recording_stub<R>(seen: Seen, respond: R) -> Router
+where
+    R: Fn(
+            usize,
+        ) -> (
+            axum::http::StatusCode,
+            Vec<(&'static str, &'static str)>,
+            &'static str,
+        ) + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let (seen, respond) = (seen.clone(), respond.clone());
+            async move {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let index = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push((now, request["ctx"]["attempt"].as_i64().unwrap()));
+                    seen.len() - 1
+                };
+                let (status, headers, body) = respond(index);
+                let mut response = (status, body).into_response();
+                for (name, value) in headers {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    )
+}
+
+fn sdk_headers() -> Vec<(&'static str, &'static str)> {
+    SDK_HEADERS.to_vec()
+}
+
+#[tokio::test]
+async fn retryable_failure_is_requeued_with_next_attempt() {
+    // Go: queue process requeues a retryable error with attempt+1.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |n| {
+        if n == 0 {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                sdk_headers(),
+                r#"{"name":"Error","message":"boom"}"#,
+            )
+        } else {
+            (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 1000).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"ok":true}));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let attempts: Vec<i64> = seen.lock().unwrap().iter().map(|c| c.1).collect();
+    assert_eq!(attempts, [0, 1]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn retries_are_exhausted_then_run_fails() {
+    // retries=1 means two attempts in total; then the run is Failed.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |_| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            sdk_headers(),
+            r#"{"name":"Error","message":"boom"}"#,
+        )
+    });
+    let harness = Harness::start_with(stub, Some(1), 1000).await;
+    harness.wait_status("failed").await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let attempts: Vec<i64> = seen.lock().unwrap().iter().map(|c| c.1).collect();
+    assert_eq!(attempts, [0, 1]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn step_error_opcode_is_retried_with_next_attempt() {
+    // Go: handleGeneratorStepError retries the step while attempts remain.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |n| {
+        if n == 0 {
+            (
+                axum::http::StatusCode::PARTIAL_CONTENT,
+                sdk_headers(),
+                r#"[{"op":"StepError","id":"a","name":"a","error":{"name":"Error","message":"bad"}}]"#,
+            )
+        } else {
+            (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 1000).await;
+    harness.wait_status("completed").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let attempts: Vec<i64> = seen.lock().unwrap().iter().map(|c| c.1).collect();
+    assert_eq!(attempts, [0, 1]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_after_header_delays_the_next_attempt() {
+    // Go: RetryAtError makes the queue honour Retry-After over the backoff.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |n| {
+        if n == 0 {
+            let mut headers = sdk_headers();
+            headers.push(("retry-after", "2"));
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                headers,
+                r#"{"name":"Error","message":"later"}"#,
+            )
+        } else {
+            (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 1000).await;
+    harness.wait_status("completed").await;
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    // Retry-After counts from the whole second of the failure response, so the
+    // retry is never earlier than that second plus the requested delay.
+    let earliest = calls[0].0 / 1000 * 1000 + 2000;
+    assert!(
+        calls[1].0 >= earliest,
+        "retried at {} before Retry-After {earliest}",
+        calls[1].0
+    );
     harness.shutdown().await;
 }
