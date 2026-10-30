@@ -25,6 +25,12 @@ struct RunStatus {
     blocked_reason: Option<String>,
     updated_at: String,
     finalization_reconciled: bool,
+    /// Function output of a completed run (Go: function finished `data`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<serde_json::Value>,
+    /// Error of a failed run (Go: function finished `error`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<serde_json::Value>,
 }
 
 pub(super) async fn read(
@@ -98,6 +104,8 @@ async fn snapshot(
                 substr(o.last_error, 1, 4097) AS last_error,
                 substr(o.recovery_halt, 1, 4097) AS recovery_halt,
                 f.run_id AS finalization_run, f.reconciled_at,
+                CASE WHEN json_valid(f.payload) THEN json_extract(f.payload, '$.finish_output') END AS finish_output,
+                CASE WHEN json_valid(f.payload) THEN json_extract(f.payload, '$.error_json') END AS error_json,
                 EXISTS(SELECT 1 FROM native_recovery_blocks) AS globally_blocked,
                 EXISTS(SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL) AS globally_halted
          FROM native_run_status n
@@ -193,6 +201,17 @@ async fn snapshot(
     // The receipt payload is opaque. Retention or a terminal label alone does
     // not establish cleanup/ack; T4's persisted marker is the only success proof.
     let finalization_reconciled = terminal && reconciled_at.is_some();
+    // The finish output is stored as JSON text; Failed runs also carry the
+    // structured error. Fall back to the raw text when it is not JSON.
+    let finish_output: Option<String> = row.try_get("finish_output")?;
+    let error_json: Option<String> = row.try_get("error_json")?;
+    let parse =
+        |text: String| serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+    let (output, error) = match status.as_str() {
+        "completed" => (finish_output.map(parse), None),
+        "failed" => (None, error_json.or(finish_output).map(parse)),
+        _ => (None, None),
+    };
     let native_block: Option<String> = row.try_get("blocked_reason")?;
     let halt: Option<String> = row.try_get("recovery_halt")?;
     let last_error: Option<String> = row.try_get("last_error")?;
@@ -231,6 +250,8 @@ async fn snapshot(
         blocked_reason,
         updated_at,
         finalization_reconciled,
+        output,
+        error,
     };
     tx.rollback().await?;
     connection.close().await?;

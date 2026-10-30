@@ -451,8 +451,10 @@ async fn step_run_output_is_replayed_then_run_completes() {
         }),
     );
     let harness = Harness::start(stub).await;
-    harness.wait_status("completed").await;
+    let body = harness.wait_status("completed").await;
     assert_eq!(harness.finish_output().await, json!({"sum":1}));
+    assert_eq!(body["output"], json!({"sum":1}), "{body}");
+    assert!(body.get("error").is_none(), "{body}");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let steps = replay_steps.lock().unwrap().clone().unwrap();
@@ -484,8 +486,16 @@ async fn non_retriable_sdk_failure_fails_the_run_once() {
         }),
     );
     let harness = Harness::start(stub).await;
-    harness.wait_status("failed").await;
+    let body = harness.wait_status("failed").await;
     assert_eq!(harness.finish_status().await, "Failed");
+    assert_eq!(body["error"]["name"], json!("Error"), "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("500")),
+        "{body}"
+    );
+    assert!(body.get("output").is_none(), "{body}");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     harness.shutdown().await;

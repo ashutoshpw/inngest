@@ -218,7 +218,9 @@ impl Fixture {
             .get(&source.identity.run_id, Some("Bearer signkey-test-status"))
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body.as_object().unwrap().len(), 8);
+        // Eight base fields, plus `output` (completed) or `error` (failed).
+        let terminal = matches!(body["status"].as_str(), Some("completed" | "failed"));
+        assert_eq!(body.as_object().unwrap().len(), 8 + usize::from(terminal));
         assert_eq!(body["run_id"], source.identity.run_id);
         assert_eq!(body["function_id"], source.identity.function_id);
         assert_eq!(body["event_internal_id"], source.internal_event_id);
@@ -750,6 +752,17 @@ async fn running_and_terminal_projection_read_contract_not_runtime_execution() {
         assert_eq!(body["schedule_outcome"], json!(outcome));
         assert_eq!(body["updated_at"], "2026-10-28 12:34:56");
         assert_eq!(body["finalization_reconciled"], reconciled);
+        match status {
+            "completed" => {
+                assert_eq!(body["output"], "fixture output");
+                assert!(body.get("error").is_none());
+            }
+            "failed" => {
+                assert_eq!(body["error"], "fixture output");
+                assert!(body.get("output").is_none());
+            }
+            _ => assert!(body.get("output").is_none() && body.get("error").is_none()),
+        }
         fixture.close().await;
     }
     let mut fixture = Fixture::new().await;

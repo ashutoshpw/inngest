@@ -19,7 +19,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from functools import reduce
 import urllib.error
 import urllib.request
 
@@ -81,10 +80,6 @@ def wait_for(fn, what: str, timeout: float):
 def ulid(blob: bytes) -> str:
     n = int.from_bytes(blob, "big")
     return "".join(CROCKFORD[(n >> (5 * i)) & 31] for i in reversed(range(26)))
-
-
-def unulid(text: str) -> bytes:
-    return reduce(lambda a, c: a * 32 + CROCKFORD.index(c), text, 0).to_bytes(16, "big")
 
 
 def build_service() -> pathlib.Path:
@@ -194,9 +189,7 @@ def main() -> int:
 
                 final = wait_for(terminal, f"{name} terminal", timeout)
                 got = final["status"]
-                row = db.execute("SELECT payload FROM native_finalizations WHERE run_id = ?",
-                                 (unulid(rid),)).fetchone()
-                output = json.loads(json.loads(row[0])["finish_output"]) if row else None
+                output = final.get("output")
                 good = got == want and output == expect
                 print(f"[{name}] output: {json.dumps(output)}")
                 results[name] = ("PASS" if good else f"FAIL (want {want} {json.dumps(expect)})") + f" run={rid} status={got}"
