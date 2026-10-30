@@ -599,3 +599,25 @@ fn repair4_upstream_truncation_matches_go_byte_replacement_and_escaping() {
         assert_eq!(failed.source.retry_after.as_deref(), Some("17"));
     }
 }
+
+// TS SDK 4.x returns the function result as a 206 RunComplete opcode; Go
+// handleGeneratorFunctionFinished finalizes the run with the opcode data.
+#[test]
+fn run_complete_opcode_is_the_function_output() {
+    let d = decode(response(
+        206,
+        br#"[{"op":"RunComplete","id":"abc","data":{"done":true,"n":[1,2]}}]"#,
+    ))
+    .unwrap();
+    match d.disposition {
+        SdkDisposition::RunComplete(output) => {
+            assert_eq!(output.json(), br#"{"done":true,"n":[1,2]}"#)
+        }
+        other => panic!("{other:?}"),
+    }
+    let d = decode(response(206, br#"[{"op":"RunComplete","id":"abc"}]"#)).unwrap();
+    assert!(matches!(
+        d.disposition,
+        SdkDisposition::RunComplete(ParsedOutput::Empty)
+    ));
+}

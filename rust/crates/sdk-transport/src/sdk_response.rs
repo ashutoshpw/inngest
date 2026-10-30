@@ -182,6 +182,21 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
                 return Err(SdkResponseError::UnsupportedParallel);
             }
             let op = ops.remove(0);
+            // TS SDK 4.x reports the function result as a RunComplete opcode in
+            // a 206 body. Go executor.handleGeneratorFunctionFinished finalizes
+            // the run with the opcode data as the function output.
+            if op.op == "RunComplete" {
+                admit_ordinary(&op)?;
+                let data = op.data.as_ref().map_or("null", |raw| raw.get());
+                if data.len() > MAX_M2_OUTPUT_SIZE {
+                    return Err(SdkResponseError::ProfileSizeLimit);
+                }
+                return Ok(SdkDisposition::RunComplete(if data == "null" {
+                    ParsedOutput::Empty
+                } else {
+                    ParsedOutput::RawJson(data.as_bytes().to_vec())
+                }));
+            }
             if !matches!(op.op.as_str(), "StepRun" | "StepError" | "StepFailed") {
                 return Err(SdkResponseError::UnsupportedOpcode(op.op));
             }
