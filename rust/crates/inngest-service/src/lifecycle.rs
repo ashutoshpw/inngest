@@ -1,11 +1,19 @@
-use crate::{Config, SHUTDOWN_DRAIN_TIMEOUT, ServiceSession, initialize_resources};
+use crate::{
+    Config, SHUTDOWN_DRAIN_TIMEOUT, ServiceSession, initialize_resources,
+    schedule_dispatch::effect_dispatch::{DispatchError, DispatchResult, EffectDispatcher},
+};
+use native_step_state::schedule::ScheduleStoreConfig;
+use sqlx::SqlitePool;
 use std::{
     future::{Future, IntoFuture},
     io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::Notify};
+
+const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 struct Stop {
@@ -58,6 +66,8 @@ impl ServiceSession {
             valkey: None,
             state: None,
             server: None,
+            schedule: None,
+            dispatcher: None,
             incomplete: false,
         }
     }
@@ -73,6 +83,7 @@ impl ServiceSession {
         };
         match result {
             Ok(state) => {
+                self.schedule = schedule_store_config(config);
                 self.state = Some(state);
                 Ok(true)
             }
@@ -80,6 +91,20 @@ impl ServiceSession {
                 self.shutdown.begin_stop();
                 Err(error)
             }
+        }
+    }
+
+    /// Spawns the outbox dispatch loop. Go: executor.Service.Run runs the
+    /// scheduling loop beside the API. Call after `initialize`, before `serve`.
+    pub fn start_dispatcher(&mut self) {
+        if let (Some(state), Some(config), None) =
+            (&self.state, self.schedule.take(), &self.dispatcher)
+        {
+            self.dispatcher = Some(tokio::spawn(dispatch_loop(
+                state.db.clone(),
+                config,
+                self.shutdown.clone(),
+            )));
         }
     }
 
@@ -164,6 +189,15 @@ impl ServiceSession {
     pub async fn close(&mut self) -> Result<(), String> {
         let until = self.shutdown.begin_stop();
         let drain = self.drain_before_cutoff().await;
+        // Stop the dispatch loop before the pool closes under it.
+        if let Some(mut task) = self.dispatcher.take()
+            && tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            self.incomplete = true;
+        }
         self.close_admission();
         // Retain and drive the SAME server and pool even when the budget is spent.
         // This creates no detached cleanup and gives no hidden-task join guarantee.
@@ -205,6 +239,59 @@ impl ServiceSession {
             Ok(())
         }
     }
+}
+
+/// The dispatcher accepts only a loopback address; Config already enforces it.
+fn schedule_store_config(config: &Config) -> Option<ScheduleStoreConfig> {
+    let ip = if config.valkey.host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        config.valkey.host.parse().ok()?
+    };
+    Some(ScheduleStoreConfig {
+        address: SocketAddr::new(ip, config.valkey.port),
+        username: config.valkey.username.clone(),
+        password: config.valkey.password.clone(),
+    })
+}
+
+/// Moves accepted outbox rows into Valkey state/queue until shutdown. Errors are
+/// logged and retried; cancellation drops the in-flight future.
+async fn dispatch_loop(pool: SqlitePool, config: ScheduleStoreConfig, shutdown: ShutdownContext) {
+    let work = async {
+        let mut dispatcher = None;
+        loop {
+            if let Err(error) = dispatch_once(&pool, &config, &mut dispatcher).await {
+                eprintln!("inngest-service: effect dispatch: {error}");
+                // Reconnect on the next tick rather than reuse a possibly broken connection.
+                dispatcher = None;
+            }
+            tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {}
+        _ = work => {}
+    }
+}
+
+async fn dispatch_once(
+    pool: &SqlitePool,
+    config: &ScheduleStoreConfig,
+    dispatcher: &mut Option<EffectDispatcher>,
+) -> Result<(), DispatchError> {
+    if dispatcher.is_none() {
+        *dispatcher = Some(EffectDispatcher::connect(pool.clone(), config).await?);
+    }
+    let dispatcher = dispatcher.as_ref().expect("connected above");
+    // Drain until idle; Proven/LostClaim may leave more rows behind.
+    while matches!(
+        dispatcher.dispatch_next().await?,
+        DispatchResult::Proven { .. } | DispatchResult::LostClaim
+    ) {}
+    dispatcher.reconcile().await?;
+    Ok(())
 }
 
 fn incomplete() -> io::Error {

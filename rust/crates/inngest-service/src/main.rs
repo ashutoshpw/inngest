@@ -81,6 +81,7 @@ async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(
     if !session.initialize(&config, &mut shutdown).await? {
         return Ok(());
     }
+    session.start_dispatcher();
     let listener = tokio::select! {
         biased;
         result = &mut shutdown => { result?; return Ok(()); }

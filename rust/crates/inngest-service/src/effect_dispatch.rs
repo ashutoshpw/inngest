@@ -256,7 +256,7 @@ impl EffectDispatcher {
         self.bounded(|state| Box::pin(state.dispatch_next())).await
     }
     /// Explicit positive-only SQL reconciliation. No state/queue recreation and
-    /// no resetting status after consumer progress. Not called by a worker loop.
+    /// no resetting status after consumer progress. Called by the service dispatch loop after each drain.
     pub async fn reconcile(&self) -> Result<usize, DispatchError> {
         self.bounded(|state| Box::pin(state.reconcile())).await
     }

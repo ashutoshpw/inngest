@@ -110,6 +110,8 @@ pub struct ServiceSession {
     valkey: Option<Arc<valkey::ValkeyProbe>>,
     state: Option<AppState>,
     server: Option<ServerFuture>,
+    schedule: Option<native_step_state::schedule::ScheduleStoreConfig>,
+    dispatcher: Option<tokio::task::JoinHandle<()>>,
     incomplete: bool,
 }
 
