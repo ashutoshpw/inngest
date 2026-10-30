@@ -1,6 +1,6 @@
 # Full Rust backend replacement roadmap
 
-**State: ACCEPTED ROADMAP — implementation planning only.**
+**State: ACCEPTED ROADMAP — staged implementation underway.**
 **Review and acceptance (2026-10-27):** Independent Luna review
 `zero-go-roadmap-review-01` found no architecture or plan blockers; parent
 acceptance is recorded. This does not authorize deployment, traffic, or cutover.
@@ -38,9 +38,14 @@ Rust artifact. Private cloud inventory remains a separate unknown.
 Go remains authoritative during the transition. Production cutover requires
 correctness, storage/replay compatibility, recovery, fencing, and release gates.
 An existing Go rollback artifact may be retained in an external archive for an
-agreed rollback window, then retired. No Go ships at final completion. This
-document proposes work; it grants no implementation, new traffic, deployment,
-capture, benchmark, commit, or PR action.
+agreed rollback window, then retired. No Go ships at final completion. At
+acceptance on 2026-10-27 this roadmap authorized implementation planning only.
+On 2026-10-28 the user directed staged implementation to continue until full
+migration gates and tests are verified. M1 is implemented and author-validated;
+M2 recovery design and implementation are in progress. See the [M1 validation
+record](m1-service-foundation-validation.md) and [M2 recovery design](m2-recovery-design.md).
+This direction does not authorize production traffic, deployment, capture,
+performance claims, or cutover.
 
 Research was read-only against clean checkout
 `/home/ashutosh/.t3/worktrees/inngest/t3-7411bca6`, branch
@@ -241,7 +246,7 @@ Deliver one registered ordinary HTTP function: authenticated event ingress →
 durable event/run creation → event-name trigger match and scheduling → queue
 enqueue → normal scanner/claim/lease and dispatch → initial SDK request and actual version negotiation → signed SDK HTTP request →
 ordinary StepRun response → durable checkpoint → discovery enqueue → fresh
-request carrying the memoized result → terminal response/state/history. Include
+ request carrying the memoized result → terminal response and native run status. Include
 native logs/metrics/spans and an owned shutdown path. Reuse accepted StepRun
 preparation/save/enqueue semantics only where their restrictions fit; implement
 missing state loading, worker, SDK call and finalize behavior natively.
@@ -255,9 +260,9 @@ memoized step; also resume a compatible Go-written fixture/store after its Go
 owner has stopped. Cover duplicate intake, the create/enqueue gap, lease expiry/loss, process death
 and scavenging, the checkpoint/discovery gap, lost ACK, retry exhaustion and
 finalization-publish failure. Use stable IDs, bounded I/O/retries and explicit
-uncertain-write classification. Before implementation, explicitly design any
-schema, durable intent or fencing change needed for reconciliation; this roadmap
-does not promise a new durable outbox. These witnesses do not establish
+uncertain-write classification. The reviewed M2 design now requires a separate
+native schema ledger, intake/schedule outbox, continuation intent and run-fence
+handoff; integrated proof remains open. These witnesses do not establish
 exactly-once external effects, simultaneous-owner fencing, or all crash durability.
 
 This milestone must own production-shaped observation/effects within its
@@ -265,8 +270,11 @@ declared feature domain. The existing experiment's absence of observers,
 metadata, traces and capacity leases cannot become the service's general
 admission policy. Publish an accepted feature subset (single event, ordinary HTTP function);
 constraints outside it are rejected before scheduling or mutation, never silently
-ignored. Include event auth/signing and observable run status/history through
-the v2 API. The running service remains an unreleased development artifact.
+ignored. Include event-key authentication and observable native run status for
+this bounded path. Existing Go trace-backed v2 run
+reads and the separate Go `history` reader remain M4 compatibility gates with
+their required trace/history write owners; M2 does not claim them. The running
+service remains an unreleased development artifact.
 
 ### M3 — Complete workflow semantics and background owners
 
@@ -299,6 +307,12 @@ streaming cancellation, reconnect/drain, and legacy aliases. Supported SDK
 language/version combinations and UI flows work with only the Rust backend.
 No route can secretly proxy to a Go service. Cloud-only providers remain open
 items until their source/owners and contract evidence are supplied.
+
+The first service profile's explicit admission restrictions are completion work,
+not retired behavior: registration userinfo/IPv6/escaped-host handling, Unicode
+slug derivation, full SDK JSON/checksum and CEL validation, and Go's ordered
+duplicate-field decoding must be qualified before full API parity. M1/M2 may
+reject these forms before effects while their bounded slices are developed.
 
 ### M5 — Full native adapters, migration ownership, and recovery
 
@@ -368,30 +382,31 @@ every inventory entry is migrated, explicitly retired with product approval, or
 classified under a user-approved external policy. A partial cloud inventory
 cannot close full-backend/cloud parity.
 
-## Next implementation brief and pre-coding gates
+## Implementation ownership and remaining pre-coding gates
 
-This accepted roadmap is for implementation planning only. The parent
-integration owner (the current orchestrator) coordinates the Rust service
-foundation. Assign a service foundation owner when implementation begins; this
-roadmap does not assign one.
+The parent integration owner (the current orchestrator) coordinates the Rust
+service and staged migration. The [M1 service foundation brief](m1-service-foundation-brief.md)
+defines startup/config, health/readiness, drain, SQLite ledger, Valkey,
+registration, and unsupported-event boundaries. M1 is implemented and
+author-validated; independent review remains open.
 
-Before foundation coding, make these contracts precise and reviewable:
+Before M2 queue-consumer implementation, make these contracts precise and
+reviewable:
 
-- **Service foundation:** startup order and failure cleanup; config sources,
-  precedence and defaults; health versus dependency-readiness semantics; signal,
-  drain ordering and completion behavior; SQLite schema compatibility, migration
-  ledger/locking and single-owner rules; Valkey connection, key, lease and
-  shutdown behavior; registration normalization/identity and authentication,
-  signature, persistence and readback behavior.
+- **Service foundation follow-up:** close any M1 review findings and keep
+  registration limitations explicit. The bounded M1 service does not implement
+  event acceptance or execution and cannot share its SQLite file with Go.
 - **SDK policy:** current test pins are facts about tested versions only. A
   policy owner must confirm supported/minimum and legacy SDK versions plus
   request/hash compatibility before any parity claim. This confirmation does
   not block service-foundation planning or implementation.
-- **Intake and consumer recovery:** before implementing any queue scanner or
-  consumer, explicitly decide recovery semantics for intake-to-enqueue,
-  checkpoint-to-discovery, lease expiry/loss, lost ACK, and finalization failure.
-  Document any durable intent, schema changes, and fencing/ownership rules
-  needed to reconcile each gap. Do not assume an outbox or exactly-once effects.
+- **Intake and consumer recovery:** a bounded design now records recovery
+  semantics for intake-to-enqueue, checkpoint-to-discovery, lease expiry/loss,
+  lost ACK, and finalization failure in [M2 recovery design](m2-recovery-design.md).
+  Its separate Rust schema ledger avoids advancing shared Goose history beyond
+  the transitional Go binary. Independent review and integrated proof remain
+  open; no queue consumer is accepted until they close. No exactly-once effects
+  are assumed.
 - **Bounded admission:** publish the supported feature subset and reject
   unsupported features before scheduling or mutation; never return a successful
   placeholder ACK. The M2 recovery design gate is a prerequisite to consumer
@@ -403,18 +418,20 @@ Before foundation coding, make these contracts precise and reviewable:
 Private-cloud inventory, supported SDK policy, and performance acceptance
 remain open; roadmap acceptance does not mark them complete.
 
-## Immediate PR packages and later parallel streams
+## Implementation packages and later parallel streams
 
-M2 is a milestone acceptance boundary, **not one oversized PR**. Proposed package
-path `rust/crates/inngest-service` is a future path absent from this parent and
-from the verified snapshot. Crate names/graph and dependencies need qualification.
-These scopes authorize no PR creation or implementation now:
+M2 is a milestone acceptance boundary, **not one oversized PR**. The path
+`rust/crates/inngest-service` now contains the M1 service foundation. The
+following packages extend that service; M2 is underway but not accepted. Each
+package needs its own reviewable contract and evidence. Production
+traffic, deployment, capture, performance claims, and cutover remain separately
+gated:
 
-1. **`feat(runtime): add Rust service foundation`** — startup/config, health and
-   readiness, native telemetry/drain, SQLite schema/ledger-compatible migration
-   runner and Valkey connectivity. Runs independently; depends on ownership,
-   schema and lifecycle design. Fix interfaces for registry, event store, leases,
-   run state, SDK transport and history; no placeholder successful event ACK.
+1. **`feat(runtime): add Rust service foundation`** — implemented and author
+   validated on the accepted baseline; independent review remains open. It owns
+   startup/config, health and readiness, SQLite schema/ledger-compatible
+   migrations, authenticated Valkey, and graceful drain. It has no event ACK or
+   execution owner.
 2. **`feat(runtime): persist registration and authenticated ingress`** — depends
    on foundation stores/config; real SDK registration validation, normalization,
    checksums/stable IDs, readback after restart, event key/signature validation,
@@ -422,16 +439,17 @@ These scopes authorize no PR creation or implementation now:
    registration/intake behavior and explicit rejection of unsupported execution.
    Establish intake/run/enqueue reconciliation design before accepting work.
 3. **`feat(runtime): consume native queue leases and call SDK HTTP`** — depends
-   on registration plus identity/state/lease contracts, and the accepted recovery
-   design above for intake, checkpoint, lease, ACK and finalization; real
+   on registration plus identity/state/lease contracts, and the revised recovery
+   design above after fresh independent acceptance for intake, checkpoint, lease,
+   ACK and finalization; real
    scheduling/reservation, enqueue, scan/claim/extend, bounded dispatch and actual
    initial SDK request negotiation/signing/parse/retry. Exposes working execution
    of the admitted subset. No consumer implementation starts before that design
    is accepted.
 4. **`feat(runtime): persist checkpoints and expose terminal run status`** —
    depends on consumer/transport and checkpoint/finalization contracts; ordinary
-   StepRun save/discovery/replay, terminal finish/publish/cleanup and v2 status/
-   history reads. Runs event to result; no precreated loaded-v2 request substitute
+   StepRun save/discovery/replay, terminal finish/publish/cleanup and native
+   status reads. Runs event to result; no precreated loaded-v2 request substitute
    or manually injected continuation. Preserve working earlier behaviors.
 5. **`fix(runtime): reconcile bounded slice recovery`** — depends on the running
    path and explicit reconciliation design; close every M2 fault witness listed
