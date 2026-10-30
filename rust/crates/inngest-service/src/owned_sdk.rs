@@ -234,8 +234,11 @@ impl EffectDispatcher {
                 }
                 // StepRun saves data; an exhausted StepError / StepFailed saves the
                 // error (Go handleStepFailed) and enqueues an edge-error item.
+                // Sleep saves null and enqueues the next edge at the wake time
+                // (Go handleGeneratorSleep).
                 let (opcode, is_error) = match &response.disposition {
-                    sdk_response::SdkDisposition::StepRun(opcode) => (opcode, false),
+                    sdk_response::SdkDisposition::StepRun(opcode)
+                    | sdk_response::SdkDisposition::Sleep(opcode) => (opcode, false),
                     sdk_response::SdkDisposition::StepFailed(opcode)
                     | sdk_response::SdkDisposition::StepError(opcode) => (opcode, true),
                     _ => return Err(DispatchError::Invariant),
@@ -247,7 +250,23 @@ impl EffectDispatcher {
                 }
                 let snapshot = state.sdk_snapshot(&facts, &authority.owner).await?;
                 let authority = state.http_authority(authority.owner).await?;
-                let raw_data = opcode.data.as_deref().map(|v| v.get().as_bytes());
+                let sleep_until = match &response.disposition {
+                    sdk_response::SdkDisposition::Sleep(opcode) => {
+                        let now_ms = system_now_ms();
+                        let duration = opcode
+                            .sleep_duration(now_ms)
+                            .map_err(|_| DispatchError::Invariant)?;
+                        Some(now_ms.saturating_add(
+                            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
+                        ))
+                    }
+                    _ => None,
+                };
+                let raw_data = if sleep_until.is_some() {
+                    Some(b"null".as_slice())
+                } else {
+                    opcode.data.as_deref().map(|v| v.get().as_bytes())
+                };
                 let raw_error = if is_error {
                     Some(serde_json::to_vec(&opcode.error).map_err(|_| DispatchError::Invariant)?)
                 } else {
@@ -263,6 +282,18 @@ impl EffectDispatcher {
                                 raw_error: raw_error.as_deref(),
                                 negotiated_request_version: response.source.request_version,
                                 metadata_delta: 0,
+                            },
+                        )
+                        .await
+                } else if let Some(run_at_ms) = sleep_until {
+                    state
+                        .queue
+                        .prepare_sleep_continue(
+                            &authority.owner.native,
+                            native_step_state::continuation::SleepStep {
+                                id: &opcode.id,
+                                run_at_ms,
+                                negotiated_request_version: response.source.request_version,
                             },
                         )
                         .await
@@ -1072,6 +1103,11 @@ fn validate_prospective_replay(
     })
     .map_err(|_| DispatchError::Invariant)?;
     Ok(())
+}
+fn system_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 fn canonical_i64(raw: &str) -> Result<i64, DispatchError> {
     let value = raw.parse::<i64>().map_err(|_| DispatchError::Invariant)?;

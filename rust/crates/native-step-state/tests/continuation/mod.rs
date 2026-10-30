@@ -2,7 +2,7 @@
 //! ownership cases own old four-kind semantics; support is shared without
 //! repeating their tests or manufacturing positive proof.
 use super::*;
-use native_step_state::continuation::OrdinaryStepRun;
+use native_step_state::continuation::{OrdinaryStepRun, SleepStep};
 
 mod errors;
 use native_step_state::error_continuation::{ContinuationKind, ErrorCheckpoint};
@@ -144,6 +144,52 @@ fn atomic_successor_handoff_releases_owner_and_preserves_historical_a_b_proofs()
     });
 }
 
+#[test]
+fn sleep_continuation_saves_null_and_enqueues_the_successor_at_the_wake_time() {
+    // Go handleGeneratorSleep: the post-sleep edge is enqueued at now+duration,
+    // so it is neither scanned nor claimable before then.
+    let store = Store::with_config("hash-max-listpack-value 262144\n");
+    rt().block_on(async {
+        seed(&store).await;
+        let mut client = QueueClient::connect(&store.config).await.unwrap();
+        let (_, owner) = started(&store, &mut client).await;
+        let run_at = client.server_time_ms().await.unwrap() + 3_000;
+        let request = client
+            .prepare_sleep_continue(
+                &owner,
+                SleepStep {
+                    id: "nap",
+                    run_at_ms: run_at,
+                    negotiated_request_version: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let outcome = client.apply(&request, &mut store.policy()).await;
+        assert!(matches!(outcome, QueueOutcome::Applied(_)), "{outcome:?}");
+        let mut c = store.connection();
+        assert_eq!(
+            c.hget::<_, _, String>(state_key("actions"), "nap").unwrap(),
+            r#"{"data":null}"#
+        );
+        let successor = match &outcome {
+            QueueOutcome::Applied(r) => r.state.cur.clone(),
+            _ => unreachable!(),
+        };
+        let stored: Value =
+            serde_json::from_str(&c.hget::<_, _, String>(key("items"), &successor).unwrap())
+                .unwrap();
+        assert_eq!(stored["data"]["kind"], "edge");
+        assert_eq!(stored["data"]["payload"]["edge"]["outgoing"], "nap");
+        assert_eq!(stored["at"], run_at);
+        assert_eq!(stored["wt"], run_at);
+        assert_eq!(
+            c.zscore::<_, _, f64>(key("ready"), &successor).unwrap(),
+            run_at as f64
+        );
+        assert!(client.scan(ScanMode::Ready).await.unwrap().is_empty());
+    });
+}
 fn oracle() -> Value {
     serde_json::from_str(include_str!("../fixtures/ordinary-continuation-go-v1.json")).unwrap()
 }

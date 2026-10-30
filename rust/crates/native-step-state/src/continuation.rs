@@ -21,6 +21,14 @@ pub struct OrdinaryStepRun<'a> {
     /// Go no-op. It is not a replacement total or fixture accounting answer.
     pub metadata_delta: i64,
 }
+/// A Sleep opcode: the step is saved with a null result and the successor edge
+/// is enqueued to run at `run_at_ms`. Go: executor.handleGeneratorSleep.
+#[derive(Clone, Copy)]
+pub struct SleepStep<'a> {
+    pub id: &'a str,
+    pub run_at_ms: i64,
+    pub negotiated_request_version: i64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CurrentItemV1 {
@@ -70,6 +78,15 @@ pub(crate) struct GeneratedV1 {
     pub span: String,
     pub trace: String,
     pub prepared_at_ms: i64,
+    /// Sleep wake time; absent for an immediately runnable successor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_at_ms: Option<i64>,
+}
+struct ContinuationParams {
+    negotiated_rv: i64,
+    metadata_delta: i64,
+    version: u32,
+    run_at_ms: Option<i64>,
 }
 impl QueueClient {
     pub async fn prepare_continue(
@@ -103,9 +120,43 @@ impl QueueClient {
             latest_owner,
             facts.id,
             output,
-            facts.negotiated_request_version,
-            facts.metadata_delta,
-            2,
+            ContinuationParams {
+                negotiated_rv: facts.negotiated_request_version,
+                metadata_delta: facts.metadata_delta,
+                version: 2,
+                run_at_ms: None,
+            },
+        )
+        .await
+    }
+
+    /// Go handleGeneratorSleep enqueues the post-sleep item at `run_at_ms`; the
+    /// step result (null) is saved with it so the SDK replays the sleep as done.
+    pub async fn prepare_sleep_continue(
+        &mut self,
+        latest_owner: &OwnerLease,
+        facts: SleepStep<'_>,
+    ) -> Result<PreparedQueueOperation, PrepareError> {
+        let output = prepare_step_run_output(
+            facts.id,
+            Some(b"null"),
+            StepOutputLimits {
+                max_step_output_bytes: MAX_ORDINARY_OUTPUT_BYTES,
+                loaded_state_bytes: 0,
+                state_limit: None,
+            },
+        )
+        .map_err(|_| PrepareError::Invalid)?;
+        self.prepare_continuation(
+            latest_owner,
+            facts.id,
+            output,
+            ContinuationParams {
+                negotiated_rv: facts.negotiated_request_version,
+                metadata_delta: 0,
+                version: 2,
+                run_at_ms: Some(facts.run_at_ms),
+            },
         )
         .await
     }
@@ -121,9 +172,12 @@ impl QueueClient {
             latest_owner,
             facts.id,
             output,
-            facts.negotiated_request_version,
-            facts.metadata_delta,
-            3,
+            ContinuationParams {
+                negotiated_rv: facts.negotiated_request_version,
+                metadata_delta: facts.metadata_delta,
+                version: 3,
+                run_at_ms: None,
+            },
         )
         .await
     }
@@ -133,10 +187,14 @@ impl QueueClient {
         latest_owner: &OwnerLease,
         id: &str,
         output: PreparedStep,
-        negotiated_rv: i64,
-        metadata_delta: i64,
-        version: u32,
+        params: ContinuationParams,
     ) -> Result<PreparedQueueOperation, PrepareError> {
+        let ContinuationParams {
+            negotiated_rv,
+            metadata_delta,
+            version,
+            run_at_ms,
+        } = params;
         if latest_owner.state.phase != "scheduled"
             || id.is_empty()
             || id.len() > 1024
@@ -176,6 +234,8 @@ impl QueueClient {
                 .ok_or(PrepareError::Invalid)?
                 .to_owned(),
             prepared_at_ms: now,
+            // A wake time in the past runs immediately.
+            run_at_ms: run_at_ms.map(|at| at.max(now)),
         };
         let enqueue = encode_successor(&source, metadata_key, &output, &generated, version == 3)
             .map_err(|_| PrepareError::Invalid)?;
@@ -251,6 +311,7 @@ fn encode_successor(
             function_version: source.function().version,
             event_id: source.internal_event_id(),
             event_ids: std::slice::from_ref(source.internal_event_id()),
+            run_at_ms: generated.run_at_ms,
         },
         &mut || Ok(std::time::Duration::from_millis(pinned_ms)),
     )

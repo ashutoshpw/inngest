@@ -483,6 +483,16 @@ async fn handle_outcome(
                     .map(|_| ())
                     .map_err(|error| format!("continue run {run_id}: {error}"))
             }
+            // Go: handleGeneratorSleep enqueues the post-sleep edge at now+duration;
+            // the queue does not hand it out before then.
+            SdkDisposition::Sleep(opcode) => {
+                eprintln!("inngest-service: run {run_id} step {} sleeping", opcode.id);
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
             // Go: handleStepFailed saves {"error": ...} as the step output and
             // enqueues an edge-error item; the SDK is called again and user
             // code may catch the error.

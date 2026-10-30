@@ -41,12 +41,37 @@ const caught = inngest.createFunction(
   },
 );
 
-export const functions = [multiStep, retryThenOk, caught];
+// step.sleep suspends the run: Sleep opcode -> null step result and an edge
+// enqueued at the wake time. The HTTP wrapper below stamps the moment the
+// response carrying the Sleep opcode is sent and the arrival of the next SDK
+// call, so the function can report how long the service held the run asleep.
+let sleepReturnedAt;
+let wokeCallAt;
+const sleeper = inngest.createFunction(
+  { id: "sleeper", triggers: [{ event: "e2e/sleep" }] },
+  async ({ step }) => {
+    const a = await step.run("a", () => ({ ran: true }));
+    await step.sleep("nap", "1s");
+    const wokeAfterMs = wokeCallAt - sleepReturnedAt;
+    const b = await step.run("b", () => ({ ran: true }));
+    return { a, b, wokeAfterMs };
+  },
+);
+
+export const functions = [multiStep, retryThenOk, caught, sleeper];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 
 const port = Number(process.env.PORT);
 createServer((req, res) => {
-  if (req.url.startsWith("/api/inngest")) return handler(req, res);
+  if (req.url.startsWith("/api/inngest")) {
+    if (sleepReturnedAt && !wokeCallAt) wokeCallAt = Date.now();
+    const end = res.end.bind(res);
+    res.end = (chunk, ...rest) => {
+      if (chunk && String(chunk).includes('"op":"Sleep"')) sleepReturnedAt = Date.now();
+      return end(chunk, ...rest);
+    };
+    return handler(req, res);
+  }
   res.statusCode = 404;
   res.end();
 }).listen(port, "127.0.0.1", () => console.log(`listening ${port}`));

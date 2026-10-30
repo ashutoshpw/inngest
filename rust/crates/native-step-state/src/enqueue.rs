@@ -52,6 +52,9 @@ pub(crate) struct DiscoveryEncoding<'a> {
     pub function_version: u32,
     pub event_id: &'a str,
     pub event_ids: &'a [String],
+    /// Go queue.Enqueue `at` for a delayed item (sleep): the item's at, wall
+    /// time and score become this time instead of `now_ms`.
+    pub run_at_ms: Option<i64>,
 }
 
 pub struct EnqueueRequest {
@@ -442,6 +445,7 @@ impl EnqueueRequest {
                 function_version: d.function_version,
                 event_id: &d.event_id,
                 event_ids: &d.event_ids,
+                run_at_ms: None,
             },
             clock,
         )
@@ -493,8 +497,11 @@ impl EnqueueRequest {
             .unwrap_or(0)
             .checked_mul(1000)
             .ok_or(PreparationError::InvalidConfiguration)?;
-        let at = d
-            .now_ms
+        let run_at = d.run_at_ms.unwrap_or(d.now_ms);
+        if run_at < d.now_ms {
+            return Err(PreparationError::InvalidConfiguration);
+        }
+        let at = run_at
             .checked_sub(priority)
             .ok_or(PreparationError::InvalidConfiguration)?;
         let start = ulid_time(&id.run_id).ok_or(PreparationError::InvalidConfiguration)?;
@@ -503,13 +510,16 @@ impl EnqueueRequest {
         let producer = clock()?;
         let producer_ms = i64::try_from(producer.as_millis())
             .map_err(|_| PreparationError::InvalidConfiguration)?;
-        let score = if start == 0 || d.now_ms > producer_ms.saturating_add(2000) {
-            d.now_ms
-        } else {
-            start
-                .checked_sub(priority)
-                .ok_or(PreparationError::InvalidConfiguration)?
-        };
+        // Go QueueItem.Score: an item more than 2s out keeps its run time as the
+        // score. Sleeps always do here, so a short sleep is not scanned as due.
+        let score =
+            if d.run_at_ms.is_some() || start == 0 || d.now_ms > producer_ms.saturating_add(2000) {
+                run_at
+            } else {
+                start
+                    .checked_sub(priority)
+                    .ok_or(PreparationError::InvalidConfiguration)?
+            };
         // Bound to Lua's exact integer domain; this experiment does not accept
         // overflow/float-rounded scores. Standalone clock admission is above.
         if at == 0
@@ -556,7 +566,13 @@ impl EnqueueRequest {
         let item = encode(&QueueItem {
             id: &stored_id,
             at,
-            wt: if before { enqueue_ms } else { d.now_ms },
+            wt: if d.run_at_ms.is_some() {
+                run_at
+            } else if before {
+                enqueue_ms
+            } else {
+                d.now_ms
+            },
             function: &id.function_id,
             env: &id.env_id,
             generation: 1,

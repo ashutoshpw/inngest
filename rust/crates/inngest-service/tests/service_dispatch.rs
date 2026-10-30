@@ -514,7 +514,7 @@ async fn unsupported_opcode_fails_the_run_without_redelivery() {
                 (
                     axum::http::StatusCode::PARTIAL_CONTENT,
                     SDK_HEADERS,
-                    r#"[{"op":"Sleep","id":"nap","name":"2s"}]"#,
+                    r#"[{"op":"WaitForEvent","id":"wait","name":"wait","opts":{"event":"x","timeout":"1m"}}]"#,
                 )
             }
         }),
@@ -658,6 +658,82 @@ async fn step_failed_opcode_is_replayed_to_sdk_then_run_completes() {
             json!({"error":{"name":"Error","message":"bad","noRetry":true}})
         );
     }
+    harness.shutdown().await;
+}
+
+/// The opcode the TS SDK sends for `step.sleep("nap", "1s")`: the hashed step
+/// id, the duration as the name and no opts.
+const SLEEP_NAP: &str = r#"[{"id":"1bf3a0f1c5e2e7d4a9c85d1b6a3e9d2f7c4b8a0e","op":"Sleep","name":"1s","displayName":"nap","userland":{"id":"nap"}}]"#;
+
+#[tokio::test]
+async fn sleep_opcode_delays_the_next_sdk_call_until_the_wake_time() {
+    // Go: handleGeneratorSleep enqueues the post-sleep edge at now+duration;
+    // the SDK then sees the sleep step as completed (null data).
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let record = calls.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let record = record.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let index = {
+                    let mut record = record.lock().unwrap();
+                    record.push((now, serde_json::from_slice(&body).unwrap()));
+                    record.len() - 1
+                };
+                let (status, text) = if index == 0 {
+                    (axum::http::StatusCode::PARTIAL_CONTENT, SLEEP_NAP)
+                } else {
+                    (axum::http::StatusCode::OK, r#"{"woke":true}"#)
+                };
+                let mut response = (status, text).into_response();
+                for (name, value) in sdk_headers() {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    );
+    let harness = Harness::start(stub).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"woke":true}));
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "the sleep must not redeliver the run");
+    assert!(
+        calls[1].0 - calls[0].0 >= 1000,
+        "second call after {}ms, before the 1s wake time",
+        calls[1].0 - calls[0].0
+    );
+    let sleep_id = "1bf3a0f1c5e2e7d4a9c85d1b6a3e9d2f7c4b8a0e";
+    assert_eq!(calls[1].1["steps"][sleep_id], json!({"data":null}));
+    assert_eq!(calls[1].1["ctx"]["stack"]["stack"], json!([sleep_id]));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_sleep_duration_is_a_retryable_request_failure() {
+    // Go: SleepDuration errors fail the request, which the queue retries.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |n| {
+        if n == 0 {
+            (
+                axum::http::StatusCode::PARTIAL_CONTENT,
+                sdk_headers(),
+                r#"[{"op":"Sleep","id":"nap","name":"2 minutes"}]"#,
+            )
+        } else {
+            (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 1000).await;
+    harness.wait_status("completed").await;
+    let attempts: Vec<i64> = seen.lock().unwrap().iter().map(|c| c.1).collect();
+    assert_eq!(attempts, [0, 1]);
     harness.shutdown().await;
 }
 

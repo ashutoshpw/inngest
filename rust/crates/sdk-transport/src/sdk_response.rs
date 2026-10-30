@@ -22,6 +22,9 @@ pub enum SdkDisposition {
     StepRun(GeneratorOpcode),
     StepError(GeneratorOpcode),
     StepFailed(GeneratorOpcode),
+    /// step.sleep / step.sleepUntil. The duration was validated at decode;
+    /// callers compute the wake time with `GeneratorOpcode::sleep_duration`.
+    Sleep(GeneratorOpcode),
     RunComplete(ParsedOutput),
 }
 
@@ -114,6 +117,8 @@ pub enum SdkResponseError {
     NoRetry,
     RetryAt,
     InvalidGenerator,
+    /// A Sleep opcode whose duration Go's SleepDuration rejects.
+    InvalidSleep,
     MissingStepError,
     UnsupportedOpcode(String),
     UnsupportedParallel,
@@ -147,6 +152,7 @@ impl SdkResponseFailure {
             | SdkResponseError::NoRetry
             | SdkResponseError::RetryAt
             | SdkResponseError::InvalidGenerator
+            | SdkResponseError::InvalidSleep
             | SdkResponseError::MissingStepError => FailureClass::Request,
             SdkResponseError::UnsupportedJsonRepresentation
             | SdkResponseError::ProfileSizeLimit => FailureClass::Unrepresentable,
@@ -197,10 +203,22 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
                     ParsedOutput::RawJson(data.as_bytes().to_vec())
                 }));
             }
-            if !matches!(op.op.as_str(), "StepRun" | "StepError" | "StepFailed") {
+            if !matches!(
+                op.op.as_str(),
+                "StepRun" | "StepError" | "StepFailed" | "Sleep"
+            ) {
                 return Err(SdkResponseError::UnsupportedOpcode(op.op));
             }
             admit_ordinary(&op)?;
+            if op.op == "Sleep" {
+                // Go handleGeneratorSleep fails the request on a bad duration.
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                op.sleep_duration(now_ms)
+                    .map_err(|_| SdkResponseError::InvalidSleep)?;
+                return Ok(SdkDisposition::Sleep(op));
+            }
             if opcode_output(&op).len() > MAX_M2_OUTPUT_SIZE {
                 return Err(SdkResponseError::ProfileSizeLimit);
             }

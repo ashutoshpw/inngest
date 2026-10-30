@@ -89,6 +89,17 @@ def build_service() -> pathlib.Path:
     return RUST_DIR / "target/debug/inngest-service"
 
 
+def slept_at_least_1s(output: object) -> bool:
+    """The call after step.sleep("1s") came >= 1s after the call that returned Sleep."""
+    try:
+        ok = output["a"] == {"ran": True} and output["b"] == {"ran": True}
+        waited = output["wokeAfterMs"]
+    except (KeyError, TypeError):
+        return False
+    print(f"[sleeper] SDK call after the sleep came {waited} ms after the Sleep call")
+    return ok and 1000 <= waited < 20000
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--valkey-server", type=pathlib.Path, default=VALKEY_DEFAULT)
@@ -167,6 +178,7 @@ def main() -> int:
              {"first": {"doubled": 40}, "second": {"total": 41}, "done": True}),
             ("caught-step-error", {"name": "e2e/caught", "data": {}}, "completed",
              {"caught": True, "message": "boom"}),
+            ("sleeper", {"name": "e2e/sleep", "data": {}}, "completed", slept_at_least_1s),
         ]
         if args.with_retry:
             cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",
@@ -190,7 +202,8 @@ def main() -> int:
                 final = wait_for(terminal, f"{name} terminal", timeout)
                 got = final["status"]
                 output = final.get("output")
-                good = got == want and output == expect
+                matches = expect(output) if callable(expect) else output == expect
+                good = got == want and matches
                 print(f"[{name}] output: {json.dumps(output)}")
                 results[name] = ("PASS" if good else f"FAIL (want {want} {json.dumps(expect)})") + f" run={rid} status={got}"
             except Exception as e:  # noqa: BLE001

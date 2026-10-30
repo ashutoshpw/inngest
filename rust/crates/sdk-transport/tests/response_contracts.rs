@@ -157,7 +157,10 @@ fn generators_validate_before_profile_admission_and_preserve_raw_facts() {
             continue;
         }
         let expected = &expected[0];
-        if !matches!(expected.op.as_str(), "StepRun" | "StepError" | "StepFailed") {
+        if !matches!(
+            expected.op.as_str(),
+            "StepRun" | "StepError" | "StepFailed" | "Sleep"
+        ) {
             let failed = result.unwrap_err();
             assert_eq!(
                 failed.error,
@@ -171,7 +174,8 @@ fn generators_validate_before_profile_admission_and_preserve_raw_facts() {
         let decoded = result.unwrap_or_else(|e| panic!("{}: {e:?}", c.name));
         let (SdkDisposition::StepRun(op)
         | SdkDisposition::StepError(op)
-        | SdkDisposition::StepFailed(op)) = decoded.disposition
+        | SdkDisposition::StepFailed(op)
+        | SdkDisposition::Sleep(op)) = decoded.disposition
         else {
             panic!("{}", c.name)
         };
