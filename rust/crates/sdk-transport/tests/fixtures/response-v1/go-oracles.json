@@ -1,0 +1,776 @@
+{
+  "Go": "go1.26.4",
+  "Generators": [
+    {
+      "Name": "legacy-single-opcode-object",
+      "Body": "{\"op\":\"Step\",\"id\":\"legacy-step\",\"data\":{\"step\":{\"result\":7}}}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "Step",
+          "ID": "legacy-step",
+          "Name": "legacy-step",
+          "Data": "{\"step\":{\"result\":7}}",
+          "ErrorJSON": null,
+          "Output": "{\"step\":{\"result\":7}}"
+        }
+      ]
+    },
+    {
+      "Name": "legacy-step-output-absent",
+      "Body": "{\"op\":\"Step\",\"id\":\"legacy-no-output\"}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "Step",
+          "ID": "legacy-no-output",
+          "Name": "legacy-no-output",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": ""
+        }
+      ]
+    },
+    {
+      "Name": "step-run-and-step-failed-output-absent-or-null",
+      "Body": "[{\"op\":\"StepRun\",\"id\":\"run-absent\"},{\"op\":\"StepRun\",\"id\":\"run-null\",\"data\":null},{\"op\":\"StepFailed\",\"id\":\"failed-absent\"}]",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "run-absent",
+          "Name": "run-absent",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        },
+        {
+          "Op": "StepRun",
+          "ID": "run-null",
+          "Name": "run-null",
+          "Data": "null",
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        },
+        {
+          "Op": "StepFailed",
+          "ID": "failed-absent",
+          "Name": "failed-absent",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"error\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "empty-array-normalizes-to-none",
+      "Body": "[]",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "None",
+          "ID": "",
+          "Name": "",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": ""
+        }
+      ]
+    },
+    {
+      "Name": "malformed-root-shape",
+      "Body": "not-json",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: expected JSON object or array",
+      "Ops": null
+    },
+    {
+      "Name": "malformed-object-json",
+      "Body": "{",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: unexpected end of JSON input",
+      "Ops": null
+    },
+    {
+      "Name": "null-array-entry",
+      "Body": "[null]",
+      "NoRetry": false,
+      "Error": "error validating generator opcode 0: opcode cannot be null",
+      "Ops": null
+    },
+    {
+      "Name": "unknown-opcode-enum",
+      "Body": "[{\"op\":\"NotAnOpcode\",\"id\":\"unknown\"}]",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: NotAnOpcode does not belong to Opcode values",
+      "Ops": null
+    },
+    {
+      "Name": "step-error-copies-no-retry-header",
+      "Body": "[{\"op\":\"StepError\",\"id\":\"failed\",\"error\":{\"name\":\"NonRetriableError\",\"message\":\"stop\"}}]",
+      "NoRetry": true,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepError",
+          "ID": "failed",
+          "Name": "failed",
+          "Data": null,
+          "ErrorJSON": "{\"name\":\"NonRetriableError\",\"message\":\"stop\",\"noRetry\":true}",
+          "Output": "{\"error\":{\"name\":\"NonRetriableError\",\"message\":\"stop\",\"noRetry\":true}}"
+        }
+      ]
+    },
+    {
+      "Name": "step-error-without-error-is-rejected",
+      "Body": "[{\"op\":\"StepError\",\"id\":\"missing-error\"}]",
+      "NoRetry": true,
+      "Error": "OpcodeStepError received without Error field set: \u0026{Op:StepError ID:missing-error Name: Opts:\u003cnil\u003e Data:[] Error:\u003cnil\u003e DisplayName:\u003cnil\u003e Timing:1970-01-01T00:00:00Z-1970-01-01T00:00:00.001Z (0) Userland:\u003cnil\u003e Metadata:[]}",
+      "Ops": null
+    },
+    {
+      "Name": "empty",
+      "Body": "",
+      "NoRetry": false,
+      "Error": "no response data",
+      "Ops": null
+    },
+    {
+      "Name": "whitespace",
+      "Body": " \t\n",
+      "NoRetry": false,
+      "Error": "no response data",
+      "Ops": null
+    },
+    {
+      "Name": "object-empty",
+      "Body": "{}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "None",
+          "ID": "",
+          "Name": "",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": ""
+        }
+      ]
+    },
+    {
+      "Name": "null-op",
+      "Body": "{\"op\":null}",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response:  does not belong to Opcode values",
+      "Ops": null
+    },
+    {
+      "Name": "lower-op",
+      "Body": "{\"op\":\"steprun\",\"id\":\"s\",\"data\":2}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "s",
+          "Data": "2",
+          "ErrorJSON": null,
+          "Output": "{\"data\":2}"
+        }
+      ]
+    },
+    {
+      "Name": "raw-data",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"data\": { \"n\":9007199254740993, \"e\":1e+06,\"dupe\":1,\"dupe\":2,\"html\":\"\u003c\u003e\u0026\" }}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "s",
+          "Data": "{ \"n\":9007199254740993, \"e\":1e+06,\"dupe\":1,\"dupe\":2,\"html\":\"\u003c\u003e\u0026\" }",
+          "ErrorJSON": null,
+          "Output": "{\"data\":{\"n\":9007199254740993,\"e\":1e+06,\"dupe\":1,\"dupe\":2,\"html\":\"\\u003c\\u003e\\u0026\"}}"
+        }
+      ]
+    },
+    {
+      "Name": "step-error-wire-override",
+      "Body": "{\"op\":\"StepError\",\"id\":\"s\",\"error\":{\"name\":\"Oops\",\"message\":\"bad\",\"noRetry\":true,\"data\":{\"z\":9007199254740993}}}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepError",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": "{\"name\":\"Oops\",\"message\":\"bad\",\"data\":{\"z\":9007199254740993}}",
+          "Output": "{\"error\":{\"name\":\"Oops\",\"message\":\"bad\",\"data\":{\"z\":9007199254740993}}}"
+        }
+      ]
+    },
+    {
+      "Name": "step-error-null",
+      "Body": "{\"op\":\"StepError\",\"error\":null}",
+      "NoRetry": false,
+      "Error": "OpcodeStepError received without Error field set: \u0026{Op:StepError ID: Name: Opts:\u003cnil\u003e Data:[] Error:\u003cnil\u003e DisplayName:\u003cnil\u003e Timing:1970-01-01T00:00:00Z-1970-01-01T00:00:00.001Z (0) Userland:\u003cnil\u003e Metadata:[]}",
+      "Ops": null
+    },
+    {
+      "Name": "failed-null",
+      "Body": "{\"op\":\"StepFailed\",\"id\":\"s\"}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepFailed",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"error\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "failed-error",
+      "Body": "{\"op\":\"StepFailed\",\"id\":\"s\",\"error\":{\"name\":\"Oops\",\"message\":\"bad\",\"noRetry\":true,\"cause\":{\"nested\":1},\"stack\":\"\u003c\u003e\u0026\"}}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepFailed",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": "{\"name\":\"Oops\",\"message\":\"bad\",\"stack\":\"\\u003c\\u003e\\u0026\",\"noRetry\":true,\"cause\":{\"nested\":1}}",
+          "Output": "{\"error\":{\"name\":\"Oops\",\"message\":\"bad\",\"stack\":\"\\u003c\\u003e\\u0026\",\"noRetry\":true,\"cause\":{\"nested\":1}}}"
+        }
+      ]
+    },
+    {
+      "Name": "bad-id",
+      "Body": "{\"op\":\"StepRun\",\"id\":1}",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: json: cannot unmarshal number into Go struct field GeneratorOpcode.id of type string",
+      "Ops": null
+    },
+    {
+      "Name": "bad-error",
+      "Body": "{\"op\":\"StepError\",\"error\":{\"message\":1}}",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: json: cannot unmarshal number into Go struct field UserError.error.message of type string",
+      "Ops": null
+    },
+    {
+      "Name": "bad-error-bool",
+      "Body": "{\"op\":\"StepError\",\"error\":{\"noRetry\":\"true\"}}",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: json: cannot unmarshal string into Go struct field UserError.error.noRetry of type bool",
+      "Ops": null
+    },
+    {
+      "Name": "bad-array-element",
+      "Body": "[1]",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: json: cannot unmarshal number into Go value of type state.GeneratorOpcode",
+      "Ops": null
+    },
+    {
+      "Name": "bad-op-number",
+      "Body": "{\"op\":2}",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: Opcode should be a string, got 2",
+      "Ops": null
+    },
+    {
+      "Name": "bad-name",
+      "Body": "{\"op\":\"Sleep\",\"name\":2}",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: json: cannot unmarshal number into Go struct field GeneratorOpcode.name of type string",
+      "Ops": null
+    },
+    {
+      "Name": "sleep",
+      "Body": "{\"op\":\"Sleep\",\"id\":\"s\",\"name\":\"1s\"}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "Sleep",
+          "ID": "s",
+          "Name": "1s",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": ""
+        }
+      ]
+    },
+    {
+      "Name": "planned",
+      "Body": "{\"op\":\"StepPlanned\",\"id\":\"s\"}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepPlanned",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": ""
+        }
+      ]
+    },
+    {
+      "Name": "parallel",
+      "Body": "[{\"op\":\"StepRun\",\"id\":\"a\"},{\"op\":\"StepRun\",\"id\":\"b\"}]",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "a",
+          "Name": "a",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        },
+        {
+          "Op": "StepRun",
+          "ID": "b",
+          "Name": "b",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "invalid-parallel",
+      "Body": "[{\"op\":\"StepRun\"},null]",
+      "NoRetry": false,
+      "Error": "error validating generator opcode 1: opcode cannot be null",
+      "Ops": null
+    },
+    {
+      "Name": "parallel-wait",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"opts\":{\"parallelMode\":\"wait\"}}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "opts-invalid-input-ignored",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"opts\":{\"input\":4}}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "metadata",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"metadata\":[{\"scope\":\"run\",\"kind\":\"userland.x\",\"op\":\"set\",\"values\":{\"x\":1}}]}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "duplicate-envelope",
+      "Body": "{\"op\":\"Sleep\",\"op\":\"StepRun\",\"id\":\"s\"}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "case-fields",
+      "Body": "{\"OP\":\"StepRun\",\"ID\":\"s\",\"DATA\":null}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "s",
+          "Data": "null",
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "bad-timing",
+      "Body": "{\"op\":\"StepRun\",\"timing\":{\"a\":\"x\"}}",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: json: cannot unmarshal string into Go struct field Interval.timing.a of type int64",
+      "Ops": null
+    },
+    {
+      "Name": "bad-userland",
+      "Body": "{\"op\":\"StepRun\",\"userland\":{\"index\":1.2}}",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: json: cannot unmarshal number 1.2 into Go struct field .userland.index of type int",
+      "Ops": null
+    },
+    {
+      "Name": "bad-metadata-scope",
+      "Body": "{\"op\":\"StepRun\",\"metadata\":[{\"scope\":\"unknown-value\"}]}",
+      "NoRetry": false,
+      "Error": "error reading generator opcode response: unknown-value does not belong to MetadataScope values",
+      "Ops": null
+    },
+    {
+      "Name": "unicode-whitespace",
+      "Body": " \u000b{\"op\":\"StepRun\",\"id\":\"s\",\"data\":null} \f",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "s",
+          "Data": "null",
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "display-empty",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"name\":\"fallback\",\"displayName\":\"\",\"timing\":{\"a\":1,\"b\":2},\"userland\":{\"id\":\"u\",\"index\":1}}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "empty-metadata-whitespace",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"metadata\":[ ]}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "error-raw-null",
+      "Body": "{\"op\":\"StepError\",\"id\":\"s\",\"error\":{\"name\":null,\"message\":null,\"data\":null,\"cause\":{\"n\":9007199254740993,\"n\":2}}}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepError",
+          "ID": "s",
+          "Name": "s",
+          "Data": null,
+          "ErrorJSON": "{\"name\":\"\",\"message\":\"\",\"data\":null,\"cause\":{\"n\":9007199254740993,\"n\":2}}",
+          "Output": "{\"error\":{\"name\":\"\",\"message\":\"\",\"data\":null,\"cause\":{\"n\":9007199254740993,\"n\":2}}}"
+        }
+      ]
+    },
+    {
+      "Name": "unicode-field-alias",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"diſplayName\":\"Go display name\"}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "Go display name",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    },
+    {
+      "Name": "surrogate-name",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"name\":\"\\ud800\"}",
+      "NoRetry": false,
+      "Error": "",
+      "Ops": [
+        {
+          "Op": "StepRun",
+          "ID": "s",
+          "Name": "�",
+          "Data": null,
+          "ErrorJSON": null,
+          "Output": "{\"data\":null}"
+        }
+      ]
+    }
+  ],
+  "Outputs": [
+    {
+      "Name": "empty",
+      "Body": "",
+      "Kind": "\u003cnil\u003e",
+      "JSON": "null"
+    },
+    {
+      "Name": "null",
+      "Body": "null",
+      "Kind": "json.RawMessage",
+      "JSON": "null"
+    },
+    {
+      "Name": "string",
+      "Body": "\"hello\"",
+      "Kind": "json.RawMessage",
+      "JSON": "\"hello\""
+    },
+    {
+      "Name": "empty-string",
+      "Body": "\"\"",
+      "Kind": "json.RawMessage",
+      "JSON": "\"\""
+    },
+    {
+      "Name": "text",
+      "Body": "hello \u003c\u003e\u0026\u2028",
+      "Kind": "string",
+      "JSON": "\"hello \\u003c\\u003e\\u0026\\u2028\""
+    },
+    {
+      "Name": "object",
+      "Body": "{\"n\":9007199254740993,\"a\":1e+06,\"negative\":-0,\"html\":\"\u003c\u003e\u0026\u2028\u2029\"}",
+      "Kind": "map[string]interface {}",
+      "JSON": "{\"a\":1000000,\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\",\"n\":9007199254740992,\"negative\":-0}"
+    },
+    {
+      "Name": "array",
+      "Body": "[9007199254740993, 1e+06, -0, \"\u003c\u003e\u0026\"]",
+      "Kind": "json.RawMessage",
+      "JSON": "[9007199254740993,1e+06,-0,\"\\u003c\\u003e\\u0026\"]"
+    },
+    {
+      "Name": "number",
+      "Body": "9007199254740993",
+      "Kind": "json.RawMessage",
+      "JSON": "9007199254740993"
+    },
+    {
+      "Name": "exponent",
+      "Body": "1e+06",
+      "Kind": "json.RawMessage",
+      "JSON": "1e+06"
+    },
+    {
+      "Name": "bool",
+      "Body": "true",
+      "Kind": "json.RawMessage",
+      "JSON": "true"
+    },
+    {
+      "Name": "object-leading-space",
+      "Body": " {\"n\":9007199254740993,\"html\":\"\u003c\u003e\u0026\"}",
+      "Kind": "json.RawMessage",
+      "JSON": "{\"n\":9007199254740993,\"html\":\"\\u003c\\u003e\\u0026\"}"
+    },
+    {
+      "Name": "double-object",
+      "Body": "\"{\\\"n\\\":9007199254740993}\"",
+      "Kind": "map[string]interface {}",
+      "JSON": "{\"n\":9007199254740992}"
+    },
+    {
+      "Name": "double-object-trailing-space",
+      "Body": "\"{\\\"n\\\":9007199254740993}\" ",
+      "Kind": "json.RawMessage",
+      "JSON": "\"{\\\"n\\\":9007199254740993}\""
+    },
+    {
+      "Name": "double-array",
+      "Body": "\"[1,2]\"",
+      "Kind": "json.RawMessage",
+      "JSON": "\"[1,2]\""
+    },
+    {
+      "Name": "invalid-object",
+      "Body": "{\"broken\"",
+      "Kind": "string",
+      "JSON": "\"{\\\"broken\\\"\""
+    },
+    {
+      "Name": "whitespace",
+      "Body": " \t\n",
+      "Kind": "string",
+      "JSON": "\" \\t\\n\""
+    },
+    {
+      "Name": "overflow-object",
+      "Body": "{\"n\":1e400}",
+      "Kind": "json.RawMessage",
+      "JSON": "{\"n\":1e400}"
+    },
+    {
+      "Name": "overflow-array",
+      "Body": "[1e400]",
+      "Kind": "json.RawMessage",
+      "JSON": "[1e400]"
+    },
+    {
+      "Name": "object-sort",
+      "Body": "{\"\":1,\"𐀀\":2}",
+      "Kind": "map[string]interface {}",
+      "JSON": "{\"\":1,\"𐀀\":2}"
+    },
+    {
+      "Name": "object-exponents",
+      "Body": "{\"a\":1e-7,\"b\":1e-6,\"c\":1e20,\"d\":1e21,\"e\":5e-324}",
+      "Kind": "map[string]interface {}",
+      "JSON": "{\"a\":1e-7,\"b\":0.000001,\"c\":100000000000000000000,\"d\":1e+21,\"e\":5e-324}"
+    },
+    {
+      "Name": "duplicate-object",
+      "Body": "{\"a\":{\"x\":1},\"a\":{\"y\":2}}",
+      "Kind": "map[string]interface {}",
+      "JSON": "{\"a\":{\"y\":2}}"
+    },
+    {
+      "Name": "line-separators-text",
+      "Body": "text \u2028\u2029",
+      "Kind": "string",
+      "JSON": "\"text \\u2028\\u2029\""
+    },
+    {
+      "Name": "escaped-string",
+      "Body": "\"\\u003C\\u2028\u003c\u0026\u003e\"",
+      "Kind": "json.RawMessage",
+      "JSON": "\"\\u003C\\u2028\\u003c\\u0026\\u003e\""
+    },
+    {
+      "Name": "backslashes",
+      "Body": "[\"\\\\\u003c\", \"\\\" \u003e\"]",
+      "Kind": "json.RawMessage",
+      "JSON": "[\"\\\\\\u003c\",\"\\\" \\u003e\"]"
+    },
+    {
+      "Name": "object-surrogate",
+      "Body": "{\"s\":\"\\ud800\"}",
+      "Kind": "map[string]interface {}",
+      "JSON": "{\"s\":\"�\"}"
+    }
+  ],
+  "Responses": [
+    {
+      "Name": "sdk-500",
+      "Status": 500,
+      "SDK": true,
+      "NoRetry": false,
+      "Body": "{\"name\":\"Oops\",\"message\":\"failed\"}",
+      "ContentType": "",
+      "RetryAtMS": null,
+      "Error": "invalid status code: 500",
+      "Kind": "map[string]interface {}",
+      "JSON": "{\"message\":\"failed\",\"name\":\"Oops\"}"
+    },
+    {
+      "Name": "upstream-502",
+      "Status": 502,
+      "SDK": false,
+      "NoRetry": false,
+      "Body": "\u003ch1\u003ebad gateway\u003c/h1\u003e",
+      "ContentType": "text/html",
+      "RetryAtMS": null,
+      "Error": "invalid status code: 502",
+      "Kind": "json.RawMessage",
+      "JSON": "{\"error\":\"Your server returned HTTP 502 before the SDK responded.\",\"name\":\"Server returned a fatal error\",\"message\":\"Your server returned HTTP 502 before the SDK responded.\",\"stack\":\"No step output was produced before the request failed — this can mean a proxy or load balancer in front of your app returned an error, or your app was unable to respond.\\n\\nUpstream response (text/html):\\n\\u003ch1\\u003ebad gateway\\u003c/h1\\u003e\"}"
+    },
+    {
+      "Name": "sdk-no-retry-200",
+      "Status": 200,
+      "SDK": true,
+      "NoRetry": true,
+      "Body": "\"ok\"",
+      "ContentType": "",
+      "RetryAtMS": null,
+      "Error": "NonRetriableError",
+      "Kind": "json.RawMessage",
+      "JSON": "\"ok\""
+    },
+    {
+      "Name": "sdk-retry-at-200",
+      "Status": 200,
+      "SDK": true,
+      "NoRetry": false,
+      "Body": "\"ok\"",
+      "ContentType": "",
+      "RetryAtMS": 1700000017000,
+      "Error": "retry at",
+      "Kind": "json.RawMessage",
+      "JSON": "\"ok\""
+    },
+    {
+      "Name": "sdk-empty-204",
+      "Status": 204,
+      "SDK": true,
+      "NoRetry": false,
+      "Body": "",
+      "ContentType": "",
+      "RetryAtMS": null,
+      "Error": "",
+      "Kind": "\u003cnil\u003e",
+      "JSON": "null"
+    }
+  ]
+}

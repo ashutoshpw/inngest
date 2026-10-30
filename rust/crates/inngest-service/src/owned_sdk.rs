@@ -1,0 +1,987 @@
+//! Inactive ownership → SDK HTTP slice. This module alone constructs permits
+//! and proposals. Public observations, native data and decoded SDK opcodes are
+//! never caller-supplied authority. No continuation/terminal writer lives here.
+use super::*;
+use crate::operation_store as store;
+use operation::TrustedRunFacts;
+use sdk_transport::{
+    sdk_http::{
+        AddressPolicy, CallBudget, InitialSdkCall, ReplaySdkCall, SdkHttpClient, SdkHttpError,
+    },
+    sdk_request::{InitialRequest, ReplayRequest},
+    sdk_response::{self, DecodedSdkResponse, SdkResponseFailure},
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+
+const HTTP_BUDGET: Duration = Duration::from_secs(20);
+const RENEW_INTERVAL: Duration = Duration::from_secs(8);
+const OWNER_MARGIN_MS: i64 = 5000;
+const MAX_STATE: usize = 1024 * 1024;
+
+/// Explicit local execution configuration. Construction starts no task. Keys
+/// are private and never included in Debug/Display/errors or the sealed result.
+pub struct SdkExecutionConfig {
+    signing_key: Vec<u8>,
+    address_policy: AddressPolicy,
+}
+impl SdkExecutionConfig {
+    pub fn new(signing_key: &[u8], address_policy: AddressPolicy) -> Result<Self, OwnedSdkError> {
+        if signing_key.is_empty() || signing_key.len() > 4096 {
+            return Err(OwnedSdkError::Configuration);
+        }
+        Ok(Self {
+            signing_key: signing_key.to_vec(),
+            address_policy,
+        })
+    }
+}
+
+/// A service-created proposal, not a terminal result or an effect receipt.
+/// Only borrowing accessors are public; no deserializer or public constructor
+/// can turn caller SDK data plus an observed tuple into commit authority.
+pub struct OwnedSdkProposal {
+    pub(super) response: DecodedSdkResponse,
+    pub(super) owner: ObservedOwner,
+    request_id: String,
+    attempt: u32,
+    max_attempts: u32,
+    pub(super) _invocation: SdkInvocationGuard,
+}
+impl OwnedSdkProposal {
+    pub(super) fn into_terminal_parts(
+        self,
+    ) -> (DecodedSdkResponse, ObservedOwner, SdkInvocationGuard) {
+        (self.response, self.owner, self._invocation)
+    }
+
+    pub fn response(&self) -> &DecodedSdkResponse {
+        &self.response
+    }
+    pub fn owner(&self) -> &ObservedOwner {
+        &self.owner
+    }
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+}
+impl std::fmt::Debug for OwnedSdkProposal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedSdkProposal")
+            .field("run_id", &self.owner.run_id())
+            .field("request_version", &self.response.source.request_version)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub enum OwnedSdkError {
+    Configuration,
+    Dispatch(DispatchError),
+    Refused,
+    StateProfile,
+    AuthorityLost,
+    Transport(SdkHttpError),
+    /// Actual response/retry/opcode facts for the future D/blocked owner.
+    /// This carries no commit-capable result or owner attestation.
+    Request(Box<SdkResponseFailure>),
+    /// Unsupported/unrepresentable source/result is infrastructure BLOCKED;
+    /// no user retry or durable terminal projection is manufactured here.
+    Blocked(Box<SdkResponseFailure>),
+}
+impl std::fmt::Display for OwnedSdkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = match self {
+            Self::Configuration => "configuration",
+            Self::Dispatch(_) => "dispatch",
+            Self::Refused => "refused",
+            Self::StateProfile => "state profile",
+            Self::AuthorityLost => "authority lost",
+            Self::Transport(_) => "transport",
+            Self::Request(_) => "request",
+            Self::Blocked(_) => "blocked",
+        };
+        write!(f, "owned SDK {code}")
+    }
+}
+impl std::error::Error for OwnedSdkError {}
+impl From<DispatchError> for OwnedSdkError {
+    fn from(error: DispatchError) -> Self {
+        Self::Dispatch(error)
+    }
+}
+
+// State keeps only Weak references. Exactly one non-Clone guard owns the
+// strong reservation through preparation, HTTP and the sealed proposal.
+pub(super) struct SdkInvocation;
+pub(super) struct SdkInvocationGuard {
+    pub(super) _reservation: Arc<SdkInvocation>,
+    pub(super) closed: Arc<AtomicBool>,
+    reconciled: bool,
+}
+impl SdkInvocationGuard {
+    pub(super) fn consume_terminal(&mut self, _proof: &store::terminal_store::ConfirmedT2) {
+        self.reconciled = true;
+    }
+
+    pub(super) fn consume_reconciled(&mut self, _proof: operation::ReconciledContinue) {
+        self.reconciled = true;
+    }
+}
+impl Drop for SdkInvocationGuard {
+    fn drop(&mut self) {
+        // This runs BEFORE fields/strong Arc drop. Putting this on the Arc's
+        // inner value would allow weak.strong_count()==0 before gate closure.
+        // An abandoned proposal has no accepted continuation/terminal handoff.
+        if !self.reconciled {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(super) struct HttpAuthority {
+    pub(super) owner: ObservedOwner,
+    cutoff: Instant,
+    sampled_server_ms: i64,
+    closed: Arc<AtomicBool>,
+}
+// Non-Clone, consumed before constructing/polling HTTP. The constructor is the
+// closed coordinator's combined SQL+native admission path below.
+struct HttpPermit {
+    authority: HttpAuthority,
+    facts: TrustedRunFacts,
+    snapshot: SdkSnapshot,
+}
+struct SdkSnapshot {
+    events: Vec<Vec<u8>>,
+    actions: BTreeMap<String, Vec<u8>>,
+    stack: Vec<String>,
+    stack_index: usize,
+    rv: i64,
+    die: bool,
+    state_size: usize,
+    edge_step: String,
+    attempt: u32,
+    max_attempts: u32,
+    generation: u64,
+    job_id: String,
+    saved_actions: HashSet<String>,
+    reader_bytes: usize,
+    item_bytes: usize,
+    input_lengths: BTreeMap<String, usize>,
+}
+
+impl EffectDispatcher {
+    /// Consume a real HTTP proposal through the journaled ordinary handoff.
+    pub async fn continue_owned_sdk(
+        &self,
+        proposal: OwnedSdkProposal,
+    ) -> Result<OperationDispatchResult, OwnedSdkError> {
+        self.bounded_http(move |state| {
+            Box::pin(async move {
+                let OwnedSdkProposal {
+                    response,
+                    owner,
+                    mut _invocation,
+                    ..
+                } = proposal;
+                if !Arc::ptr_eq(&_invocation.closed, &state.policy.closed)
+                    || !state
+                        .sdk_invocations
+                        .get(owner.run_id())
+                        .and_then(std::sync::Weak::upgrade)
+                        .is_some_and(|reserved| Arc::ptr_eq(&reserved, &_invocation._reservation))
+                {
+                    return Err(DispatchError::Closed);
+                }
+                let sdk_response::SdkDisposition::StepRun(opcode) = &response.disposition else {
+                    return Err(DispatchError::Invariant);
+                };
+                let authority = state.http_authority(owner).await?;
+                let (facts, running) = state.http_facts(authority.owner.run_id()).await?;
+                if !running {
+                    return Err(DispatchError::Closed);
+                }
+                let snapshot = state.sdk_snapshot(&facts, &authority.owner).await?;
+                let authority = state.http_authority(authority.owner).await?;
+                let prepared = state
+                    .queue
+                    .prepare_continue(
+                        &authority.owner.native,
+                        native_step_state::continuation::OrdinaryStepRun {
+                            id: &opcode.id,
+                            raw_data: opcode.data.as_deref().map(|v| v.get().as_bytes()),
+                            negotiated_request_version: response.source.request_version,
+                            metadata_delta: 0,
+                        },
+                    )
+                    .await;
+                let prepared = state.preparation(prepared)?.ok_or(DispatchError::Closed)?;
+                let successor_reader_size = state.successor_reader_size(&prepared).await?;
+                validate_prospective_replay(
+                    &snapshot,
+                    &facts,
+                    &opcode.id,
+                    opcode.data.as_deref().map(|v| v.get().as_bytes()),
+                    response.source.request_version,
+                    &prepared,
+                    successor_reader_size,
+                )?;
+                let result = state
+                    .arm_continue(prepared, &facts, &mut _invocation)
+                    .await?;
+                Ok(result)
+            })
+        })
+        .await
+        .map_err(OwnedSdkError::Dispatch)
+    }
+    // Fence belongs INSIDE the shared mutex lifetime. Original A cancellation
+    // remains inspectable; only these new HTTP units close on cancellation or
+    // any unconfirmed/error result, before another handle can acquire State.
+    async fn bounded_http<T>(
+        &self,
+        action: impl for<'a> FnOnce(
+            &'a mut State,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<T, DispatchError>> + Send + 'a>,
+        > + Send
+        + 'static,
+    ) -> Result<T, DispatchError> {
+        self.bounded(move |state| {
+            Box::pin(async move {
+                let mut fence = CancellationFence::new(&state.policy.closed);
+                let result = action(state).await;
+                if result.is_ok() {
+                    fence.confirm();
+                }
+                result
+            })
+        })
+        .await
+    }
+    /// Explicit one-item call, never a claimant loop. Mark-started and renew
+    /// run through the existing original-snapshot journal coordinator.
+    pub async fn execute_owned_sdk(
+        &self,
+        owner: &ObservedOwner,
+        config: &SdkExecutionConfig,
+    ) -> Result<OwnedSdkProposal, OwnedSdkError> {
+        let owner = owner.clone();
+        let started = self
+            .bounded_http(move |state| {
+                Box::pin(async move {
+                    // Expected duplicate is confirmed non-error control flow:
+                    // never close the active caller's/proposal's gate.
+                    let Some(invocation) = state.reserve_sdk(owner.run_id())? else {
+                        return Ok(None);
+                    };
+                    let (_, running) = state.http_facts(owner.run_id()).await?;
+                    let owner = if running {
+                        owner
+                    } else {
+                        match state.owned_operation(&owner, true).await? {
+                            OperationDispatchResult::Confirmed {
+                                owner: Some(owner), ..
+                            } => owner,
+                            _ => return Err(DispatchError::Closed),
+                        }
+                    };
+                    Ok(Some((owner, invocation)))
+                })
+            })
+            .await?;
+        let Some((owner, invocation)) = started else {
+            return Err(OwnedSdkError::Refused);
+        };
+        let permit = self
+            .bounded_http(move |state| Box::pin(state.http_permit(owner)))
+            .await?;
+        let HttpPermit {
+            mut authority,
+            facts,
+            snapshot,
+        } = permit;
+        let mut cancellation = CancellationFence::new(&authority.closed);
+        let source = &facts.retained.source;
+        let request_id = dispatch_request_id(
+            authority.sampled_server_ms,
+            &snapshot.job_id,
+            snapshot.generation,
+        )?;
+        let client = SdkHttpClient::new(config.address_policy);
+        let end = (Instant::now() + HTTP_BUDGET).min(authority.cutoff);
+        let budget =
+            CallBudget::new(end, Duration::from_secs(2)).map_err(OwnedSdkError::Transport)?;
+        // The transport itself bounds DNS, construction, connect, send and body
+        // and drops its reqwest request/socket when this structured future drops.
+        // Native fresh-store profile has no shard identifier; preserve its
+        // absence in Go's job::shard QueueRef encoding. use_api remains false.
+        use base64::Engine;
+        let queue_item_id = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}::", authority.owner.native.item_id()));
+        let http = async {
+            if snapshot.rv == -1 {
+                client
+                    .execute_initial(
+                        InitialSdkCall {
+                            url: &source.function().step_uri,
+                            signing_key: &config.signing_key,
+                            edge_step_id: &snapshot.edge_step,
+                            request: InitialRequest {
+                                account_id: &source.identity().account_id,
+                                function_id: &source.identity().function_id,
+                                run_id: &source.identity().run_id,
+                                environment: &source.identity().env_id,
+                                step_id: &source.function().step_id,
+                                attempt: snapshot.attempt,
+                                max_attempts: snapshot.max_attempts,
+                                queue_item_id: &queue_item_id,
+                                job_id: Some(&snapshot.job_id),
+                                request_id: Some(&request_id),
+                                generation_id: Some(snapshot.generation),
+                                event_json: &snapshot.events[0],
+                            },
+                        },
+                        budget,
+                        std::future::pending(),
+                    )
+                    .await
+            } else {
+                client
+                    .execute_replay(
+                        ReplaySdkCall {
+                            url: &source.function().step_uri,
+                            signing_key: &config.signing_key,
+                            edge_step_id: &snapshot.edge_step,
+                            request: ReplayRequest {
+                                account_id: &source.identity().account_id,
+                                function_id: &source.identity().function_id,
+                                run_id: &source.identity().run_id,
+                                environment: &source.identity().env_id,
+                                step_id: &source.function().step_id,
+                                max_attempts: snapshot.max_attempts,
+                                queue_item_id: &queue_item_id,
+                                job_id: Some(&snapshot.job_id),
+                                request_id: Some(&request_id),
+                                generation_id: Some(snapshot.generation),
+                                events_json: &snapshot.events,
+                                steps_json: &snapshot.actions,
+                                stack: &snapshot.stack,
+                                stack_index: snapshot.stack_index,
+                                attempt: snapshot.attempt,
+                                request_version: snapshot.rv,
+                                disable_immediate_execution: snapshot.die,
+                                state_size: snapshot.state_size,
+                            },
+                        },
+                        budget,
+                        std::future::pending(),
+                    )
+                    .await
+            }
+        };
+        tokio::pin!(http);
+        type Renewal = Pin<Box<dyn Future<Output = Result<HttpAuthority, DispatchError>> + Send>>;
+        let mut renewal: Option<Renewal> = None;
+        let mut response = None;
+        let mut next_renewal = Instant::now() + RENEW_INTERVAL;
+        loop {
+            if response.is_some() && renewal.is_none() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(authority.cutoff.min(end)) => return Err(OwnedSdkError::AuthorityLost),
+                _ = async {
+                    while !authority.closed.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => return Err(OwnedSdkError::AuthorityLost),
+                result = async { renewal.as_mut().expect("guarded renewal").await }, if renewal.is_some() => {
+                    // No old tuple survives uncertain renewal. Even if the HTTP
+                    // response arrived first, await this exact operation's SQL
+                    // confirmation and fresh authorization before handoff.
+                    authority = result?;
+                    renewal = None;
+                    next_renewal = Instant::now() + RENEW_INTERVAL;
+                }
+                result = &mut http, if response.is_none() => {
+                    response = Some(result.map_err(OwnedSdkError::Transport)?);
+                }
+                _ = tokio::time::sleep_until(next_renewal), if response.is_none() && renewal.is_none() => {
+                    let dispatcher = self.clone();
+                    let current = authority.owner.clone();
+                    renewal = Some(Box::pin(async move {
+                        dispatcher.bounded_http(move |state| Box::pin(async move {
+                            let owner = match state.owned_operation(&current, false).await? {
+                                OperationDispatchResult::Confirmed { owner: Some(owner), .. } => owner,
+                                _ => return Err(DispatchError::Closed),
+                            };
+                            state.http_authority(owner).await
+                        })).await
+                    }));
+                }
+            }
+        }
+        // Stop new renewals first, then fresh SQL/native authorization with the
+        // latest confirmed tuple. No response is handed off through a closed gate.
+        let current = authority.owner.clone();
+        authority = self
+            .bounded_http(move |state| Box::pin(state.http_authority(current)))
+            .await?;
+        if authority.closed.load(Ordering::SeqCst) || Instant::now() >= authority.cutoff {
+            return Err(OwnedSdkError::AuthorityLost);
+        }
+        let decoded = sdk_response::decode(response.expect("completed HTTP")).map_err(
+            |failure| match failure.class() {
+                sdk_response::FailureClass::Request => OwnedSdkError::Request(Box::new(failure)),
+                sdk_response::FailureClass::UnsupportedProfile
+                | sdk_response::FailureClass::Unrepresentable => {
+                    OwnedSdkError::Blocked(Box::new(failure))
+                }
+            },
+        )?;
+        cancellation.confirm();
+        Ok(OwnedSdkProposal {
+            response: decoded,
+            owner: authority.owner,
+            request_id: request_id.clone(),
+            attempt: snapshot.attempt,
+            max_attempts: snapshot.max_attempts,
+            _invocation: invocation,
+        })
+    }
+}
+
+impl State {
+    fn reserve_sdk(&mut self, run: &str) -> Result<Option<SdkInvocationGuard>, DispatchError> {
+        if self.policy.closed() {
+            return Err(DispatchError::Closed);
+        }
+        self.sdk_invocations
+            .retain(|_, reservation| reservation.strong_count() != 0);
+        // One active item is the admitted fresh-store profile. Key by RUN so
+        // token/epoch rotation cannot obtain a second invocation reservation.
+        if self.sdk_invocations.contains_key(run) || !self.sdk_invocations.is_empty() {
+            return Ok(None);
+        }
+        let reservation = Arc::new(SdkInvocation);
+        self.sdk_invocations
+            .insert(run.to_owned(), Arc::downgrade(&reservation));
+        Ok(Some(SdkInvocationGuard {
+            _reservation: reservation,
+            closed: self.policy.closed.clone(),
+            reconciled: false,
+        }))
+    }
+    pub(super) async fn http_facts(
+        &mut self,
+        run: &str,
+    ) -> Result<(TrustedRunFacts, bool), DispatchError> {
+        let bytes = operation::run_bytes(run).ok_or(DispatchError::Invariant)?;
+        let (retained, running) = self
+            .policy
+            .sql(store::retained_http_source(&self.pool, bytes))
+            .await?
+            .ok_or(DispatchError::Closed)?;
+        let facts = self.trusted_from_retained(retained).await?;
+        Ok((facts, running))
+    }
+    pub(super) async fn http_authority(
+        &mut self,
+        owner: ObservedOwner,
+    ) -> Result<HttpAuthority, DispatchError> {
+        let scan = self.scan().await?;
+        if scan.waiting || scan.recovery.is_some() || scan.rows.iter().any(|row| row.absent) {
+            return Err(DispatchError::Closed);
+        }
+        let (facts, running) = self.http_facts(owner.run_id()).await?;
+        if !running {
+            return Err(DispatchError::Closed);
+        }
+        // Anchor BEFORE TIME's round trip; round-trip latency can only shorten
+        // authority. Historical operation receipts are never enough to get here.
+        let sampled = Instant::now();
+        let now = self.queue.server_time_ms().await.map_err(|_| {
+            self.policy.close();
+            DispatchError::Native
+        })?;
+        self.schedule_admission(&facts, now)?;
+        let remaining = owner
+            .state()
+            .exp
+            .saturating_sub(now)
+            .saturating_sub(OWNER_MARGIN_MS);
+        if remaining <= 0 {
+            return Err(DispatchError::Closed);
+        }
+        let cutoff = sampled + Duration::from_millis(remaining as u64);
+        self.budget_end = self.budget_end.min(cutoff);
+        if !self
+            .queue
+            .authorize_http(&owner.native, &mut self.policy)
+            .await
+            .map_err(|_| {
+                self.policy.close();
+                DispatchError::Native
+            })?
+            || self.policy.closed()
+            || Instant::now() >= cutoff
+        {
+            return Err(DispatchError::Closed);
+        }
+        Ok(HttpAuthority {
+            owner,
+            cutoff,
+            sampled_server_ms: now,
+            closed: self.policy.closed.clone(),
+        })
+    }
+    async fn http_permit(&mut self, owner: ObservedOwner) -> Result<HttpPermit, DispatchError> {
+        let authority = self.http_authority(owner).await?;
+        let (facts, _) = self.http_facts(authority.owner.run_id()).await?;
+        let snapshot = self.sdk_snapshot(&facts, &authority.owner).await?;
+        // All bounded data reads and validation share this mutex. Reauthorize
+        // after loading, and reload SQL lifecycle/source under its own snapshot.
+        let fresh = self.http_authority(authority.owner).await?;
+        if Instant::now() >= fresh.cutoff {
+            return Err(DispatchError::Closed);
+        }
+        Ok(HttpPermit {
+            authority: fresh,
+            facts,
+            snapshot,
+        })
+    }
+    async fn sdk_snapshot(
+        &mut self,
+        facts: &TrustedRunFacts,
+        owner: &ObservedOwner,
+    ) -> Result<SdkSnapshot, DispatchError> {
+        let mut connection = self.sdk_state.take().ok_or(DispatchError::Closed)?;
+        let mut keys = facts.retained.witness.keys().to_vec();
+        keys.push("{queue}:queue:item".into());
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            redis::cmd("EVAL_RO")
+                .arg(include_str!("sdk_snapshot.lua"))
+                .arg(keys.len())
+                .arg(&keys)
+                .arg(owner.native.item_id())
+                .query_async::<Vec<redis::Value>>(&mut connection),
+        )
+        .await;
+        let raw = match result {
+            Ok(Ok(raw)) => {
+                self.sdk_state = Some(connection);
+                raw
+            }
+            _ => {
+                self.policy.close();
+                return Err(DispatchError::Native);
+            }
+        };
+        snapshot_from_redis(raw, facts, owner).inspect_err(|_| self.policy.close())
+    }
+
+    // Claim re-encodes the actual item with cjson and adds the lease. Measure
+    // both generated and captured candidates with the server's own codec;
+    // this read-only calculation grants no native or SQL authority.
+    async fn successor_reader_size(
+        &mut self,
+        prepared: &native_step_state::queue::PreparedQueueOperation,
+    ) -> Result<usize, DispatchError> {
+        let e = prepared.stored().envelope();
+        let generated = e
+            .semantic
+            .prepared_successor
+            .as_deref()
+            .ok_or(DispatchError::Invariant)?;
+        let capture: Value =
+            serde_json::from_str(&e.prestate).map_err(|_| DispatchError::Invariant)?;
+        let prior = &capture[11]["successor"];
+        let prior = if prior == false {
+            ""
+        } else {
+            prior.as_str().ok_or(DispatchError::Invariant)?
+        };
+        let mut connection = self.sdk_state.take().ok_or(DispatchError::Closed)?;
+        let result = tokio::time::timeout(Duration::from_secs(1), redis::cmd("EVAL_RO")
+            .arg("local max=0; for _,raw in ipairs(ARGV) do if #raw>0 then local ok,v=pcall(cjson.decode,raw); if not ok or type(v)~='table' then return -1 end; v.leaseID=string.rep('0',26); local ok1,a=pcall(cjson.encode,v); v.pt=4102444800000; local ok2,b=pcall(cjson.encode,v); if not ok1 or not ok2 then return -1 end; max=math.max(max,#a,#b) end end; return max")
+            .arg(0).arg(generated).arg(prior).query_async::<i64>(&mut connection)).await;
+        match result {
+            Ok(Ok(n)) if (1..=262_144).contains(&n) => {
+                self.sdk_state = Some(connection);
+                Ok(n as usize)
+            }
+            _ => {
+                self.policy.close();
+                Err(DispatchError::Invariant)
+            }
+        }
+    }
+}
+
+fn snapshot_from_redis(
+    raw: Vec<redis::Value>,
+    facts: &TrustedRunFacts,
+    owner: &ObservedOwner,
+) -> Result<SdkSnapshot, DispatchError> {
+    use redis::from_redis_value;
+    if raw.len() != 6 {
+        return Err(DispatchError::Invariant);
+    }
+    let events_raw: Vec<u8> =
+        from_redis_value(raw[0].clone()).map_err(|_| DispatchError::Invariant)?;
+    let metadata: BTreeMap<String, String> =
+        from_redis_value(raw[1].clone()).map_err(|_| DispatchError::Invariant)?;
+    let mut actions: BTreeMap<String, Vec<u8>> =
+        from_redis_value(raw[2].clone()).map_err(|_| DispatchError::Invariant)?;
+    let inputs: BTreeMap<String, Vec<u8>> =
+        from_redis_value(raw[3].clone()).map_err(|_| DispatchError::Invariant)?;
+    let stack: Vec<String> =
+        from_redis_value(raw[4].clone()).map_err(|_| DispatchError::Invariant)?;
+    let item_raw: Vec<u8> =
+        from_redis_value(raw[5].clone()).map_err(|_| DispatchError::Invariant)?;
+    let invariant = || DispatchError::Invariant;
+    // Mirror the snapshot reader's charged bytes, including input and metadata
+    // hashes that are not all present in the downstream request body.
+    let reader_bytes = metadata
+        .iter()
+        .map(|(k, v)| k.len() + v.len())
+        .chain(actions.iter().map(|(k, v)| k.len() + v.len()))
+        .chain(inputs.iter().map(|(k, v)| k.len() + v.len()))
+        .chain(stack.iter().map(String::len))
+        .try_fold(
+            events_raw.len().saturating_add(item_raw.len()),
+            usize::checked_add,
+        )
+        .ok_or_else(invariant)?;
+    // Initial source bytes bind the actual retained event, rather than a newly
+    // generated event. Full metadata identifier equality includes its key.
+    if events_raw != facts.retained.witness.events().as_bytes()
+        || metadata.get("id") != facts.retained.witness.metadata().get("id")
+        || metadata.get("ctx") != facts.retained.witness.metadata().get("ctx")
+        || metadata.get("status").map(String::as_str) != Some("5")
+        || metadata.get("runType").map(String::as_str) != Some("")
+        || metadata.get("hasAI").map(String::as_str) != Some("false")
+        || canonical_i64(metadata.get("sat").ok_or_else(invariant)?)? <= 0
+    {
+        return Err(invariant());
+    }
+    let events: Vec<Box<serde_json::value::RawValue>> =
+        serde_json::from_slice(&events_raw).map_err(|_| invariant())?;
+    if events.len() != 1 {
+        return Err(invariant());
+    }
+    let rv = canonical_i64(metadata.get("rv").ok_or_else(invariant)?)?;
+    let die = match metadata.get("die").map(String::as_str) {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        _ => return Err(invariant()),
+    };
+    let state_size = usize::try_from(canonical_i64(
+        metadata.get("state_size").ok_or_else(invariant)?,
+    )?)
+    .map_err(|_| invariant())?;
+    if state_size > MAX_STATE {
+        return Err(invariant());
+    }
+    let mut distinct = HashSet::new();
+    if stack
+        .iter()
+        .any(|id| !distinct.insert(id) || !actions.contains_key(id))
+    {
+        return Err(invariant());
+    }
+    if canonical_i64(metadata.get("step_count").ok_or_else(invariant)?)? != stack.len() as i64 {
+        return Err(invariant());
+    }
+    let saved_actions = actions.keys().cloned().collect();
+    let input_lengths = inputs
+        .iter()
+        .map(|(id, value)| (id.clone(), value.len()))
+        .collect();
+    for (id, input) in inputs {
+        actions.entry(id).or_insert_with(|| {
+            let mut wrapper = b"{\"input\":".to_vec();
+            wrapper.extend(input);
+            wrapper.push(b'}');
+            wrapper
+        });
+    }
+    if rv < -1 || (rv == -1 && (!stack.is_empty() || !actions.is_empty() || die)) {
+        return Err(invariant());
+    }
+    let item: Value = serde_json::from_slice(&item_raw).map_err(|_| invariant())?;
+    let data = &item["data"];
+    let source = &facts.retained.source;
+    let initial_item: Value =
+        serde_json::from_str(facts.retained.witness.queue_item()).map_err(|_| invariant())?;
+    if item["id"].as_str() != Some(owner.native.item_id())
+        || item["wfID"].as_str() != Some(source.identity().function_id.as_str())
+        || item["wsID"].as_str() != Some(source.identity().env_id.as_str())
+        || data["identifier"] != initial_item["data"]["identifier"]
+        || data["wsID"] != initial_item["data"]["wsID"]
+        || item["leaseID"].as_str() != Some(owner.state().lease.as_str())
+    {
+        return Err(invariant());
+    }
+    let generation = item["genID"]
+        .as_u64()
+        .filter(|n| (1..=i32::MAX as u64).contains(n))
+        .ok_or_else(invariant)?;
+    let attempt = data["atts"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(invariant)?;
+    let incoming = data["payload"]["edge"]["incoming"]
+        .as_str()
+        .ok_or_else(invariant)?;
+    let generator = data["payload"]["edge"]
+        .get("incomingGeneratorStep")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (edge_step, max_attempts) = match (data["kind"].as_str(), incoming) {
+        (Some("start"), "$trigger") if rv == -1 && attempt == 0 => (
+            source.function().step_id.clone(),
+            source
+                .function()
+                .retries
+                .checked_add(1)
+                .ok_or_else(invariant)?,
+        ),
+        (Some("edge"), step) if step == source.function().step_id && rv >= 0 => {
+            let max = data["maxAtts"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(invariant)?;
+            (
+                if generator.is_empty() {
+                    step.to_owned()
+                } else {
+                    generator.to_owned()
+                },
+                max,
+            )
+        }
+        _ => return Err(invariant()),
+    };
+    // executor.go:2193: the pointer is the position AFTER edge.Outgoing.
+    // It is derived from the real stored stack, never a caller-supplied index.
+    let outgoing = data["payload"]["edge"]["outgoing"]
+        .as_str()
+        .ok_or_else(invariant)?;
+    let stack_index = stack
+        .iter()
+        .position(|id| id == outgoing)
+        .map_or(0, |n| n + 1);
+    // Current item identity comes from the native-authorized owner tuple.
+    // The surrounding authorization checks its actual lineage before and after
+    // this bounded data read.
+    if owner.native.item_id() != owner.state().cur {
+        return Err(invariant());
+    }
+    let job_id = owner.native.item_id().to_owned();
+    Ok(SdkSnapshot {
+        events: events
+            .into_iter()
+            .map(|raw| raw.get().as_bytes().to_vec())
+            .collect(),
+        actions,
+        stack,
+        stack_index,
+        rv,
+        die,
+        state_size,
+        edge_step,
+        attempt,
+        max_attempts,
+        generation,
+        job_id,
+        saved_actions,
+        reader_bytes,
+        item_bytes: item_raw.len(),
+        input_lengths,
+    })
+}
+
+fn validate_prospective_replay(
+    snapshot: &SdkSnapshot,
+    facts: &TrustedRunFacts,
+    id: &str,
+    raw: Option<&[u8]>,
+    rv: i64,
+    prepared: &native_step_state::queue::PreparedQueueOperation,
+    successor_reader_size: usize,
+) -> Result<(), DispatchError> {
+    if !(-1..=i32::MAX as i64).contains(&rv) {
+        return Err(DispatchError::Invariant);
+    }
+    let output = native_step_state::prepare_step_run_output(
+        id,
+        raw,
+        native_step_state::StepOutputLimits {
+            max_step_output_bytes: native_step_state::continuation::MAX_ORDINARY_OUTPUT_BYTES,
+            loaded_state_bytes: 0,
+            state_limit: None,
+        },
+    )
+    .map_err(|_| DispatchError::Invariant)?;
+    let mut actions = snapshot.actions.clone();
+    let mut stack = snapshot.stack.clone();
+    if !snapshot.saved_actions.contains(id) {
+        actions.insert(id.to_owned(), output.output().to_vec());
+        stack.push(id.to_owned());
+    }
+    if actions.len() > 256 || stack.len() > 256 {
+        return Err(DispatchError::Invariant);
+    }
+    let envelope = prepared.stored().envelope();
+    let successor = envelope
+        .semantic
+        .prepared_successor
+        .as_ref()
+        .ok_or(DispatchError::Invariant)?;
+    let successor_item: Value =
+        serde_json::from_str(successor).map_err(|_| DispatchError::Invariant)?;
+    let successor_id = successor_item["id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 13)
+        .ok_or(DispatchError::Invariant)?;
+    let prestate: Value =
+        serde_json::from_str(&envelope.prestate).map_err(|_| DispatchError::Invariant)?;
+    let existing = &prestate[11]["successor"];
+    let existing_len = if existing == false {
+        0
+    } else {
+        existing.as_str().ok_or(DispatchError::Invariant)?.len()
+    };
+    let successor_len = successor.len().max(existing_len).max(successor_reader_size);
+    if successor_len > 262_144 {
+        return Err(DispatchError::Invariant);
+    }
+    // The actual captured existing item may be preserved. Charge the larger
+    // possible successor and bounded metadata numeric growth, replacing the
+    // predecessor already included in the read-only snapshot accounting.
+    let action_growth = if snapshot.saved_actions.contains(id) {
+        0
+    } else {
+        output
+            .output()
+            .len()
+            .saturating_add(id.len().saturating_mul(2))
+    };
+    if snapshot
+        .reader_bytes
+        .saturating_sub(snapshot.item_bytes)
+        .saturating_add(action_growth)
+        .saturating_add(successor_len + 64)
+        > MAX_STATE
+    {
+        return Err(DispatchError::Invariant);
+    }
+    let source = &facts.retained.source;
+    let effective_rv = if snapshot.rv == -1 { rv } else { snapshot.rv };
+    if effective_rv < 0 {
+        return Err(DispatchError::Invariant);
+    }
+    let next_die = if snapshot.rv == -1 || (effective_rv >= 2 && snapshot.die) {
+        snapshot.die && effective_rv < 2
+    } else {
+        snapshot.die
+    };
+    let next_state_size = if snapshot.saved_actions.contains(id) {
+        snapshot.state_size
+    } else {
+        snapshot
+            .state_size
+            .checked_add(output.output().len())
+            .and_then(|n| n.checked_sub(snapshot.input_lengths.get(id).copied().unwrap_or(0)))
+            .ok_or(DispatchError::Invariant)?
+    };
+    use base64::Engine;
+    let queue_item_id =
+        base64::engine::general_purpose::STANDARD.encode(format!("{successor_id}::"));
+    sdk_transport::sdk_request::replay_request_body(ReplayRequest {
+        account_id: &source.identity().account_id,
+        function_id: &source.identity().function_id,
+        run_id: &source.identity().run_id,
+        environment: &source.identity().env_id,
+        step_id: &source.function().step_id,
+        max_attempts: source
+            .function()
+            .retries
+            .checked_add(1)
+            .ok_or(DispatchError::Invariant)?,
+        queue_item_id: &queue_item_id,
+        job_id: Some(successor_id),
+        request_id: Some("00000000000000000000000000"),
+        generation_id: Some(1),
+        events_json: &snapshot.events,
+        steps_json: &actions,
+        stack: &stack,
+        stack_index: stack.len(),
+        attempt: 0,
+        request_version: effective_rv,
+        disable_immediate_execution: next_die,
+        state_size: next_state_size,
+    })
+    .map_err(|_| DispatchError::Invariant)?;
+    Ok(())
+}
+fn canonical_i64(raw: &str) -> Result<i64, DispatchError> {
+    let value = raw.parse::<i64>().map_err(|_| DispatchError::Invariant)?;
+    if value.to_string() != raw {
+        return Err(DispatchError::Invariant);
+    }
+    Ok(value)
+}
+fn dispatch_request_id(now: i64, job: &str, generation: u64) -> Result<String, OwnedSdkError> {
+    if !(0..(1_i64 << 48)).contains(&now) {
+        return Err(OwnedSdkError::StateProfile);
+    }
+    let digest = Sha256::digest(format!("{job}:{generation}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes[..6].copy_from_slice(&now.to_be_bytes()[2..]);
+    bytes[6..].copy_from_slice(&digest[..10]);
+    Ok(crate::intake::ulid_string(&bytes))
+}
+
+// Ordinary authenticated connection, never a reconnecting ConnectionManager.
+// This is a data reader, not an additional native authority API or checker.
+pub(super) async fn connect_state_reader(
+    config: &ScheduleStoreConfig,
+) -> Result<redis::aio::MultiplexedConnection, DispatchError> {
+    use redis::IntoConnectionInfo;
+    let mut auth = redis::RedisConnectionInfo::default()
+        .set_password(&config.password)
+        .set_protocol(redis::ProtocolVersion::RESP2)
+        .set_skip_set_lib_name();
+    if let Some(username) = &config.username {
+        auth = auth.set_username(username);
+    }
+    let info = (config.address.ip().to_string(), config.address.port())
+        .into_connection_info()
+        .map_err(|_| DispatchError::Native)?
+        .set_redis_settings(auth);
+    let client = redis::Client::open(info).map_err(|_| DispatchError::Native)?;
+    let settings = redis::AsyncConnectionConfig::new()
+        .set_response_timeout(Some(Duration::from_secs(1)))
+        .set_connection_timeout(Some(Duration::from_secs(2)));
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.get_multiplexed_async_connection_with_config(&settings),
+    )
+    .await
+    .map_err(|_| DispatchError::Native)?
+    .map_err(|_| DispatchError::Native)
+}

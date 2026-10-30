@@ -1,0 +1,326 @@
+{
+  "Generators": [
+    {
+      "Name": "legacy-single-opcode-object",
+      "Body": "{\"op\":\"Step\",\"id\":\"legacy-step\",\"data\":{\"step\":{\"result\":7}}}",
+      "NoRetry": false
+    },
+    {
+      "Name": "legacy-step-output-absent",
+      "Body": "{\"op\":\"Step\",\"id\":\"legacy-no-output\"}",
+      "NoRetry": false
+    },
+    {
+      "Name": "step-run-and-step-failed-output-absent-or-null",
+      "Body": "[{\"op\":\"StepRun\",\"id\":\"run-absent\"},{\"op\":\"StepRun\",\"id\":\"run-null\",\"data\":null},{\"op\":\"StepFailed\",\"id\":\"failed-absent\"}]",
+      "NoRetry": false
+    },
+    {
+      "Name": "empty-array-normalizes-to-none",
+      "Body": "[]",
+      "NoRetry": false
+    },
+    {
+      "Name": "malformed-root-shape",
+      "Body": "not-json",
+      "NoRetry": false
+    },
+    {
+      "Name": "malformed-object-json",
+      "Body": "{",
+      "NoRetry": false
+    },
+    {
+      "Name": "null-array-entry",
+      "Body": "[null]",
+      "NoRetry": false
+    },
+    {
+      "Name": "unknown-opcode-enum",
+      "Body": "[{\"op\":\"NotAnOpcode\",\"id\":\"unknown\"}]",
+      "NoRetry": false
+    },
+    {
+      "Name": "step-error-copies-no-retry-header",
+      "Body": "[{\"op\":\"StepError\",\"id\":\"failed\",\"error\":{\"name\":\"NonRetriableError\",\"message\":\"stop\"}}]",
+      "NoRetry": true
+    },
+    {
+      "Name": "step-error-without-error-is-rejected",
+      "Body": "[{\"op\":\"StepError\",\"id\":\"missing-error\"}]",
+      "NoRetry": true
+    },
+    {
+      "Name": "empty",
+      "Body": ""
+    },
+    {
+      "Name": "whitespace",
+      "Body": " \t\n"
+    },
+    {
+      "Name": "object-empty",
+      "Body": "{}"
+    },
+    {
+      "Name": "null-op",
+      "Body": "{\"op\":null}"
+    },
+    {
+      "Name": "lower-op",
+      "Body": "{\"op\":\"steprun\",\"id\":\"s\",\"data\":2}"
+    },
+    {
+      "Name": "raw-data",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"data\": { \"n\":9007199254740993, \"e\":1e+06,\"dupe\":1,\"dupe\":2,\"html\":\"<>&\" }}"
+    },
+    {
+      "Name": "step-error-wire-override",
+      "Body": "{\"op\":\"StepError\",\"id\":\"s\",\"error\":{\"name\":\"Oops\",\"message\":\"bad\",\"noRetry\":true,\"data\":{\"z\":9007199254740993}}}"
+    },
+    {
+      "Name": "step-error-null",
+      "Body": "{\"op\":\"StepError\",\"error\":null}"
+    },
+    {
+      "Name": "failed-null",
+      "Body": "{\"op\":\"StepFailed\",\"id\":\"s\"}"
+    },
+    {
+      "Name": "failed-error",
+      "Body": "{\"op\":\"StepFailed\",\"id\":\"s\",\"error\":{\"name\":\"Oops\",\"message\":\"bad\",\"noRetry\":true,\"cause\":{\"nested\":1},\"stack\":\"<>&\"}}"
+    },
+    {
+      "Name": "bad-id",
+      "Body": "{\"op\":\"StepRun\",\"id\":1}"
+    },
+    {
+      "Name": "bad-error",
+      "Body": "{\"op\":\"StepError\",\"error\":{\"message\":1}}"
+    },
+    {
+      "Name": "bad-error-bool",
+      "Body": "{\"op\":\"StepError\",\"error\":{\"noRetry\":\"true\"}}"
+    },
+    {
+      "Name": "bad-array-element",
+      "Body": "[1]"
+    },
+    {
+      "Name": "bad-op-number",
+      "Body": "{\"op\":2}"
+    },
+    {
+      "Name": "bad-name",
+      "Body": "{\"op\":\"Sleep\",\"name\":2}"
+    },
+    {
+      "Name": "sleep",
+      "Body": "{\"op\":\"Sleep\",\"id\":\"s\",\"name\":\"1s\"}"
+    },
+    {
+      "Name": "planned",
+      "Body": "{\"op\":\"StepPlanned\",\"id\":\"s\"}"
+    },
+    {
+      "Name": "parallel",
+      "Body": "[{\"op\":\"StepRun\",\"id\":\"a\"},{\"op\":\"StepRun\",\"id\":\"b\"}]"
+    },
+    {
+      "Name": "invalid-parallel",
+      "Body": "[{\"op\":\"StepRun\"},null]"
+    },
+    {
+      "Name": "parallel-wait",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"opts\":{\"parallelMode\":\"wait\"}}"
+    },
+    {
+      "Name": "opts-invalid-input-ignored",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"opts\":{\"input\":4}}"
+    },
+    {
+      "Name": "metadata",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"metadata\":[{\"scope\":\"run\",\"kind\":\"userland.x\",\"op\":\"set\",\"values\":{\"x\":1}}]}"
+    },
+    {
+      "Name": "duplicate-envelope",
+      "Body": "{\"op\":\"Sleep\",\"op\":\"StepRun\",\"id\":\"s\"}"
+    },
+    {
+      "Name": "case-fields",
+      "Body": "{\"OP\":\"StepRun\",\"ID\":\"s\",\"DATA\":null}"
+    },
+    {
+      "Name": "bad-timing",
+      "Body": "{\"op\":\"StepRun\",\"timing\":{\"a\":\"x\"}}"
+    },
+    {
+      "Name": "bad-userland",
+      "Body": "{\"op\":\"StepRun\",\"userland\":{\"index\":1.2}}"
+    },
+    {
+      "Name": "bad-metadata-scope",
+      "Body": "{\"op\":\"StepRun\",\"metadata\":[{\"scope\":\"unknown-value\"}]}"
+    },
+    {
+      "Name": "unicode-whitespace",
+      "Body": " \u000b{\"op\":\"StepRun\",\"id\":\"s\",\"data\":null} \f"
+    },
+    {
+      "Name": "display-empty",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"name\":\"fallback\",\"displayName\":\"\",\"timing\":{\"a\":1,\"b\":2},\"userland\":{\"id\":\"u\",\"index\":1}}"
+    },
+    {
+      "Name": "empty-metadata-whitespace",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"metadata\":[ ]}"
+    },
+    {
+      "Name": "error-raw-null",
+      "Body": "{\"op\":\"StepError\",\"id\":\"s\",\"error\":{\"name\":null,\"message\":null,\"data\":null,\"cause\":{\"n\":9007199254740993,\"n\":2}}}"
+    },
+    {
+      "Name": "unicode-field-alias",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"diſplayName\":\"Go display name\"}"
+    },
+    {
+      "Name": "surrogate-name",
+      "Body": "{\"op\":\"StepRun\",\"id\":\"s\",\"name\":\"\\ud800\"}"
+    }
+  ],
+  "Outputs": [
+    {
+      "Name": "empty",
+      "Body": ""
+    },
+    {
+      "Name": "null",
+      "Body": "null"
+    },
+    {
+      "Name": "string",
+      "Body": "\"hello\""
+    },
+    {
+      "Name": "empty-string",
+      "Body": "\"\""
+    },
+    {
+      "Name": "text",
+      "Body": "hello <>& "
+    },
+    {
+      "Name": "object",
+      "Body": "{\"n\":9007199254740993,\"a\":1e+06,\"negative\":-0,\"html\":\"<>&  \"}"
+    },
+    {
+      "Name": "array",
+      "Body": "[9007199254740993, 1e+06, -0, \"<>&\"]"
+    },
+    {
+      "Name": "number",
+      "Body": "9007199254740993"
+    },
+    {
+      "Name": "exponent",
+      "Body": "1e+06"
+    },
+    {
+      "Name": "bool",
+      "Body": "true"
+    },
+    {
+      "Name": "object-leading-space",
+      "Body": " {\"n\":9007199254740993,\"html\":\"<>&\"}"
+    },
+    {
+      "Name": "double-object",
+      "Body": "\"{\\\"n\\\":9007199254740993}\""
+    },
+    {
+      "Name": "double-object-trailing-space",
+      "Body": "\"{\\\"n\\\":9007199254740993}\" "
+    },
+    {
+      "Name": "double-array",
+      "Body": "\"[1,2]\""
+    },
+    {
+      "Name": "invalid-object",
+      "Body": "{\"broken\""
+    },
+    {
+      "Name": "whitespace",
+      "Body": " \t\n"
+    },
+    {
+      "Name": "overflow-object",
+      "Body": "{\"n\":1e400}"
+    },
+    {
+      "Name": "overflow-array",
+      "Body": "[1e400]"
+    },
+    {
+      "Name": "object-sort",
+      "Body": "{\"\":1,\"𐀀\":2}"
+    },
+    {
+      "Name": "object-exponents",
+      "Body": "{\"a\":1e-7,\"b\":1e-6,\"c\":1e20,\"d\":1e21,\"e\":5e-324}"
+    },
+    {
+      "Name": "duplicate-object",
+      "Body": "{\"a\":{\"x\":1},\"a\":{\"y\":2}}"
+    },
+    {
+      "Name": "line-separators-text",
+      "Body": "text   "
+    },
+    {
+      "Name": "escaped-string",
+      "Body": "\"\\u003C\\u2028<&>\""
+    },
+    {
+      "Name": "backslashes",
+      "Body": "[\"\\\\<\", \"\\\" >\"]"
+    },
+    {
+      "Name": "object-surrogate",
+      "Body": "{\"s\":\"\\ud800\"}"
+    }
+  ],
+  "Responses": [
+    {
+      "Name": "sdk-500",
+      "Status": 500,
+      "SDK": true,
+      "Body": "{\"name\":\"Oops\",\"message\":\"failed\"}"
+    },
+    {
+      "Name": "upstream-502",
+      "Status": 502,
+      "Body": "<h1>bad gateway</h1>",
+      "ContentType": "text/html"
+    },
+    {
+      "Name": "sdk-no-retry-200",
+      "Status": 200,
+      "SDK": true,
+      "NoRetry": true,
+      "Body": "\"ok\""
+    },
+    {
+      "Name": "sdk-retry-at-200",
+      "Status": 200,
+      "SDK": true,
+      "RetryAtMS": 1700000017000,
+      "Body": "\"ok\""
+    },
+    {
+      "Name": "sdk-empty-204",
+      "Status": 204,
+      "SDK": true,
+      "Body": ""
+    }
+  ]
+}

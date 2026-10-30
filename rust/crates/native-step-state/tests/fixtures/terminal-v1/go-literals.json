@@ -1,0 +1,1027 @@
+[
+  {
+    "input": {
+      "Name": "absent",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "Absent",
+      "Raw": "",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "{}",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "empty",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "Empty",
+      "Raw": "",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "null",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "empty-text",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "Text",
+      "Raw": "",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "text",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "Text",
+      "Raw": "hello",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "hello",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"hello\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"hello\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"hello\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "raw-string",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "\"hello\"",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "\"hello\"",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"hello\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"hello\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"hello\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "raw-null",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "null",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "null",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":null,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":null,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":null,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "object",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "Object",
+      "Raw": "{\"integer\":9007199254740993,\"z\":1.00,\"html\":\"\u003c\u003e\u0026\u2028\u2029\"}",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\",\"integer\":9007199254740992,\"z\":1}",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\",\"integer\":9007199254740992,\"z\":1},\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\",\"integer\":9007199254740992,\"z\":1},\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\",\"integer\":9007199254740992,\"z\":1},\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "raw-array",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "[9007199254740993,-0,1.00,\"\\u0061\"]",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "[9007199254740993,-0,1.00,\"\\u0061\"]",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":[9007199254740993,-0,1.00,\"\\u0061\"],\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":[9007199254740992,-0,1,\"a\"],\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":[9007199254740992,-0,1,\"a\"],\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "overflow",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "[1e999]",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "[1e999]",
+    "generated_events": [],
+    "blocked": "json: cannot unmarshal number 1e999 into Go struct field BaseTrackedEvent.event.data of type float64",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "scalar",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "9007199254740993",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "9007199254740993",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":9007199254740993,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":9007199254740992,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":9007199254740992,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "duplicate-raw",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "[{\"x\":1,\"x\":2}]",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "[{\"x\":1,\"x\":2}]",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":[{\"x\":1,\"x\":2}],\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":[{\"x\":2}],\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":[{\"x\":2}],\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "nil-maps",
+      "Event": "{\"name\":\"test/schedule\",\"data\":null,\"user\":null}",
+      "Representation": "Empty",
+      "Raw": "",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "null",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{},\"id\":\"\",\"name\":\"test/schedule\",\"ts\":0,\"user\":{}},\"events\":[{\"data\":null,\"name\":\"test/schedule\"}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{},\"id\":\"\",\"name\":\"test/schedule\",\"ts\":0,\"user\":{}},\"events\":[{\"data\":null,\"name\":\"test/schedule\"}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{},\"id\":\"\",\"name\":\"test/schedule\",\"ts\":0,\"user\":{}},\"events\":[{\"data\":null,\"name\":\"test/schedule\"}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{},\"id\":\"\",\"name\":\"test/schedule\",\"ts\":0,\"user\":{}}",
+    "reflection_events": "[{\"data\":null,\"name\":\"test/schedule\"}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "empty-maps",
+      "Event": "{\"name\":\"test/schedule\",\"data\":{},\"user\":{}}",
+      "Representation": "Empty",
+      "Raw": "",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "null",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{},\"id\":\"\",\"name\":\"test/schedule\",\"ts\":0,\"user\":{}},\"events\":[{\"data\":{},\"name\":\"test/schedule\",\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{},\"id\":\"\",\"name\":\"test/schedule\",\"ts\":0,\"user\":{}},\"events\":[{\"data\":{},\"name\":\"test/schedule\",\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{},\"id\":\"\",\"name\":\"test/schedule\",\"ts\":0,\"user\":{}},\"events\":[{\"data\":{},\"name\":\"test/schedule\",\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{},\"id\":\"\",\"name\":\"test/schedule\",\"ts\":0,\"user\":{}}",
+    "reflection_events": "[{\"data\":{},\"name\":\"test/schedule\",\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "empty-meta",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{},\"meta\":{\"sessions\":{},\"propagated_sessions\":{}}}",
+      "Representation": "Empty",
+      "Raw": "",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "null",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"meta\":{\"propagated_sessions\":{}},\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"meta\":{\"propagated_sessions\":{}},\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"meta\":{\"propagated_sessions\":{}},\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"meta\":{\"propagated_sessions\":{}},\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "user-version",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{\"u\":\"\u003c\u003e\u0026\"},\"v\":\"v1\"}",
+      "Representation": "Empty",
+      "Raw": "",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "null",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"u\":\"\\u003c\\u003e\\u0026\"},\"v\":\"v1\"},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"u\":\"\\u003c\\u003e\\u0026\"},\"v\":\"v1\"}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"u\":\"\\u003c\\u003e\\u0026\"},\"v\":\"v1\"},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"u\":\"\\u003c\\u003e\\u0026\"},\"v\":\"v1\"}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"u\":\"\\u003c\\u003e\\u0026\"},\"v\":\"v1\"},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"u\":\"\\u003c\\u003e\\u0026\"},\"v\":\"v1\"}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"u\":\"\\u003c\\u003e\\u0026\"},\"v\":\"v1\"}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"u\":\"\\u003c\\u003e\\u0026\"},\"v\":\"v1\"}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "failed",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "Object",
+      "Raw": "{\"message\":\"\u003cbad\u003e\",\"name\":\"TypeError\",\"error\":\"TypeError: \u003cbad\u003e\"}",
+      "Status": "Failed",
+      "error_json": "{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"}"
+    },
+    "finish_output": "{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"}",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      },
+      {
+        "external_id": "01HF7YAT000000000000000001",
+        "internal_id": "01HF7YATZ8000000000000001C",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001C\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YAT000000000000000001\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YAT000000000000000001\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":{\"error\":\"TypeError: \\u003cbad\\u003e\",\"message\":\"\\u003cbad\\u003e\",\"name\":\"TypeError\"},\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Failed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "recursion-finished",
+      "Event": "{\"id\":\"external\",\"name\":\"inngest/function.finished\",\"data\":{\"html\":\"\u003c\u003e\u0026\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "[1e999]",
+      "Status": "Failed",
+      "error_json": "{\"error\":\"Error: \\u003cbad\\u003e\",\"message\":\"Error: \\u003cbad\\u003e\",\"name\":\"Error\"}"
+    },
+    "finish_output": "[1e999]",
+    "generated_events": [],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"inngest/function.finished\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"inngest/function.finished\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Failed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "recursion-failed",
+      "Event": "{\"id\":\"external\",\"name\":\"inngest/function.failed\",\"data\":{\"html\":\"\u003c\u003e\u0026\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "[1e999]",
+      "Status": "Failed",
+      "error_json": "{\"error\":\"Error: \\u003cbad\\u003e\",\"message\":\"Error: \\u003cbad\\u003e\",\"name\":\"Error\"}"
+    },
+    "finish_output": "[1e999]",
+    "generated_events": [],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"inngest/function.failed\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"inngest/function.failed\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Failed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "float-tie",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "0.84551240822557006",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "0.84551240822557006",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":0.84551240822557006,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":0.8455124082255701,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":0.8455124082255701,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "min-normal",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "2.2250738585072014e-308",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "2.2250738585072014e-308",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072014e-308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072014e-308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072014e-308,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "max-finite",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "1.7976931348623157e308",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "1.7976931348623157e308",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1.7976931348623157e308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1.7976931348623157e+308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1.7976931348623157e+308,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "subnormal",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "5e-324",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "5e-324",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":5e-324,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":5e-324,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":5e-324,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "underflow",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "-1e-324",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "-1e-324",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":-1e-324,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":-0,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":-0,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "round-to-one",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "1.0000000000000001",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "1.0000000000000001",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1.0000000000000001,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "u64-max",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "18446744073709551615",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "18446744073709551615",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":18446744073709551615,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":18446744073709552000,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":18446744073709552000,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "rounding-edge-0",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "12345678901234567890.0",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "12345678901234567890.0",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":12345678901234567890.0,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":12345678901234567000,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":12345678901234567000,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "rounding-edge-1",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "1e23",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "1e23",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1e23,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1e+23,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1e+23,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "rounding-edge-2",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "1e-23",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "1e-23",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1e-23,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1e-23,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1e-23,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "rounding-edge-3",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "2.2250738585072011e-308",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "2.2250738585072011e-308",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072011e-308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.225073858507201e-308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.225073858507201e-308,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "rounding-edge-4",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "2.2250738585072012e-308",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "2.2250738585072012e-308",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072012e-308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072014e-308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072014e-308,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "rounding-edge-5",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "2.2250738585072013e-308",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "2.2250738585072013e-308",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072013e-308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072014e-308,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":2.2250738585072014e-308,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "rounding-edge-6",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "1.234567890123456789e-200",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "1.234567890123456789e-200",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1.234567890123456789e-200,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1.2345678901234569e-200,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":1.2345678901234569e-200,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "rounding-edge-7",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "8.478694754329156e26",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "8.478694754329156e26",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":8.478694754329156e26,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":8.478694754329155e+26,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":8.478694754329155e+26,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "rounding-edge-8",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "0.99999999999999994",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "0.99999999999999994",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":0.99999999999999994,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":0.9999999999999999,\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":0.9999999999999999,\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "surrogate-pair",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "\"\\ud83d\\ude00\"",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "\"\\ud83d\\ude00\"",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"\\ud83d\\ude00\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"😀\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"😀\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  },
+  {
+    "input": {
+      "Name": "raw-html-unicode",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"\u003c\u003e\u0026\u2028\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+      "Representation": "RawJson",
+      "Raw": "\"\u003c\u003e\u0026\u2028\u2029\"",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "\"\\u003c\\u003e\\u0026\\u2028\\u2029\"",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}],\"function_id\":\"test/function\",\"result\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}",
+    "reflection_events": "[{\"data\":{\"html\":\"\\u003c\\u003e\\u0026\\u2028\\u2029\"},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  }
+]

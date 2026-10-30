@@ -1,0 +1,614 @@
+//! Inactive Package C DATA codecs. No I/O, SQL, time/ID generation or send authority.
+//! A future private service adapter must consume sealed SDK/native facts.
+mod error_data;
+mod projection;
+use crate::{
+    RunIdentity,
+    operation::{self, OperationKind, SourceAuthority, SourceFacts, StorageEnvelopeV1},
+    schedule::{ScheduleEvent, ScheduleFunction, ScheduleSourceV1},
+};
+pub use error_data::{
+    ErrorDataError, GoDriverOutputDataV1, GoErrorFieldDataV1, StandardErrorFieldsV1,
+    TerminalErrorDataV1, TerminalErrorEncodingV1, UserErrorFieldsV1,
+    history_result_output_from_driver_data, standard_error_from_driver_data,
+};
+pub use projection::{
+    GeneratedEventV1, PinnedEventIdentityV1, ProjectionEventV1, ProjectionInputV1,
+    ProjectionMetaV1, TerminalProjection, project, project_with_error_data,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const MAX_FINISH_BYTES: usize = 64 * 1024;
+pub const MAX_EVENT_BYTES: usize = 256 * 1024;
+pub const MAX_TERMINAL_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_INTERNAL_SOURCE_BYTES: usize = 1024 * 1024;
+pub const MAX_INTERNAL_WITNESS_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SDK_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_EXACT: i64 = (1_i64 << 53) - 1;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalError {
+    ErrorData(ErrorDataError),
+    InvalidData,
+    InvalidSource,
+    InvalidIdentity,
+    NonCanonical,
+    DigestMismatch,
+    UnsupportedRepresentation,
+    DeliveryBlocked,
+    FinishOversize,
+    EventOversize,
+    PayloadOversize,
+    OperationOversize,
+}
+impl std::fmt::Display for TerminalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "terminal data: {self:?}")
+    }
+}
+impl std::error::Error for TerminalError {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerminalStatus {
+    Completed,
+    Failed,
+}
+impl TerminalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+    pub fn native_status(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "representation", content = "value", deny_unknown_fields)]
+pub enum TerminalOutputV1 {
+    Absent,
+    Empty,
+    Object(String),
+    RawJson(String),
+    Text(String),
+}
+#[derive(Clone, Debug)]
+pub struct TerminalInputV1 {
+    pub status: TerminalStatus,
+    pub finished_at_ms: i64,
+    pub finished_at: String,
+    pub output: TerminalOutputV1,
+    pub error_json: Option<String>,
+    pub pinned_ids: Vec<PinnedEventIdentityV1>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalPayloadV1 {
+    pub v: u32,
+    pub source: SourceFacts,
+    pub metadata_identifier: String,
+    pub status: TerminalStatus,
+    pub completed_step_count: u32,
+    pub finished_at_ms: i64,
+    pub finished_at: String,
+    pub output: TerminalOutputV1,
+    pub error_json: Option<String>,
+    pub finish_output: String,
+    pub generated_events: Vec<GeneratedEventV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_encoding: Option<TerminalErrorEncodingV1>,
+}
+/// A fixed, validated data binding. It proves neither retained witness nor ownership.
+#[derive(Clone)]
+pub struct TerminalBinding {
+    facts: SourceFacts,
+    metadata_identifier: String,
+    identity: RunIdentity,
+    event: ProjectionEventV1,
+    slug: String,
+    scheduled_at_ms: i64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identifier {
+    #[serde(rename = "runID")]
+    run_id: String,
+    #[serde(rename = "wID")]
+    function_id: String,
+    wv: u32,
+    #[serde(rename = "evtID")]
+    event_id: String,
+    #[serde(rename = "eventIDs")]
+    event_ids: Vec<String>,
+    key: String,
+    #[serde(rename = "aID")]
+    account_id: String,
+    #[serde(rename = "wsID")]
+    env_id: String,
+    #[serde(rename = "appID")]
+    app_id: String,
+    pf: i64,
+}
+impl TerminalBinding {
+    pub fn from_data(
+        facts: SourceFacts,
+        metadata_identifier: String,
+    ) -> Result<Self, TerminalError> {
+        if !matches!(facts.authority,SourceAuthority::Schedule{outbox_id} if (1..=MAX_EXACT).contains(&outbox_id))
+            || facts.source_payload.len() > MAX_INTERNAL_SOURCE_BYTES
+            || operation::digest(facts.source_payload.as_bytes()) != facts.source_sha256
+            || !hex_sha(&facts.schedule_sha256)
+            || metadata_identifier.len() > 4096
+        {
+            return Err(TerminalError::InvalidSource);
+        }
+        let v: Value = serde_json::from_str(&facts.source_payload)
+            .map_err(|_| TerminalError::InvalidSource)?;
+        let (identity, internal, function, event, scheduled_at_ms) =
+            match v.get("v").and_then(Value::as_u64) {
+                Some(1) => {
+                    let s = ScheduleSourceV1::from_bytes(facts.source_payload.as_bytes())
+                        .map_err(|_| TerminalError::InvalidSource)?;
+                    if s.to_bytes().map_err(|_| TerminalError::InvalidSource)?
+                        != facts.source_payload.as_bytes()
+                    {
+                        return Err(TerminalError::NonCanonical);
+                    }
+                    let e = ProjectionEventV1::from_json(
+                        &serde_json::to_string(&s.event)
+                            .map_err(|_| TerminalError::InvalidSource)?,
+                    )?;
+                    (
+                        s.identity,
+                        s.internal_event_id,
+                        s.function,
+                        e,
+                        s.scheduled_at_ms,
+                    )
+                }
+                Some(2) => {
+                    let s = InternalSourceV2::from_bytes(
+                        facts.source_payload.as_bytes(),
+                        &facts.source_sha256,
+                    )?;
+                    let e = ProjectionEventV1::from_json(&s.event_json)?;
+                    (
+                        s.identity,
+                        s.internal_event_id,
+                        s.function,
+                        e,
+                        s.scheduled_at_ms,
+                    )
+                }
+                _ => return Err(TerminalError::InvalidSource),
+            };
+        if operation::run_bytes(&identity.run_id) != Some(facts.run_id) {
+            return Err(TerminalError::InvalidSource);
+        }
+        let id: Identifier = serde_json::from_str(&metadata_identifier)
+            .map_err(|_| TerminalError::InvalidIdentity)?;
+        if id.run_id != identity.run_id
+            || id.function_id != identity.function_id
+            || id.wv != function.version
+            || id.event_id != internal
+            || id.event_ids != [internal]
+            || id.account_id != identity.account_id
+            || id.env_id != identity.env_id
+            || id.app_id != identity.app_id
+            || id.pf != 0
+            || id.key
+                != format!(
+                    "{}-{}",
+                    crate::enqueue::hash_id(&identity.function_id),
+                    crate::enqueue::hash_id(&event.id)
+                )
+        {
+            return Err(TerminalError::InvalidIdentity);
+        }
+        Ok(Self {
+            facts,
+            metadata_identifier,
+            identity,
+            event,
+            slug: function.slug,
+            scheduled_at_ms,
+        })
+    }
+}
+#[derive(Debug, Clone)]
+pub struct TerminalPayload {
+    payload: TerminalPayloadV1,
+    bytes: Vec<u8>,
+    sha256: String,
+}
+impl TerminalPayload {
+    pub fn new(binding: &TerminalBinding, input: TerminalInputV1) -> Result<Self, TerminalError> {
+        Self::assemble(binding, input, None)
+    }
+    pub fn new_with_error_data(
+        binding: &TerminalBinding,
+        input: TerminalInputV1,
+        error: &TerminalErrorDataV1,
+    ) -> Result<Self, TerminalError> {
+        if input.error_json.is_some() {
+            return Err(TerminalError::InvalidData);
+        }
+        error_data::binding_preflight(binding, &input.output)?;
+        Self::assemble(binding, input, Some(error))
+    }
+    fn assemble(
+        binding: &TerminalBinding,
+        input: TerminalInputV1,
+        error: Option<&TerminalErrorDataV1>,
+    ) -> Result<Self, TerminalError> {
+        if input.finished_at_ms < binding.scheduled_at_ms
+            || !utc_matches(&input.finished_at, input.finished_at_ms)
+        {
+            return Err(TerminalError::InvalidData);
+        }
+        let projection_input = ProjectionInputV1 {
+            event: binding.event.clone(),
+            function_slug: binding.slug.clone(),
+            parent_run_id: binding.identity.run_id.clone(),
+            status: input.status,
+            finished_at_ms: input.finished_at_ms,
+            output: input.output.clone(),
+            error_json: input.error_json.clone(),
+            pinned_ids: input.pinned_ids,
+        };
+        let projected = match error {
+            Some(e) => project_with_error_data(&projection_input, e)?,
+            None => project(&projection_input)?,
+        };
+        let payload = TerminalPayloadV1 {
+            v: 1,
+            source: binding.facts.clone(),
+            metadata_identifier: binding.metadata_identifier.clone(),
+            status: input.status,
+            completed_step_count: 0,
+            finished_at_ms: input.finished_at_ms,
+            finished_at: input.finished_at,
+            output: input.output,
+            error_json: error
+                .map(|e| e.publication_json().to_owned())
+                .or(input.error_json),
+            error_encoding: error.map(TerminalErrorDataV1::encoding),
+            finish_output: projected.finish_output,
+            generated_events: projected.generated_events,
+        };
+        if error.is_some() {
+            error_data::payload_budget(&payload)?;
+        }
+        let bytes = serde_json::to_vec(&payload).map_err(|_| TerminalError::InvalidData)?;
+        if bytes.len() > MAX_TERMINAL_BYTES {
+            return Err(TerminalError::PayloadOversize);
+        }
+        let sha256 = operation::digest(&bytes);
+        Ok(Self {
+            payload,
+            bytes,
+            sha256,
+        })
+    }
+    pub fn from_bytes(
+        bytes: &[u8],
+        sha256: &str,
+        binding: &TerminalBinding,
+    ) -> Result<Self, TerminalError> {
+        if bytes.len() > MAX_TERMINAL_BYTES {
+            return Err(TerminalError::PayloadOversize);
+        }
+        if operation::digest(bytes) != sha256 {
+            return Err(TerminalError::DigestMismatch);
+        }
+        let p: TerminalPayloadV1 =
+            serde_json::from_slice(bytes).map_err(|_| TerminalError::InvalidData)?;
+        if p.v != 1
+            || p.completed_step_count != 0
+            || p.source != binding.facts
+            || p.metadata_identifier != binding.metadata_identifier
+        {
+            return Err(TerminalError::InvalidSource);
+        }
+        if p.generated_events.len() > 2 {
+            return Err(TerminalError::InvalidIdentity);
+        }
+        let typed = p
+            .error_encoding
+            .map(|kind| {
+                TerminalErrorDataV1::reload(
+                    kind,
+                    p.error_json
+                        .as_deref()
+                        .ok_or(TerminalError::UnsupportedRepresentation)?,
+                )
+            })
+            .transpose()?;
+        let input = TerminalInputV1 {
+            status: p.status,
+            finished_at_ms: p.finished_at_ms,
+            finished_at: p.finished_at,
+            output: p.output,
+            error_json: if typed.is_some() { None } else { p.error_json },
+            pinned_ids: p
+                .generated_events
+                .iter()
+                .map(|e| PinnedEventIdentityV1 {
+                    external_id: e.external_id.clone(),
+                    internal_id: e.internal_id.clone(),
+                })
+                .collect(),
+        };
+        let rebuilt = match typed {
+            Some(e) => Self::new_with_error_data(binding, input, &e)?,
+            None => Self::new(binding, input)?,
+        };
+        if rebuilt.bytes != bytes {
+            return Err(TerminalError::NonCanonical);
+        }
+        Ok(rebuilt)
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn digest(&self) -> &str {
+        &self.sha256
+    }
+    pub fn payload(&self) -> &TerminalPayloadV1 {
+        &self.payload
+    }
+    /// Counts the COMPLETE supplied outer wire, including escaping all nested
+    /// strings. This is a data budget check, never catalog admission or a permit.
+    pub fn check_operation_budget(
+        &self,
+        envelope: &StorageEnvelopeV1,
+    ) -> Result<usize, TerminalError> {
+        if envelope.kind != OperationKind::TerminalIntent
+            || envelope.source != self.payload.source
+            || envelope.semantic.mutation.as_bytes() != self.bytes
+        {
+            return Err(TerminalError::InvalidData);
+        }
+        let bytes = serde_json::to_vec(envelope).map_err(|_| TerminalError::InvalidData)?;
+        if bytes.len() > operation::MAX_OPERATION_BYTES {
+            return Err(TerminalError::OperationOversize);
+        }
+        Ok(bytes.len())
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalProvenanceV1 {
+    pub v: u32,
+    pub parent_run_id: String,
+    pub parent_outbox_id: i64,
+    pub parent_source_sha256: String,
+    pub parent_schedule_sha256: String,
+    pub terminal_sha256: String,
+    pub status: TerminalStatus,
+    pub generated_index: u8,
+    pub event_rowid: i64,
+    pub external_event_id: String,
+    pub internal_event_id: String,
+}
+/// Standalone DATA codec; current public/schedule/operation readers DO NOT admit it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalSourceV2 {
+    pub v: u32,
+    pub identity: RunIdentity,
+    pub internal_event_id: String,
+    pub function: ScheduleFunction,
+    pub event_json: String,
+    pub received_at_ms: i64,
+    pub scheduled_at_ms: i64,
+    pub provenance: TerminalProvenanceV1,
+}
+impl InternalSourceV2 {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, TerminalError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|_| TerminalError::InvalidSource)?;
+        if bytes.len() > MAX_INTERNAL_SOURCE_BYTES {
+            return Err(TerminalError::PayloadOversize);
+        }
+        Ok(bytes)
+    }
+    pub fn from_bytes(bytes: &[u8], sha256: &str) -> Result<Self, TerminalError> {
+        if bytes.len() > MAX_INTERNAL_SOURCE_BYTES {
+            return Err(TerminalError::PayloadOversize);
+        }
+        if operation::digest(bytes) != sha256 {
+            return Err(TerminalError::DigestMismatch);
+        }
+        let s: Self = serde_json::from_slice(bytes).map_err(|_| TerminalError::InvalidSource)?;
+        if s.to_bytes() != Ok(bytes.to_vec()) {
+            return Err(TerminalError::NonCanonical);
+        }
+        Ok(s)
+    }
+    fn validate(&self) -> Result<(), TerminalError> {
+        let p = &self.provenance;
+        let event = projection::parse_value(&self.event_json)?;
+        let e = ProjectionEventV1::from_json(&self.event_json)?;
+        let data = e
+            .data
+            .as_ref()
+            .and_then(Value::as_object)
+            .ok_or(TerminalError::InvalidSource)?;
+        let name = match p.generated_index {
+            0 => "inngest/function.finished",
+            1 if p.status == TerminalStatus::Failed => "inngest/function.failed",
+            _ => return Err(TerminalError::InvalidSource),
+        };
+        if self.v != 2
+            || p.v != 1
+            || !projection::valid_run(&p.parent_run_id)
+            || !(1..=MAX_EXACT).contains(&p.parent_outbox_id)
+            || !(1..=MAX_EXACT).contains(&p.event_rowid)
+            || [
+                &p.parent_source_sha256,
+                &p.parent_schedule_sha256,
+                &p.terminal_sha256,
+            ]
+            .iter()
+            .any(|v| !hex_sha(v))
+            || self.internal_event_id != p.internal_event_id
+            || !projection::valid_run(&p.internal_event_id)
+            || p.internal_event_id == p.parent_run_id
+            || self.identity.run_id == p.parent_run_id
+            || !projection::valid_run(&p.external_event_id)
+            || e.id != p.external_event_id
+            || e.name != name
+            || (p.generated_index == 1 && e.id != p.parent_run_id)
+            || (p.generated_index == 0
+                && (e.id == p.parent_run_id || crate::enqueue::ulid_time(&e.id) != Some(e.ts)))
+            || !valid_ms(e.ts)
+            || self.received_at_ms < e.ts
+            || event.as_object().is_none_or(|o| {
+                o.len() != 4
+                    || !["id", "name", "data", "ts"]
+                        .iter()
+                        .all(|k| o.contains_key(*k))
+            })
+            || data.get("run_id") != Some(&json!(p.parent_run_id))
+            || data.get("_inngest") != Some(&json!({"status":p.status.as_str()}))
+            || !data
+                .get("function_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty() && s.len() <= 1024)
+            || !data.get("event").is_some_and(Value::is_object)
+            || !data
+                .get("events")
+                .and_then(Value::as_array)
+                .is_some_and(|v| v.len() == 1 && v[0].is_object())
+            || data.keys().any(|k| {
+                ![
+                    "run_id",
+                    "function_id",
+                    "event",
+                    "events",
+                    "result",
+                    "error",
+                    "_inngest",
+                ]
+                .contains(&k.as_str())
+            })
+        {
+            return Err(TerminalError::InvalidSource);
+        }
+        // Receiver-normalized reflection retains nil/empty source facts that
+        // Event.Map fills or omits differently. Reconstruct once, then validate
+        // each projection independently rather than copying either subtree.
+        let triggering = ProjectionEventV1::from_json(&projection::encode(&data["events"][0])?)
+            .map_err(|_| TerminalError::InvalidSource)?;
+        if matches!(
+            triggering.name.as_str(),
+            "inngest/function.finished" | "inngest/function.failed"
+        ) || projection::encode(&data["event"])? != triggering.map_json()?
+            || projection::encode(&data["events"][0])? != triggering.reflection_json()?
+        {
+            return Err(TerminalError::InvalidSource);
+        }
+        // Compare the actual Go Event declaration order; Value map order differs.
+        let expected = format!(
+            "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}}}",
+            projection::encode(&json!(e.id))?,
+            projection::encode(&json!(e.name))?,
+            projection::encode(&json!(data))?,
+            e.ts
+        );
+        if expected != self.event_json {
+            return Err(TerminalError::NonCanonical);
+        }
+        // Reuse existing common identity/function/time validation with a small
+        // public surrogate; original trusted event is validated separately above.
+        // This does not admit or rewrite an internal event through public intake.
+        ScheduleSourceV1 {
+            v: 1,
+            identity: self.identity.clone(),
+            internal_event_id: self.internal_event_id.clone(),
+            function: self.function.clone(),
+            event: ScheduleEvent {
+                id: e.id,
+                name: "terminal/data-validation".into(),
+                data: json!({}),
+                ts: e.ts,
+                v: None,
+                user: json!({}),
+            },
+            received_at_ms: self.received_at_ms,
+            scheduled_at_ms: self.scheduled_at_ms,
+        }
+        .to_bytes()
+        .map_err(|_| TerminalError::InvalidSource)?;
+        Ok(())
+    }
+}
+fn hex_sha(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn valid_ms(ms: i64) -> bool {
+    (315_532_800_000..=4_102_444_800_000).contains(&ms)
+}
+// A deliberately narrow RFC3339 UTC millisecond profile; no timezone normalization.
+fn utc_matches(text: &str, ms: i64) -> bool {
+    if !valid_ms(ms) || text.len() != 24 {
+        return false;
+    }
+    let b = text.as_bytes();
+    if [b[4], b[7], b[10], b[13], b[16], b[19], b[23]] != [b'-', b'-', b'T', b':', b':', b'.', b'Z']
+    {
+        return false;
+    }
+    let num = |a: usize, z: usize| {
+        text.get(a..z)
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<i64>().ok())
+    };
+    let Some([y, m, d, h, n, s, milli]) = (|| {
+        Some([
+            num(0, 4)?,
+            num(5, 7)?,
+            num(8, 10)?,
+            num(11, 13)?,
+            num(14, 16)?,
+            num(17, 19)?,
+            num(20, 23)?,
+        ])
+    })() else {
+        return false;
+    };
+    let leap = |y: i64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    if !(1980..=2100).contains(&y) || !(1..=12).contains(&m) || h > 23 || n > 59 || s > 59 {
+        return false;
+    }
+    let months = [
+        31,
+        if leap(y) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=months[m as usize - 1]).contains(&d) {
+        return false;
+    }
+    let days = (1970..y)
+        .map(|v| if leap(v) { 366 } else { 365 })
+        .sum::<i64>()
+        + months[..m as usize - 1].iter().sum::<i64>()
+        + d
+        - 1;
+    ((days * 86400 + h * 3600 + n * 60 + s) * 1000 + milli) == ms
+}

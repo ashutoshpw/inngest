@@ -1,0 +1,556 @@
+//! Private sealed SQL source loader. Storage facts remain DATA until paired
+//! with the original retained T1 operation's opaque native proof. No registry
+//! lookup, caller data, row presence or deserializable flag supplies authority.
+use crate::operation_store::{self, OperationSnapshot, StoreError};
+use native_step_state::{
+    operation::{self, OperationKind},
+    operation_inspect::{OperationInspection, OperationInspector, OperationProof},
+    schedule::{PreparedScheduleV1, ScheduleEvent, ScheduleSource},
+    terminal::{InternalSourceV2, TerminalBinding, TerminalPayload},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqliteConnection};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunSnapshot {
+    pub rowid: i64,
+    pub run_id: [u8; 16],
+    pub run_started_at: String,
+    pub function_id: String,
+    pub function_version: i64,
+    pub trigger_type: String,
+    pub event_id: [u8; 16],
+    pub batch_id: Option<[u8; 16]>,
+    pub original_run_id: Option<[u8; 16]>,
+    pub cron: Option<String>,
+    pub workspace_id: String,
+    pub original_row_json: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EventSnapshot {
+    pub rowid: i64,
+    pub internal_id: [u8; 16],
+    pub account_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub source: Option<String>,
+    pub source_id: Option<String>,
+    pub received_at: String,
+    pub event_id: String,
+    pub event_name: String,
+    pub event_data: String,
+    pub event_user: String,
+    pub event_v: Option<String>,
+    pub event_ts: String,
+    pub original_row_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_index: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_event_json: Option<String>,
+}
+impl EventSnapshot {
+    // Retention proves that this snapshot equals its physical row. Admission
+    // must separately bind that row to the authenticated canonical Event.
+    pub(crate) async fn matches_event(
+        &self,
+        connection: &mut SqliteConnection,
+        internal_id: &str,
+        event: &ScheduleEvent,
+    ) -> Result<bool, StoreError> {
+        if Some(self.internal_id) != crate::run_status::ulid_bytes(internal_id)
+            || self.event_id != event.id
+            || self.event_name != event.name
+            || self.event_v != event.v
+            // Current Go CQRS InsertEvent and Rust intake omit these SQL
+            // columns. Tenant/provenance comes from the exact source/links;
+            // a first writer must not attach contradictory SQL provenance.
+            || self.account_id.is_some()
+            || self.workspace_id.is_some()
+            || self.source.is_some()
+            || self.source_id.is_some()
+            || serde_json::from_str::<serde_json::Value>(&self.event_data)
+                .map_err(|_| StoreError::InvalidSource)? != event.data
+            || serde_json::from_str::<serde_json::Value>(&self.event_user)
+                .map_err(|_| StoreError::InvalidSource)? != event.user
+        {
+            return Ok(false);
+        }
+        // Reuse retained_source_in's SQLite millisecond comparison, admitting
+        // equivalent SQL time spellings without equating the receive clock to
+        // Event.ts. In particular, public receive times use CURRENT_TIMESTAMP.
+        let (actual, expected): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?), strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0, 'unixepoch')",
+        ).bind(&self.event_ts).bind(event.ts).fetch_one(connection).await?;
+        Ok(actual.is_some() && actual == expected)
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FinishSnapshot {
+    pub rowid: i64,
+    pub run_id: [u8; 16],
+    pub status: String,
+    pub completed_step_count: u32,
+    pub created_at: String,
+    pub output: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reservation {
+    pub account_id: String,
+    pub workspace_id: String,
+    pub function_id: String,
+    pub event_id: String,
+    pub run_id: [u8; 16],
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Outbox {
+    pub id: i64,
+    pub account_id: String,
+    pub workspace_id: String,
+    pub dedupe_key: String,
+    pub kind: String,
+    pub payload: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum MatchDisposition {
+    Skipped {
+        reason: String,
+    },
+    Deduplicated {
+        reservation: Reservation,
+    },
+    Scheduled {
+        reservation: Reservation,
+        run_association: Box<RunSnapshot>,
+        internal_event_id: [u8; 16],
+        outbox: Outbox,
+        source_payload: String,
+        source_sha256: String,
+    },
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MatchDecision {
+    pub generated_index: u8,
+    pub function_id: String,
+    pub app_id: Option<String>,
+    pub function_version: Option<u32>,
+    pub configuration_sha256: String,
+    pub matching_trigger_indices: Vec<u32>,
+    pub disposition: MatchDisposition,
+}
+/// The task12/native5 full snapshot wire, consumed by the production loader.
+/// This is not a second receipt and does not grant native or SQL write authority.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MatchEvidenceV1 {
+    pub v: u32,
+    pub terminal_sha256: String,
+    pub parent_run: RunSnapshot,
+    pub parent_event: EventSnapshot,
+    pub finish: FinishSnapshot,
+    pub generated_events: Vec<EventSnapshot>,
+    pub matches: Vec<MatchDecision>,
+}
+
+// Explicit SQL/read profile for the COMPLETE retained decision set. This is
+// not an outer-operation escaping guarantee. The future sole T2 writer must
+// preflight bounded_bytes() before its atomic receipt/evidence commit; overflow
+// leaves the terminal obligation pending/blocked, never truncated or rematched.
+pub(crate) const MAX_MATCH_EVIDENCE_BYTES: usize = 4 * 1024 * 1024;
+// Field framing plus the required 64-character configuration SHA alone exceed
+// 128 bytes per decision. This count ceiling follows from the byte profile;
+// it does not add a smaller arbitrary handler-count admission rule.
+const MAX_MATCH_DECISIONS: usize = MAX_MATCH_EVIDENCE_BYTES / 128;
+impl MatchEvidenceV1 {
+    pub(crate) fn bounded_bytes(&self) -> Result<Vec<u8>, StoreError> {
+        if self.v != 1
+            || self.generated_events.len() > 2
+            || self.matches.len() > MAX_MATCH_DECISIONS
+        {
+            return Err(StoreError::UnsupportedSource);
+        }
+        let mut writer = EvidenceWriter {
+            bytes: Vec::new(),
+            limit_hit: false,
+        };
+        if serde_json::to_writer(&mut writer, self).is_err() {
+            return Err(if writer.limit_hit {
+                StoreError::UnsupportedSource
+            } else {
+                StoreError::InvalidSource
+            });
+        }
+        Ok(writer.bytes)
+    }
+    pub(crate) fn from_bounded_bytes(bytes: &[u8]) -> Result<Self, StoreError> {
+        if bytes.len() > MAX_MATCH_EVIDENCE_BYTES {
+            return Err(StoreError::UnsupportedSource);
+        }
+        let evidence: Self =
+            serde_json::from_slice(bytes).map_err(|_| StoreError::InvalidSource)?;
+        evidence.bounded_bytes()?;
+        Ok(evidence)
+    }
+}
+
+// Stop encoding before an oversized constructed decision set can allocate
+// an unbounded output buffer. This is one codec, shared by reads and future T2.
+struct EvidenceWriter {
+    bytes: Vec<u8>,
+    limit_hit: bool,
+}
+impl std::io::Write for EvidenceWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_MATCH_EVIDENCE_BYTES - self.bytes.len() {
+            self.limit_hit = true;
+            return Err(std::io::Error::other(
+                "complete match evidence exceeds SQL/read profile",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct InternalSourceSnapshot {
+    original: OperationSnapshot,
+    terminal_sha256: String,
+    finished_at_ms: i64,
+}
+// Private, non-deserializable native+SQL attestation. Retained solely inside the
+// service trusted-facts owner; it is never an HTTP send or terminal writer permit.
+pub(crate) struct TrustedInternalSource(());
+impl InternalSourceSnapshot {
+    pub(crate) fn original(&self) -> &OperationSnapshot {
+        &self.original
+    }
+    pub(crate) async fn authenticate(
+        &self,
+        inspector: &mut OperationInspector,
+    ) -> Result<TrustedInternalSource, StoreError> {
+        let Ok(OperationInspection::Proven(proof)) = inspector
+            .inspect_operation(self.original().operation())
+            .await
+        else {
+            return Err(StoreError::InvalidProof);
+        };
+        self.verify_proof(proof)
+    }
+    fn verify_proof(&self, proof: OperationProof) -> Result<TrustedInternalSource, StoreError> {
+        if self.original.state() != operation_store::OperationState::Proven
+            || self.original.revision() != 1
+            || proof.operation() != self.original().operation()
+            || proof.operation().envelope().kind != OperationKind::TerminalIntent
+            || proof.result().terminal.as_ref().is_none_or(|t| {
+                t.sha256 != self.terminal_sha256 || t.finished_at_ms != self.finished_at_ms
+            })
+        {
+            return Err(StoreError::InvalidProof);
+        }
+        Ok(TrustedInternalSource(()))
+    }
+}
+
+pub(crate) async fn load(
+    c: &mut SqliteConnection,
+    s: &InternalSourceV2,
+    payload: &str,
+    outbox_id: i64,
+) -> Result<InternalSourceSnapshot, StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let p = &s.provenance;
+    let parent = crate::run_status::ulid_bytes(&p.parent_run_id).ok_or_else(bad)?;
+    let child = crate::run_status::ulid_bytes(&s.identity.run_id).ok_or_else(bad)?;
+    let event = crate::run_status::ulid_bytes(&s.internal_event_id).ok_or_else(bad)?;
+    let shape=sqlx::query("SELECT typeof(f.payload) AS payload_type, octet_length(f.payload) AS payload_bytes, typeof(f.match_evidence) AS evidence_type, octet_length(f.match_evidence) AS evidence_bytes FROM native_finalizations f JOIN native_terminal_anchors a ON a.run_id IS f.run_id AND a.receipt_rowid=f.rowid WHERE f.run_id=? AND a.sealed=1 AND a.legacy_unknown=0")
+        .bind(parent.as_slice()).fetch_optional(&mut *c).await?.ok_or_else(bad)?;
+    if shape.try_get::<String, _>("payload_type")? != "text"
+        || shape.try_get::<String, _>("evidence_type")? != "text"
+        || !(1..=native_step_state::terminal::MAX_TERMINAL_BYTES as i64)
+            .contains(&shape.try_get::<i64, _>("payload_bytes")?)
+        || !(1..=MAX_MATCH_EVIDENCE_BYTES as i64)
+            .contains(&shape.try_get::<i64, _>("evidence_bytes")?)
+    {
+        return Err(StoreError::UnsupportedSource);
+    }
+    // The prior byte probe bounds SQLite JSON work as well as later Rust
+    // allocations. octet_length uses linked SQLite's column-length metadata;
+    // length(TEXT) would count Unicode codepoints and admit oversized UTF-8.
+    let cardinality: (Option<i64>,Option<i64>)=sqlx::query_as("SELECT CASE WHEN json_valid(match_evidence) THEN json_array_length(match_evidence,'$.matches') END, CASE WHEN json_valid(match_evidence) THEN json_array_length(match_evidence,'$.generated_events') END FROM native_finalizations WHERE run_id=?")
+        .bind(parent.as_slice()).fetch_one(&mut *c).await?;
+    if !cardinality
+        .0
+        .is_some_and(|n| (1..=MAX_MATCH_DECISIONS as i64).contains(&n))
+        || !cardinality.1.is_some_and(|n| (1..=2).contains(&n))
+    {
+        return Err(StoreError::UnsupportedSource);
+    }
+    // Physical seal, both directions of typed links, full snapshots and the
+    // historical A-skipped exception are rechecked at the real read boundary.
+    let row=sqlx::query("SELECT f.payload, f.match_evidence FROM native_finalizations f JOIN native_terminal_anchors a ON a.run_id IS f.run_id AND a.receipt_rowid=f.rowid WHERE f.run_id=? AND a.sealed=1 AND a.legacy_unknown=0 AND NOT EXISTS(SELECT 1 FROM native_terminal_invalid_associations WHERE run_id=f.run_id) AND NOT EXISTS(SELECT 1 FROM native_terminal_invalid_snapshots x WHERE x.run_id=f.run_id AND NOT (x.kind='run' AND EXISTS(SELECT 1 FROM native_terminal_skipped d WHERE d.receipt_run_id=x.run_id AND d.role=x.role)))")
+        .bind(parent.as_slice()).fetch_optional(&mut *c).await?.ok_or_else(bad)?;
+    let missing_inventory:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_terminal_links l WHERE l.receipt_run_id=? AND ((l.target_rowid IS NOT NULL AND NOT (l.kind='run' AND EXISTS(SELECT 1 FROM native_terminal_skipped d WHERE d.receipt_run_id=l.receipt_run_id AND d.role=l.role AND d.run_rowid=l.target_rowid)) AND NOT EXISTS(SELECT 1 FROM native_terminal_inventory i WHERE i.kind=l.kind AND i.target_rowid=l.target_rowid)) OR (l.kind='status' AND NOT EXISTS(SELECT 1 FROM native_run_status n JOIN native_terminal_inventory i ON i.kind='status' AND i.target_rowid=n.rowid WHERE n.run_id IS l.target_id))))")
+        .bind(parent.as_slice()).fetch_one(&mut *c).await?;
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE internal_id=? AND typeof(internal_id)='blob'",
+    )
+    .bind(event.as_slice())
+    .fetch_one(&mut *c)
+    .await?;
+    if missing_inventory != 0 || event_count != 1 {
+        return Err(bad());
+    }
+    let raw: String = row.try_get("payload")?;
+    let evidence = MatchEvidenceV1::from_bounded_bytes(
+        row.try_get::<String, _>("match_evidence")?.as_bytes(),
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| bad())?;
+    let facts = serde_json::from_value(value["source"].clone()).map_err(|_| bad())?;
+    let parent_source = ScheduleSource::from_bytes(
+        value["source"]["source_payload"]
+            .as_str()
+            .ok_or_else(bad)?
+            .as_bytes(),
+    )
+    .map_err(|_| bad())?;
+    // Recursion suppression means a lifecycle source cannot be the parent of
+    // another generated lifecycle child. The codec independently enforces it.
+    let parent_witness_limit = if parent_source.internal().is_some() {
+        native_step_state::terminal::MAX_INTERNAL_WITNESS_BYTES
+    } else {
+        native_step_state::schedule::MAX_WITNESS_BYTES
+    };
+    let parent_shape=sqlx::query("SELECT typeof(payload) AS source_type, octet_length(payload) AS source_bytes, typeof(prepared_payload) AS witness_type, octet_length(prepared_payload) AS witness_bytes, octet_length(account_id) AS account_bytes, octet_length(workspace_id) AS workspace_bytes, octet_length(prepared_sha256) AS hash_bytes FROM native_outbox WHERE id=? AND kind='schedule_run'")
+        .bind(p.parent_outbox_id).fetch_optional(&mut *c).await?.ok_or_else(bad)?;
+    let expected_parent_source = value["source"]["source_payload"]
+        .as_str()
+        .ok_or_else(bad)?
+        .len();
+    if parent_shape.try_get::<String, _>("source_type")? != "text"
+        || parent_shape.try_get::<i64, _>("source_bytes")? != expected_parent_source as i64
+        || parent_shape.try_get::<String, _>("witness_type")? != "text"
+        || parent_shape.try_get::<Option<i64>, _>("account_bytes")? != Some(36)
+        || parent_shape.try_get::<Option<i64>, _>("workspace_bytes")? != Some(36)
+        || parent_shape.try_get::<Option<i64>, _>("hash_bytes")? != Some(64)
+        || !parent_shape
+            .try_get::<Option<i64>, _>("witness_bytes")?
+            .is_some_and(|n| (1..=parent_witness_limit as i64).contains(&n))
+    {
+        return Err(StoreError::UnsupportedSource);
+    }
+    let parent_row=sqlx::query("SELECT payload, prepared_payload, prepared_sha256, account_id, workspace_id FROM native_outbox WHERE id=? AND kind='schedule_run'")
+        .bind(p.parent_outbox_id).fetch_optional(&mut *c).await?.ok_or_else(bad)?;
+    if parent_row.try_get::<String, _>("payload")?
+        != value["source"]["source_payload"].as_str().ok_or_else(bad)?
+        || parent_row.try_get::<String, _>("prepared_sha256")? != p.parent_schedule_sha256
+        || parent_row.try_get::<String, _>("account_id")? != s.identity.account_id
+        || parent_row.try_get::<String, _>("workspace_id")? != s.identity.env_id
+        || parent_source.identity().run_id != p.parent_run_id
+        || parent_source.identity().account_id != s.identity.account_id
+        || parent_source.identity().env_id != s.identity.env_id
+    {
+        return Err(bad());
+    }
+    let witness = PreparedScheduleV1::from_bytes(
+        parent_row
+            .try_get::<String, _>("prepared_payload")?
+            .as_bytes(),
+        &p.parent_schedule_sha256,
+    )
+    .map_err(|_| bad())?;
+    let binding =
+        TerminalBinding::from_data(facts, witness.metadata().get("id").ok_or_else(bad)?.clone())
+            .map_err(|_| bad())?;
+    let terminal = TerminalPayload::from_bytes(raw.as_bytes(), &p.terminal_sha256, &binding)
+        .map_err(|_| bad())?;
+    let t = terminal.payload();
+    let generated = t
+        .generated_events
+        .get(usize::from(p.generated_index))
+        .ok_or_else(bad)?;
+    if sha(payload.as_bytes()) != sha(&s.to_bytes().map_err(|_| bad())?)
+        || t.source.run_id != parent
+        || t.source.source_sha256 != p.parent_source_sha256
+        || t.source.schedule_sha256 != p.parent_schedule_sha256
+        || t.source.authority
+            != (operation::SourceAuthority::Schedule {
+                outbox_id: p.parent_outbox_id,
+            })
+        || t.status != p.status
+        || generated.delivery_event_json != s.event_json
+        || generated.internal_id != s.internal_event_id
+        || generated.external_id != p.external_event_id
+        || evidence.v != 1
+        || evidence.terminal_sha256 != terminal.digest()
+        || evidence.parent_run.run_id != parent
+        || evidence.parent_run.function_id != parent_source.identity().function_id
+        || evidence.parent_run.function_version != i64::from(parent_source.function().version)
+        || evidence.parent_run.workspace_id != parent_source.identity().env_id
+        || evidence.parent_event.internal_id != evidence.parent_run.event_id
+        || evidence.finish.run_id != parent
+        || evidence.generated_events.len() != t.generated_events.len()
+        || !evidence.matches.windows(2).all(|w| {
+            (w[0].generated_index, &w[0].function_id) < (w[1].generated_index, &w[1].function_id)
+        })
+    {
+        return Err(bad());
+    }
+    let parent_event = parent_source.event().map_err(|_| bad())?;
+    if !evidence
+        .parent_event
+        .matches_event(c, parent_source.internal_event_id(), &parent_event)
+        .await?
+    {
+        return Err(bad());
+    }
+    let g = evidence
+        .generated_events
+        .get(usize::from(p.generated_index))
+        .ok_or_else(bad)?;
+    if g.rowid != p.event_rowid
+        || g.internal_id != event
+        || g.generated_index != Some(p.generated_index)
+        || g.publication_json.as_deref() != Some(generated.publication_json.as_str())
+        || g.delivery_event_json.as_deref() != Some(s.event_json.as_str())
+        || g.event_id != generated.external_id
+        || g.event_data != generated.sql_data_json
+        || g.event_user != generated.sql_user_json
+    {
+        return Err(bad());
+    }
+    // event() retains the variant's SQL user semantics: public defaults are
+    // objects; generated InternalV2 receiver user remains null, not Event.Map's
+    // matching-path default. Exact delivery/source bytes were checked above.
+    let delivery_event = ScheduleSource::InternalV2(s.clone())
+        .event()
+        .map_err(|_| bad())?;
+    if !g
+        .matches_event(c, &generated.internal_id, &delivery_event)
+        .await?
+    {
+        return Err(bad());
+    }
+    let matching = evidence
+        .matches
+        .iter()
+        .find(|m| m.generated_index == p.generated_index && m.function_id == s.identity.function_id)
+        .ok_or_else(bad)?;
+    let MatchDisposition::Scheduled {
+        reservation,
+        run_association,
+        internal_event_id,
+        outbox,
+        source_payload,
+        source_sha256,
+    } = &matching.disposition
+    else {
+        return Err(bad());
+    };
+    if matching.app_id.as_deref() != Some(s.identity.app_id.as_str())
+        || matching.function_version != Some(s.function.version)
+        || matching.configuration_sha256.len() != 64
+        || !matching
+            .configuration_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || matching.matching_trigger_indices.is_empty()
+        || !matching
+            .matching_trigger_indices
+            .windows(2)
+            .all(|w| w[0] < w[1])
+        || run_association.run_id != child
+        || run_association.event_id != event
+        || run_association.function_id != s.identity.function_id
+        || run_association.function_version != i64::from(s.function.version)
+        || run_association.workspace_id != s.identity.env_id
+        || run_association.trigger_type != "event"
+        || *internal_event_id != event
+        || source_payload != payload
+        || source_sha256 != &sha(payload.as_bytes())
+        || outbox.id != outbox_id
+        || outbox.payload != payload
+        || outbox.account_id != s.identity.account_id
+        || outbox.workspace_id != s.identity.env_id
+        || outbox.kind != "schedule_run"
+        || outbox.dedupe_key != format!("schedule:{}", s.identity.run_id)
+        || reservation.account_id != s.identity.account_id
+        || reservation.workspace_id != s.identity.env_id
+        || reservation.function_id != s.identity.function_id
+        || reservation.event_id != g.event_id
+        || reservation.run_id != child
+        || reservation.created_at_ms < 1
+        || reservation.expires_at_ms <= reservation.created_at_ms
+    {
+        return Err(bad());
+    }
+    // Registry bytes are intentionally not reread: first T2's immutable match
+    // evidence and exact selected source pin configuration/version/HTTP facts.
+    let run_count: i64 = sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE run_id=?")
+        .bind(child.as_slice())
+        .fetch_one(&mut *c)
+        .await?;
+    if run_count != 1 {
+        let role = format!("child:{}:{}", p.generated_index, s.identity.function_id);
+        let skipped:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_terminal_skipped d JOIN native_terminal_links l ON l.receipt_run_id=d.receipt_run_id AND l.role=d.role AND l.kind='run' AND l.target_rowid=d.run_rowid JOIN native_run_status n ON n.run_id IS l.target_id JOIN native_outbox o ON o.id=? WHERE d.receipt_run_id=? AND d.role=? AND l.target_id IS ? AND n.status='skipped' AND o.outcome='skipped' AND o.completed_at IS NOT NULL AND o.prepared_payload IS NOT NULL AND o.prepared_sha256 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM function_finishes WHERE run_id=l.target_id) AND NOT EXISTS(SELECT 1 FROM native_terminal_links parent WHERE parent.kind='run' AND parent.role='parent' AND parent.target_id IS l.target_id))")
+            .bind(outbox_id).bind(parent.as_slice()).bind(role).bind(child.as_slice()).fetch_one(&mut *c).await?;
+        if run_count != 0 || skipped != 1 {
+            return Err(bad());
+        }
+    }
+    let ids:Vec<String>=sqlx::query_scalar("SELECT operation_id FROM native_operation_intents WHERE run_id=? AND kind='terminal_intent' ORDER BY operation_id LIMIT 2")
+        .bind(parent.as_slice()).fetch_all(&mut *c).await?;
+    if ids.len() != 1 {
+        return Err(bad());
+    }
+    let original = operation_store::load_snapshot(c, &ids[0])
+        .await?
+        .ok_or_else(bad)?;
+    let e = original.operation().envelope();
+    let mutation: serde_json::Value =
+        serde_json::from_str(&e.semantic.mutation).map_err(|_| bad())?;
+    if original.state() != operation_store::OperationState::Proven
+        || original.revision() != 1
+        || e.kind != OperationKind::TerminalIntent
+        || e.source != t.source
+        || mutation["terminal"]["payload"].as_str() != Some(raw.as_str())
+        || mutation["terminal"]["sha256"].as_str() != Some(terminal.digest())
+    {
+        return Err(bad());
+    }
+    Ok(InternalSourceSnapshot {
+        original,
+        terminal_sha256: terminal.digest().into(),
+        finished_at_ms: t.finished_at_ms,
+    })
+}
+
+fn sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+// TerminalPayload has already checked the exact Go receiver Event wire. Its
+// unset outer user is omitted in delivery JSON and is SQL null, never the
+// public intake object's default. This adapter performs no serialization.
+pub(crate) fn terminal_event(raw: &str) -> Result<ScheduleEvent, StoreError> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| StoreError::InvalidSource)?;
+    let object = value.as_object_mut().ok_or(StoreError::InvalidSource)?;
+    if object.contains_key("user") {
+        return Err(StoreError::InvalidSource);
+    }
+    object.insert("user".into(), serde_json::Value::Null);
+    serde_json::from_value(value).map_err(|_| StoreError::InvalidSource)
+}

@@ -1,0 +1,35 @@
+// Transitional fixture generator. Rust tests consume its checked-in literal output only.
+// Run from the repository root with Go 1.26.4; no SDK, worker or store is started.
+package main
+
+import (
+ "context"
+ "encoding/json"
+ "fmt"
+ "net/http"
+ "os"
+ "runtime"
+ "time"
+ "github.com/inngest/inngest/pkg/execution/driver/httpdriver"
+)
+
+type Input struct { Generators []Generator; Outputs []Output; Responses []Response }
+type Generator struct { Name string; Body string; NoRetry bool; Error string; Ops []Op }
+type Op struct { Op string; ID string; Name string; Data *string; ErrorJSON *string; Output string }
+type Output struct { Name string; Body string; Kind string; JSON string }
+type Response struct { Name string; Status int; SDK bool; NoRetry bool; Body string; ContentType string; RetryAtMS *int64; Error string; Kind string; JSON string }
+func output(v any) (string,string) {
+ kind := fmt.Sprintf("%T",v)
+ b,e := json.Marshal(v); if e != nil { panic(e) }; return kind,string(b)
+}
+func main() {
+ var in Input; if e:=json.NewDecoder(os.Stdin).Decode(&in);e!=nil {panic(e)}
+ for i:=range in.Generators {
+  c:=&in.Generators[i]; ops,e:=httpdriver.ParseGenerator(context.Background(),[]byte(c.Body),c.NoRetry)
+  if e!=nil { c.Error=e.Error(); continue }
+  for _,op:=range ops { o:=Op{Op:op.Op.String(),ID:op.ID,Name:op.UserDefinedName()}; if op.Data!=nil {s:=string(op.Data);o.Data=&s};if op.Error!=nil {b,e:=json.Marshal(op.Error);if e!=nil {panic(e)};s:=string(b);o.ErrorJSON=&s};o.Output,e=op.Output();if e!=nil {panic(e)};c.Ops=append(c.Ops,o) }
+ }
+ for i:=range in.Outputs { c:=&in.Outputs[i];c.Kind,c.JSON=output(httpdriver.ParseResponse([]byte(c.Body))) }
+ for i:=range in.Responses { c:=&in.Responses[i];h:=http.Header{};h.Set("Content-Type",c.ContentType);var retryAt *time.Time; if c.RetryAtMS!=nil {t:=time.UnixMilli(*c.RetryAtMS);retryAt=&t};r,e:=httpdriver.HandleHttpResponse(context.Background(),httpdriver.Request{},&httpdriver.Response{StatusCode:c.Status,IsSDK:c.SDK,NoRetry:c.NoRetry,RetryAt:retryAt,Body:[]byte(c.Body),Header:h});if e!=nil {c.Error=e.Error()};if r!=nil {c.Error=r.Error();c.Kind,c.JSON=output(r.Output)} }
+ out:=struct { Go string; Input }{runtime.Version(),in}; enc:=json.NewEncoder(os.Stdout);enc.SetIndent("","  ");if e:=enc.Encode(out);e!=nil {panic(e)}
+}

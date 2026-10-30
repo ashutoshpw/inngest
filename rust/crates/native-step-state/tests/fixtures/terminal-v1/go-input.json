@@ -1,0 +1,290 @@
+[
+  {
+    "name": "absent",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "Absent",
+    "raw": "",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "empty",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "Empty",
+    "raw": "",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "empty-text",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "Text",
+    "raw": "",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "text",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "Text",
+    "raw": "hello",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "raw-string",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "\"hello\"",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "raw-null",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "null",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "object",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "Object",
+    "raw": "{\"integer\":9007199254740993,\"z\":1.00,\"html\":\"<>&  \"}",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "raw-array",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "[9007199254740993,-0,1.00,\"\\u0061\"]",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "overflow",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "[1e999]",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "scalar",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "9007199254740993",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "duplicate-raw",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "[{\"x\":1,\"x\":2}]",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "nil-maps",
+    "event": "{\"name\":\"test/schedule\",\"data\":null,\"user\":null}",
+    "representation": "Empty",
+    "raw": "",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "empty-maps",
+    "event": "{\"name\":\"test/schedule\",\"data\":{},\"user\":{}}",
+    "representation": "Empty",
+    "raw": "",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "empty-meta",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{},\"meta\":{\"sessions\":{},\"propagated_sessions\":{}}}",
+    "representation": "Empty",
+    "raw": "",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "user-version",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{\"u\":\"<>&\"},\"v\":\"v1\"}",
+    "representation": "Empty",
+    "raw": "",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "failed",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "Object",
+    "raw": "{\"message\":\"<bad>\",\"name\":\"TypeError\",\"error\":\"TypeError: <bad>\"}",
+    "status": "Failed",
+    "error_json": "{\"name\":\"Error\",\"message\":\"<bad>\",\"error\":\"Error: <bad>\"}"
+  },
+  {
+    "name": "recursion-finished",
+    "event": "{\"id\":\"external\",\"name\":\"inngest/function.finished\",\"data\":{\"html\":\"<>&\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "[1e999]",
+    "status": "Failed",
+    "error_json": null
+  },
+  {
+    "name": "recursion-failed",
+    "event": "{\"id\":\"external\",\"name\":\"inngest/function.failed\",\"data\":{\"html\":\"<>&\\u2028\\u2029\"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "[1e999]",
+    "status": "Failed",
+    "error_json": null
+  },
+  {
+    "name": "float-tie",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "0.84551240822557006",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "min-normal",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "2.2250738585072014e-308",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "max-finite",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "1.7976931348623157e308",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "subnormal",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "5e-324",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "underflow",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "-1e-324",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "round-to-one",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "1.0000000000000001",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "u64-max",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "18446744073709551615",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "rounding-edge-0",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "12345678901234567890.0",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "rounding-edge-1",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "1e23",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "rounding-edge-2",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "1e-23",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "rounding-edge-3",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "2.2250738585072011e-308",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "rounding-edge-4",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "2.2250738585072012e-308",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "rounding-edge-5",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "2.2250738585072013e-308",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "rounding-edge-6",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "1.234567890123456789e-200",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "rounding-edge-7",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "8.478694754329156e26",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "rounding-edge-8",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "0.99999999999999994",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "surrogate-pair",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "\"\\ud83d\\ude00\"",
+    "status": "Completed",
+    "error_json": null
+  },
+  {
+    "name": "raw-html-unicode",
+    "event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"html\":\"<>&  \"},\"ts\":1700000000000,\"user\":{}}",
+    "representation": "RawJson",
+    "raw": "\"<>&  \"",
+    "status": "Completed",
+    "error_json": null
+  }
+]

@@ -1,0 +1,66 @@
+{
+  "cases": [
+    {
+      "events_bytes": 60074,
+      "go_valid": true,
+      "name": "plain_control",
+      "native_admitted": true
+    },
+    {
+      "events_bytes": 258072,
+      "go_valid": true,
+      "name": "html_data_43000",
+      "native_admitted": true
+    },
+    {
+      "events_bytes": 264072,
+      "go_valid": true,
+      "name": "html_data_44000",
+      "native_admitted": false
+    },
+    {
+      "events_bytes": 90063,
+      "go_valid": true,
+      "name": "html_id_15000",
+      "native_admitted": false
+    },
+    {
+      "events_bytes": 180063,
+      "go_valid": true,
+      "name": "html_id_30000",
+      "native_admitted": false
+    },
+    {
+      "events_bytes": 81075,
+      "go_valid": true,
+      "name": "numeric_normalization",
+      "native_admitted": true
+    },
+    {
+      "events_bytes": 262140,
+      "go_valid": true,
+      "name": "bulk_boundary_in",
+      "native_admitted": true
+    },
+    {
+      "events_bytes": 262146,
+      "go_valid": true,
+      "name": "bulk_boundary_out",
+      "native_admitted": false
+    },
+    {
+      "events_bytes": 54063,
+      "go_valid": true,
+      "name": "html_id_control",
+      "native_admitted": true
+    },
+    {
+      "events_bytes": 144,
+      "go_valid": true,
+      "name": "unicode_escape_control",
+      "native_admitted": true
+    }
+  ],
+  "queue_decimal_generation_error": "json: cannot unmarshal number 1.0 into Go struct field QueueItem.genID of type int",
+  "raw_scalar": "{\"x\":1.0,\"y\":1e-6,\"html\":\"\\u003c\\u003e\\u0026\\u2028\"}"
+}

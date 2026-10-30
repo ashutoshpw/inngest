@@ -1,0 +1,10 @@
+{
+  "contract": "Literal Go QueueItem.Score owner: pkg/execution/queue/item.go Score/RequiresPromotionJob, native-step-state enqueue.rs mirrors the accepted two-second gate. Start attempt zero, zero priority. Independently stated inputs/expected scores; no capture or factory-generated expected value.",
+  "run_id": "01HF7YAT000000000000000001",
+  "run_start_ms": 1700000000000,
+  "cases": [
+    {"name":"already_due_fifo","received_at_ms":1700000001000,"scheduled_at_ms":1700000001000,"prepared_at_ms":1700000001100,"expected_at_ms":1700000001000,"expected_score_ms":1700000000000},
+    {"name":"within_future_gate_fifo","received_at_ms":1700000000000,"scheduled_at_ms":1700000001500,"prepared_at_ms":1700000000100,"expected_at_ms":1700000001500,"expected_score_ms":1700000000000},
+    {"name":"beyond_future_gate_at","received_at_ms":1700000000000,"scheduled_at_ms":1700000005000,"prepared_at_ms":1700000000100,"expected_at_ms":1700000005000,"expected_score_ms":1700000005000}
+  ]
+}

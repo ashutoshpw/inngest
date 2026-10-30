@@ -1,0 +1,1323 @@
+//! Primary owner of pure terminal byte/data contracts; no native/SQL effects.
+use native_step_state::{
+    operation::{OperationKind, SourceFacts, StorageEnvelopeV1},
+    schedule::ScheduleSourceV1,
+    terminal::*,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+fn sha(b: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(b))
+}
+fn literals() -> Vec<Value> {
+    serde_json::from_str(include_str!("fixtures/terminal-v1/go-literals.json")).unwrap()
+}
+fn binding() -> TerminalBinding {
+    let v: Value = serde_json::from_str(include_str!("fixtures/terminal-v1/binding.json")).unwrap();
+    TerminalBinding::from_data(
+        serde_json::from_value(v["source"].clone()).unwrap(),
+        v["metadata_identifier"].as_str().unwrap().into(),
+    )
+    .unwrap()
+}
+fn input(c: &Value) -> ProjectionInputV1 {
+    let i = &c["input"];
+    let status = if i["Status"] == "Failed" {
+        TerminalStatus::Failed
+    } else {
+        TerminalStatus::Completed
+    };
+    let rep = i["Representation"].as_str().unwrap();
+    let raw = i["Raw"].as_str().unwrap();
+    let output = match rep {
+        "Absent" => TerminalOutputV1::Absent,
+        "Empty" => TerminalOutputV1::Empty,
+        "Text" => TerminalOutputV1::Text(raw.into()),
+        "Object" => TerminalOutputV1::Object(c["finish_output"].as_str().unwrap().into()),
+        "RawJson" => TerminalOutputV1::RawJson(raw.into()),
+        _ => panic!("fixture representation"),
+    };
+    let event = ProjectionEventV1::from_json(i["Event"].as_str().unwrap()).unwrap();
+    let suppressed = event.name.starts_with("inngest/function.");
+    let mut pins = if suppressed {
+        vec![]
+    } else {
+        vec![PinnedEventIdentityV1 {
+            external_id: "01HF7YATZ8000000000000001A".into(),
+            internal_id: "01HF7YATZ8000000000000001B".into(),
+        }]
+    };
+    if !suppressed && status == TerminalStatus::Failed {
+        pins.push(PinnedEventIdentityV1 {
+            external_id: "01HF7YAT000000000000000001".into(),
+            internal_id: "01HF7YATZ8000000000000001C".into(),
+        });
+    }
+    ProjectionInputV1 {
+        event,
+        function_slug: "test/function".into(),
+        parent_run_id: "01HF7YAT000000000000000001".into(),
+        status,
+        finished_at_ms: 1700000001000,
+        output,
+        error_json: i["error_json"].as_str().map(String::from),
+        pinned_ids: pins,
+    }
+}
+fn terminal_input(i: ProjectionInputV1) -> TerminalInputV1 {
+    TerminalInputV1 {
+        status: i.status,
+        finished_at_ms: i.finished_at_ms,
+        finished_at: "2023-11-14T22:13:21.000Z".into(),
+        output: i.output,
+        error_json: i.error_json,
+        pinned_ids: i.pinned_ids,
+    }
+}
+#[test]
+fn actual_go_finalize_reflection_publication_receiver_and_sql_literals() {
+    let cases = literals();
+    for c in cases {
+        assert_eq!(c["completed_step_count"], json!(0));
+        assert_eq!(c["finish_status"], c["input"]["Status"]);
+        assert_eq!(c["finished_at"], json!("2023-11-14T22:13:21.000Z"));
+        let i = input(&c);
+        let name = c["input"]["Name"].as_str().unwrap();
+        assert_eq!(
+            i.event.map_json().unwrap(),
+            c["embedded_event"].as_str().unwrap(),
+            "Event.Map {name}"
+        );
+        assert_eq!(
+            format!("[{}]", i.event.reflection_json().unwrap()),
+            c["reflection_events"].as_str().unwrap(),
+            "reflection events {name}"
+        );
+        let actual = project(&i);
+        if !c["blocked"].as_str().unwrap().is_empty() {
+            assert_eq!(
+                actual.unwrap_err(),
+                TerminalError::DeliveryBlocked,
+                "receiver overflow {name}"
+            );
+            continue;
+        }
+        let actual = actual.unwrap();
+        assert_eq!(
+            actual.finish_output,
+            c["finish_output"].as_str().unwrap(),
+            "raw finish {name}"
+        );
+        let expected: Vec<GeneratedEventV1> = c["generated_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(n, e)| {
+                let mut e = e.clone();
+                e["generated_index"] = json!(n);
+                serde_json::from_value(e).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            actual.generated_events, expected,
+            "publication/delivery/SQL {name}"
+        );
+    }
+}
+#[test]
+fn independent_canonical_payload_vectors_reload_and_bind_data() {
+    let binding = binding();
+    for name in [
+        "absent",
+        "empty",
+        "text",
+        "raw-null",
+        "object",
+        "raw-array",
+        "failed",
+    ] {
+        let c = literals()
+            .into_iter()
+            .find(|c| c["input"]["Name"] == name)
+            .unwrap();
+        let p = TerminalPayload::new(&binding, terminal_input(input(&c))).unwrap();
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/terminal-v1");
+        let expected = std::fs::read(path.join(format!("{name}.json"))).unwrap();
+        let digest = std::fs::read_to_string(path.join(format!("{name}.sha256"))).unwrap();
+        assert_eq!(p.as_bytes(), expected, "canonical {name}");
+        assert_eq!(p.digest(), digest.trim());
+        let loaded = TerminalPayload::from_bytes(&expected, digest.trim(), &binding).unwrap();
+        assert_eq!(loaded.as_bytes(), expected);
+    }
+}
+#[test]
+fn canonical_unknown_fields_tampering_and_fixed_source_identifier_refuse() {
+    let b = binding();
+    let p = TerminalPayload::new(&b, terminal_input(input(&literals()[0]))).unwrap();
+    assert_eq!(
+        TerminalPayload::from_bytes(p.as_bytes(), &"0".repeat(64), &b).unwrap_err(),
+        TerminalError::DigestMismatch
+    );
+    let original: Value = serde_json::from_slice(p.as_bytes()).unwrap();
+    for pointer in [
+        "/v",
+        "/completed_step_count",
+        "/source/authority/outbox_id",
+        "/source/run_id/0",
+        "/source/schedule_sha256",
+        "/metadata_identifier",
+        "/finished_at",
+        "/finish_output",
+        "/generated_events/0/publication_json",
+        "/generated_events/0/delivery_event_json",
+        "/generated_events/0/sql_user_json",
+        "/generated_events/0/generated_index",
+    ] {
+        let mut v = original.clone();
+        let old = v.pointer_mut(pointer).unwrap();
+        *old = if old.is_number() {
+            json!(999)
+        } else {
+            json!("changed")
+        };
+        let raw = serde_json::to_vec(&v).unwrap();
+        assert!(
+            TerminalPayload::from_bytes(&raw, &sha(&raw), &b).is_err(),
+            "tamper {pointer}"
+        );
+    }
+    for pointer in [
+        "",
+        "/source",
+        "/source/authority",
+        "/output",
+        "/generated_events/0",
+    ] {
+        let mut v = original.clone();
+        v.pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown".into(), json!(1));
+        let raw = serde_json::to_vec(&v).unwrap();
+        assert!(
+            TerminalPayload::from_bytes(&raw, &sha(&raw), &b).is_err(),
+            "unknown {pointer}"
+        );
+    }
+    let padded = [p.as_bytes(), b" "].concat();
+    assert_eq!(
+        TerminalPayload::from_bytes(&padded, &sha(&padded), &b).unwrap_err(),
+        TerminalError::NonCanonical
+    );
+    let source: Value =
+        serde_json::from_str(include_str!("fixtures/terminal-v1/binding.json")).unwrap();
+    let facts: SourceFacts = serde_json::from_value(source["source"].clone()).unwrap();
+    let id = source["metadata_identifier"].as_str().unwrap();
+    for needle in [
+        "wv", "evtID", "wID", "runID", "aID", "wsID", "appID", "key", "pf",
+    ] {
+        let mut v: Value = serde_json::from_str(id).unwrap();
+        v[needle] = json!("wrong");
+        assert!(
+            TerminalBinding::from_data(facts.clone(), v.to_string()).is_err(),
+            "identifier {needle}"
+        );
+    }
+    for outbox in [0, -1, 9_007_199_254_740_992] {
+        let mut f = facts.clone();
+        f.authority = native_step_state::operation::SourceAuthority::Schedule { outbox_id: outbox };
+        assert!(TerminalBinding::from_data(f, id.into()).is_err());
+    }
+    for bad in [
+        "2023-11-14T22:13:21Z",
+        "2023-11-14T22:13:21.001Z",
+        "2023-02-30T22:13:21.000Z",
+        "2023-11-14T22:13:21+00:00",
+        "éééééééééééé",
+    ] {
+        let mut i = terminal_input(input(&literals()[0]));
+        i.finished_at = bad.into();
+        assert!(TerminalPayload::new(&b, i).is_err());
+    }
+}
+#[test]
+fn representation_profile_blocks_before_delivery_without_poisoning_recursion() {
+    let mut i = input(&literals()[0]);
+    for raw in [
+        "[1e999]",
+        "\"\\ud800\"",
+        &format!("{}0{}", "[".repeat(65), "]".repeat(65)),
+    ] {
+        i.output = TerminalOutputV1::RawJson(raw.into());
+        assert_eq!(
+            project(&i).unwrap_err(),
+            TerminalError::DeliveryBlocked,
+            "generated unsupported {raw}"
+        );
+        let mut recursive = i.clone();
+        recursive.event.name = "inngest/function.finished".into();
+        recursive.pinned_ids.clear();
+        assert!(project(&recursive).unwrap().generated_events.is_empty());
+    }
+    let mut recursive = i.clone();
+    recursive.event.name = "inngest/function.failed".into();
+    recursive.pinned_ids.clear();
+    recursive.output =
+        TerminalOutputV1::RawJson(format!("{}0{}", "[".repeat(10000), "]".repeat(10000)));
+    assert!(project(&recursive).is_ok());
+    recursive.output =
+        TerminalOutputV1::RawJson(format!("{}0{}", "[".repeat(10001), "]".repeat(10001)));
+    assert_eq!(project(&recursive).unwrap_err(), TerminalError::InvalidData);
+    for output in [
+        TerminalOutputV1::Object("{\"n\":9007199254740993}".into()),
+        TerminalOutputV1::Object("{} ".into()),
+    ] {
+        i.output = output;
+        assert!(project(&i).is_err());
+    }
+    for event in [
+        r#"{"name":"test","data":{},"meta":{"sessions":{"x":"s"}}}"#,
+        r#"{"name":"test","data":{},"meta":{"sessions":null}}"#,
+    ] {
+        assert!(ProjectionEventV1::from_json(event).is_err());
+    }
+    let mut i = input(&literals()[0]);
+    i.pinned_ids[0].external_id = i.parent_run_id.clone();
+    assert_eq!(project(&i).unwrap_err(), TerminalError::InvalidIdentity);
+    let mut i = input(&literals()[15]);
+    i.pinned_ids[1].internal_id = i.pinned_ids[0].internal_id.clone();
+    assert_eq!(project(&i).unwrap_err(), TerminalError::InvalidIdentity);
+}
+#[test]
+fn budgets_count_go_wrappers_escaping_and_complete_outer_operation() {
+    let mut i = input(&literals()[0]);
+    i.output = TerminalOutputV1::Text("x".repeat(MAX_FINISH_BYTES));
+    assert!(project(&i).is_ok());
+    i.output = TerminalOutputV1::Text("x".repeat(MAX_FINISH_BYTES + 1));
+    assert_eq!(project(&i).unwrap_err(), TerminalError::FinishOversize);
+    i.output = TerminalOutputV1::Text(String::new());
+    let overhead = project(&i).unwrap().generated_events[0]
+        .publication_json
+        .len();
+    let room = MAX_EVENT_BYTES - overhead;
+    let text = format!("{}{}", "<".repeat(room / 6), "x".repeat(room % 6));
+    assert!(text.len() < MAX_FINISH_BYTES);
+    i.output = TerminalOutputV1::Text(text.clone());
+    assert_eq!(
+        project(&i).unwrap().generated_events[0]
+            .publication_json
+            .len(),
+        MAX_EVENT_BYTES
+    );
+    i.output = TerminalOutputV1::Text(format!("{text}x"));
+    assert_eq!(project(&i).unwrap_err(), TerminalError::EventOversize);
+    let b = binding();
+    let p = TerminalPayload::new(&b, terminal_input(input(&literals()[0]))).unwrap();
+    let mut e: StorageEnvelopeV1 =
+        serde_json::from_str(include_str!("fixtures/operation-storage-v1.json")).unwrap();
+    e.kind = OperationKind::TerminalIntent;
+    e.source = p.payload().source.clone();
+    e.semantic.mutation = String::from_utf8(p.as_bytes().into()).unwrap();
+    e.prestate = "\"\"".into();
+    let overhead = p.check_operation_budget(&e).unwrap();
+    e.prestate = format!("\"{}\"", "x".repeat(4 * 1024 * 1024 - overhead));
+    assert_eq!(p.check_operation_budget(&e).unwrap(), 4 * 1024 * 1024);
+    e.prestate.insert(1, 'x');
+    assert_eq!(
+        p.check_operation_budget(&e).unwrap_err(),
+        TerminalError::OperationOversize
+    );
+    e.prestate = serde_json::to_string(&"\"".repeat(1_100_000)).unwrap();
+    assert!(e.prestate.len() < 4 * 1024 * 1024);
+    assert_eq!(
+        p.check_operation_budget(&e).unwrap_err(),
+        TerminalError::OperationOversize
+    );
+}
+fn internal_source() -> InternalSourceV2 {
+    let b: Value = serde_json::from_str(include_str!("fixtures/terminal-v1/binding.json")).unwrap();
+    let f: SourceFacts = serde_json::from_value(b["source"].clone()).unwrap();
+    let parent = ScheduleSourceV1::from_bytes(f.source_payload.as_bytes()).unwrap();
+    let p = TerminalPayload::new(&binding(), terminal_input(input(&literals()[15]))).unwrap();
+    let e = &p.payload().generated_events[0];
+    let mut identity = parent.identity.clone();
+    identity.run_id = "01HF7YATZ8000000000000001D".into();
+    InternalSourceV2 {
+        v: 2,
+        identity,
+        internal_event_id: e.internal_id.clone(),
+        function: parent.function,
+        event_json: e.delivery_event_json.clone(),
+        received_at_ms: 1700000001000,
+        scheduled_at_ms: 1700000001000,
+        provenance: TerminalProvenanceV1 {
+            v: 1,
+            parent_run_id: parent.identity.run_id,
+            parent_outbox_id: 1,
+            parent_source_sha256: f.source_sha256,
+            parent_schedule_sha256: f.schedule_sha256,
+            terminal_sha256: p.digest().into(),
+            status: TerminalStatus::Failed,
+            generated_index: 0,
+            event_rowid: 99,
+            external_event_id: e.external_id.clone(),
+            internal_event_id: e.internal_id.clone(),
+        },
+    }
+}
+#[test]
+fn standalone_internal_v2_data_roundtrip_compact_provenance_and_no_current_reader_admission() {
+    let s = internal_source();
+    let bytes = s.to_bytes().unwrap();
+    assert_eq!(
+        bytes,
+        include_bytes!("fixtures/terminal-v1/internal-source-v2.json")
+    );
+    let hash = sha(&bytes);
+    let loaded = InternalSourceV2::from_bytes(&bytes, &hash).unwrap();
+    assert_eq!(loaded.to_bytes().unwrap(), bytes);
+    assert!(ScheduleSourceV1::from_bytes(&bytes).is_err());
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(v["provenance"].get("source_payload").is_none());
+
+    // These controls start with actual Go-delivered events. In particular, the
+    // nil/empty data/user and metadata forms must stay distinct after reception.
+    let mut positive_bodies = 0;
+    let mut go_cases = literals();
+    let source_float_cases: Vec<Value> = serde_json::from_str(include_str!(
+        "fixtures/terminal-v1/repair-source-float-go.json"
+    ))
+    .unwrap();
+    go_cases.extend(source_float_cases);
+    for case in go_cases {
+        let status = if case["input"]["Status"] == "Failed" {
+            TerminalStatus::Failed
+        } else {
+            TerminalStatus::Completed
+        };
+        for (index, event) in case["generated_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let mut source = s.clone();
+            source.event_json = event["delivery_event_json"].as_str().unwrap().into();
+            source.internal_event_id = event["internal_id"].as_str().unwrap().into();
+            source.provenance.internal_event_id = source.internal_event_id.clone();
+            source.provenance.external_event_id = event["external_id"].as_str().unwrap().into();
+            source.provenance.status = status;
+            source.provenance.generated_index = index as u8;
+            let encoded = source.to_bytes().unwrap_or_else(|e| {
+                panic!("valid Go body {} / {index}: {e}", case["input"]["Name"])
+            });
+            assert_eq!(
+                InternalSourceV2::from_bytes(&encoded, &sha(&encoded))
+                    .unwrap()
+                    .to_bytes()
+                    .unwrap(),
+                encoded
+            );
+            positive_bodies += 1;
+        }
+    }
+    // Only the exact reserved names suppress Go generation; a case variant is
+    // a valid source and guards against a broader reserved-prefix rejection.
+    let mut case_variant = s.clone();
+    case_variant.event_json = case_variant
+        .event_json
+        .replace("test/schedule", "inngest/function.Finished");
+    let encoded = case_variant.to_bytes().unwrap();
+    assert_eq!(
+        InternalSourceV2::from_bytes(&encoded, &sha(&encoded))
+            .unwrap()
+            .to_bytes()
+            .unwrap(),
+        encoded
+    );
+
+    let triggering =
+        ProjectionEventV1::from_json(literals()[15]["input"]["Event"].as_str().unwrap()).unwrap();
+    let source_map = triggering.map_json().unwrap();
+    let reflected = triggering.reflection_json().unwrap();
+    let old_pair = format!("\"event\":{source_map},\"events\":[{reflected}]");
+    assert!(s.event_json.contains(&old_pair));
+    let replace_pair = |map: &str, reflection: &str| {
+        let mut source = s.clone();
+        source.event_json = source.event_json.replacen(
+            &old_pair,
+            &format!("\"event\":{map},\"events\":[{reflection}]"),
+            1,
+        );
+        source
+    };
+    let mut invalid = vec![
+        ("missing both embedded structures", replace_pair("{}", "{}")),
+        ("missing Map fields", replace_pair("{}", &reflected)),
+        ("missing reflection fields", replace_pair(&source_map, "{}")),
+        (
+            "Map name contradicts reflection",
+            replace_pair(
+                &source_map.replace("test/schedule", "other/source"),
+                &reflected,
+            ),
+        ),
+        (
+            "Map id contradicts reflection",
+            replace_pair(
+                &source_map.replace("\"id\":\"external\"", "\"id\":\"other\""),
+                &reflected,
+            ),
+        ),
+        (
+            "Map user must be an object",
+            replace_pair(
+                &source_map.replace("\"user\":{}", "\"user\":null"),
+                &reflected,
+            ),
+        ),
+        (
+            "Map required user omitted",
+            replace_pair(&source_map.replace(",\"user\":{}", ""), &reflected),
+        ),
+        (
+            "Map extra field",
+            replace_pair(
+                &source_map.replace(",\"id\":", ",\"extra\":true,\"id\":"),
+                &reflected,
+            ),
+        ),
+        (
+            "reflection extra field",
+            replace_pair(
+                &source_map,
+                &reflected.replace(",\"id\":", ",\"extra\":true,\"id\":"),
+            ),
+        ),
+        (
+            "nil reflection user must be omitted",
+            replace_pair(
+                &source_map,
+                &reflected.replace("\"user\":{}", "\"user\":null"),
+            ),
+        ),
+        (
+            "zero reflection meta must be omitted",
+            replace_pair(
+                &source_map,
+                &reflected.replace(",\"name\":", ",\"meta\":{},\"name\":"),
+            ),
+        ),
+        (
+            "empty reflection version must be omitted",
+            replace_pair(
+                &source_map,
+                &reflected.replace(",\"user\":{}", ",\"user\":{},\"v\":\"\""),
+            ),
+        ),
+    ];
+    for name in ["inngest/function.finished", "inngest/function.failed"] {
+        invalid.push((
+            name,
+            replace_pair(
+                &source_map.replace("test/schedule", name),
+                &reflected.replace("test/schedule", name),
+            ),
+        ));
+    }
+    let nil_case = literals()
+        .into_iter()
+        .find(|c| c["input"]["Name"] == "nil-maps")
+        .unwrap();
+    let nil_source =
+        ProjectionEventV1::from_json(nil_case["input"]["Event"].as_str().unwrap()).unwrap();
+    let nil_map = nil_source.map_json().unwrap();
+    let nil_reflection = nil_source.reflection_json().unwrap();
+    for (name, field) in [
+        ("Map data is required", "\"data\":{},"),
+        ("Map id is required", "\"id\":\"\","),
+        ("Map name is required", "\"name\":\"test/schedule\","),
+        ("Map timestamp is required", "\"ts\":0,"),
+        ("Map user is required", ",\"user\":{}"),
+    ] {
+        assert!(nil_map.contains(field));
+        invalid.push((
+            name,
+            replace_pair(&nil_map.replacen(field, "", 1), &nil_reflection),
+        ));
+    }
+    invalid.push((
+        "nil source data becomes a Map object",
+        replace_pair(
+            &nil_map.replace("\"data\":{}", "\"data\":null"),
+            &nil_reflection,
+        ),
+    ));
+    invalid.push((
+        "reflection nil data remains a required null",
+        replace_pair(&nil_map, &nil_reflection.replace("\"data\":null,", "")),
+    ));
+    invalid.push((
+        "reflection zero timestamp is omitted",
+        replace_pair(
+            &nil_map,
+            &nil_reflection.replace(
+                "\"name\":\"test/schedule\"",
+                "\"name\":\"test/schedule\",\"ts\":0",
+            ),
+        ),
+    ));
+    invalid.push((
+        "reflection empty id is omitted",
+        replace_pair(
+            &nil_map,
+            &nil_reflection.replace(",\"name\":", ",\"id\":\"\",\"name\":"),
+        ),
+    ));
+    let mut alias = s.clone();
+    alias.internal_event_id = alias.provenance.parent_run_id.clone();
+    alias.provenance.internal_event_id = alias.provenance.parent_run_id.clone();
+    invalid.push(("tracked ID aliases parent run", alias));
+    let mut child_alias = s.clone();
+    child_alias.identity.run_id = child_alias.provenance.parent_run_id.clone();
+    invalid.push(("child run aliases parent run", child_alias));
+    let mut external_alias = s.clone();
+    external_alias.provenance.external_event_id = external_alias.provenance.parent_run_id.clone();
+    external_alias.event_json = external_alias.event_json.replacen(
+        &format!("\"id\":\"{}\"", s.provenance.external_event_id),
+        &format!("\"id\":\"{}\"", s.provenance.parent_run_id),
+        1,
+    );
+    invalid.push(("finished external ID aliases parent run", external_alias));
+    let invalid_bodies = invalid.len();
+    let mut accepted = Vec::new();
+    for (name, source) in invalid {
+        // Serialize adversarial data directly so canonical reload is exercised
+        // even after construction correctly refuses the body. This creates no proof.
+        let raw = serde_json::to_vec(&source).unwrap();
+        let constructed = source.to_bytes().is_ok();
+        let reloaded = InternalSourceV2::from_bytes(&raw, &sha(&raw)).is_ok();
+        if constructed || reloaded {
+            accepted.push((name, constructed, reloaded));
+        }
+    }
+    eprintln!(
+        "INTERNAL_V2_REPAIR_COUNTS go_positive_bodies={positive_bodies} case_variant_positive_bodies=1 invalid_bodies={invalid_bodies} invalid_construct_reload_checks={}",
+        invalid_bodies * 2
+    );
+    assert!(
+        accepted.is_empty(),
+        "locally impossible InternalV2 accepted (construction, exact-digest reload): {accepted:?}"
+    );
+
+    for pointer in [
+        "/v",
+        "/provenance/v",
+        "/provenance/generated_index",
+        "/provenance/event_rowid",
+        "/provenance/parent_outbox_id",
+        "/provenance/status",
+        "/provenance/internal_event_id",
+        "/provenance/parent_source_sha256",
+        "/function/version",
+        "/scheduled_at_ms",
+    ] {
+        let mut v = v.clone();
+        let old = v.pointer_mut(pointer).unwrap();
+        *old = if old.is_number() {
+            json!(0)
+        } else {
+            json!("bad")
+        };
+        let b = serde_json::to_vec(&v).unwrap();
+        assert!(
+            InternalSourceV2::from_bytes(&b, &sha(&b)).is_err(),
+            "internal tamper {pointer}"
+        );
+    }
+    let mut padded = bytes.clone();
+    padded.push(b' ');
+    assert!(InternalSourceV2::from_bytes(&padded, &sha(&padded)).is_err());
+    let large = vec![b' '; MAX_INTERNAL_SOURCE_BYTES + 1];
+    assert_eq!(
+        InternalSourceV2::from_bytes(&large, &sha(&large)).err(),
+        Some(TerminalError::PayloadOversize)
+    );
+}
+
+#[test]
+fn internal_source_binding_retains_raw_overflow_for_suppressed_terminal_reload() {
+    let v: Value =
+        serde_json::from_str(include_str!("fixtures/terminal-v1/internal-binding.json")).unwrap();
+    let b = TerminalBinding::from_data(
+        serde_json::from_value(v["source"].clone()).unwrap(),
+        v["metadata_identifier"].as_str().unwrap().into(),
+    )
+    .unwrap();
+    let bytes = include_bytes!("fixtures/terminal-v1/internal-recursion.json");
+    let digest = include_str!("fixtures/terminal-v1/internal-recursion.sha256").trim();
+    let p = TerminalPayload::from_bytes(bytes, digest, &b).unwrap();
+    assert_eq!(p.payload().finish_output, "[1e999]");
+    assert!(p.payload().generated_events.is_empty());
+    let oversized = vec![b' '; MAX_TERMINAL_BYTES + 1];
+    assert_eq!(
+        TerminalPayload::from_bytes(&oversized, &sha(&oversized), &b).unwrap_err(),
+        TerminalError::PayloadOversize
+    );
+}
+
+// New primary method table: expectations are immutable Go literals/local Q1 data.
+fn error_literals() -> Value {
+    serde_json::from_str(include_str!(
+        "fixtures/terminal-error-v1/oracle-method-literals.json"
+    ))
+    .unwrap()
+}
+fn selected_standard(tokens: &Value) -> StandardErrorFieldsV1 {
+    let string = |key: &str| {
+        tokens
+            .get(key)
+            .map(|v| serde_json::from_str::<String>(v.as_str().unwrap()).unwrap())
+            .unwrap_or_default()
+    };
+    StandardErrorFieldsV1 {
+        error: string("error"),
+        name: string("name"),
+        message: string("message"),
+        stack: string("stack"),
+        cause_raw: tokens["cause"].as_str().map(str::to_owned),
+    }
+}
+fn selected_user(tokens: &Value) -> UserErrorFieldsV1 {
+    let string = |key: &str| {
+        tokens
+            .get(key)
+            .map(|v| serde_json::from_str::<String>(v.as_str().unwrap()).unwrap())
+            .unwrap_or_default()
+    };
+    UserErrorFieldsV1 {
+        name: string("name"),
+        message: string("message"),
+        stack: string("stack"),
+        data_raw: tokens["data"].as_str().map(str::to_owned),
+        no_retry: tokens["noRetry"].as_str() == Some("true"),
+        cause_raw: tokens["cause"].as_str().map(str::to_owned),
+    }
+}
+fn driver_data(row: &Value) -> GoDriverOutputDataV1 {
+    use GoDriverOutputDataV1 as O;
+    use GoErrorFieldDataV1 as F;
+    let i = &row["input"];
+    let raw = i["payload"].as_str().unwrap();
+    match i["kind"].as_str().unwrap() {
+        "nil" => O::Nil,
+        "string" => O::Text(raw.into()),
+        "bytes" => O::Bytes(raw.as_bytes().into()),
+        "raw" => O::RawJson(raw.into()),
+        "number" => O::OtherJson(serde_json::from_str(raw).unwrap()),
+        "standard" => O::TypedStandard(selected_standard(&row["typed_standard_tokens"])),
+        "standard_raw" => O::RawJson(
+            row["answer"]["actual_output_marshal"]["utf8"]
+                .as_str()
+                .unwrap()
+                .into(),
+        ),
+        "map" | "parsed" => {
+            let raw = if i["kind"] == "parsed" {
+                row["answer"]["actual_output_marshal"]["utf8"]
+                    .as_str()
+                    .unwrap()
+            } else {
+                raw
+            };
+            let v: Value = serde_json::from_str(raw).unwrap();
+            let mut m: std::collections::BTreeMap<_, _> = v
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), F::Json(v.clone())))
+                .collect();
+            if let Some(key) = i["inner_key"].as_str() {
+                match i["inner_kind"].as_str().unwrap() {
+                    "bytes" => {
+                        m.insert(
+                            key.into(),
+                            F::Bytes(v[key].as_str().unwrap().as_bytes().into()),
+                        );
+                    }
+                    "raw" => {
+                        m.insert(key.into(), F::RawJson(v[key].as_str().unwrap().into()));
+                    }
+                    "string" | "map" => {}
+                    other => panic!("unexpected original dynamic field {other}"),
+                }
+            }
+            O::Map(m)
+        }
+        other => panic!("unexpected original output type {other}"),
+    }
+}
+#[test]
+fn actual_go43_method_typed_raw_and_independent_finish_plus_local_q1() {
+    let fixtures = error_literals();
+    for row in fixtures["go43"].as_array().unwrap() {
+        let a = &row["answer"];
+        let name = a["id"].as_str().unwrap();
+        let data = driver_data(row);
+        let err = a["actual_err_pointer"].as_str();
+        let actual =
+            standard_error_from_driver_data(err, &data).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(
+            actual.publication_json(),
+            a["standard_error_json"]["utf8"].as_str().unwrap(),
+            "method {name}"
+        );
+        let output = history_result_output_from_driver_data(err, &data);
+        if !a["actual_output_marshal"]["error"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+        {
+            assert_eq!(
+                output.unwrap_err(),
+                TerminalError::ErrorData(ErrorDataError::InvalidResultRaw),
+                "invalid complete marshal {name}"
+            );
+        } else {
+            let output = output.unwrap_or_else(|e| panic!("finish {name}: {e:?}"));
+            let mut i = input(&literals()[0]);
+            i.output = output.clone();
+            let projected = project(&i).unwrap();
+            assert_eq!(
+                projected.finish_output,
+                a["history_and_finish"]["finish_output"]["utf8"]
+                    .as_str()
+                    .unwrap(),
+                "finish {name}"
+            );
+            if !matches!(data, GoDriverOutputDataV1::Nil) {
+                // Select the actual raw result token; do not generate an expectation with a Rust formatter.
+                let publication: std::collections::BTreeMap<
+                    String,
+                    Box<serde_json::value::RawValue>,
+                > = serde_json::from_str(&projected.generated_events[0].publication_json).unwrap();
+                let event: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+                    serde_json::from_str(publication["event"].get()).unwrap();
+                let map: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+                    serde_json::from_str(event["data"].get()).unwrap();
+                assert_eq!(
+                    map["result"].get(),
+                    a["actual_output_marshal"]["utf8"].as_str().unwrap(),
+                    "actual output marshal {name}"
+                );
+            }
+        }
+        if row.get("typed_user_tokens").is_some() {
+            let user =
+                TerminalErrorDataV1::from_user_fields(selected_user(&row["typed_user_tokens"]))
+                    .unwrap();
+            assert_eq!(
+                user.publication_json(),
+                a["typed_user_error_json"]["utf8"].as_str().unwrap(),
+                "selected UserError {name}"
+            );
+        }
+    }
+    for row in fixtures["quote_local"]["variants"].as_array().unwrap() {
+        let m = std::collections::BTreeMap::from([
+            (
+                "error".into(),
+                GoErrorFieldDataV1::Json(json!(row["carrier_exact_text"].as_str().unwrap())),
+            ),
+            (
+                "body".into(),
+                GoErrorFieldDataV1::Json(json!({"name":"Body","message":"body fallback"})),
+            ),
+        ]);
+        let actual =
+            standard_error_from_driver_data(Some("driver sentinel"), &GoDriverOutputDataV1::Map(m));
+        if row["effective_local_expectation"]["kind"] == "method_refusal" {
+            assert!(
+                actual.is_err(),
+                "Q1 method refusal {}/{}",
+                row["id"],
+                row["variant"]
+            );
+            assert_eq!(
+                actual.unwrap_err(),
+                ErrorDataError::UnsupportedInnerQuote,
+                "Q1 method refusal {}/{}",
+                row["id"],
+                row["variant"]
+            );
+        } else {
+            assert_eq!(
+                actual.unwrap().publication_json(),
+                row["effective_local_expectation"]["json"].as_str().unwrap(),
+                "Q1 method selection {}/{}",
+                row["id"],
+                row["variant"]
+            );
+        }
+    }
+}
+
+fn replace_scalar(bytes: &[u8], pointer: &str, replacement: &Value) -> Vec<u8> {
+    let v: Value = serde_json::from_slice(bytes).unwrap();
+    let field = pointer.rsplit('/').next().unwrap();
+    let old = format!(
+        "\"{field}\":{}",
+        serde_json::to_string(v.pointer(pointer).unwrap()).unwrap()
+    );
+    let new = format!(
+        "\"{field}\":{}",
+        serde_json::to_string(replacement).unwrap()
+    );
+    let text = std::str::from_utf8(bytes).unwrap();
+    assert!(text.contains(&old));
+    text.replacen(&old, &new, 1).into_bytes()
+}
+
+#[test]
+fn typed_error_canonical_vectors_reload_tamper_and_stage_bytes() {
+    let b = binding();
+    let all = error_literals();
+    for (name, n) in [("nested-standard", 14), ("typed-user", 41)] {
+        let row = &all["go43"][n];
+        let error = if n == 14 {
+            standard_error_from_driver_data(Some("driver sentinel"), &driver_data(row)).unwrap()
+        } else {
+            TerminalErrorDataV1::from_user_fields(selected_user(&row["typed_user_tokens"])).unwrap()
+        };
+        let expected = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/terminal-error-v1/{name}.json")),
+        )
+        .unwrap();
+        let expected_digest = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/terminal-error-v1/{name}.sha256")),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&expected).unwrap();
+        let mut i = terminal_input(input(&literals()[0]));
+        i.output = serde_json::from_value(v["output"].clone()).unwrap();
+        let p = TerminalPayload::new_with_error_data(&b, i, &error).unwrap();
+        assert_eq!(p.as_bytes(), expected, "full canonical {name}");
+        assert_eq!(p.digest(), expected_digest.trim());
+        assert_eq!(
+            TerminalPayload::from_bytes(&expected, expected_digest.trim(), &b)
+                .unwrap()
+                .as_bytes(),
+            expected
+        );
+        assert!(
+            p.payload().generated_events[0]
+                .sql_data_json
+                .contains("error")
+        );
+        // Correct independent digest does not authorize changed typed or derived fields.
+        for (pointer, replacement) in [
+            ("/error_encoding", json!("Other")),
+            ("/error_encoding", Value::Null),
+            ("/error_json", Value::Null),
+            ("/error_json", json!("{}")),
+            (
+                "/error_json",
+                json!(error.publication_json().replace("\"name\":", "\"NAME\":")),
+            ),
+            (
+                "/error_json",
+                json!(
+                    error
+                        .publication_json()
+                        .replacen('{', "{\"unknown\":true,", 1)
+                ),
+            ),
+            ("/finish_output", json!("different")),
+            ("/generated_events/0/publication_json", json!("{}")),
+            ("/generated_events/0/delivery_event_json", json!("{}")),
+            ("/generated_events/0/sql_data_json", json!("{}")),
+        ] {
+            let bytes = replace_scalar(&expected, pointer, &replacement);
+            assert!(
+                TerminalPayload::from_bytes(&bytes, &sha(&bytes), &b).is_err(),
+                "typed tamper {name}/{pointer}"
+            );
+        }
+        // Deliver a nested body through the repaired InternalV2 DATA validator too.
+        let mut internal = internal_source();
+        let generated = &p.payload().generated_events[0];
+        internal.event_json = generated.delivery_event_json.clone();
+        internal.provenance.terminal_sha256 = p.digest().into();
+        internal.provenance.status = TerminalStatus::Completed;
+        let bytes = internal.to_bytes().unwrap();
+        assert_eq!(
+            InternalSourceV2::from_bytes(&bytes, &sha(&bytes))
+                .unwrap()
+                .to_bytes()
+                .unwrap(),
+            bytes
+        );
+    }
+}
+fn standard_with_cause(raw: &str) -> Result<TerminalErrorDataV1, ErrorDataError> {
+    TerminalErrorDataV1::from_standard_fields(StandardErrorFieldsV1 {
+        error: "e".into(),
+        name: "n".into(),
+        message: "m".into(),
+        stack: String::new(),
+        cause_raw: Some(raw.into()),
+    })
+}
+#[test]
+fn typed_intrinsic_profile_receiver_and_suppression_are_distinct() {
+    for (raw, expected) in [
+        ("{", ErrorDataError::InvalidErrorRaw),
+        ("", ErrorDataError::InvalidErrorRaw),
+        (r#"{"x":1,"\u0078":2}"#, ErrorDataError::DuplicateKey),
+        (r#""\ud800""#, ErrorDataError::UnsupportedUnicode),
+    ] {
+        assert_eq!(
+            standard_with_cause(raw).unwrap_err(),
+            expected,
+            "intrinsic {raw}"
+        );
+    }
+    let valid = standard_with_cause("1e400").unwrap();
+    let mut i = input(&literals()[0]);
+    assert_eq!(
+        project_with_error_data(&i, &valid).unwrap_err(),
+        TerminalError::DeliveryBlocked
+    );
+    i.event.name = "inngest/function.finished".into();
+    i.pinned_ids.clear();
+    assert!(
+        project_with_error_data(&i, &valid)
+            .unwrap()
+            .generated_events
+            .is_empty()
+    );
+    // Real pinned internal lifecycle source lets exact suppressed typed reload be exercised.
+    let raw: Value =
+        serde_json::from_str(include_str!("fixtures/terminal-v1/internal-binding.json")).unwrap();
+    let b = TerminalBinding::from_data(
+        serde_json::from_value(raw["source"].clone()).unwrap(),
+        raw["metadata_identifier"].as_str().unwrap().into(),
+    )
+    .unwrap();
+    let mut t = terminal_input(i);
+    t.output = TerminalOutputV1::RawJson("[1e999]".into());
+    let p = TerminalPayload::new_with_error_data(&b, t, &valid).unwrap();
+    assert!(
+        TerminalPayload::from_bytes(p.as_bytes(), p.digest(), &b)
+            .unwrap()
+            .payload()
+            .generated_events
+            .is_empty()
+    );
+    let bytes = replace_scalar(
+        p.as_bytes(),
+        "/error_json",
+        &json!(r#"{"error":"e","name":"n","message":"m","cause":{}"#),
+    );
+    assert_eq!(
+        TerminalPayload::from_bytes(&bytes, &sha(&bytes), &b).unwrap_err(),
+        TerminalError::ErrorData(ErrorDataError::InvalidErrorRaw),
+        "typed suppressed malformed raw must not take legacy fallback"
+    );
+    // Removing marker creates different legacy DATA, never history/authenticity proof.
+    let bytes = String::from_utf8(bytes)
+        .unwrap()
+        .replace(",\"error_encoding\":\"GoStandardError\"", "")
+        .into_bytes();
+    assert!(TerminalPayload::from_bytes(&bytes, &sha(&bytes), &b).is_ok());
+    let overflow = GoDriverOutputDataV1::RawJson(
+        r#"{"name":"Overflow","message":"retained message","cause":1e400}"#.into(),
+    );
+    assert_eq!(
+        standard_error_from_driver_data(Some("sentinel"), &overflow).unwrap_err(),
+        ErrorDataError::PartialGoDecodeUnsupported
+    );
+    let mut i = input(&literals()[0]);
+    i.error_json = Some("{}".into());
+    assert_eq!(
+        project_with_error_data(&i, &valid).unwrap_err(),
+        TerminalError::InvalidData
+    );
+}
+#[test]
+fn typed_resource_preflight_and_complete_wrapper_bounds() {
+    // Complete borrowed-input bytes precede every intrinsic profile diagnostic.
+    let mixed = |duplicate, size| {
+        GoDriverOutputDataV1::Map(std::collections::BTreeMap::from([
+            (
+                "a".into(),
+                GoErrorFieldDataV1::RawJson(
+                    if duplicate {
+                        r#"{"x":1,"x":2}"#
+                    } else {
+                        r#"{"x":1}"#
+                    }
+                    .into(),
+                ),
+            ),
+            ("z".into(), GoErrorFieldDataV1::Bytes(vec![b'x'; size])),
+        ]))
+    };
+    for (output, expected) in [
+        (mixed(false, 1048576), ErrorDataError::InputOversize),
+        (mixed(true, 1), ErrorDataError::DuplicateKey),
+    ] {
+        assert_eq!(
+            standard_error_from_driver_data(None, &output).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            history_result_output_from_driver_data(None, &output).unwrap_err(),
+            TerminalError::ErrorData(expected)
+        );
+    }
+    let output = mixed(true, 1048576); // 1048591 bytes, including both keys.
+    assert_eq!(
+        standard_error_from_driver_data(None, &output).unwrap_err(),
+        ErrorDataError::InputOversize,
+        "complete aggregate before raw profile"
+    );
+    assert_eq!(
+        history_result_output_from_driver_data(None, &output).unwrap_err(),
+        TerminalError::ErrorData(ErrorDataError::InputOversize)
+    );
+
+    let raw_limit = format!("{}null", " ".repeat(1048576 - 4));
+    let standard = StandardErrorFieldsV1 {
+        error: "x".repeat(65537),
+        name: "n".into(),
+        message: "m".into(),
+        stack: String::new(),
+        cause_raw: Some(raw_limit.clone()),
+    };
+    assert_eq!(
+        TerminalErrorDataV1::from_standard_fields(standard.clone()).unwrap_err(),
+        ErrorDataError::InputOversize,
+        "selected Standard fields complete size before StringLimit"
+    );
+    let output = GoDriverOutputDataV1::TypedStandard(standard);
+    assert_eq!(
+        standard_error_from_driver_data(None, &output).unwrap_err(),
+        ErrorDataError::InputOversize
+    );
+    assert_eq!(
+        history_result_output_from_driver_data(None, &output).unwrap_err(),
+        TerminalError::ErrorData(ErrorDataError::InputOversize)
+    );
+    let user = |cause| UserErrorFieldsV1 {
+        name: "n".into(),
+        message: "m".into(),
+        stack: String::new(),
+        data_raw: Some(r#"{"x":1,"x":2}"#.into()),
+        no_retry: false,
+        cause_raw: cause,
+    };
+    assert_eq!(
+        TerminalErrorDataV1::from_user_fields(user(None)).unwrap_err(),
+        ErrorDataError::DuplicateKey
+    );
+    assert_eq!(
+        TerminalErrorDataV1::from_user_fields(user(Some(raw_limit))).unwrap_err(),
+        ErrorDataError::InputOversize,
+        "selected User fields count later raw Cause before Data profile"
+    );
+
+    // Err, keys and already-materialized Value strings all contribute, even if a
+    // first string would independently fail its intrinsic64KiB bound.
+    let long = "x".repeat(65537);
+    for (err, output) in [
+        (
+            Some(long.as_str()),
+            GoDriverOutputDataV1::Bytes(vec![0; 1048576]),
+        ),
+        (
+            None,
+            GoDriverOutputDataV1::Map(std::collections::BTreeMap::from([(
+                long.clone(),
+                GoErrorFieldDataV1::Bytes(vec![0; 1048576]),
+            )])),
+        ),
+        (
+            None,
+            GoDriverOutputDataV1::Map(std::collections::BTreeMap::from([
+                (
+                    "a".into(),
+                    GoErrorFieldDataV1::Json(json!({"nested":[long]})),
+                ),
+                ("z".into(), GoErrorFieldDataV1::Bytes(vec![0; 1048576])),
+            ])),
+        ),
+    ] {
+        assert_eq!(
+            standard_error_from_driver_data(err, &output).unwrap_err(),
+            ErrorDataError::InputOversize
+        );
+        assert_eq!(
+            history_result_output_from_driver_data(err, &output).unwrap_err(),
+            TerminalError::ErrorData(ErrorDataError::InputOversize)
+        );
+    }
+    let nested = |mut value, depth| {
+        for _ in 0..depth {
+            value = json!([value]);
+        }
+        GoDriverOutputDataV1::OtherJson(value)
+    };
+    // Leaf strings are at depth65 in both negatives; only one exceeds input size.
+    let deep_large = nested(json!(vec!["x".repeat(65536); 17]), 64);
+    assert_eq!(
+        standard_error_from_driver_data(None, &deep_large).unwrap_err(),
+        ErrorDataError::InputOversize,
+        "complete materialized Value bytes before depth65 profile"
+    );
+    assert_eq!(
+        history_result_output_from_driver_data(None, &deep_large).unwrap_err(),
+        TerminalError::ErrorData(ErrorDataError::InputOversize)
+    );
+    assert_eq!(
+        standard_error_from_driver_data(None, &nested(json!("ok"), 65)).unwrap_err(),
+        ErrorDataError::DepthLimit
+    );
+    assert!(standard_error_from_driver_data(None, &nested(json!("ok"), 64)).is_ok());
+
+    // Local carrier cap still precedes UTF-8, unlike complete aggregate admission.
+    for (size, accepted) in [(32769, true), (32768, false)] {
+        let output = GoDriverOutputDataV1::Map(std::collections::BTreeMap::from([
+            ("error".into(), GoErrorFieldDataV1::Bytes(vec![0xff; size])),
+            (
+                "body".into(),
+                GoErrorFieldDataV1::Json(json!({"name":"Body","message":"body fallback"})),
+            ),
+        ]));
+        let result = standard_error_from_driver_data(Some("driver sentinel"), &output);
+        if accepted {
+            assert_eq!(
+                result.unwrap().publication_json(),
+                r#"{"error":"driver sentinel","name":"Body","message":"body fallback"}"#
+            );
+        } else {
+            assert_eq!(result.unwrap_err(), ErrorDataError::UnsupportedUnicode);
+        }
+    }
+    let raw = format!("{}{{}}", " ".repeat(1024 * 1024 - 2));
+    assert!(
+        standard_error_from_driver_data(None, &GoDriverOutputDataV1::RawJson(raw.clone())).is_ok()
+    );
+    assert_eq!(
+        standard_error_from_driver_data(None, &GoDriverOutputDataV1::RawJson(format!(" {raw}")))
+            .unwrap_err(),
+        ErrorDataError::InputOversize
+    );
+    assert!(
+        standard_error_from_driver_data(None, &GoDriverOutputDataV1::Text("x".repeat(65536)))
+            .is_ok()
+    );
+    assert_eq!(
+        standard_error_from_driver_data(None, &GoDriverOutputDataV1::Text("x".repeat(65537)))
+            .unwrap_err(),
+        ErrorDataError::StringLimit
+    );
+    assert!(
+        standard_error_from_driver_data(
+            None,
+            &GoDriverOutputDataV1::OtherJson(json!(vec![Value::Null; 32767]))
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        standard_error_from_driver_data(
+            None,
+            &GoDriverOutputDataV1::OtherJson(json!(vec![Value::Null; 32768]))
+        )
+        .unwrap_err(),
+        ErrorDataError::NodeLimit
+    );
+    for depth in [64, 65] {
+        let mut v = Value::Null;
+        for _ in 0..depth {
+            v = json!([v]);
+        }
+        let actual = standard_error_from_driver_data(None, &GoDriverOutputDataV1::OtherJson(v));
+        if depth == 64 {
+            assert!(actual.is_ok());
+        } else {
+            assert_eq!(actual.unwrap_err(), ErrorDataError::DepthLimit);
+        }
+    }
+    assert_eq!(
+        standard_error_from_driver_data(None, &GoDriverOutputDataV1::Bytes(vec![0xff]))
+            .unwrap_err(),
+        ErrorDataError::UnsupportedUnicode
+    );
+    let make = |s: String| {
+        TerminalErrorDataV1::from_standard_fields(StandardErrorFieldsV1 {
+            error: "e".into(),
+            name: "n".into(),
+            message: s,
+            stack: String::new(),
+            cause_raw: None,
+        })
+    };
+    let i = input(&literals()[0]);
+    let small = make(String::new()).unwrap();
+    let overhead = project_with_error_data(&i, &small)
+        .unwrap()
+        .generated_events[0]
+        .publication_json
+        .len();
+    let room = MAX_EVENT_BYTES - overhead;
+    let text = format!("{}{}", "<".repeat(room / 6), "x".repeat(room % 6));
+    let edge = make(text.clone()).unwrap();
+    assert_eq!(
+        project_with_error_data(&i, &edge).unwrap().generated_events[0]
+            .publication_json
+            .len(),
+        MAX_EVENT_BYTES
+    );
+    assert_eq!(
+        project_with_error_data(&i, &make(format!("{text}x")).unwrap()).unwrap_err(),
+        TerminalError::EventOversize,
+        "complete typed wrapper+1"
+    );
+    let base = make(String::new()).unwrap().publication_json().len();
+    let room = MAX_EVENT_BYTES - base;
+    let text = format!("{}{}", "<".repeat(room / 6), "x".repeat(room % 6));
+    assert_eq!(
+        make(text.clone()).unwrap().publication_json().len(),
+        MAX_EVENT_BYTES
+    );
+    assert_eq!(
+        make(format!("{text}x")).unwrap_err(),
+        ErrorDataError::ErrorWireOversize
+    );
+    let too_large = vec![b' '; MAX_TERMINAL_BYTES + 1];
+    assert_eq!(
+        TerminalPayload::from_bytes(&too_large, &sha(&too_large), &binding()).unwrap_err(),
+        TerminalError::PayloadOversize
+    );
+    let exact_raw = format!("\"{}\"", "x".repeat(MAX_FINISH_BYTES - 2));
+    assert!(
+        history_result_output_from_driver_data(
+            None,
+            &GoDriverOutputDataV1::RawJson(exact_raw.clone())
+        )
+        .is_ok()
+    );
+    let over_raw = format!("\"{}x\"", "x".repeat(MAX_FINISH_BYTES - 2));
+    assert_eq!(
+        history_result_output_from_driver_data(None, &GoDriverOutputDataV1::RawJson(over_raw))
+            .unwrap_err(),
+        TerminalError::FinishOversize
+    );
+    // Source/witness/SDK caps retain their existing owners; no invented constructor-positive at an unreachable terminal size.
+}

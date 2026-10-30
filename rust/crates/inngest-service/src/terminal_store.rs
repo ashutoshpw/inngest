@@ -1,0 +1,644 @@
+//! Sole C SQL writer. Private post-COMMIT tokens never arise from DATA enums.
+use super::*;
+use crate::internal_source::{EventSnapshot, FinishSnapshot, MatchEvidenceV1, RunSnapshot};
+use native_step_state::{
+    finalizing::{TerminalReceiptBinding, TerminalReceiptBindingV1},
+    operation_inspect::OperationProof as NativeProof,
+    terminal::{TerminalBinding, TerminalPayload},
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+#[path = "terminal_match.rs"]
+mod matcher;
+
+pub(crate) struct ConfirmedT2 {
+    terminal: TerminalPayload,
+    binding: TerminalReceiptBinding,
+}
+impl ConfirmedT2 {
+    pub(crate) fn binding(&self) -> &TerminalReceiptBinding {
+        &self.binding
+    }
+    pub(crate) fn terminal(&self) -> &TerminalPayload {
+        &self.terminal
+    }
+}
+pub(crate) struct ConfirmedT4(());
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+pub(crate) fn one(rows: u64) -> Result<(), StoreError> {
+    if rows == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::InvariantConflict)
+    }
+}
+pub(crate) fn terminal_from_operation(op: &StoredOperation) -> Result<TerminalPayload, StoreError> {
+    if op.envelope().kind != OperationKind::TerminalIntent {
+        return Err(StoreError::InvalidProof);
+    }
+    // StoredOperation already validates the entire closed native catalog.
+    let m: serde_json::Value = serde_json::from_str(&op.envelope().semantic.mutation)
+        .map_err(|_| StoreError::InvalidEnvelope)?;
+    let t = &m["terminal"];
+    let lineage: serde_json::Value =
+        serde_json::from_str(&op.envelope().semantic.predecessor_lineage)
+            .map_err(|_| StoreError::InvalidEnvelope)?;
+    let witness = PreparedScheduleV1::from_bytes(
+        lineage["schedule_witness"]
+            .as_str()
+            .ok_or(StoreError::InvalidSource)?
+            .as_bytes(),
+        &op.envelope().source.schedule_sha256,
+    )
+    .map_err(|_| StoreError::InvalidSource)?;
+    let binding = TerminalBinding::from_data(
+        op.envelope().source.clone(),
+        witness
+            .metadata()
+            .get("id")
+            .ok_or(StoreError::InvalidSource)?
+            .clone(),
+    )
+    .map_err(|_| StoreError::InvalidSource)?;
+    TerminalPayload::from_bytes(
+        t["payload"]
+            .as_str()
+            .ok_or(StoreError::InvalidEnvelope)?
+            .as_bytes(),
+        t["sha256"].as_str().ok_or(StoreError::InvalidEnvelope)?,
+        &binding,
+    )
+    .map_err(|_| StoreError::InvalidEnvelope)
+}
+fn proof_evidence(
+    snapshot: &OperationSnapshot,
+    proof: &NativeProof,
+) -> Result<Vec<u8>, StoreError> {
+    if snapshot.operation() != proof.operation()
+        || snapshot.state() != OperationState::Pending
+        || snapshot.revision() != 0
+        || snapshot.recovery_halt().is_some()
+    {
+        return Err(StoreError::InvalidProof);
+    }
+    serde_json::to_vec(&json!({"v":1,"inspection":"proven","result":proof.result(),"observed_at_ms":proof.observed_at_ms(),"operation_sha256":proof.operation().sha256()})).map_err(|_|StoreError::InvalidProof)
+}
+async fn prove_in(
+    c: &mut SqliteConnection,
+    snapshot: &OperationSnapshot,
+    proof: &NativeProof,
+) -> Result<(), StoreError> {
+    let bytes = proof_evidence(snapshot, proof)?;
+    if load_snapshot(c, &snapshot.operation().envelope().operation_id)
+        .await?
+        .as_ref()
+        != Some(snapshot)
+    {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    if update(c, snapshot, OperationState::Proven, Some(&bytes), None).await? != CasResult::Written
+    {
+        return Err(StoreError::InvariantConflict);
+    }
+    let actual = load_snapshot(c, &snapshot.operation().envelope().operation_id)
+        .await?
+        .ok_or(StoreError::InvalidSnapshot)?;
+    if actual.operation() != snapshot.operation()
+        || actual.state() != OperationState::Proven
+        || actual.revision() != 1
+        || actual.evidence() != Some(bytes.as_slice())
+        || actual.supersedes() != snapshot.supersedes()
+        || actual.recovery_halt().is_some()
+    {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    Ok(())
+}
+pub(crate) async fn execution_inventory(pool: &SqlitePool) -> Result<Vec<[u8; 16]>, StoreError> {
+    let mut c = pool.acquire().await?;
+    let mut tx = c.begin().await?;
+    crate::terminal_retention::validate_storage(&mut tx)
+        .await
+        .map_err(|_| StoreError::InvariantConflict)?;
+    let unsafe_anchor: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM native_terminal_anchors WHERE legacy_unknown=1 OR sealed=0)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if unsafe_anchor != 0 {
+        return Err(StoreError::InvariantConflict);
+    }
+    // A terminal journal cannot disappear from the unresolved inventory
+    // before its atomic T2 exists, even if an external writer corrupted the
+    // journal state. No native finalizing/finished locator may become invisible.
+    let orphan: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_operation_intents o WHERE o.kind='terminal_intent' AND o.state<>'pending' AND NOT EXISTS(SELECT 1 FROM native_finalizations f WHERE f.run_id=o.run_id))").fetch_one(&mut *tx).await?;
+    if orphan != 0 {
+        return Err(StoreError::InvariantConflict);
+    }
+    let rows:Vec<Vec<u8>>=sqlx::query_scalar("SELECT run_id FROM native_finalizations WHERE reconciled_at IS NULL ORDER BY rowid LIMIT 33").fetch_all(&mut *tx).await?;
+    if rows.len() > 32 {
+        return Err(StoreError::PendingOverflow);
+    }
+    let ids = rows
+        .into_iter()
+        .map(|r| r.try_into().map_err(|_| StoreError::InvalidSource))
+        .collect::<Result<_, _>>()?;
+    tx.commit().await?;
+    Ok(ids)
+}
+pub(crate) async fn original_t1(
+    pool: &SqlitePool,
+    run: [u8; 16],
+) -> Result<OperationSnapshot, StoreError> {
+    let mut c = pool.acquire().await?;
+    let ids:Vec<String>=sqlx::query_scalar("SELECT operation_id FROM native_operation_intents WHERE run_id=? AND kind='terminal_intent' AND state IN ('pending','proven') LIMIT 2").bind(run.as_slice()).fetch_all(&mut *c).await?;
+    if ids.len() != 1 {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    load_snapshot(&mut c, &ids[0])
+        .await?
+        .ok_or(StoreError::InvalidSnapshot)
+}
+async fn receipt_in(
+    c: &mut SqliteConnection,
+    terminal: &TerminalPayload,
+) -> Result<ConfirmedT2, StoreError> {
+    let t = terminal.payload();
+    let run = t.source.run_id;
+    let shape:(String,i64,String,i64)=sqlx::query_as("SELECT typeof(payload),octet_length(payload),typeof(match_evidence),coalesce(octet_length(match_evidence),0) FROM native_finalizations WHERE run_id=?").bind(run.as_slice()).fetch_one(&mut *c).await?;
+    if shape.0 != "text"
+        || shape.1 != terminal.as_bytes().len() as i64
+        || shape.2 != "text"
+        || !(1..=crate::internal_source::MAX_MATCH_EVIDENCE_BYTES as i64).contains(&shape.3)
+    {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    let r=sqlx::query("SELECT r.rowid,r.payload,r.match_evidence,a.sealed,a.legacy_unknown FROM native_finalizations r JOIN native_terminal_anchors a ON a.run_id=r.run_id AND a.receipt_rowid=r.rowid WHERE r.run_id=?").bind(run.as_slice()).fetch_one(&mut *c).await?;
+    let evidence: String = r.try_get("match_evidence")?;
+    if r.try_get::<String, _>("payload")?.as_bytes() != terminal.as_bytes()
+        || r.try_get::<i64, _>("sealed")? != 1
+        || r.try_get::<i64, _>("legacy_unknown")? != 0
+    {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    let e = MatchEvidenceV1::from_bounded_bytes(evidence.as_bytes())?;
+    let retained = retained_source_in(c, run).await?;
+    if retained.facts != t.source
+        || e.v != 1
+        || e.terminal_sha256 != terminal.digest()
+        || e.parent_run.run_id != run
+        || e.parent_run.function_id != retained.source.identity().function_id
+        || e.parent_run.function_version != i64::from(retained.source.function().version)
+        || e.parent_run.workspace_id != retained.source.identity().env_id
+        || e.parent_run.event_id != e.parent_event.internal_id
+        || e.finish.run_id != run
+        || e.finish.status != t.status.as_str()
+        || e.finish.completed_step_count != 0
+        || e.finish.created_at != t.finished_at
+        || e.finish.output != t.finish_output
+        || e.generated_events.len() != t.generated_events.len()
+        || !e.matches.windows(2).all(|w| {
+            (w[0].generated_index, &w[0].function_id) < (w[1].generated_index, &w[1].function_id)
+        })
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    if !e
+        .parent_event
+        .matches_event(
+            c,
+            retained.source.internal_event_id(),
+            &retained
+                .source
+                .event()
+                .map_err(|_| StoreError::InvalidSource)?,
+        )
+        .await?
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    for (snapshot, g) in e.generated_events.iter().zip(&t.generated_events) {
+        let ev = crate::internal_source::terminal_event(&g.delivery_event_json)?;
+        if snapshot.generated_index != Some(g.generated_index)
+            || snapshot.publication_json.as_deref() != Some(&g.publication_json)
+            || snapshot.delivery_event_json.as_deref() != Some(&g.delivery_event_json)
+            || snapshot.event_data != g.sql_data_json
+            || snapshot.event_user != g.sql_user_json
+            || !snapshot.matches_event(c, &g.internal_id, &ev).await?
+        {
+            return Err(StoreError::InvalidSource);
+        }
+    }
+    for m in &e.matches {
+        if usize::from(m.generated_index) >= t.generated_events.len() {
+            return Err(StoreError::InvalidSource);
+        }
+        if let crate::internal_source::MatchDisposition::Scheduled {
+            outbox,
+            source_payload,
+            ..
+        } = &m.disposition
+        {
+            let source = native_step_state::terminal::InternalSourceV2::from_bytes(
+                source_payload.as_bytes(),
+                &digest(source_payload.as_bytes()),
+            )
+            .map_err(|_| StoreError::InvalidSource)?;
+            crate::internal_source::load(c, &source, source_payload, outbox.id).await?;
+        }
+    }
+    let SourceAuthority::Schedule { outbox_id } = t.source.authority else {
+        return Err(StoreError::InvalidSource);
+    };
+    let binding = TerminalReceiptBinding::from_data(TerminalReceiptBindingV1 {
+        v: 1,
+        parent_run_id: crate::intake::ulid_string(&run),
+        parent_outbox_id: outbox_id,
+        source_sha256: t.source.source_sha256.clone(),
+        schedule_sha256: t.source.schedule_sha256.clone(),
+        terminal_sha256: terminal.digest().into(),
+        finished_at_ms: t.finished_at_ms,
+        receipt_rowid: r.try_get("rowid")?,
+        evidence_sha256: digest(evidence.as_bytes()),
+    })
+    .map_err(|_| StoreError::InvalidSource)?;
+    Ok(ConfirmedT2 {
+        terminal: terminal.clone(),
+        binding,
+    })
+}
+pub(crate) async fn verify_t2(
+    pool: &SqlitePool,
+    original: &OperationSnapshot,
+    proof: &NativeProof,
+) -> Result<ConfirmedT2, StoreError> {
+    if proof.operation() != original.operation()
+        || original.state() != OperationState::Proven
+        || original.revision() != 1
+    {
+        return Err(StoreError::InvalidProof);
+    }
+    let terminal = terminal_from_operation(original.operation())?;
+    if proof.result().terminal.as_ref().is_none_or(|t| {
+        t.sha256 != terminal.digest() || t.finished_at_ms != terminal.payload().finished_at_ms
+    }) {
+        return Err(StoreError::InvalidProof);
+    }
+    let mut c = pool.acquire().await?;
+    let mut tx = c.begin().await?;
+    crate::terminal_retention::validate_storage(&mut tx)
+        .await
+        .map_err(|_| StoreError::InvalidSnapshot)?;
+    if load_snapshot(&mut tx, &original.operation().envelope().operation_id)
+        .await?
+        .as_ref()
+        != Some(original)
+    {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    let result = receipt_in(&mut tx, &terminal).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+pub(crate) async fn commit_t2(
+    pool: &SqlitePool,
+    original: &OperationSnapshot,
+    proof: &NativeProof,
+) -> Result<ConfirmedT2, StoreError> {
+    proof_evidence(original, proof)?;
+    let terminal = terminal_from_operation(original.operation())?;
+    let t = terminal.payload();
+    let run = t.source.run_id;
+    if proof
+        .result()
+        .terminal
+        .as_ref()
+        .is_none_or(|r| r.sha256 != terminal.digest() || r.finished_at_ms != t.finished_at_ms)
+    {
+        return Err(StoreError::InvalidProof);
+    }
+    let mut c = pool.acquire().await?;
+    let mut tx = c.begin_with("BEGIN IMMEDIATE").await?;
+    // Reservation/event receive time follows intake: sample only after the write lock.
+    // Native proof time and T1-pinned finish/output/event identities stay intact.
+    let transaction_now_ms = crate::intake::now_millis().ok_or(StoreError::InvariantConflict)?;
+    if load_snapshot(&mut tx, &original.operation().envelope().operation_id)
+        .await?
+        .as_ref()
+        != Some(original)
+    {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    let retained = retained_source_in(&mut tx, run).await?;
+    if retained.facts != t.source {
+        return Err(StoreError::InvalidSource);
+    }
+    let active:i64=sqlx::query_scalar("SELECT count(*) FROM native_run_status WHERE run_id=? AND status IN ('queued','running') AND blocked_reason IS NULL").bind(run.as_slice()).fetch_one(&mut *tx).await?;
+    if active != 1 {
+        return Err(StoreError::InvalidSource);
+    }
+    let parent_run = run_snapshot(&mut tx, &run).await?;
+    let parent_event = event_snapshot(&mut tx, &parent_run.event_id).await?;
+    if !parent_event
+        .matches_event(
+            &mut tx,
+            retained.source.internal_event_id(),
+            &retained
+                .source
+                .event()
+                .map_err(|_| StoreError::InvalidSource)?,
+        )
+        .await?
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    one(
+        sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
+            .bind(run.as_slice())
+            .bind(std::str::from_utf8(terminal.as_bytes()).map_err(|_| StoreError::InvalidSource)?)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected(),
+    )?;
+    let finishrow=sqlx::query("INSERT INTO function_finishes(run_id,status,completed_step_count,created_at,output) VALUES(?,?,0,?,?)").bind(run.as_slice()).bind(t.status.as_str()).bind(&t.finished_at).bind(&t.finish_output).execute(&mut *tx).await?;
+    one(finishrow.rows_affected())?;
+    one(sqlx::query("UPDATE native_run_status SET status=? WHERE run_id=? AND status IN ('queued','running') AND blocked_reason IS NULL").bind(t.status.native_status()).bind(run.as_slice()).execute(&mut *tx).await?.rows_affected())?;
+    let finish = FinishSnapshot {
+        rowid: finishrow.last_insert_rowid(),
+        run_id: run,
+        status: t.status.as_str().into(),
+        completed_step_count: 0,
+        created_at: t.finished_at.clone(),
+        output: t.finish_output.clone(),
+    };
+    for (kind, role, row, target) in [
+        (
+            "source",
+            "parent",
+            Some(sql_schedule_id(&t.source.authority)?),
+            None,
+        ),
+        ("status", "parent", None, Some(run)),
+        ("run", "parent", Some(parent_run.rowid), Some(run)),
+        (
+            "event",
+            "parent",
+            Some(parent_event.rowid),
+            Some(parent_event.internal_id),
+        ),
+        ("finish", "finish", Some(finish.rowid), Some(run)),
+    ] {
+        link(&mut tx, &run, kind, role, row, target.as_ref()).await?;
+    }
+    let (generated_events, matches) =
+        matcher::match_generated(&mut tx, &terminal, transaction_now_ms).await?;
+    let evidence = MatchEvidenceV1 {
+        v: 1,
+        terminal_sha256: terminal.digest().into(),
+        parent_run,
+        parent_event,
+        finish,
+        generated_events,
+        matches,
+    };
+    let bytes = evidence.bounded_bytes()?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| StoreError::InvalidSource)?;
+    one(sqlx::query("UPDATE native_finalizations SET match_evidence=? WHERE run_id=? AND match_evidence IS NULL AND reconciled_at IS NULL").bind(text).bind(run.as_slice()).execute(&mut *tx).await?.rows_affected())?;
+    // Seal/readback and original T1 Pending0->Proven1 are one atomic SQL unit.
+    prove_in(&mut tx, original, proof).await?;
+    crate::terminal_retention::validate_storage(&mut tx)
+        .await
+        .map_err(|_| StoreError::InvalidSnapshot)?;
+    let result = receipt_in(&mut tx, &terminal).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+pub(crate) async fn arm_finalizing(
+    pool: &SqlitePool,
+    op: &StoredOperation,
+    confirmed: &ConfirmedT2,
+    at: i64,
+) -> Result<ArmResult, StoreError> {
+    if op.envelope().source != confirmed.terminal.payload().source
+        || !matches!(
+            op.envelope().kind,
+            OperationKind::Claim
+                | OperationKind::Scavenge
+                | OperationKind::Renew
+                | OperationKind::FinalizeCleanup
+        )
+        || !(0..op.envelope().send_deadline_ms).contains(&at)
+    {
+        return Err(StoreError::InvalidProof);
+    }
+    let mut c = pool.acquire().await?;
+    let mut tx = c.begin_with("BEGIN IMMEDIATE").await?;
+    crate::terminal_retention::validate_storage(&mut tx)
+        .await
+        .map_err(|_| StoreError::InvalidSnapshot)?;
+    let current = receipt_in(&mut tx, &confirmed.terminal).await?;
+    if current.binding.as_bytes() != confirmed.binding.as_bytes() {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    if let Some(s) = load_snapshot(&mut tx, &op.envelope().operation_id).await? {
+        if s.operation() != op {
+            return Err(StoreError::InvalidSnapshot);
+        }
+        tx.commit().await?;
+        return Ok(ArmResult::Existing(s));
+    }
+    if blocked(&mut tx).await? || !read_pending(&mut tx).await?.is_empty() {
+        return Ok(ArmResult::Lost);
+    }
+    let reconciled: Option<String> =
+        sqlx::query_scalar("SELECT reconciled_at FROM native_finalizations WHERE rowid=?")
+            .bind(confirmed.binding.data().receipt_rowid)
+            .fetch_one(&mut *tx)
+            .await?;
+    if reconciled.is_some() {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    let s = insert(&mut tx, op, None).await?;
+    tx.commit().await?;
+    Ok(ArmResult::Inserted(InsertedPermit { snapshot: s }))
+}
+pub(crate) async fn confirm_finalizing(
+    pool: &SqlitePool,
+    s: &OperationSnapshot,
+    proof: &NativeProof,
+    confirmed: &ConfirmedT2,
+) -> Result<(), StoreError> {
+    if s.operation().envelope().source != confirmed.terminal.payload().source
+        || !matches!(
+            s.operation().envelope().kind,
+            OperationKind::Claim | OperationKind::Scavenge | OperationKind::Renew
+        )
+        || proof.result().state.phase != "finalizing"
+        || proof
+            .result()
+            .terminal
+            .as_ref()
+            .is_none_or(|t| t.sha256 != confirmed.terminal.digest())
+    {
+        return Err(StoreError::InvalidProof);
+    }
+    let mut c = pool.acquire().await?;
+    let mut tx = c.begin_with("BEGIN IMMEDIATE").await?;
+    let actual = receipt_in(&mut tx, &confirmed.terminal).await?;
+    if actual.binding.as_bytes() != confirmed.binding.as_bytes() {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    prove_in(&mut tx, s, proof).await?;
+    tx.commit().await?;
+    Ok(())
+}
+pub(crate) async fn commit_t4(
+    pool: &SqlitePool,
+    s: &OperationSnapshot,
+    proof: &NativeProof,
+    confirmed: &ConfirmedT2,
+) -> Result<ConfirmedT4, StoreError> {
+    if s.operation().envelope().source != confirmed.terminal.payload().source
+        || s.operation().envelope().kind != OperationKind::FinalizeCleanup
+        || proof
+            .result()
+            .cleanup
+            .as_ref()
+            .is_none_or(|c| c.binding_sha256 != confirmed.binding.digest())
+        || proof
+            .result()
+            .terminal
+            .as_ref()
+            .is_none_or(|t| t.sha256 != confirmed.terminal.digest())
+    {
+        return Err(StoreError::InvalidProof);
+    }
+    let mut c = pool.acquire().await?;
+    let mut tx = c.begin_with("BEGIN IMMEDIATE").await?;
+    crate::terminal_retention::validate_storage(&mut tx)
+        .await
+        .map_err(|_| StoreError::InvalidSnapshot)?;
+    let actual = receipt_in(&mut tx, &confirmed.terminal).await?;
+    if actual.binding.as_bytes() != confirmed.binding.as_bytes() {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    let text = crate::intake::sqlite_timestamp(proof.observed_at_ms());
+    let b = confirmed.binding.data();
+    one(sqlx::query("UPDATE native_finalizations SET reconciled_at=? WHERE rowid=? AND run_id=? AND payload=? AND match_evidence IS NOT NULL AND reconciled_at IS NULL").bind(&text).bind(b.receipt_rowid).bind(confirmed.terminal.payload().source.run_id.as_slice()).bind(std::str::from_utf8(confirmed.terminal.as_bytes()).map_err(|_|StoreError::InvalidSource)?).execute(&mut *tx).await?.rows_affected())?;
+    prove_in(&mut tx, s, proof).await?;
+    let actual: Option<String> =
+        sqlx::query_scalar("SELECT reconciled_at FROM native_finalizations WHERE rowid=?")
+            .bind(b.receipt_rowid)
+            .fetch_one(&mut *tx)
+            .await?;
+    if actual.as_deref() != Some(&text) {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    tx.commit().await?;
+    Ok(ConfirmedT4(()))
+}
+async fn link(
+    c: &mut SqliteConnection,
+    parent: &[u8; 16],
+    kind: &str,
+    role: &str,
+    row: Option<i64>,
+    target: Option<&[u8; 16]>,
+) -> Result<(), StoreError> {
+    one(sqlx::query("INSERT INTO native_terminal_links(receipt_run_id,kind,role,target_rowid,target_id) VALUES(?,?,?,?,?)").bind(parent.as_slice()).bind(kind).bind(role).bind(row).bind(target.map(|v|v.as_slice())).execute(c).await?.rows_affected())
+}
+async fn run_snapshot(c: &mut SqliteConnection, id: &[u8; 16]) -> Result<RunSnapshot, StoreError> {
+    let rows = sqlx::query("SELECT rowid,* FROM function_runs WHERE run_id=? LIMIT 2")
+        .bind(id.as_slice())
+        .fetch_all(c)
+        .await?;
+    if rows.len() != 1 {
+        return Err(StoreError::InvalidSource);
+    }
+    let r = &rows[0];
+    let event_id: Vec<u8> = r.try_get("event_id")?;
+    let batch: Option<Vec<u8>> = r.try_get("batch_id")?;
+    let original: Option<Vec<u8>> = r.try_get("original_run_id")?;
+    let mut s = RunSnapshot {
+        rowid: r.try_get("rowid")?,
+        run_id: *id,
+        run_started_at: r.try_get("run_started_at")?,
+        function_id: r.try_get("function_id")?,
+        function_version: r.try_get("function_version")?,
+        trigger_type: r.try_get("trigger_type")?,
+        event_id: event_id.try_into().map_err(|_| StoreError::InvalidSource)?,
+        batch_id: batch
+            .map(|v| v.try_into().map_err(|_| StoreError::InvalidSource))
+            .transpose()?,
+        original_run_id: original
+            .map(|v| v.try_into().map_err(|_| StoreError::InvalidSource))
+            .transpose()?,
+        cron: r.try_get("cron")?,
+        workspace_id: r.try_get("workspace_id")?,
+        original_row_json: String::new(),
+    };
+    s.original_row_json = json!([
+        s.run_id,
+        s.run_started_at,
+        s.function_id,
+        s.function_version,
+        s.trigger_type,
+        s.event_id,
+        s.batch_id,
+        s.original_run_id,
+        s.cron,
+        s.workspace_id
+    ])
+    .to_string();
+    Ok(s)
+}
+async fn event_snapshot(
+    c: &mut SqliteConnection,
+    id: &[u8; 16],
+) -> Result<EventSnapshot, StoreError> {
+    let rows = sqlx::query("SELECT rowid,* FROM events WHERE internal_id=? LIMIT 2")
+        .bind(id.as_slice())
+        .fetch_all(c)
+        .await?;
+    if rows.len() != 1 {
+        return Err(StoreError::InvalidSource);
+    }
+    let r = &rows[0];
+    let mut s = EventSnapshot {
+        rowid: r.try_get("rowid")?,
+        internal_id: *id,
+        account_id: r.try_get("account_id")?,
+        workspace_id: r.try_get("workspace_id")?,
+        source: r.try_get("source")?,
+        source_id: r.try_get("source_id")?,
+        received_at: r.try_get("received_at")?,
+        event_id: r.try_get("event_id")?,
+        event_name: r.try_get("event_name")?,
+        event_data: r.try_get("event_data")?,
+        event_user: r.try_get("event_user")?,
+        event_v: r.try_get("event_v")?,
+        event_ts: r.try_get("event_ts")?,
+        original_row_json: String::new(),
+        generated_index: None,
+        publication_json: None,
+        delivery_event_json: None,
+    };
+    s.original_row_json = json!([
+        s.internal_id,
+        s.account_id,
+        s.workspace_id,
+        s.source,
+        s.source_id,
+        s.received_at,
+        s.event_id,
+        s.event_name,
+        s.event_data,
+        s.event_user,
+        s.event_v,
+        s.event_ts
+    ])
+    .to_string();
+    Ok(s)
+}

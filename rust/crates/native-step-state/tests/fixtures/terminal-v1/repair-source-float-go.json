@@ -1,0 +1,31 @@
+[
+  {
+    "input": {
+      "Name": "source-float-receiver",
+      "Event": "{\"id\":\"external\",\"name\":\"test/schedule\",\"data\":{\"integer\":9007199254740993,\"signed_zero\":-0,\"tiny\":1e-7,\"large\":1e21,\"fraction\":0.1,\"nested\":[null,{},[]]},\"ts\":1700000000000,\"user\":{\"integer\":9007199254740993},\"meta\":{\"sessions\":{},\"propagated_sessions\":{}}}",
+      "Representation": "Empty",
+      "Raw": "",
+      "Status": "Completed",
+      "error_json": null
+    },
+    "finish_output": "null",
+    "generated_events": [
+      {
+        "external_id": "01HF7YATZ8000000000000001A",
+        "internal_id": "01HF7YATZ8000000000000001B",
+        "publication_json": "{\"internal_id\":\"01HF7YATZ8000000000000001B\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"fraction\":0.1,\"integer\":9007199254740992,\"large\":1e+21,\"nested\":[null,{},[]],\"signed_zero\":-0,\"tiny\":1e-7},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"integer\":9007199254740992}},\"events\":[{\"data\":{\"fraction\":0.1,\"integer\":9007199254740992,\"large\":1e+21,\"nested\":[null,{},[]],\"signed_zero\":-0,\"tiny\":1e-7},\"id\":\"external\",\"meta\":{\"propagated_sessions\":{}},\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"integer\":9007199254740992}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}}",
+        "delivery_event_json": "{\"id\":\"01HF7YATZ8000000000000001A\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"fraction\":0.1,\"integer\":9007199254740992,\"large\":1e+21,\"nested\":[null,{},[]],\"signed_zero\":-0,\"tiny\":1e-7},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"integer\":9007199254740992}},\"events\":[{\"data\":{\"fraction\":0.1,\"integer\":9007199254740992,\"large\":1e+21,\"nested\":[null,{},[]],\"signed_zero\":-0,\"tiny\":1e-7},\"id\":\"external\",\"meta\":{\"propagated_sessions\":{}},\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"integer\":9007199254740992}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"},\"ts\":1700000001000}",
+        "sql_data_json": "{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"fraction\":0.1,\"integer\":9007199254740992,\"large\":1e+21,\"nested\":[null,{},[]],\"signed_zero\":-0,\"tiny\":1e-7},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"integer\":9007199254740992}},\"events\":[{\"data\":{\"fraction\":0.1,\"integer\":9007199254740992,\"large\":1e+21,\"nested\":[null,{},[]],\"signed_zero\":-0,\"tiny\":1e-7},\"id\":\"external\",\"meta\":{\"propagated_sessions\":{}},\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"integer\":9007199254740992}}],\"function_id\":\"test/function\",\"run_id\":\"01HF7YAT000000000000000001\"}",
+        "sql_user_json": "null"
+      }
+    ],
+    "blocked": "",
+    "embedded_event": "{\"data\":{\"fraction\":0.1,\"integer\":9007199254740992,\"large\":1e+21,\"nested\":[null,{},[]],\"signed_zero\":-0,\"tiny\":1e-7},\"id\":\"external\",\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"integer\":9007199254740992}}",
+    "reflection_events": "[{\"data\":{\"fraction\":0.1,\"integer\":9007199254740992,\"large\":1e+21,\"nested\":[null,{},[]],\"signed_zero\":-0,\"tiny\":1e-7},\"id\":\"external\",\"meta\":{\"propagated_sessions\":{}},\"name\":\"test/schedule\",\"ts\":1700000000000,\"user\":{\"integer\":9007199254740992}}]",
+    "metadata_identifier": "{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"key\":\"4wqboayfmub1-z11wwi973ocv\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "internal_identifier": "{\"runID\":\"01HF7YATZ8000000000000001D\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YATZ8000000000000001B\",\"eventIDs\":[\"01HF7YATZ8000000000000001B\"],\"key\":\"4wqboayfmub1-2dm82mm8io6c0\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0}",
+    "completed_step_count": 0,
+    "finish_status": "Completed",
+    "finished_at": "2023-11-14T22:13:21.000Z"
+  }
+]

@@ -1,0 +1,23 @@
+{
+  "provenance": "Approved Package B ownership-only receipt schema, contract fixture; not a receipt produced by a Package B mutation",
+  "last_op": "00000000-0000-4000-d000-000000000002",
+  "receipt": {
+    "v": 1,
+    "id": "00000000-0000-4000-d000-000000000002",
+    "digest": "9e049b88de58ef4e49d0aeb3ca6505a366240676c97a49153b6cc2e8cf2712c2",
+    "kind": "claim",
+    "result": {
+      "state": {
+        "phase": "scheduled",
+        "cur": "154yiz9hx694g",
+        "epoch": 1,
+        "tok": "00000000-0000-4000-d000-000000000001",
+        "exp": 1700000001000,
+        "lease": "01HF7YATZ80000000000000001"
+      },
+      "item_sha1": "f8bb580be796656bef46d34aee19475030f472d0",
+      "generation": 1,
+      "started_at_ms": 0
+    }
+  }
+}

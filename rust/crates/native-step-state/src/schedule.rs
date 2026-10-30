@@ -1,0 +1,958 @@
+//! Inactive r4 Package A schedule kernel. The SQL owner must persist `as_bytes()`
+//! and `digest()` under its claim CAS BEFORE calling `ScheduleClient::apply`.
+//! Receipts have no GC in M2. No consumer, service activation, or automatic retry.
+use crate::{
+    Layout, RunIdentity, StateConfig,
+    cjson::Value as Cj,
+    enqueue::{self, EnqueueRequest, QueueConfig, QueueMode, StartConfig},
+};
+use redis::IntoConnectionInfo;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use uuid::Uuid;
+
+pub const SCHEDULE_LUA: &str = concat!(
+    include_str!("lua/owner_lineage.lua"),
+    "\n",
+    include_str!("lua/schedule.lua")
+);
+pub const MAX_WITNESS_BYTES: usize = 512 * 1024;
+const MAX_MS: i64 = (1_i64 << 53) - 1;
+// pkg/event/event.go Event.Validate: explicit event timestamps, inclusive.
+// Go intake normalizes ts=0 before this bounded source format is constructed.
+const MIN_EVENT_MS: i64 = 315_532_800_000;
+const MAX_EVENT_MS: i64 = 4_102_444_800_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleEvent {
+    pub id: String,
+    pub name: String,
+    pub data: Value,
+    pub ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<String>,
+    pub user: Value,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleFunction {
+    pub version: u32,
+    pub name: String,
+    pub slug: String,
+    pub step_id: String,
+    pub step_name: String,
+    pub step_uri: String,
+    pub retries: u32,
+}
+/// Intake-owned source facts, separate from effect bytes. Public deserialization
+/// does not grant admission: prepare/load always validates the complete schema.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleSourceV1 {
+    pub v: u32,
+    pub identity: RunIdentity,
+    pub internal_event_id: String,
+    pub function: ScheduleFunction,
+    pub event: ScheduleEvent,
+    pub received_at_ms: i64,
+    pub scheduled_at_ms: i64,
+}
+/// Validated DATA view of the original source variant. Neither variant grants
+/// SQL provenance or native execution authority. Serialization retains the exact
+/// source wire; internal lifecycle data is never rewritten as public intake.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ScheduleSource {
+    PublicV1(ScheduleSourceV1),
+    InternalV2(crate::terminal::InternalSourceV2),
+}
+impl ScheduleSource {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScheduleError> {
+        if bytes.len() > crate::terminal::MAX_INTERNAL_SOURCE_BYTES {
+            return Err(ScheduleError::InvalidSource);
+        }
+        let v: Value = serde_json::from_slice(bytes).map_err(invalid)?;
+        match v.get("v").and_then(Value::as_u64) {
+            Some(1) => ScheduleSourceV1::from_bytes(bytes).map(Self::PublicV1),
+            Some(2) => crate::terminal::InternalSourceV2::from_bytes(bytes, &sha(bytes))
+                .map(Self::InternalV2)
+                .map_err(invalid),
+            _ => Err(ScheduleError::InvalidSource),
+        }
+    }
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError> {
+        match self {
+            Self::PublicV1(s) => s.to_bytes(),
+            Self::InternalV2(s) => {
+                if s.event_json.len() > crate::terminal::MAX_EVENT_BYTES {
+                    return Err(ScheduleError::InvalidSource);
+                }
+                s.to_bytes().map_err(invalid)
+            }
+        }
+    }
+    pub fn identity(&self) -> &RunIdentity {
+        match self {
+            Self::PublicV1(s) => &s.identity,
+            Self::InternalV2(s) => &s.identity,
+        }
+    }
+    pub fn function(&self) -> &ScheduleFunction {
+        match self {
+            Self::PublicV1(s) => &s.function,
+            Self::InternalV2(s) => &s.function,
+        }
+    }
+    pub fn internal_event_id(&self) -> &String {
+        match self {
+            Self::PublicV1(s) => &s.internal_event_id,
+            Self::InternalV2(s) => &s.internal_event_id,
+        }
+    }
+    pub fn received_at_ms(&self) -> i64 {
+        match self {
+            Self::PublicV1(s) => s.received_at_ms,
+            Self::InternalV2(s) => s.received_at_ms,
+        }
+    }
+    pub fn scheduled_at_ms(&self) -> i64 {
+        match self {
+            Self::PublicV1(s) => s.scheduled_at_ms,
+            Self::InternalV2(s) => s.scheduled_at_ms,
+        }
+    }
+    pub fn internal(&self) -> Option<&crate::terminal::InternalSourceV2> {
+        match self {
+            Self::InternalV2(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn event(&self) -> Result<ScheduleEvent, ScheduleError> {
+        match self {
+            Self::PublicV1(s) => Ok(s.event.clone()),
+            Self::InternalV2(s) => {
+                // InternalSourceV2 validates exact receiver Event JSON, including
+                // normalized numbers and absent outer user. SQL keeps user null;
+                // the bulk-state encoder below applies Event's omitempty rules.
+                s.to_bytes().map_err(invalid)?;
+                let v: Value = serde_json::from_str(&s.event_json).map_err(invalid)?;
+                Ok(ScheduleEvent {
+                    id: v["id"].as_str().ok_or(ScheduleError::InvalidSource)?.into(),
+                    name: v["name"]
+                        .as_str()
+                        .ok_or(ScheduleError::InvalidSource)?
+                        .into(),
+                    data: v["data"].clone(),
+                    ts: v["ts"].as_i64().ok_or(ScheduleError::InvalidSource)?,
+                    v: None,
+                    user: Value::Null,
+                })
+            }
+        }
+    }
+    fn view(&self) -> Result<SourceView<'_>, ScheduleError> {
+        self.to_bytes()?;
+        Ok(SourceView {
+            identity: self.identity(),
+            internal_event_id: self.internal_event_id(),
+            function: self.function(),
+            event: self.event()?,
+            received_at_ms: self.received_at_ms(),
+            scheduled_at_ms: self.scheduled_at_ms(),
+        })
+    }
+    fn witness_version(&self) -> u32 {
+        if self.internal().is_some() { 2 } else { 1 }
+    }
+    fn witness_limit(&self) -> usize {
+        if self.internal().is_some() {
+            crate::terminal::MAX_INTERNAL_WITNESS_BYTES
+        } else {
+            MAX_WITNESS_BYTES
+        }
+    }
+}
+struct SourceView<'a> {
+    identity: &'a RunIdentity,
+    internal_event_id: &'a str,
+    function: &'a ScheduleFunction,
+    event: ScheduleEvent,
+    received_at_ms: i64,
+    scheduled_at_ms: i64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleError {
+    InvalidSource,
+    InvalidWitness,
+    InvalidEnvelope,
+    InvalidTopology,
+    Transport,
+    Blocked,
+}
+impl std::fmt::Display for ScheduleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ScheduleError {}
+fn invalid<T>(_: T) -> ScheduleError {
+    ScheduleError::InvalidSource
+}
+fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+pub(crate) fn canonical_uuid(s: &str) -> bool {
+    Uuid::parse_str(s).is_ok_and(|id| id.to_string() == s && !id.is_nil())
+}
+fn hex_id(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && s.bytes().any(|b| b != b'0')
+}
+fn timestamp(ms: i64) -> bool {
+    (1..=MAX_MS).contains(&ms)
+}
+
+// Valkey Lua 5.1 lua_number2str uses %.14g (new.lua calls tostring).
+// Positive exact integers are the complete admitted timestamp domain. Round as
+// f64 first, then choose %g's fixed/exponent form after rounding, including carry.
+fn lua_timestamp(ms: i64) -> String {
+    let scientific = format!("{:.13e}", ms as f64);
+    let (mantissa, exponent) = scientific.split_once('e').unwrap();
+    let exponent: usize = exponent.parse().unwrap();
+    let digits = mantissa.replace('.', "");
+    let digits = digits.trim_end_matches('0');
+    if exponent >= 14 {
+        let fraction = if digits.len() > 1 {
+            format!(".{}", &digits[1..])
+        } else {
+            String::new()
+        };
+        format!("{}{fraction}e+{exponent:02}", &digits[..1])
+    } else if exponent + 1 >= digits.len() {
+        format!("{digits}{}", "0".repeat(exponent + 1 - digits.len()))
+    } else {
+        format!("{}.{}", &digits[..exponent + 1], &digits[exponent + 1..])
+    }
+}
+
+// Go encoding/json's float64 number boundary and HTML string escaping. Source
+// values are normalized here once; later effects use the persisted exact bytes.
+fn go_json(value: &Value) -> Result<String, ScheduleError> {
+    crate::go_json::go_json(value)
+}
+fn bounded_value(v: &Value, depth: usize, nodes: &mut usize) -> bool {
+    if depth > 64 || *nodes == 0 {
+        return false;
+    }
+    *nodes -= 1;
+    match v {
+        Value::Array(a) => a.iter().all(|v| bounded_value(v, depth + 1, nodes)),
+        Value::Object(o) => o
+            .iter()
+            .all(|(k, v)| k.len() <= 65536 && bounded_value(v, depth + 1, nodes)),
+        Value::String(s) => s.len() <= 65536,
+        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+        _ => true,
+    }
+}
+impl ScheduleSourceV1 {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScheduleError> {
+        if bytes.len() > 128 * 1024 {
+            return Err(ScheduleError::InvalidSource);
+        }
+        let source: Self = serde_json::from_slice(bytes).map_err(invalid)?;
+        source.validate()?;
+        Ok(source)
+    }
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError> {
+        self.validate()?;
+        serde_json::to_vec(self).map_err(invalid)
+    }
+    fn validate(&self) -> Result<(), ScheduleError> {
+        if !bounded_value(&self.event.data, 0, &mut 32768)
+            || !bounded_value(&self.event.user, 0, &mut 32768)
+        {
+            return Err(ScheduleError::InvalidSource);
+        }
+        let f = &self.function;
+        if f.step_uri.len() > 4096 {
+            return Err(ScheduleError::InvalidSource);
+        }
+        let url = url::Url::parse(&f.step_uri).map_err(invalid)?;
+        let event_size = serde_json::to_vec(&self.event).map_err(invalid)?.len();
+        if self.v != 1
+            || !self.identity.valid()
+            || !canonical_uuid(&self.identity.function_id)
+            || enqueue::ulid_time(&self.internal_event_id).is_none()
+            || !timestamp(self.received_at_ms)
+            || !timestamp(self.scheduled_at_ms)
+            || !(MIN_EVENT_MS..=MAX_EVENT_MS).contains(&self.event.ts)
+            || self.scheduled_at_ms
+                < self
+                    .received_at_ms
+                    .max(self.event.ts)
+                    .max(enqueue::ulid_time(&self.identity.run_id).unwrap_or(0))
+            || f.version == 0
+            || f.version > i32::MAX as u32
+            || f.retries > 20
+            || [
+                f.name.as_str(),
+                f.slug.as_str(),
+                f.step_id.as_str(),
+                f.step_name.as_str(),
+            ]
+            .iter()
+            .any(|v| v.is_empty() || v.len() > 1024)
+            || !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || self.event.id.is_empty()
+            || self.event.name.is_empty()
+            || self.event.name.to_ascii_lowercase().starts_with("inngest/")
+            || !self.event.data.is_object()
+            || !self.event.user.is_object()
+            || self.event.data.get("_inngest").is_some()
+            || event_size > 65536
+        {
+            return Err(ScheduleError::InvalidSource);
+        }
+        // M4 admission is intentionally narrower than Go event validation.
+        // Check the actual Go-escaped bulk and doubly escaped event map before
+        // intake commits; a later preparation failure cannot undo that commit.
+        let events = self.events()?;
+        let ctx = self.context("0000000000000000", "00000000000000000000000000000000")?;
+        let source_size = serde_json::to_vec(self).map_err(invalid)?.len();
+        // StartConfig's other inputs are fixed or checked above: canonical
+        // identity/ULIDs, version, positive scheduled time and bounded clocks.
+        // Base36 XXH64 IDs are <=13 bytes, hence logical/job IDs are <=27/64.
+        // Bound the canonical witness without creating a witness, IDs or clock.
+        // Only source/events/ctx have unbounded source-dependent lengths. The
+        // remaining schema fits 16KiB: 33 keys <=144 JSON bytes each, 33 types
+        // <=9 each, queue item <=4096, other args <=1024, identifier <=1024,
+        // small metadata <=1024, generated fields <=256, framing <=2048.
+        // Fixed-length UUID/hex values need no escaping; integer clocks have at
+        // most 16 digits over 1..=MAX_MS. Context span values have fixed widths.
+        let witness_bound = source_size
+            + serde_json::to_vec(&events).map_err(invalid)?.len()
+            + serde_json::to_vec(&ctx).map_err(invalid)?.len()
+            + 16 * 1024;
+        if events.len() > 262144
+            || ctx.len() > 65536
+            || source_size > 128 * 1024
+            || witness_bound > MAX_WITNESS_BYTES
+        {
+            return Err(ScheduleError::InvalidSource);
+        }
+        Ok(())
+    }
+    fn context(&self, run_span: &str, trace: &str) -> Result<String, ScheduleError> {
+        SourceView {
+            identity: &self.identity,
+            internal_event_id: &self.internal_event_id,
+            function: &self.function,
+            event: self.event.clone(),
+            received_at_ms: self.received_at_ms,
+            scheduled_at_ms: self.scheduled_at_ms,
+        }
+        .context(run_span, trace)
+    }
+    fn events(&self) -> Result<String, ScheduleError> {
+        // This view avoids recursively invoking source validation.
+        SourceView {
+            identity: &self.identity,
+            internal_event_id: &self.internal_event_id,
+            function: &self.function,
+            event: self.event.clone(),
+            received_at_ms: self.received_at_ms,
+            scheduled_at_ms: self.scheduled_at_ms,
+        }
+        .events()
+    }
+}
+impl SourceView<'_> {
+    fn idempotency_key(&self) -> String {
+        format!(
+            "{}-{}",
+            enqueue::hash_id(&self.identity.function_id),
+            enqueue::hash_id(&self.event.id)
+        )
+    }
+    // Same encoder for admission and effects: Go event-map keys are escaped
+    // first, then cjson encodes the map string inside ctx (including slashes).
+    fn context(&self, run_span: &str, trace: &str) -> Result<String, ScheduleError> {
+        let evtmap = go_json(&serde_json::json!({self.event.id.clone():self.internal_event_id}))?;
+        let cstr = |s: &str| Cj::string(s);
+        Ok(Cj::object(vec![
+            ("__debounce", Cj::Bool(false)),
+            ("__evtmap", cstr(&evtmap)),
+            ("__fnslug", cstr(&self.function.slug)),
+            (
+                "sys.trace",
+                Cj::object(vec![
+                    (
+                        "ctx",
+                        Cj::object(vec![
+                            ("sid", cstr(run_span)),
+                            ("traceparent", cstr(&format!("00-{trace}-{run_span}-01"))),
+                        ]),
+                    ),
+                    ("ts", cstr("0001-01-01T00:00:00Z")),
+                ]),
+            ),
+        ])
+        .encode())
+    }
+    fn events(&self) -> Result<String, ScheduleError> {
+        let e = &self.event;
+        let mut fields = vec![
+            ("id", go_json(&Value::String(e.id.clone()))?),
+            ("name", go_json(&Value::String(e.name.clone()))?),
+            ("data", go_json(&e.data)?),
+            ("ts", e.ts.to_string()),
+        ];
+        if let Some(v) = &e.v
+            && !v.is_empty()
+        {
+            fields.push(("v", go_json(&Value::String(v.clone()))?));
+        }
+        // Go omitempty drops an empty user map.
+        if e.user.as_object().is_some_and(|o| !o.is_empty()) {
+            fields.push(("user", go_json(&e.user)?));
+        }
+        fields.sort_by_key(|(k, _)| *k);
+        Ok(format!(
+            "[{{{}}}]",
+            fields
+                .into_iter()
+                .map(|(k, v)| format!("\"{k}\":{v}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Generated {
+    group: String,
+    run_span: String,
+    discovery_span: String,
+    trace: String,
+    prepared_at_ms: i64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Witness {
+    v: u32,
+    effect_format: u32,
+    source: ScheduleSource,
+    source_sha256: String,
+    generated: Generated,
+    idempotency_key: String,
+    job_id: String,
+    item_id: String,
+    keys: Vec<String>,
+    key_types: Vec<String>,
+    events: String,
+    metadata: BTreeMap<String, String>,
+    queue_keys: Vec<String>,
+    queue_key_types: Vec<String>,
+    queue_args: Vec<String>,
+}
+/// Generic validated PublicV1/InternalV2 witness holder. The legacy type name
+/// and public-v1 wire remain compatible.
+/// Only validated construction/load yields a prepared witness. Never regenerate
+/// timestamps/IDs when retrying; persist these bytes, and load them verbatim.
+pub struct PreparedScheduleV1 {
+    bytes: Vec<u8>,
+    digest: String,
+    witness: Witness,
+}
+impl PreparedScheduleV1 {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    pub fn source_digest(&self) -> &str {
+        &self.witness.source_sha256
+    }
+    pub fn run_id(&self) -> &str {
+        &self.witness.source.identity().run_id
+    }
+    pub fn item_id(&self) -> &str {
+        &self.witness.item_id
+    }
+    pub fn keys(&self) -> &[String] {
+        &self.witness.keys
+    }
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.witness.metadata
+    }
+    pub fn events(&self) -> &str {
+        &self.witness.events
+    }
+    pub fn queue_item(&self) -> &str {
+        &self.witness.queue_args[0]
+    }
+    pub fn queue_keys(&self) -> &[String] {
+        &self.witness.queue_keys
+    }
+    pub fn from_bytes(bytes: &[u8], expected_sha256: &str) -> Result<Self, ScheduleError> {
+        if bytes.len() > crate::terminal::MAX_INTERNAL_WITNESS_BYTES
+            || sha(bytes) != expected_sha256
+        {
+            return Err(ScheduleError::InvalidWitness);
+        }
+        let w: Witness =
+            serde_json::from_slice(bytes).map_err(|_| ScheduleError::InvalidWitness)?;
+        let regenerated =
+            build(&w.source, w.generated.clone()).map_err(|_| ScheduleError::InvalidWitness)?;
+        // This is validation, never replacement: retain the caller's stored bytes.
+        if regenerated.bytes != bytes {
+            return Err(ScheduleError::InvalidWitness);
+        }
+        Ok(Self {
+            bytes: bytes.to_vec(),
+            digest: expected_sha256.to_owned(),
+            witness: w,
+        })
+    }
+}
+pub fn prepare(
+    source: &ScheduleSourceV1,
+    prepared_at_ms: i64,
+) -> Result<PreparedScheduleV1, ScheduleError> {
+    source.validate()?;
+    if !timestamp(prepared_at_ms) || prepared_at_ms < source.received_at_ms {
+        return Err(ScheduleError::InvalidSource);
+    }
+    prepare_source(&ScheduleSource::PublicV1(source.clone()), prepared_at_ms)
+}
+/// Prepare either validated DATA variant; SQL provenance remains service-owned.
+pub fn prepare_source(
+    source: &ScheduleSource,
+    prepared_at_ms: i64,
+) -> Result<PreparedScheduleV1, ScheduleError> {
+    build(
+        source,
+        Generated {
+            group: Uuid::new_v4().to_string(),
+            run_span: Uuid::new_v4().simple().to_string()[..16].to_owned(),
+            discovery_span: Uuid::new_v4().simple().to_string()[..16].to_owned(),
+            trace: Uuid::new_v4().simple().to_string(),
+            prepared_at_ms,
+        },
+    )
+}
+fn build(original: &ScheduleSource, g: Generated) -> Result<PreparedScheduleV1, ScheduleError> {
+    let view = original.view()?;
+    let source = &view;
+    if !timestamp(g.prepared_at_ms)
+        || g.prepared_at_ms < source.received_at_ms
+        || !canonical_uuid(&g.group)
+        || !hex_id(&g.run_span, 16)
+        || !hex_id(&g.discovery_span, 16)
+        || !hex_id(&g.trace, 32)
+    {
+        return Err(ScheduleError::InvalidSource);
+    }
+    let id = source.identity;
+    let state = StateConfig {
+        prefix: "estate".into(),
+        layout: Layout::AlwaysShard,
+        identity: id.clone(),
+    };
+    let state_keys = state.keys().map_err(invalid)?;
+    let tag = format!("{{estate:{}}}", id.run_id);
+    let mut keys = vec![
+        format!("{tag}:native:run:{}", id.run_id),
+        format!("{tag}:bulk-events:{}:{}", id.function_id, id.run_id),
+    ];
+    keys.extend(state_keys);
+    // Detect every currently known Go run state/defer key, without scans.
+    for suffix in [
+        format!("events:{}:{}", id.function_id, id.run_id),
+        format!("defers-meta:{}:{}", id.function_id, id.run_id),
+        format!("defers-input:{}:{}", id.function_id, id.run_id),
+        format!("defers-control-meta:{}:{}", id.function_id, id.run_id),
+    ] {
+        keys.push(format!("{tag}:{suffix}"));
+    }
+    let logical = source.idempotency_key();
+    let job_id = format!("{}:{logical}", id.function_id);
+    let carrier = enqueue::encode(
+        &serde_json::json!({"ctx":{"sid":g.discovery_span,"traceparent":format!("00-{}-{}-01",g.trace,g.discovery_span)},"ts":"0001-01-01T00:00:00Z"}),
+    );
+    let carrier = String::from_utf8(carrier).map_err(invalid)?;
+    let queue = QueueConfig {
+        prefix: "queue".into(),
+        mode: QueueMode::Partition,
+    };
+    let request = EnqueueRequest::start_with_clock(
+        &StartConfig {
+            queue: &queue,
+            identity: id,
+            event_id: source.internal_event_id,
+            effective_event_id: &source.event.id,
+            function_version: source.function.version,
+            group_id: &g.group,
+            carrier: &carrier,
+            scheduled_at_ms: source.scheduled_at_ms,
+            max_attempts: 21,
+        },
+        &mut || Ok(Duration::from_millis(g.prepared_at_ms as u64)),
+    )
+    .map_err(invalid)?;
+    let events = source.events()?;
+    let cstr = |s: &str| Cj::string(s);
+    let ident = Cj::object(vec![
+        ("runID", cstr(&id.run_id)),
+        ("wID", cstr(&id.function_id)),
+        ("wv", Cj::Integer(source.function.version)),
+        ("evtID", cstr(source.internal_event_id)),
+        ("eventIDs", Cj::Array(vec![cstr(source.internal_event_id)])),
+        ("key", cstr(&logical)),
+        ("aID", cstr(&id.account_id)),
+        ("wsID", cstr(&id.env_id)),
+        ("appID", cstr(&id.app_id)),
+        ("pf", Cj::Integer(0)),
+    ]);
+    let ctx = source.context(&g.run_span, &g.trace)?;
+    let metadata: BTreeMap<String, String> = BTreeMap::from([
+        ("id".into(), ident.encode()),
+        ("status".into(), "5".into()),
+        ("debugger".into(), "false".into()),
+        ("runType".into(), "".into()),
+        ("version".into(), "1".into()),
+        ("rv".into(), "-1".into()),
+        ("ctx".into(), ctx),
+        ("die".into(), "false".into()),
+        ("sid".into(), g.run_span.clone()),
+        ("sat".into(), "0".into()),
+        ("schat".into(), lua_timestamp(source.scheduled_at_ms)),
+        ("hasAI".into(), "false".into()),
+        ("state_size".into(), events.len().to_string()),
+        ("event_size".into(), events.len().to_string()),
+        ("step_count".into(), "0".into()),
+        ("metadata_size".into(), "0".into()),
+    ]);
+    if events.len() > 262144
+        || metadata.values().any(|v| v.len() > 65536)
+        || request.args.iter().any(|v| v.len() > 262144)
+    {
+        return Err(ScheduleError::InvalidSource);
+    }
+    let w = Witness {
+        v: original.witness_version(),
+        effect_format: 1,
+        source: original.clone(),
+        source_sha256: sha(&original.to_bytes()?),
+        generated: g,
+        idempotency_key: logical,
+        job_id,
+        item_id: request.stored_id,
+        keys,
+        key_types: [
+            "hash", "string", "hash", "hash", "list", "hash", "set", "list", "hash", "hash", "hash",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        events,
+        metadata,
+        queue_keys: request.keys,
+        queue_key_types: [
+            "hash", "hash", "zset", "zset", "zset", "string", "zset", "zset", "hash", "zset",
+            "zset", "hash", "zset", "zset", "zset", "zset", "zset", "zset", "string", "string",
+            "zset", "zset",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        queue_args: request
+            .args
+            .into_iter()
+            .map(|v| String::from_utf8(v).map_err(invalid))
+            .collect::<Result<_, _>>()?,
+    };
+    let bytes = serde_json::to_vec(&w).map_err(invalid)?;
+    if bytes.len() > original.witness_limit() {
+        return Err(ScheduleError::InvalidSource);
+    }
+    Ok(PreparedScheduleV1 {
+        digest: sha(&bytes),
+        bytes,
+        witness: w,
+    })
+}
+
+/// Attempt envelope may change after SQL takeover; witness bytes may never change.
+#[derive(Clone)]
+pub struct ClaimEnvelope {
+    token: String,
+    deadline_ms: i64,
+}
+impl ClaimEnvelope {
+    pub fn new(token: String, deadline_ms: i64) -> Result<Self, ScheduleError> {
+        if !canonical_uuid(&token) || !timestamp(deadline_ms) {
+            return Err(ScheduleError::InvalidEnvelope);
+        }
+        Ok(Self { token, deadline_ms })
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleOutcome {
+    Applied,
+    Already {
+        phase: String,
+    },
+    Stale,
+    Conflict,
+    Foreign,
+    DuplicateItem,
+    Preflight,
+    /// No claim of rollback or absence, including a server script error.
+    Unknown {
+        reason: UnknownReason,
+    },
+    /// Halt persisted by BlockingPolicy; offline inspection/repair required.
+    InvariantHalt,
+    Blocked,
+    NotSent,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownReason {
+    Transport,
+    ScriptError,
+    InvalidReply,
+    InvariantMismatch,
+    BlockingPolicy,
+}
+/// The service implements this using restart-persistent SQL. A check failure
+/// refuses writes. A script error/invariant mismatch blocks BOTH the run and
+/// shared queue. Never implement this as a process-local boolean in production.
+/// On persistence failure the SQL owner must fail closed, including on restart;
+/// dropping an apply future is also Unknown and must never mark an outbox done.
+pub trait BlockingPolicy: Send {
+    fn is_blocked(
+        &mut self,
+        run_key: &str,
+        queue_key: &str,
+    ) -> impl std::future::Future<Output = Result<bool, ScheduleError>> + Send;
+    fn block(
+        &mut self,
+        run_key: &str,
+        queue_key: &str,
+        reason: UnknownReason,
+    ) -> impl std::future::Future<Output = Result<(), ScheduleError>> + Send;
+}
+/// Authenticated loopback, standalone, noncluster only.
+/// Connect/auth and each command have total deadlines (2s / 1s).
+/// No DNS, TLS, failover, transport retries, or worker activation here.
+pub struct ScheduleStoreConfig {
+    pub address: SocketAddr,
+    pub username: Option<String>,
+    pub password: String,
+}
+pub struct ScheduleClient {
+    connection: Option<redis::aio::MultiplexedConnection>,
+}
+impl ScheduleClient {
+    pub async fn connect(config: &ScheduleStoreConfig) -> Result<Self, ScheduleError> {
+        if !config.address.ip().is_loopback()
+            || config.password.is_empty()
+            || config.address.port() == 0
+        {
+            return Err(ScheduleError::InvalidTopology);
+        }
+        let mut settings = redis::RedisConnectionInfo::default()
+            .set_password(&config.password)
+            .set_protocol(redis::ProtocolVersion::RESP2)
+            .set_skip_set_lib_name();
+        if let Some(username) = &config.username {
+            settings = settings.set_username(username);
+        }
+        let info = (config.address.ip().to_string(), config.address.port())
+            .into_connection_info()
+            .map_err(|_| ScheduleError::InvalidTopology)?
+            .set_redis_settings(settings);
+        let client = redis::Client::open(info).map_err(|_| ScheduleError::InvalidTopology)?;
+        let settings = redis::AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(Duration::from_secs(2)))
+            .set_response_timeout(Some(Duration::from_secs(1)));
+        let mut connection = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.get_multiplexed_async_connection_with_config(&settings),
+        )
+        .await
+        .map_err(|_| ScheduleError::Transport)?
+        .map_err(|_| ScheduleError::Transport)?;
+        // Read-only topology admission precedes any EVAL. Unsupported/denied INFO
+        // is a refusal, never a reason to guess standalone. No Sentinel/replica.
+        let info: String = tokio::time::timeout(
+            Duration::from_secs(1),
+            redis::cmd("INFO")
+                .arg("cluster")
+                .query_async(&mut connection),
+        )
+        .await
+        .map_err(|_| ScheduleError::InvalidTopology)?
+        .map_err(|_| ScheduleError::InvalidTopology)?;
+        if !info.lines().any(|line| line.trim() == "cluster_enabled:0") {
+            return Err(ScheduleError::InvalidTopology);
+        }
+        let role: Vec<redis::Value> = tokio::time::timeout(
+            Duration::from_secs(1),
+            redis::cmd("ROLE").query_async(&mut connection),
+        )
+        .await
+        .map_err(|_| ScheduleError::InvalidTopology)?
+        .map_err(|_| ScheduleError::InvalidTopology)?;
+        if role
+            .first()
+            .and_then(|v| redis::from_redis_value::<String>(v.clone()).ok())
+            .as_deref()
+            != Some("master")
+        {
+            return Err(ScheduleError::InvalidTopology);
+        }
+        Ok(Self {
+            connection: Some(connection),
+        })
+    }
+    /// Transfer the sole authenticated, topology-verified connection to the
+    /// native queue owner without cloning its driver or repeating admission.
+    pub(crate) fn into_connection(mut self) -> Option<redis::aio::MultiplexedConnection> {
+        self.connection.take()
+    }
+
+    pub async fn server_time_ms(&mut self) -> Result<i64, ScheduleError> {
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            redis::cmd("TIME").query_async::<(i64, i64)>(
+                self.connection.as_mut().ok_or(ScheduleError::Transport)?,
+            ),
+        )
+        .await;
+        let (secs, micros) = match result {
+            Ok(Ok(value)) => value,
+            _ => {
+                self.connection.take();
+                return Err(ScheduleError::Transport);
+            }
+        };
+        secs.checked_mul(1000)
+            .and_then(|v| v.checked_add(micros / 1000))
+            .ok_or(ScheduleError::Transport)
+    }
+    /// Sends at most once. The SQL owner caps sequential sends at three per
+    /// claim and tracks any prior Unknown before reconciling a later result.
+    pub async fn apply(
+        &mut self,
+        w: &PreparedScheduleV1,
+        envelope: &ClaimEnvelope,
+        policy: &mut impl BlockingPolicy,
+    ) -> ScheduleOutcome {
+        let run = &w.witness.keys[0];
+        let queue = &w.witness.queue_keys[0];
+        if !matches!(policy.is_blocked(run, queue).await, Ok(false)) {
+            return ScheduleOutcome::Blocked;
+        }
+        let now = match self.server_time_ms().await {
+            Ok(t) => t,
+            Err(_) => return ScheduleOutcome::NotSent,
+        };
+        if envelope.deadline_ms - now < 2000 || envelope.deadline_ms - now > 30_000 {
+            return ScheduleOutcome::NotSent;
+        }
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(SCHEDULE_LUA)
+            .arg(w.witness.keys.len() + w.witness.queue_keys.len());
+        for k in w.witness.keys.iter().chain(&w.witness.queue_keys) {
+            cmd.arg(k);
+        }
+        cmd.arg(&w.bytes)
+            .arg(&w.digest)
+            .arg(&envelope.token)
+            .arg(envelope.deadline_ms);
+        // Move the sole connection into the send scope. Cancellation drops it
+        // and aborts redis-rs' driver; a later caller must explicitly reconnect.
+        // Dropping this future still means Unknown to the durable SQL owner.
+        let mut connection = self
+            .connection
+            .take()
+            .expect("TIME verified live connection");
+        let reply = tokio::time::timeout(
+            Duration::from_secs(1),
+            cmd.query_async::<Vec<String>>(&mut connection),
+        )
+        .await;
+        let reply = match reply {
+            Ok(value) => value,
+            Err(_) => {
+                return ScheduleOutcome::Unknown {
+                    reason: UnknownReason::Transport,
+                };
+            }
+        };
+        if reply.is_ok() {
+            self.connection = Some(connection);
+        }
+        let outcome = match reply {
+            Ok(r) => match r.first().map(String::as_str) {
+                Some("APPLIED") if r.len() == 1 => ScheduleOutcome::Applied,
+                Some("ALREADY")
+                    if r.len() == 2
+                        && matches!(
+                            r[1].as_str(),
+                            "scheduled" | "skipped" | "finalizing" | "finished" | "blocked"
+                        ) =>
+                {
+                    ScheduleOutcome::Already {
+                        phase: r[1].clone(),
+                    }
+                }
+                Some("STALE") if r.len() == 1 => ScheduleOutcome::Stale,
+                Some("CONFLICT") if r.len() == 1 => ScheduleOutcome::Conflict,
+                Some("FOREIGN") if r.len() == 1 => ScheduleOutcome::Foreign,
+                Some("DUPLICATE_ITEM") if r.len() == 1 => ScheduleOutcome::DuplicateItem,
+                Some("PREFLIGHT") if r.len() == 1 => ScheduleOutcome::Preflight,
+                Some("INVARIANT") if r.len() == 1 => ScheduleOutcome::InvariantHalt,
+                _ => ScheduleOutcome::Unknown {
+                    reason: UnknownReason::InvalidReply,
+                },
+            },
+            Err(e) => ScheduleOutcome::Unknown {
+                reason: if e.is_io_error() {
+                    UnknownReason::Transport
+                } else {
+                    UnknownReason::ScriptError
+                },
+            },
+        };
+        let halt = match outcome {
+            ScheduleOutcome::InvariantHalt => Some(UnknownReason::InvariantMismatch),
+            ScheduleOutcome::Unknown {
+                reason: reason @ (UnknownReason::ScriptError | UnknownReason::InvalidReply),
+            } => Some(reason),
+            _ => None,
+        };
+        if let Some(reason) = halt
+            && policy.block(run, queue, reason).await.is_err()
+        {
+            return ScheduleOutcome::Unknown {
+                reason: UnknownReason::BlockingPolicy,
+            };
+        }
+        outcome
+    }
+}
