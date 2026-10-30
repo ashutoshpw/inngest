@@ -65,10 +65,8 @@ fn quoted(out: &mut Vec<u8>, s: &str) -> Result<(), PreparationError> {
     raw(out, &q.0)
 }
 
-pub(crate) fn prepare_output(
-    id: &str,
-    error: Option<&[u8]>,
-) -> Result<PreparedStep, PreparationError> {
+/// Go saveStep payload for a final step error: `{"error":{...}}`.
+pub fn prepare_output(id: &str, error: Option<&[u8]>) -> Result<PreparedStep, PreparationError> {
     if id.is_empty() || id.len() > 1024 {
         return Err(PreparationError::Ineligible);
     }

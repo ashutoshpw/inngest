@@ -483,21 +483,19 @@ async fn handle_outcome(
                     .map(|_| ())
                     .map_err(|error| format!("continue run {run_id}: {error}"))
             }
-            // Go would save the step error and replay it to the SDK; that
-            // error-continuation path has no service glue yet, so fail loudly
-            // rather than redeliver forever.
+            // Go: handleStepFailed saves {"error": ...} as the step output and
+            // enqueues an edge-error item; the SDK is called again and user
+            // code may catch the error.
             SdkDisposition::StepFailed(opcode) => {
-                let message = format!(
-                    "step {} failed: {}",
-                    opcode.id,
-                    opcode.error.as_ref().map_or("", |e| e.message.as_str())
+                eprintln!(
+                    "inngest-service: run {run_id} step {} failed; replaying error",
+                    opcode.id
                 );
-                eprintln!("inngest-service: run {run_id}: {message}");
-                let (_, authority) = (*proposal).into_authority();
-                finalize(
-                    "failed",
-                    dispatcher.fail_owned_sdk(authority, message).await,
-                )
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
             }
             // Go: handleGeneratorStepError retries the step while attempts
             // remain (queue requeue with attempt+1).
@@ -513,14 +511,9 @@ async fn handle_outcome(
                 );
                 let retrying =
                     opcode.step_error_action(attempt, max) == Some(StepErrorAction::RetryCurrent);
-                let message = format!(
-                    "step {} errored: {}",
-                    opcode.id,
-                    opcode.error.as_ref().map_or("", |e| e.message.as_str())
-                );
-                let (_, authority) = (*proposal).into_authority();
                 match at.filter(|_| retrying) {
                     Some(requested_at_ms) => {
+                        let (_, authority) = (*proposal).into_authority();
                         retry(
                             authority,
                             RetryFacts {
@@ -531,17 +524,13 @@ async fn handle_outcome(
                         )
                         .await
                     }
-                    // TODO(port): Go handleStepError saves the error and
-                    // enqueues an edge-error so user code can catch it; until
-                    // that path exists, an exhausted/no-retry step error ends
-                    // the run as Failed.
-                    None => {
-                        eprintln!("inngest-service: run {run_id}: {message}");
-                        finalize(
-                            "failed",
-                            dispatcher.fail_owned_sdk(authority, message).await,
-                        )
-                    }
+                    // Go: handleStepError converts the final attempt (or a noRetry
+                    // error) to StepFailed -> save error, enqueue edge-error.
+                    None => dispatcher
+                        .continue_owned_sdk(*proposal)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| format!("continue run {run_id}: {error}")),
                 }
             }
         },

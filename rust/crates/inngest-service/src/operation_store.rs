@@ -218,7 +218,7 @@ pub enum ReplacementInput {
 }
 
 // Classification only: the genuine service invocation and original-snapshot
-// proof/CAS gates remain mandatory. New native Continue subtypes stay inactive.
+// proof/CAS gates remain mandatory.
 pub(super) fn ordinary_continue_profile(operation: &StoredOperation) -> bool {
     let envelope = operation.envelope();
     // All outer kinds must match their complete native catalog and capture.
@@ -228,35 +228,9 @@ pub(super) fn ordinary_continue_profile(operation: &StoredOperation) -> bool {
     ) else {
         return false;
     };
-    // The retained raw candidate identifies the predecessor, not authority.
-    if matches!(
-        envelope.kind,
-        OperationKind::Claim
-            | OperationKind::Scavenge
-            | OperationKind::Renew
-            | OperationKind::MarkStarted
-            | OperationKind::Continue
-    ) && serde_json::from_str::<serde_json::Value>(&envelope.semantic.mutation).is_ok_and(
-        |mutation| {
-            mutation.get("item_kind").and_then(|v| v.as_str()) == Some("edge-error")
-                || mutation
-                    .get("raw")
-                    .and_then(|v| v.as_str())
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                    .and_then(|raw| {
-                        raw.pointer("/data/kind")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned)
-                    })
-                    .as_deref()
-                    == Some("edge-error")
-        },
-    ) {
-        return false;
-    }
-    envelope.kind != OperationKind::Continue
-        || prepared.continuation_kind()
-            == Some(native_step_state::error_continuation::ContinuationKind::OrdinarySuccess)
+    // Go saveStep: a Continue saves either step data or a step error
+    // (edge-error successor); both are ordinary continuations.
+    envelope.kind != OperationKind::Continue || prepared.continuation_kind().is_some()
 }
 
 fn validate_evidence(

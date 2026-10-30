@@ -232,8 +232,13 @@ impl EffectDispatcher {
                 {
                     return Err(DispatchError::Closed);
                 }
-                let sdk_response::SdkDisposition::StepRun(opcode) = &response.disposition else {
-                    return Err(DispatchError::Invariant);
+                // StepRun saves data; an exhausted StepError / StepFailed saves the
+                // error (Go handleStepFailed) and enqueues an edge-error item.
+                let (opcode, is_error) = match &response.disposition {
+                    sdk_response::SdkDisposition::StepRun(opcode) => (opcode, false),
+                    sdk_response::SdkDisposition::StepFailed(opcode)
+                    | sdk_response::SdkDisposition::StepError(opcode) => (opcode, true),
+                    _ => return Err(DispatchError::Invariant),
                 };
                 let authority = state.http_authority(owner).await?;
                 let (facts, running) = state.http_facts(authority.owner.run_id()).await?;
@@ -242,25 +247,65 @@ impl EffectDispatcher {
                 }
                 let snapshot = state.sdk_snapshot(&facts, &authority.owner).await?;
                 let authority = state.http_authority(authority.owner).await?;
-                let prepared = state
-                    .queue
-                    .prepare_continue(
-                        &authority.owner.native,
-                        native_step_state::continuation::OrdinaryStepRun {
-                            id: &opcode.id,
-                            raw_data: opcode.data.as_deref().map(|v| v.get().as_bytes()),
-                            negotiated_request_version: response.source.request_version,
-                            metadata_delta: 0,
-                        },
-                    )
-                    .await;
+                let raw_data = opcode.data.as_deref().map(|v| v.get().as_bytes());
+                let raw_error = if is_error {
+                    Some(serde_json::to_vec(&opcode.error).map_err(|_| DispatchError::Invariant)?)
+                } else {
+                    None
+                };
+                let prepared = if is_error {
+                    state
+                        .queue
+                        .prepare_error_continue(
+                            &authority.owner.native,
+                            native_step_state::error_continuation::ErrorCheckpoint {
+                                id: &opcode.id,
+                                raw_error: raw_error.as_deref(),
+                                negotiated_request_version: response.source.request_version,
+                                metadata_delta: 0,
+                            },
+                        )
+                        .await
+                } else {
+                    state
+                        .queue
+                        .prepare_continue(
+                            &authority.owner.native,
+                            native_step_state::continuation::OrdinaryStepRun {
+                                id: &opcode.id,
+                                raw_data,
+                                negotiated_request_version: response.source.request_version,
+                                metadata_delta: 0,
+                            },
+                        )
+                        .await
+                };
                 let prepared = state.preparation(prepared)?.ok_or(DispatchError::Closed)?;
                 let successor_reader_size = state.successor_reader_size(&prepared).await?;
+                let output = if is_error {
+                    native_step_state::error_continuation::prepare_output(
+                        &opcode.id,
+                        raw_error.as_deref(),
+                    )
+                    .map_err(|_| DispatchError::Invariant)?
+                } else {
+                    native_step_state::prepare_step_run_output(
+                        &opcode.id,
+                        raw_data,
+                        native_step_state::StepOutputLimits {
+                            max_step_output_bytes:
+                                native_step_state::continuation::MAX_ORDINARY_OUTPUT_BYTES,
+                            loaded_state_bytes: 0,
+                            state_limit: None,
+                        },
+                    )
+                    .map_err(|_| DispatchError::Invariant)?
+                };
                 validate_prospective_replay(
                     &snapshot,
                     &facts,
                     &opcode.id,
-                    opcode.data.as_deref().map(|v| v.get().as_bytes()),
+                    output.output(),
                     response.source.request_version,
                     &prepared,
                     successor_reader_size,
@@ -860,7 +905,8 @@ fn snapshot_from_redis(
                 .checked_add(1)
                 .ok_or_else(invariant)?,
         ),
-        (Some("edge"), step) if step == source.function().step_id && rv >= 0 => {
+        // Go: edge-error items replay the saved step error to the SDK.
+        (Some("edge" | "edge-error"), step) if step == source.function().step_id && rv >= 0 => {
             let max = data["maxAtts"]
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
@@ -920,7 +966,7 @@ fn validate_prospective_replay(
     snapshot: &SdkSnapshot,
     facts: &TrustedRunFacts,
     id: &str,
-    raw: Option<&[u8]>,
+    output: &[u8],
     rv: i64,
     prepared: &native_step_state::queue::PreparedQueueOperation,
     successor_reader_size: usize,
@@ -928,20 +974,10 @@ fn validate_prospective_replay(
     if !(-1..=i32::MAX as i64).contains(&rv) {
         return Err(DispatchError::Invariant);
     }
-    let output = native_step_state::prepare_step_run_output(
-        id,
-        raw,
-        native_step_state::StepOutputLimits {
-            max_step_output_bytes: native_step_state::continuation::MAX_ORDINARY_OUTPUT_BYTES,
-            loaded_state_bytes: 0,
-            state_limit: None,
-        },
-    )
-    .map_err(|_| DispatchError::Invariant)?;
     let mut actions = snapshot.actions.clone();
     let mut stack = snapshot.stack.clone();
     if !snapshot.saved_actions.contains(id) {
-        actions.insert(id.to_owned(), output.output().to_vec());
+        actions.insert(id.to_owned(), output.to_vec());
         stack.push(id.to_owned());
     }
     if actions.len() > 256 || stack.len() > 256 {
@@ -977,10 +1013,7 @@ fn validate_prospective_replay(
     let action_growth = if snapshot.saved_actions.contains(id) {
         0
     } else {
-        output
-            .output()
-            .len()
-            .saturating_add(id.len().saturating_mul(2))
+        output.len().saturating_add(id.len().saturating_mul(2))
     };
     if snapshot
         .reader_bytes
@@ -1006,7 +1039,7 @@ fn validate_prospective_replay(
     } else {
         snapshot
             .state_size
-            .checked_add(output.output().len())
+            .checked_add(output.len())
             .and_then(|n| n.checked_sub(snapshot.input_lengths.get(id).copied().unwrap_or(0)))
             .ok_or(DispatchError::Invariant)?
     };

@@ -5,6 +5,8 @@
 
 ## Notes
 
+- **Step errors replayed to the SDK, 2026-10-30.** Go `handleStepError`/`handleStepFailed`: an exhausted or noRetry StepError, and the StepFailed opcode, save `{"error":{...}}` as the step output and enqueue an `edge-error` item (attempt 0); the SDK is called again with the error in `steps` and may catch it (run completes) or throw (function error, existing failure/retry paths). Service gates that refused edge-error (`ordinary_continue_profile`, `discover_operation`, `arm_continue`, snapshot edge match) now accept it; the five owned_sdk tests that asserted the refusal were removed.
+
 - **Retry and backoff ported from Go, 2026-10-30.** Retryable SDK failures and StepError requeue the same item with attempt+1 via native `prepare_retry`; delay is Go `backoff.TableBackoff` (15s…2h + 0–30s jitter) or `Retry-After`; `ShouldRetry` uses function retries (default 4). Exhausted attempts finalize Failed. Operation gates now accept `Retry`. Remaining: StepError exhaustion should replay the error to the SDK (edge-error) as Go `handleStepError` does.
 
 - **Multi-step runs and terminal failures, 2026-10-30.** Worker now continues StepRun via `continue_owned_sdk` (replay carries saved step state), finalizes StepFailed, non-retriable SDK failures and unsupported opcodes as Failed (`fail_owned_sdk`). Tests: `service_dispatch.rs` (6 pass). **Blocked:** retryable errors/StepError — the service's fenced operation layer refuses Retry and edge-error operations (`safe_to_send`, `discover_operation`, no Retry reconcile), so retryable failures are redelivered by lease expiry with no attempt count or backoff. StepFailed does not replay to the SDK (Go lets user code catch it).

@@ -414,8 +414,8 @@ impl State {
         let Some(candidate) = candidates.into_iter().next() else {
             return Ok(OperationDispatchResult::Idle);
         };
-        // Native error successors are data-only until service error accounting
-        // exists. Refuse before preparing or journaling an ownership mutation.
+        // Go queue kinds the executor consumes: start, edge, and edge-error
+        // (the item enqueued after a step's final error is saved).
         let kind = serde_json::from_str::<serde_json::Value>(candidate.raw_item())
             .ok()
             .and_then(|item| {
@@ -423,7 +423,7 @@ impl State {
                     .and_then(|v| v.as_str())
                     .map(str::to_owned)
             });
-        if !matches!(kind.as_deref(), Some("start" | "edge")) {
+        if !matches!(kind.as_deref(), Some("start" | "edge" | "edge-error")) {
             self.policy.close();
             return Err(DispatchError::Invariant);
         }
@@ -519,8 +519,7 @@ impl State {
         invocation: &mut super::owned_sdk::SdkInvocationGuard,
     ) -> Result<OperationDispatchResult, DispatchError> {
         if prepared.stored().envelope().kind != OperationKind::Continue
-            || prepared.continuation_kind()
-                != Some(native_step_state::error_continuation::ContinuationKind::OrdinarySuccess)
+            || prepared.continuation_kind().is_none()
         {
             return Err(DispatchError::Invariant);
         }

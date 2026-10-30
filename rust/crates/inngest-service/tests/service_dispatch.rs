@@ -517,30 +517,137 @@ async fn unsupported_opcode_fails_the_run_without_redelivery() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
-async fn step_failed_opcode_fails_the_run_once() {
-    // StepFailed (retries exhausted / noRetry) without error replay support.
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counter = calls.clone();
-    let stub = Router::new().route(
+/// Answers the first call with `first` (a step error opcode) and later calls
+/// with `second`, recording each request body.
+fn error_replay_stub(
+    bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    first: &'static str,
+    second: (
+        axum::http::StatusCode,
+        Vec<(&'static str, &'static str)>,
+        &'static str,
+    ),
+) -> Router {
+    use axum::response::IntoResponse;
+    Router::new().route(
         "/serve",
-        post(move || {
-            let counter = counter.clone();
+        post(move |body: axum::body::Bytes| {
+            let (bodies, second) = (bodies.clone(), second.clone());
             async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                (
-                    axum::http::StatusCode::PARTIAL_CONTENT,
-                    SDK_HEADERS,
-                    r#"[{"op":"StepFailed","id":"a","name":"a","error":{"name":"Error","message":"bad","noRetry":true}}]"#,
-                )
+                let index = {
+                    let mut bodies = bodies.lock().unwrap();
+                    bodies.push(serde_json::from_slice(&body).unwrap());
+                    bodies.len() - 1
+                };
+                let (status, headers, text) = if index == 0 {
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        sdk_headers(),
+                        first,
+                    )
+                } else {
+                    second
+                };
+                let mut response = (status, text).into_response();
+                for (name, value) in headers {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
             }
         }),
+    )
+}
+
+const STEP_ERROR_A: &str =
+    r#"[{"op":"StepError","id":"a","name":"a","error":{"name":"Error","message":"bad"}}]"#;
+
+#[tokio::test]
+async fn exhausted_step_error_is_replayed_to_sdk_then_run_completes() {
+    // Go: handleStepError (final attempt) -> handleStepFailed saves
+    // {"error":{...}} as the step output and enqueues an edge-error item at
+    // attempt 0; the SDK is called again with the error in steps.
+    let bodies = Default::default();
+    let stub = error_replay_stub(
+        Arc::clone(&bodies),
+        STEP_ERROR_A,
+        (
+            axum::http::StatusCode::OK,
+            sdk_headers(),
+            r#"{"caught":true}"#,
+        ),
     );
-    let harness = Harness::start(stub).await;
+    let harness = Harness::start_with(stub, Some(0), 1000).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_status().await, "Completed");
+    assert_eq!(harness.finish_output().await, json!({"caught":true}));
+    {
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "no retry before the error replay");
+        assert_eq!(
+            bodies[1]["steps"]["a"],
+            json!({"error":{"name":"Error","message":"bad"}})
+        );
+        assert_eq!(bodies[1]["ctx"]["attempt"], 0);
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn function_error_after_step_error_replay_fails_the_run() {
+    // User code rethrows the step error: a non-retriable function error ends
+    // the run Failed through the ordinary SDK failure path.
+    let bodies = Default::default();
+    let stub = error_replay_stub(
+        Arc::clone(&bodies),
+        STEP_ERROR_A,
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            vec![
+                ("x-inngest-sdk", "js:v3.0.0"),
+                ("x-inngest-req-version", "1"),
+                ("x-inngest-no-retry", "true"),
+            ],
+            r#"{"name":"Error","message":"bad"}"#,
+        ),
+    );
+    let harness = Harness::start_with(stub, Some(0), 1000).await;
     harness.wait_status("failed").await;
     assert_eq!(harness.finish_status().await, "Failed");
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    {
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1]["steps"]["a"]["error"].is_object());
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn step_failed_opcode_is_replayed_to_sdk_then_run_completes() {
+    // Go: OpcodeStepFailed -> handleStepFailed saves the error and enqueues an
+    // edge-error item; it does not fail the run. noRetry is kept in the saved
+    // error (Go UserError).
+    let bodies = Default::default();
+    let stub = error_replay_stub(
+        Arc::clone(&bodies),
+        r#"[{"op":"StepFailed","id":"a","name":"a","error":{"name":"Error","message":"bad","noRetry":true}}]"#,
+        (
+            axum::http::StatusCode::OK,
+            sdk_headers(),
+            r#"{"caught":true}"#,
+        ),
+    );
+    let harness = Harness::start(stub).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"caught":true}));
+    {
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            bodies[1]["steps"]["a"],
+            json!({"error":{"name":"Error","message":"bad","noRetry":true}})
+        );
+    }
     harness.shutdown().await;
 }
 
