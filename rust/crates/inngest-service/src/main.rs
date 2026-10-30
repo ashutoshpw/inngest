@@ -1,4 +1,5 @@
 use inngest_service::{Config, ServiceSession, ShutdownContext};
+use sdk_transport::sdk_http::AddressPolicy;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     process::ExitCode,
@@ -82,6 +83,13 @@ async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(
         return Ok(());
     }
     session.start_dispatcher();
+    // Go dev server allows private/loopback SDK URLs; set INGEST_SDK_PUBLIC_ONLY=1 to refuse them.
+    let policy = if std::env::var_os("INGEST_SDK_PUBLIC_ONLY").is_some() {
+        AddressPolicy::PublicOnly
+    } else {
+        AddressPolicy::AllowLoopback
+    };
+    session.start_worker(&config, policy)?;
     let listener = tokio::select! {
         biased;
         result = &mut shutdown => { result?; return Ok(()); }

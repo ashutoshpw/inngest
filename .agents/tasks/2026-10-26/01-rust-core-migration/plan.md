@@ -59,8 +59,9 @@ Working rules from here:
 - Implementation subagents run on Sonnet (Haiku for mechanical work); a single
   independent review per change.
 - Run workspace tests with `-- --test-threads=4`; several
-  `runtime_accounting` storage tests are timing-sensitive at higher
-  parallelism (known issue, to fix).
+  `runtime_accounting` storage tests and
+  `operation_dispatch::partial_b_all_failed_sql_diagnostics_process_death_*`
+  are timing-sensitive under load (known issue, to fix).
 
 Next milestone: finish M2 — wire the queue consumer/executor loop in
 `inngest-service` to call SDKs through `sdk-transport`, persist step results via

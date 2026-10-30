@@ -1,8 +1,12 @@
 use crate::{
     Config, SHUTDOWN_DRAIN_TIMEOUT, ServiceSession, initialize_resources,
-    schedule_dispatch::effect_dispatch::{DispatchError, DispatchResult, EffectDispatcher},
+    schedule_dispatch::effect_dispatch::{
+        DispatchError, DispatchResult, EffectDispatcher as Dispatcher, OperationDispatchResult,
+        SdkExecutionConfig,
+    },
 };
 use native_step_state::schedule::ScheduleStoreConfig;
+use sdk_transport::{sdk_http::AddressPolicy, sdk_response::SdkDisposition};
 use sqlx::SqlitePool;
 use std::{
     future::{Future, IntoFuture},
@@ -14,6 +18,8 @@ use std::{
 use tokio::{net::TcpListener, sync::Notify};
 
 const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const SCAVENGE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Stop {
@@ -68,6 +74,7 @@ impl ServiceSession {
             server: None,
             schedule: None,
             dispatcher: None,
+            worker: None,
             incomplete: false,
         }
     }
@@ -83,7 +90,8 @@ impl ServiceSession {
         };
         match result {
             Ok(state) => {
-                self.schedule = schedule_store_config(config);
+                self.schedule = schedule_store_config(config)
+                    .map(|store| Arc::new(SharedDispatcher::new(state.db.clone(), store)));
                 self.state = Some(state);
                 Ok(true)
             }
@@ -97,15 +105,36 @@ impl ServiceSession {
     /// Spawns the outbox dispatch loop. Go: executor.Service.Run runs the
     /// scheduling loop beside the API. Call after `initialize`, before `serve`.
     pub fn start_dispatcher(&mut self) {
-        if let (Some(state), Some(config), None) =
-            (&self.state, self.schedule.take(), &self.dispatcher)
-        {
+        if let (Some(shared), None) = (&self.schedule, &self.dispatcher) {
             self.dispatcher = Some(tokio::spawn(dispatch_loop(
-                state.db.clone(),
-                config,
+                shared.clone(),
                 self.shutdown.clone(),
             )));
         }
+    }
+
+    /// Spawns the queue worker: claim, call the SDK, finalize. Go: the executor
+    /// queue consumer (queue.Run -> executor.Execute). Call after `initialize`.
+    pub fn start_worker(
+        &mut self,
+        config: &Config,
+        address_policy: AddressPolicy,
+    ) -> Result<(), String> {
+        let (Some(shared), None) = (&self.schedule, &self.worker) else {
+            return Ok(());
+        };
+        // Go signs SDK requests with the key minus its "signkey-<env>-" prefix.
+        let sdk = SdkExecutionConfig::new(
+            crate::auth::normalize_key(&config.signing_key).as_bytes(),
+            address_policy,
+        )
+        .map_err(|error| error.to_string())?;
+        self.worker = Some(tokio::spawn(worker_loop(
+            shared.clone(),
+            sdk,
+            self.shutdown.clone(),
+        )));
+        Ok(())
     }
 
     pub async fn serve<F>(&mut self, listener: TcpListener, shutdown: F) -> io::Result<()>
@@ -189,14 +218,16 @@ impl ServiceSession {
     pub async fn close(&mut self) -> Result<(), String> {
         let until = self.shutdown.begin_stop();
         let drain = self.drain_before_cutoff().await;
-        // Stop the dispatch loop before the pool closes under it.
-        if let Some(mut task) = self.dispatcher.take()
-            && tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut task)
-                .await
-                .is_err()
-        {
-            task.abort();
-            self.incomplete = true;
+        // Stop the background loops before the pool closes under them.
+        for task in [self.worker.take(), self.dispatcher.take()] {
+            if let Some(mut task) = task
+                && tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+                self.incomplete = true;
+            }
         }
         self.close_admission();
         // Retain and drive the SAME server and pool even when the budget is spent.
@@ -255,16 +286,63 @@ fn schedule_store_config(config: &Config) -> Option<ScheduleStoreConfig> {
     })
 }
 
+/// One coordinator shared by the dispatch and worker loops: the dispatcher
+/// documents that independent coordinators must not share SQL/Valkey. Any failed
+/// unit closes it, so the failing loop asks for a rebuild.
+pub(crate) struct SharedDispatcher {
+    pool: SqlitePool,
+    config: ScheduleStoreConfig,
+    slot: tokio::sync::Mutex<(u64, Option<Dispatcher>)>,
+}
+
+impl SharedDispatcher {
+    fn new(pool: SqlitePool, config: ScheduleStoreConfig) -> Self {
+        Self {
+            pool,
+            config,
+            slot: tokio::sync::Mutex::new((0, None)),
+        }
+    }
+
+    async fn get(&self) -> Result<(u64, Dispatcher), DispatchError> {
+        let mut slot = self.slot.lock().await;
+        if slot.1.is_none() {
+            slot.0 += 1;
+            slot.1 = Some(Dispatcher::connect(self.pool.clone(), &self.config).await?);
+        }
+        Ok((slot.0, slot.1.clone().expect("connected above")))
+    }
+
+    /// Drops the coordinator unless another loop already replaced it.
+    async fn reset(&self, generation: u64) {
+        let mut slot = self.slot.lock().await;
+        if slot.0 == generation {
+            slot.1 = None;
+        }
+    }
+}
+
 /// Moves accepted outbox rows into Valkey state/queue until shutdown. Errors are
 /// logged and retried; cancellation drops the in-flight future.
-async fn dispatch_loop(pool: SqlitePool, config: ScheduleStoreConfig, shutdown: ShutdownContext) {
+async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext) {
     let work = async {
-        let mut dispatcher = None;
         loop {
-            if let Err(error) = dispatch_once(&pool, &config, &mut dispatcher).await {
-                eprintln!("inngest-service: effect dispatch: {error}");
-                // Reconnect on the next tick rather than reuse a possibly broken connection.
-                dispatcher = None;
+            let generation = match shared.get().await {
+                Ok((generation, dispatcher)) => match dispatch_once(&dispatcher).await {
+                    Ok(()) => None,
+                    Err(error) => {
+                        eprintln!("inngest-service: effect dispatch: {error}");
+                        Some(generation)
+                    }
+                },
+                Err(error) => {
+                    eprintln!("inngest-service: effect dispatch: connect: {error}");
+                    None
+                }
+            };
+            if let Some(generation) = generation {
+                // Reconnect rather than reuse a possibly broken connection.
+                shared.reset(generation).await;
             }
             tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
         }
@@ -276,15 +354,7 @@ async fn dispatch_loop(pool: SqlitePool, config: ScheduleStoreConfig, shutdown: 
     }
 }
 
-async fn dispatch_once(
-    pool: &SqlitePool,
-    config: &ScheduleStoreConfig,
-    dispatcher: &mut Option<EffectDispatcher>,
-) -> Result<(), DispatchError> {
-    if dispatcher.is_none() {
-        *dispatcher = Some(EffectDispatcher::connect(pool.clone(), config).await?);
-    }
-    let dispatcher = dispatcher.as_ref().expect("connected above");
+async fn dispatch_once(dispatcher: &Dispatcher) -> Result<(), DispatchError> {
     // Drain until idle; Proven/LostClaim may leave more rows behind.
     while matches!(
         dispatcher.dispatch_next().await?,
@@ -292,6 +362,88 @@ async fn dispatch_once(
     ) {}
     dispatcher.reconcile().await?;
     Ok(())
+}
+
+/// Claims queue items and runs them until shutdown. Errors are logged and the
+/// connection rebuilt; cancellation drops any in-flight SDK call, whose lease
+/// then expires and is reclaimed by scavenging.
+async fn worker_loop(
+    shared: Arc<SharedDispatcher>,
+    sdk: SdkExecutionConfig,
+    shutdown: ShutdownContext,
+) {
+    let work = async {
+        let mut last_scavenge = Instant::now();
+        loop {
+            match shared.get().await {
+                Ok((generation, dispatcher)) => {
+                    if let Err(error) = worker_once(&dispatcher, &sdk, &mut last_scavenge).await {
+                        eprintln!("inngest-service: queue worker: {error}");
+                        // A failed unit closes its dispatcher; rebuild it.
+                        shared.reset(generation).await;
+                    }
+                }
+                Err(error) => eprintln!("inngest-service: queue worker: connect: {error}"),
+            }
+            tokio::time::sleep(WORKER_POLL_INTERVAL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {}
+        _ = work => {}
+    }
+}
+
+async fn worker_once(
+    dispatcher: &Dispatcher,
+    sdk: &SdkExecutionConfig,
+    last_scavenge: &mut Instant,
+) -> Result<(), String> {
+    // Reclaim expired leases (Go: queue scavenger) so crashed work is retried.
+    if last_scavenge.elapsed() >= SCAVENGE_INTERVAL {
+        *last_scavenge = Instant::now();
+        dispatcher
+            .scavenge_next()
+            .await
+            .map_err(|error| format!("scavenge: {error:?}"))?;
+    }
+    loop {
+        match dispatcher
+            .claim_next()
+            .await
+            .map_err(|error| format!("claim: {error:?}"))?
+        {
+            OperationDispatchResult::Confirmed {
+                owner: Some(owner), ..
+            } => {
+                // execute_owned_sdk renews the lease while the call is in flight.
+                let proposal = match dispatcher.execute_owned_sdk(&owner, sdk).await {
+                    Ok(proposal) => proposal,
+                    Err(error) => return Err(format!("run {}: {error}", owner.run_id())),
+                };
+                match &proposal.response().disposition {
+                    SdkDisposition::RunComplete(_) => {
+                        let run_id = owner.run_id().to_owned();
+                        let result = dispatcher
+                            .complete_owned_sdk(proposal)
+                            .await
+                            .map_err(|error| format!("finalize run {run_id}: {error}"))?;
+                        eprintln!("inngest-service: run {run_id} finalized: {result:?}");
+                    }
+                    // Step opcodes are not handled yet. Dropping the proposal
+                    // fences this dispatcher; the lease expires and is scavenged.
+                    other => {
+                        return Err(format!(
+                            "run {}: unsupported SDK response {other:?}",
+                            owner.run_id()
+                        ));
+                    }
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
 }
 
 fn incomplete() -> io::Error {
