@@ -5,6 +5,8 @@
 
 ## Notes
 
+- **Multi-step runs and terminal failures, 2026-10-30.** Worker now continues StepRun via `continue_owned_sdk` (replay carries saved step state), finalizes StepFailed, non-retriable SDK failures and unsupported opcodes as Failed (`fail_owned_sdk`). Tests: `service_dispatch.rs` (6 pass). **Blocked:** retryable errors/StepError — the service's fenced operation layer refuses Retry and edge-error operations (`safe_to_send`, `discover_operation`, no Retry reconcile), so retryable failures are redelivered by lease expiry with no attempt count or backoff. StepFailed does not replay to the SDK (Go lets user code catch it).
+
 - **M2 worker wired; stepless run completes, 2026-10-30.** The service now runs the outbox dispatch loop and a queue worker (claim, SDK call via `execute_owned_sdk`, lease renew, periodic scavenge, terminal completion) sharing one `EffectDispatcher`. `tests/service_dispatch.rs::stepless_run_completes_through_worker` drives event → stub SDK → `completed`. StepRun/opcode continuation, error/retry and real TS SDK runs are next.
 
 - **Reset to direct porting, 2026-10-30.** Per user direction, removed the `system-resolver`, `resolver-prototype` and `native-observation` crates, the native-DNS path in `sdk-transport`, and the 2026-10-28..30 task packets. Everything is archived on `rust-core/archive-pre-reset-20261030` plus a local tarball. Remaining workspace (native-step-state, inngest-service, sdk-transport) builds clean under strict clippy and passes all tests with `--test-threads=4`. Notes below this entry are historical; links into 2026-10-28..30 task folders resolve only on the archive branch. See the plan's Reset section for working rules.

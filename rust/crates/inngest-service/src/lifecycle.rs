@@ -2,7 +2,7 @@ use crate::{
     Config, SHUTDOWN_DRAIN_TIMEOUT, ServiceSession, initialize_resources,
     schedule_dispatch::effect_dispatch::{
         DispatchError, DispatchResult, EffectDispatcher as Dispatcher, OperationDispatchResult,
-        SdkExecutionConfig,
+        OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome, SdkExecutionConfig,
     },
 };
 use native_step_state::schedule::ScheduleStoreConfig;
@@ -418,30 +418,87 @@ async fn worker_once(
                 owner: Some(owner), ..
             } => {
                 // execute_owned_sdk renews the lease while the call is in flight.
-                let proposal = match dispatcher.execute_owned_sdk(&owner, sdk).await {
-                    Ok(proposal) => proposal,
-                    Err(error) => return Err(format!("run {}: {error}", owner.run_id())),
-                };
-                match &proposal.response().disposition {
-                    SdkDisposition::RunComplete(_) => {
-                        let run_id = owner.run_id().to_owned();
-                        let result = dispatcher
-                            .complete_owned_sdk(proposal)
-                            .await
-                            .map_err(|error| format!("finalize run {run_id}: {error}"))?;
-                        eprintln!("inngest-service: run {run_id} finalized: {result:?}");
-                    }
-                    // Step opcodes are not handled yet. Dropping the proposal
-                    // fences this dispatcher; the lease expires and is scavenged.
-                    other => {
-                        return Err(format!(
-                            "run {}: unsupported SDK response {other:?}",
-                            owner.run_id()
-                        ));
-                    }
-                }
+                let run_id = owner.run_id().to_owned();
+                let outcome = dispatcher
+                    .execute_owned_sdk_outcome(&owner, sdk)
+                    .await
+                    .map_err(|error| format!("run {run_id}: {error}"))?;
+                handle_outcome(dispatcher, &run_id, outcome).await?;
             }
             _ => return Ok(()),
+        }
+    }
+}
+
+/// Go: executor.Execute -> handleGeneratorResponse. StepRun saves the output
+/// and enqueues the next edge; a final result finalizes the run.
+async fn handle_outcome(
+    dispatcher: &Dispatcher,
+    run_id: &str,
+    outcome: OwnedSdkOutcome,
+) -> Result<(), String> {
+    let finalize = |what: &'static str, result: Result<_, OwnedSdkError>| {
+        result
+            .map(|result| eprintln!("inngest-service: run {run_id} {what}: {result:?}"))
+            .map_err(|error| format!("finalize run {run_id}: {error}"))
+    };
+    match outcome {
+        OwnedSdkOutcome::Response(proposal) => match &proposal.response().disposition {
+            SdkDisposition::RunComplete(_) => {
+                finalize("finalized", dispatcher.complete_owned_sdk(*proposal).await)
+            }
+            SdkDisposition::StepRun(opcode) => {
+                eprintln!("inngest-service: run {run_id} step {} saved", opcode.id);
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
+            // Go would save the step error and replay it to the SDK; that
+            // error-continuation path has no service glue yet, so fail loudly
+            // rather than redeliver forever.
+            SdkDisposition::StepFailed(opcode) => {
+                let message = format!(
+                    "step {} failed: {}",
+                    opcode.id,
+                    opcode.error.as_ref().map_or("", |e| e.message.as_str())
+                );
+                eprintln!("inngest-service: run {run_id}: {message}");
+                let (_, authority) = (*proposal).into_authority();
+                finalize(
+                    "failed",
+                    dispatcher.fail_owned_sdk(authority, message).await,
+                )
+            }
+            // Retry with attempt+1 (Go: queue Requeue + backoff) has no service
+            // glue; leave the item to lease expiry and scavenging.
+            SdkDisposition::StepError(opcode) => Err(format!(
+                "run {run_id}: step {} errored; retry unsupported",
+                opcode.id
+            )),
+        },
+        OwnedSdkOutcome::Failure(failed) => {
+            let OwnedSdkFailure {
+                failure, authority, ..
+            } = failed;
+            if failure.retryable() {
+                return Err(format!(
+                    "run {run_id}: retryable SDK failure {:?}; retry unsupported",
+                    failure.error
+                ));
+            }
+            // Non-retriable (x-inngest-no-retry) or an unsupported opcode:
+            // finalize as failed instead of redelivering.
+            let message = format!(
+                "SDK response not supported or not retriable: {:?}",
+                failure.error
+            );
+            eprintln!("inngest-service: run {run_id}: {message}");
+            finalize(
+                "failed",
+                dispatcher.fail_owned_sdk(authority, message).await,
+            )
         }
     }
 }

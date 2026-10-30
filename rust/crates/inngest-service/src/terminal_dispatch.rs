@@ -21,6 +21,11 @@ pub enum TerminalDispatchResult {
     Durable { run_id: String },
     Reconciled { run_id: String },
 }
+/// How the run ends: the SDK's final result, or a non-retriable failure.
+enum RunEnd {
+    Completed(ParsedOutput),
+    Failed(String),
+}
 struct ArmFence {
     closed: Arc<AtomicBool>,
     confirmed: bool,
@@ -50,10 +55,35 @@ impl EffectDispatcher {
         &self,
         proposal: OwnedSdkProposal,
     ) -> Result<TerminalDispatchResult, OwnedSdkError> {
+        let (response, owner, invocation) = proposal.into_terminal_parts();
+        let SdkDisposition::RunComplete(output) = response.disposition else {
+            return Err(OwnedSdkError::Dispatch(DispatchError::Invariant));
+        };
+        self.finish_owned(owner, invocation, RunEnd::Completed(output))
+            .await
+    }
+
+    /// Finalizes the run as Failed with a non-retriable error. Go:
+    /// executor.finalize with a failing driver response (function.failed).
+    pub async fn fail_owned_sdk(
+        &self,
+        authority: OwnedSdkAuthority,
+        message: String,
+    ) -> Result<TerminalDispatchResult, OwnedSdkError> {
+        let (owner, invocation) = authority.into_parts();
+        self.finish_owned(owner, invocation, RunEnd::Failed(message))
+            .await
+    }
+
+    async fn finish_owned(
+        &self,
+        owner: ObservedOwner,
+        mut invocation: super::owned_sdk::SdkInvocationGuard,
+        end: RunEnd,
+    ) -> Result<TerminalDispatchResult, OwnedSdkError> {
         self.bounded(move |state| {
             Box::pin(async move {
                 let mut fence = ArmFence::new(state);
-                let (response, owner, mut invocation) = proposal.into_terminal_parts();
                 if !Arc::ptr_eq(&invocation.closed, &state.policy.closed)
                     || !state
                         .sdk_invocations
@@ -63,9 +93,6 @@ impl EffectDispatcher {
                 {
                     return Err(DispatchError::Closed);
                 }
-                let SdkDisposition::RunComplete(output) = response.disposition else {
-                    return Err(DispatchError::Invariant);
-                };
                 let authority = state.http_authority(owner).await?;
                 let (facts, running) = state.http_facts(authority.owner.run_id()).await?;
                 if !running {
@@ -90,12 +117,19 @@ impl EffectDispatcher {
                             .map(|v| crate::intake::ulid_string(&v))
                             .map_err(|_| DispatchError::Invariant)
                     };
-                    vec![PinnedEventIdentityV1 {
+                    let mut pins = vec![PinnedEventIdentityV1 {
                         external_id: id()?,
                         internal_id: id()?,
-                    }]
+                    }];
+                    if matches!(end, RunEnd::Failed(_)) {
+                        // The function.failed event reuses the run id.
+                        pins.push(PinnedEventIdentityV1 {
+                            external_id: source.identity().run_id.clone(),
+                            internal_id: id()?,
+                        });
+                    }
+                    pins
                 };
-                let output = terminal_output(output)?;
                 let binding = TerminalBinding::from_data(
                     facts.retained.facts.clone(),
                     facts
@@ -108,17 +142,50 @@ impl EffectDispatcher {
                 )
                 .map_err(|_| DispatchError::Invariant)?;
                 // Projection, representation and recursion are decided once before T1.
-                let terminal = TerminalPayload::new(
-                    &binding,
-                    TerminalInputV1 {
-                        status: TerminalStatus::Completed,
-                        finished_at_ms: now,
-                        finished_at: text,
-                        output,
-                        error_json: None,
-                        pinned_ids: pins,
-                    },
-                )
+                let terminal = match end {
+                    RunEnd::Completed(output) => TerminalPayload::new(
+                        &binding,
+                        TerminalInputV1 {
+                            status: TerminalStatus::Completed,
+                            finished_at_ms: now,
+                            finished_at: text,
+                            output: terminal_output(output)?,
+                            error_json: None,
+                            pinned_ids: pins,
+                        },
+                    ),
+                    RunEnd::Failed(message) => {
+                        // Plain object-of-strings error_json: the SQL retention
+                        // seal admits no typed error_encoding yet.
+                        let message: String = message
+                            .chars()
+                            .map(|c| {
+                                if "<>&\u{2028}\u{2029}".contains(c) {
+                                    '?'
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect();
+                        let error_json =
+                            serde_json::to_string(&std::collections::BTreeMap::from([
+                                ("message", message.as_str()),
+                                ("name", "Error"),
+                            ]))
+                            .map_err(|_| DispatchError::Invariant)?;
+                        TerminalPayload::new(
+                            &binding,
+                            TerminalInputV1 {
+                                status: TerminalStatus::Failed,
+                                finished_at_ms: now,
+                                finished_at: text,
+                                output: TerminalOutputV1::Text(message),
+                                error_json: Some(error_json),
+                                pinned_ids: pins,
+                            },
+                        )
+                    }
+                }
                 .map_err(|_| DispatchError::Invariant)?;
                 let prepared = state
                     .queue

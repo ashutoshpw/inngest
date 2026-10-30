@@ -71,6 +71,38 @@ impl OwnedSdkProposal {
         self.max_attempts
     }
 }
+/// Run authority kept after an SDK failure so the caller can finalize the run
+/// (or retry it) instead of abandoning the lease. Not Clone; single use.
+pub struct OwnedSdkAuthority {
+    owner: ObservedOwner,
+    invocation: SdkInvocationGuard,
+}
+impl OwnedSdkAuthority {
+    pub(super) fn into_parts(self) -> (ObservedOwner, SdkInvocationGuard) {
+        (self.owner, self.invocation)
+    }
+}
+impl OwnedSdkProposal {
+    /// Gives up the decoded response, keeping only the run authority.
+    pub fn into_authority(self) -> (DecodedSdkResponse, OwnedSdkAuthority) {
+        let (response, owner, invocation) = self.into_terminal_parts();
+        (response, OwnedSdkAuthority { owner, invocation })
+    }
+}
+
+/// A decoded request failure or unsupported opcode, with authority retained.
+pub struct OwnedSdkFailure {
+    pub failure: Box<SdkResponseFailure>,
+    pub authority: OwnedSdkAuthority,
+    pub attempt: u32,
+    pub max_attempts: u32,
+}
+
+pub enum OwnedSdkOutcome {
+    Response(Box<OwnedSdkProposal>),
+    Failure(OwnedSdkFailure),
+}
+
 impl std::fmt::Debug for OwnedSdkProposal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OwnedSdkProposal")
@@ -273,6 +305,25 @@ impl EffectDispatcher {
         owner: &ObservedOwner,
         config: &SdkExecutionConfig,
     ) -> Result<OwnedSdkProposal, OwnedSdkError> {
+        match self.execute_owned_sdk_outcome(owner, config).await? {
+            OwnedSdkOutcome::Response(proposal) => Ok(*proposal),
+            // Dropping the authority closes the dispatcher, as before.
+            OwnedSdkOutcome::Failure(OwnedSdkFailure { failure, .. }) => {
+                Err(match failure.class() {
+                    sdk_response::FailureClass::Request => OwnedSdkError::Request(failure),
+                    _ => OwnedSdkError::Blocked(failure),
+                })
+            }
+        }
+    }
+
+    /// Like `execute_owned_sdk`, but a decoded SDK failure keeps the run
+    /// authority so the worker can finalize it.
+    pub async fn execute_owned_sdk_outcome(
+        &self,
+        owner: &ObservedOwner,
+        config: &SdkExecutionConfig,
+    ) -> Result<OwnedSdkOutcome, OwnedSdkError> {
         let owner = owner.clone();
         let started = self
             .bounded_http(move |state| {
@@ -439,23 +490,27 @@ impl EffectDispatcher {
         if authority.closed.load(Ordering::SeqCst) || Instant::now() >= authority.cutoff {
             return Err(OwnedSdkError::AuthorityLost);
         }
-        let decoded = sdk_response::decode(response.expect("completed HTTP")).map_err(
-            |failure| match failure.class() {
-                sdk_response::FailureClass::Request => OwnedSdkError::Request(Box::new(failure)),
-                sdk_response::FailureClass::UnsupportedProfile
-                | sdk_response::FailureClass::Unrepresentable => {
-                    OwnedSdkError::Blocked(Box::new(failure))
-                }
-            },
-        )?;
+        let decoded = sdk_response::decode(response.expect("completed HTTP"));
         cancellation.confirm();
-        Ok(OwnedSdkProposal {
-            response: decoded,
+        let authority = OwnedSdkAuthority {
             owner: authority.owner,
-            request_id: request_id.clone(),
-            attempt: snapshot.attempt,
-            max_attempts: snapshot.max_attempts,
-            _invocation: invocation,
+            invocation,
+        };
+        Ok(match decoded {
+            Ok(response) => OwnedSdkOutcome::Response(Box::new(OwnedSdkProposal {
+                response,
+                owner: authority.owner,
+                request_id: request_id.clone(),
+                attempt: snapshot.attempt,
+                max_attempts: snapshot.max_attempts,
+                _invocation: authority.invocation,
+            })),
+            Err(failure) => OwnedSdkOutcome::Failure(OwnedSdkFailure {
+                failure: Box::new(failure),
+                authority,
+                attempt: snapshot.attempt,
+                max_attempts: snapshot.max_attempts,
+            }),
         })
     }
 }
