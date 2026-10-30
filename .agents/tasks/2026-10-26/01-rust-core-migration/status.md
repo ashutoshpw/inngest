@@ -5,6 +5,8 @@
 
 ## Notes
 
+- **Real TypeScript SDK runs end to end, 2026-10-30.** `rust/scripts/ts_sdk_e2e/run.py` (inngest 4.26.2, cloud mode against the Rust service) passes multi-step, caught step error and, with `--with-retry`, retry-then-ok. Only fix needed: decode a lone `RunComplete` opcode as the function result. Gaps: run-status has no output field; mixed RunComplete batches, sleep/waitForEvent/invoke/parallel unported.
+
 - **Step errors replayed to the SDK, 2026-10-30.** Go `handleStepError`/`handleStepFailed`: an exhausted or noRetry StepError, and the StepFailed opcode, save `{"error":{...}}` as the step output and enqueue an `edge-error` item (attempt 0); the SDK is called again with the error in `steps` and may catch it (run completes) or throw (function error, existing failure/retry paths). Service gates that refused edge-error (`ordinary_continue_profile`, `discover_operation`, `arm_continue`, snapshot edge match) now accept it; the five owned_sdk tests that asserted the refusal were removed.
 
 - **Retry and backoff ported from Go, 2026-10-30.** Retryable SDK failures and StepError requeue the same item with attempt+1 via native `prepare_retry`; delay is Go `backoff.TableBackoff` (15s…2h + 0–30s jitter) or `Retry-After`; `ShouldRetry` uses function retries (default 4). Exhausted attempts finalize Failed. Operation gates now accept `Retry`. Remaining: StepError exhaustion should replay the error to the SDK (edge-error) as Go `handleStepError` does.

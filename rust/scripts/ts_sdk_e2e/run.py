@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Event-to-result smoke test: real TypeScript SDK app against the Rust service.
+
+Starts an authenticated Valkey, the Rust inngest-service and the Node app in
+app.mjs, registers through the SDK's normal PUT flow, sends events, polls
+GET /native/v1/runs/{run_id} until terminal and asserts the outcome.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from functools import reduce
+import urllib.error
+import urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+RUST_DIR = HERE.parent.parent
+VALKEY_DEFAULT = pathlib.Path.home() / ".cache/valkey-8.0.11/source/src/valkey-server"
+SIGNING_KEY = "signkey-test-0123456789abcdef0123456789abcdef"
+EVENT_KEY = "e2e-event-key"
+VALKEY_PASSWORD = "ts-sdk-e2e-valkey-password"
+CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def stop(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+
+
+def http(method: str, url: str, body: object | None = None, key: str | None = SIGNING_KEY):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def wait_for(fn, what: str, timeout: float):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            value = fn()
+            if value:
+                return value
+        except Exception as e:  # noqa: BLE001
+            last = e
+        time.sleep(0.1)
+    raise RuntimeError(f"timed out waiting for {what}: {last}")
+
+
+def ulid(blob: bytes) -> str:
+    n = int.from_bytes(blob, "big")
+    return "".join(CROCKFORD[(n >> (5 * i)) & 31] for i in reversed(range(26)))
+
+
+def unulid(text: str) -> bytes:
+    return reduce(lambda a, c: a * 32 + CROCKFORD.index(c), text, 0).to_bytes(16, "big")
+
+
+def build_service() -> pathlib.Path:
+    cmd = ["flock", "/tmp/inngest-rust-core-01-cargo.lock", "cargo", "+1.94.0", "build",
+           "--offline", "-p", "inngest-service", "--bin", "inngest-service"]
+    subprocess.run(cmd, cwd=RUST_DIR, check=True)
+    return RUST_DIR / "target/debug/inngest-service"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--valkey-server", type=pathlib.Path, default=VALKEY_DEFAULT)
+    ap.add_argument("--service-bin", type=pathlib.Path)
+    ap.add_argument("--with-retry", action="store_true",
+                    help="also run retry-then-ok (waits for the 15s+ Go default backoff)")
+    ap.add_argument("--keep-logs", action="store_true")
+    args = ap.parse_args()
+
+    if not (HERE / "node_modules/inngest").is_dir():
+        subprocess.run(["npm", "ci", "--no-fund", "--no-audit"], cwd=HERE, check=True)
+    service_bin = args.service_bin or build_service()
+
+    vport, sport, aport = free_port(), free_port(), free_port()
+    svc = f"http://127.0.0.1:{sport}"
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="ts-sdk-e2e-"))
+    procs: list[subprocess.Popen] = []
+    logs = []
+    results: dict[str, str] = {}
+
+    def spawn(argv, name, env):
+        log = (tmp / f"{name}.log").open("wb")
+        logs.append(log)
+        p = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
+        procs.append(p)
+        return p
+
+    ok = False
+    try:
+        conf = tmp / "valkey.conf"
+        conf.write_text(f"port {vport}\nbind 127.0.0.1\nrequirepass {VALKEY_PASSWORD}\n"
+                        f'dir {tmp}\nsave ""\nappendonly no\nlogfile ""\n')
+        spawn([str(args.valkey_server), str(conf)], "valkey", os.environ.copy())
+        wait_for(lambda: socket.create_connection(("127.0.0.1", vport), 0.2), "valkey", 8)
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("INGEST_", "INNGEST_"))}
+        env.update({
+            "INGEST_LISTEN_ADDR": f"127.0.0.1:{sport}",
+            "INGEST_SQLITE_PATH": str(tmp / "e2e.sqlite"),
+            "INGEST_SIGNING_KEY": SIGNING_KEY,
+            "INGEST_EVENT_KEYS": EVENT_KEY,
+            "INGEST_VALKEY_HOST": "127.0.0.1",
+            "INGEST_VALKEY_PORT": str(vport),
+            "INGEST_VALKEY_PASSWORD": VALKEY_PASSWORD,
+            "RUST_LOG": "info",
+        })
+        spawn([str(service_bin)], "service", env)
+        wait_for(lambda: http("GET", f"{svc}/ready")[0] == 200, "service ready", 15)
+
+        node_env = {k: v for k, v in os.environ.items() if not k.startswith(("INGEST_", "INNGEST_"))}
+        node_env.update({
+            "PORT": str(aport),
+            "INNGEST_DEV": "0",
+            "INNGEST_BASE_URL": svc,
+            "INNGEST_SIGNING_KEY": SIGNING_KEY,
+            "INNGEST_EVENT_KEY": EVENT_KEY,
+            "INNGEST_SERVE_ORIGIN": f"http://127.0.0.1:{aport}",
+            "INNGEST_LOG_LEVEL": "debug",
+        })
+        spawn(["node", str(HERE / "app.mjs")], "app", node_env)
+        app = f"http://127.0.0.1:{aport}/api/inngest"
+        wait_for(lambda: socket.create_connection(("127.0.0.1", aport), 0.2), "node app", 10)
+
+        status, raw = http("PUT", app, key=None)
+        print(f"register: PUT {app} -> {status} {raw.decode()[:200]}")
+        if status != 200 or not json.loads(raw).get("modified", True) is not None:
+            raise RuntimeError("registration through the SDK failed")
+
+        db = sqlite3.connect(f"file:{tmp / 'e2e.sqlite'}?mode=ro", uri=True, timeout=2)
+
+        def run_ids() -> dict[str, str]:
+            return {ulid(r[0]): r[1] for r in db.execute("SELECT run_id, status FROM native_run_status")}
+
+        cases = [
+            ("multi-step", {"name": "e2e/multi", "data": {"n": 20}}, "completed",
+             {"first": {"doubled": 40}, "second": {"total": 41}, "done": True}),
+            ("caught-step-error", {"name": "e2e/caught", "data": {}}, "completed",
+             {"caught": True, "message": "boom"}),
+        ]
+        if args.with_retry:
+            cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",
+                      {"out": {"attempt": 1}}))
+
+        for name, event, want, expect in cases:
+            before = set(run_ids())
+            status, raw = http("POST", f"{svc}/e/{EVENT_KEY}", event, key=None)
+            if status != 200:
+                results[name] = f"FAIL event POST {status} {raw[:200]!r}"
+                continue
+            try:
+                rid = wait_for(lambda: next(iter(set(run_ids()) - before), None), "run creation", 15)
+                timeout = 90 if name == "retry-then-ok" else 30
+
+                def terminal():
+                    s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                    j = json.loads(body)
+                    return j if s == 200 and j["status"] in ("completed", "failed") else None
+
+                final = wait_for(terminal, f"{name} terminal", timeout)
+                got = final["status"]
+                row = db.execute("SELECT payload FROM native_finalizations WHERE run_id = ?",
+                                 (unulid(rid),)).fetchone()
+                output = json.loads(json.loads(row[0])["finish_output"]) if row else None
+                good = got == want and output == expect
+                print(f"[{name}] output: {json.dumps(output)}")
+                results[name] = ("PASS" if good else f"FAIL (want {want} {json.dumps(expect)})") + f" run={rid} status={got}"
+            except Exception as e:  # noqa: BLE001
+                results[name] = f"FAIL {e}"
+
+        db.close()
+        print()
+        for name, line in results.items():
+            print(f"{name}: {line}")
+        ok = bool(results) and all(v.startswith("PASS") for v in results.values())
+        print("\nRESULT:", "PASS" if ok else "FAIL")
+    finally:
+        for p in reversed(procs):
+            stop(p)
+        for log in logs:
+            log.close()
+        if not ok:
+            for f in sorted(tmp.glob("*.log")):
+                if f.name != "valkey.log":
+                    print(f"--- {f.name} (tail)")
+                    print("\n".join(f.read_text(errors="replace").splitlines()[-40:]))
+        if args.keep_logs:
+            print("logs kept in", tmp)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
