@@ -81,7 +81,7 @@ local function load_catalog()
   for _,f in ipairs({'runId','functionId','accountId','envId','appId'}) do if sw.source.identity[f]~=id[f] then return nil end end
   if e.kind~='claim' and e.kind~='renew' and e.kind~='scavenge' and e.kind~='mark_started' and e.kind~='continue' and e.kind~='retry' and e.kind~='terminal_intent' and e.kind~='finalize_cleanup' then return nil end
   local w={v=1,id=e.operation_id,kind=e.kind,identity=id,sched=s.schedule_sha256,source=s.source_sha256,expected=m.expected,raw=m.raw,item_id=m.item_id,item_kind=m.item_kind,next_token=m.next_token,entropy=m.entropy}
-  if not validstate(w.expected) or not str(w.raw,262144) or not positive_uuid(w.next_token) or not str(w.entropy,16) or #w.entropy~=16 or not w.entropy:match('^[0-9A-HJKMNP-TV-Z]+$') or not str(w.item_id,13) or not w.item_id:match('^[a-z0-9]+$') or w.expected.cur~=w.item_id or (w.item_kind~='start' and w.item_kind~='edge' and w.item_kind~='edge-error') then return nil end
+  if not validstate(w.expected) or not str(w.raw,262144) or not positive_uuid(w.next_token) or not str(w.entropy,16) or #w.entropy~=16 or not w.entropy:match('^[0-9A-HJKMNP-TV-Z]+$') or not str(w.item_id,13) or not w.item_id:match('^[a-z0-9]+$') or (w.expected.cur~=w.item_id and not (e.kind=='claim' and w.expected.exp==0 and w.expected.epoch>0 and w.expected.phase=='scheduled')) or (w.item_kind~='start' and w.item_kind~='edge' and w.item_kind~='edge-error') then return nil end
   if e.kind=='renew' or e.kind=='mark_started' or e.kind=='continue' or e.kind=='retry' or e.kind=='terminal_intent' or e.kind=='finalize_cleanup' then
     local owner=decode(e.semantic.expected_owner)
     if not owner or not same(owner,w.expected) or e.semantic.owner_expiry_ms~=w.expected.exp or e.send_deadline_ms>w.expected.exp then return nil end
@@ -248,6 +248,11 @@ local function operation_result_matches(e,w,result)
     if redis.sha1hex(cjson.encode(original))~=result.item_sha1 then return false end
   end
   if state.cur~=w.item_id or state.phase~=w.expected.phase then return false end
+  -- A sibling claim starts the claimed item's lineage from this operation.
+  if w.kind=='claim' and w.expected.cur~=w.item_id then
+    local current=result.lineage and result.lineage.current
+    if not current or current==cjson.null or current.id~=w.item_id or current.provenance~=w.id then return false end
+  end
   if w.kind=='claim' then
     local now=state.exp-30000
     local ready=type(p[8])=='table' and tonumber(p[8][1])

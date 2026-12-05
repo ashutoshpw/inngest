@@ -37,6 +37,21 @@ pub struct DiscoveryConfig {
     pub event_ids: Vec<String>,
 }
 
+/// Which follow-up item of a generator opcode is being encoded.
+#[derive(Clone, Copy)]
+pub(crate) enum Successor<'a> {
+    /// The edge that replays the function after a step is saved (Go
+    /// maybeEnqueueDiscoveryStep / handleStepFailed / handleGeneratorSleep).
+    Next,
+    /// Go handleGeneratorStepPlanned: asks the SDK to run one planned step.
+    /// `parent_outgoing` keeps Go's `Outgoing: edge.Outgoing`.
+    Planned { parent_outgoing: &'a str },
+    /// A sleep or waitForEvent of a parallel batch. Its step stays pending
+    /// until the item is claimed (or the pause is resumed). Go enqueues
+    /// KindSleep / KindPause items here.
+    Parked { suffix: &'static str },
+}
+
 /// Pure encoding inputs. Save/pending admission stays with the legacy caller;
 /// the atomic Continue caller determines those effects from its store capture.
 pub(crate) struct DiscoveryEncoding<'a> {
@@ -58,6 +73,7 @@ pub(crate) struct DiscoveryEncoding<'a> {
     /// Keeps a runnable item (at/wall time are `now_ms`) out of the ready scan
     /// until this time by using it as the score and pointer (WaitForEvent).
     pub hold_until_ms: Option<i64>,
+    pub successor: Successor<'a>,
 }
 
 pub struct EnqueueRequest {
@@ -125,6 +141,10 @@ struct Identifier<'a> {
 struct Edge<'a> {
     incoming: &'a str,
     outgoing: &'a str,
+    /// Go Edge.IncomingGeneratorStep: the planned step this item asks the SDK
+    /// to run.
+    #[serde(rename = "gen", skip_serializing_if = "Option::is_none")]
+    generator: Option<&'a str>,
 }
 #[derive(Serialize)]
 struct Payload<'a> {
@@ -296,6 +316,7 @@ impl EnqueueRequest {
                     edge: Edge {
                         incoming: "$trigger",
                         outgoing: "",
+                        generator: None,
                     },
                 },
                 metadata: BTreeMap::from([("user-otel-ctx", d.carrier)]),
@@ -450,6 +471,7 @@ impl EnqueueRequest {
                 event_ids: &d.event_ids,
                 run_at_ms: None,
                 hold_until_ms: None,
+                successor: Successor::Next,
             },
             clock,
         )
@@ -543,11 +565,17 @@ impl EnqueueRequest {
         } else {
             d.idempotency_key
         };
+        let (suffix, outgoing, generator) = match d.successor {
+            Successor::Next if error => ("-failure", step.step_id.as_str(), None),
+            Successor::Next => ("", step.step_id.as_str(), None),
+            Successor::Planned { parent_outgoing } => {
+                ("-plan", parent_outgoing, Some(step.step_id.as_str()))
+            }
+            Successor::Parked { suffix } => (suffix, step.step_id.as_str(), None),
+        };
         let stored_id = hash_id(&format!(
-            "{}:{key}-{}{}",
-            id.function_id,
-            step.step_id,
-            if error { "-failure" } else { "" }
+            "{}:{key}-{}{suffix}",
+            id.function_id, step.step_id
         ));
         let mut metadata = BTreeMap::new();
         if let Some(carrier) = d.carrier {
@@ -606,7 +634,8 @@ impl EnqueueRequest {
                 payload: Payload {
                     edge: Edge {
                         incoming: d.incoming,
-                        outgoing: &step.step_id,
+                        outgoing,
+                        generator,
                     },
                 },
                 metadata,

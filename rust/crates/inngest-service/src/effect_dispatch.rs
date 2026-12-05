@@ -31,8 +31,8 @@ pub use operation::{ObservedOwner, OperationDispatchResult};
 #[path = "owned_sdk.rs"]
 mod owned_sdk;
 pub use owned_sdk::{
-    OwnedSdkAuthority, OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome, OwnedSdkProposal,
-    SdkExecutionConfig,
+    OwnedHeldStep, OwnedSdkAuthority, OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome,
+    OwnedSdkProposal, SdkExecutionConfig,
 };
 
 #[path = "terminal_dispatch.rs"]

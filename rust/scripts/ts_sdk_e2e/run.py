@@ -100,6 +100,16 @@ def slept_at_least_1s(output: object) -> bool:
     return ok and 1000 <= waited < 20000
 
 
+def napped_in_parallel(output: object) -> bool:
+    """The step after Promise.all([run, sleep("2s")]) ran >= ~2s after the first."""
+    try:
+        waited = output["waitedMs"]
+    except (KeyError, TypeError):
+        return False
+    print(f"[parallel-sleep] step after the batch ran {waited} ms after the parallel step")
+    return 1500 <= waited < 20000
+
+
 def wait_for_pause(db: sqlite3.Connection, rid: str) -> None:
     wait_for(lambda: db.execute("SELECT 1 FROM native_pauses WHERE run_id = ?", (rid,)).fetchone(),
              "waitForEvent pause", 20)
@@ -203,6 +213,13 @@ def main() -> int:
              release_waiter),
             ("waiter-timeout", {"name": "e2e/wait-timeout", "data": {"id": "t-1"}}, "completed",
              {"timedOut": True}),
+            ("parallel", {"name": "e2e/parallel", "data": {}}, "completed",
+             {"sum": 6, "d": 7, "e": 8,
+              "runs": {name: 1 for name in ("pa", "pb", "pc", "sum", "pd", "pe")}}),
+            ("parallel-sleep", {"name": "e2e/parallel-sleep", "data": {}}, "completed",
+             napped_in_parallel),
+            ("parallel-error", {"name": "e2e/parallel-error", "data": {}}, "completed",
+             {"caught": True, "message": "boom"}),
         ]
         if args.with_retry:
             cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",

@@ -13,6 +13,12 @@
 //! queue item exists, and the pause state (pending, consumed, timed_out) is
 //! decided by one conditional UPDATE, so an event and the timeout never both
 //! resume the run.
+//!
+//! A wait inside a parallel batch saves no placeholder: its step is in the
+//! run's pending set and its parked item is the held edge. A match saves the
+//! event, clears the step from pending and, as Go's shouldEnqueueDiscovery,
+//! only wakes the item when nothing else is pending. Resumption runs in the
+//! worker, between queue operations.
 use crate::expression::Expression;
 use native_step_state::schedule::ScheduleStoreConfig;
 use redis::aio::MultiplexedConnection;
@@ -157,8 +163,8 @@ struct Consumed {
     created_at_ms: i64,
 }
 
-/// Moves consumed pauses into run state in Valkey, and decides timeouts when
-/// the worker claims the held edge. Each task keeps its own connection.
+/// Decides timeouts and moves consumed pauses into run state in Valkey. Owned
+/// by the worker, which keeps one connection.
 pub(crate) struct Resumer {
     pool: SqlitePool,
     config: ScheduleStoreConfig,
@@ -174,46 +180,49 @@ impl Resumer {
         }
     }
 
+    /// Called by the worker before each claim, so a held item that is about to
+    /// become due has a decided pause: still pending ones whose timeout has
+    /// come are timed out (Go: ResumePauseTimeout; the step result is `null`),
+    /// then consumed ones are applied while no item of theirs is leased.
+    pub(crate) async fn settle_due(&mut self) -> Result<(), String> {
+        let due = now_ms() + CLOCK_SLACK_MS;
+        let any: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_pauses
+             WHERE state = 'pending' AND expires_at_ms <= ?)",
+        )
+        .bind(due)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| format!("read due pauses: {error}"))?;
+        if any {
+            sqlx::query(
+                "UPDATE native_pauses SET state = 'timed_out', applied = 1
+                 WHERE state = 'pending' AND expires_at_ms <= ?",
+            )
+            .bind(due)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| format!("time out pauses: {error}"))?;
+        }
+        self.resume_consumed().await
+    }
+
     /// Applies matched events that are not yet in run state, waking the held
     /// edge so the run continues now rather than at the timeout. Go: Resume.
-    pub(crate) async fn resume_consumed(&mut self) -> Result<(), String> {
-        let rows = self.consumed("").await?;
-        for pause in rows {
+    async fn resume_consumed(&mut self) -> Result<(), String> {
+        for pause in self.consumed().await? {
             self.apply(&pause).await?;
         }
         Ok(())
     }
 
-    /// Called when the worker claims an item for `run_id`, before the SDK call.
-    /// A pause still pending whose timeout has come is timed out (Go:
-    /// ResumePauseTimeout); the step keeps its `null` result. A pause consumed
-    /// but not yet applied gets its event written first, so the replay carries
-    /// it even when the claim raced the wake.
-    pub(crate) async fn settle_claimed(&mut self, run_id: &str) -> Result<(), String> {
-        sqlx::query(
-            "UPDATE native_pauses SET state = 'timed_out', applied = 1
-             WHERE run_id = ? AND state = 'pending' AND expires_at_ms <= ?",
-        )
-        .bind(run_id)
-        .bind(now_ms() + CLOCK_SLACK_MS)
-        .execute(&self.pool)
-        .await
-        .map_err(|error| format!("time out pauses of run {run_id}: {error}"))?;
-        for pause in self.consumed(run_id).await? {
-            self.apply(&pause).await?;
-        }
-        Ok(())
-    }
-
-    async fn consumed(&self, run_id: &str) -> Result<Vec<Consumed>, String> {
+    async fn consumed(&self) -> Result<Vec<Consumed>, String> {
         let rows = sqlx::query(
             "SELECT run_id, step_id, function_id, account_id, resume_data, created_at_ms
              FROM native_pauses
-             WHERE state = 'consumed' AND applied = 0 AND (? = '' OR run_id = ?)
+             WHERE state = 'consumed' AND applied = 0
              ORDER BY created_at_ms LIMIT 64",
         )
-        .bind(run_id)
-        .bind(run_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|error| format!("read consumed pauses: {error}"))?;
@@ -249,7 +258,7 @@ impl Resumer {
             // The step is saved with the held edge; absent only until the
             // continuation lands, or for good when the run ended first.
             "NO_STEP" if now_ms() - created_at_ms > ABANDON_AFTER_MS => 2,
-            "NO_STEP" => return Ok(()),
+            "NO_STEP" | "LEASED" => return Ok(()),
             other => {
                 eprintln!("inngest-service: run {run_id} step {step_id}: pause resume {other}");
                 2
@@ -292,6 +301,8 @@ impl Resumer {
             .key("{queue}:partition:sorted")
             .key(format!("{{queue}}:accounts:{account}:partition:sorted"))
             .key("{queue}:accounts:sorted")
+            .key(format!("{{estate:{run}}}:pending:{function}:{run}"))
+            .key(format!("{{estate:{run}}}:stack:{run}"))
             .arg(step)
             .arg(data)
             .arg(function)

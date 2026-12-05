@@ -15,9 +15,12 @@ end
 if not typed(KEYS[2],'string') or not typed(KEYS[3],'hash') or not typed(KEYS[4],'hash')
   or not typed(KEYS[5],'list') or not typed(KEYS[6],'hash') or not typed(KEYS[7],'set')
   or not typed(KEYS[12],'hash') then return {} end
--- This profile has no legacy per-event list, defers or pending parallel work.
+-- This profile has no legacy per-event list or defers.
 for i=8,11 do if redis.call('EXISTS',KEYS[i])~=0 then return {} end end
-if redis.call('SCARD',KEYS[7])~=0 then return {} end
+-- Outstanding steps of a parallel batch (Go SavePending).
+if redis.call('SCARD',KEYS[7])>128 then return {} end
+local pending=redis.call('SMEMBERS',KEYS[7])
+for _,id in ipairs(pending) do if #id>1024 or not charge(#id) then return {} end end
 local eventlen=redis.call('STRLEN',KEYS[2])
 if eventlen==0 or eventlen>262144 or not charge(eventlen) then return {} end
 local function hash(k,maxcount,maxvalue)
@@ -48,4 +51,4 @@ for i=0,count-1 do
 end
 local itemlen=redis.call('HSTRLEN',KEYS[12],ARGV[1])
 if itemlen==0 or itemlen>262144 or not charge(itemlen) then return {} end
-return {redis.call('GET',KEYS[2]),metadata,actions,inputs,stack,redis.call('HGET',KEYS[12],ARGV[1])}
+return {redis.call('GET',KEYS[2]),metadata,actions,inputs,stack,redis.call('HGET',KEYS[12],ARGV[1]),pending}

@@ -67,6 +67,9 @@ struct Identifier {
 struct Edge {
     incoming: String,
     outgoing: String,
+    /// Go Edge.IncomingGeneratorStep; a retried planned step keeps its target.
+    #[serde(default, rename = "gen", skip_serializing_if = "Option::is_none")]
+    generator: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

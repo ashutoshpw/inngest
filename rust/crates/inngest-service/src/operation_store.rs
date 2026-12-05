@@ -872,7 +872,11 @@ pub(crate) async fn reconcile_continue(
         return Err(StoreError::InvalidProof);
     }
     let reason = match continuation.successor.as_str() {
-        "new" | "preserved" if continuation.go_effects && continuation.blocked_reason.is_none() => {
+        // "planned" / "pending": a parallel batch was enqueued, or one of its
+        // steps was saved while others are outstanding (no discovery yet).
+        "new" | "preserved" | "planned" | "pending"
+            if continuation.go_effects && continuation.blocked_reason.is_none() =>
+        {
             None
         }
         "none"

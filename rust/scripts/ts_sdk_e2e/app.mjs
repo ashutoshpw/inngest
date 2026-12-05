@@ -86,7 +86,70 @@ const waiterTimeout = inngest.createFunction(
   },
 );
 
-export const functions = [multiStep, retryThenOk, caught, sleeper, waiter, waiterTimeout];
+// Promise.all: StepPlanned opcodes, one SDK call per planned step (stepId) and
+// one discovery after the last. `runs` counts callback executions: each once.
+const runs = {};
+const counted = (id, value) => () => {
+  runs[id] = (runs[id] ?? 0) + 1;
+  return value;
+};
+const parallel = inngest.createFunction(
+  { id: "parallel", triggers: [{ event: "e2e/parallel" }] },
+  async ({ step }) => {
+    const [a, b, c] = await Promise.all([
+      step.run("pa", counted("pa", 1)),
+      step.run("pb", counted("pb", 2)),
+      step.run("pc", counted("pc", 3)),
+    ]);
+    const sum = await step.run("sum", counted("sum", a + b + c));
+    const [d, e] = await Promise.all([
+      step.run("pd", counted("pd", sum + 1)),
+      step.run("pe", counted("pe", sum + 2)),
+    ]);
+    return { sum, d, e, runs };
+  },
+);
+
+const parallelSleep = inngest.createFunction(
+  { id: "parallel-sleep", triggers: [{ event: "e2e/parallel-sleep" }] },
+  async ({ step }) => {
+    const [a] = await Promise.all([
+      step.run("a", () => Date.now()),
+      step.sleep("nap", "2s"),
+    ]);
+    const b = await step.run("b", () => Date.now());
+    return { waitedMs: b - a };
+  },
+);
+
+const parallelError = inngest.createFunction(
+  { id: "parallel-error", retries: 0, triggers: [{ event: "e2e/parallel-error" }] },
+  async ({ step }) => {
+    try {
+      await Promise.all([
+        step.run("ok", () => "fine"),
+        step.run("boom", () => {
+          throw new NonRetriableError("boom");
+        }),
+      ]);
+    } catch (err) {
+      return { caught: true, message: String(err.message) };
+    }
+    return { caught: false };
+  },
+);
+
+export const functions = [
+  multiStep,
+  retryThenOk,
+  caught,
+  sleeper,
+  waiter,
+  waiterTimeout,
+  parallel,
+  parallelSleep,
+  parallelError,
+];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 
 const port = Number(process.env.PORT);

@@ -51,7 +51,8 @@ local function ol_result(r)
   elseif not ol_current(l.current) or l.current.id~=r.state.cur or l.current.sha1~=r.item_sha1 or l.current.generation~=r.generation then return false end
   local c=r.continuation
   if not ol_absent(c) then
-    if not ol_fields(c,{v=true,save=true,has_pending=true,successor=true,blocked_reason=true,go_effects=true}) or type(c.go_effects)~='boolean' or (c.v~=1 and c.v~=2) or (type(c.has_pending)~='boolean' and not (c.has_pending==cjson.null and c.save=='not_applied' and c.successor=='not_applied')) or (c.save~='new' and c.save~='same' and c.save~='different' and c.save~='not_applied') or (c.successor~='new' and c.successor~='preserved' and c.successor~='none' and c.successor~='not_applied') then return false end
+    if not ol_fields(c,{v=true,save=true,has_pending=true,successor=true,blocked_reason=true,go_effects=true}) or type(c.go_effects)~='boolean' or (c.v~=1 and c.v~=2 and c.v~=3) or (type(c.has_pending)~='boolean' and not (c.has_pending==cjson.null and c.save=='not_applied' and c.successor=='not_applied')) or (c.save~='new' and c.save~='same' and c.save~='different' and c.save~='not_applied') or (c.successor~='new' and c.successor~='preserved' and c.successor~='none' and c.successor~='not_applied' and c.successor~='pending' and c.successor~='planned') then return false end
+    if c.successor~='not_applied' and (c.v==3)~=(c.successor=='planned') then return false end
     -- Save/pending/effect modes are closed by the writer, not independent flags.
     -- In particular error duplicates never discover, even on a seen collision.
     if (c.save=='not_applied')~=(c.has_pending==cjson.null) or (c.save=='different' and c.has_pending~=false) then return false end
@@ -61,6 +62,8 @@ local function ol_result(r)
     if c.go_effects and not ol_integer(r.started_at_ms,315532800000,4102444800000) then return false end
     if c.successor=='none' then return c.go_effects and c.has_pending==false and empty and r.state.phase=='blocked' and c.blocked_reason=='duplicate_no_viable_successor' and c.save~='not_applied' end
     if c.successor=='not_applied' then return not c.go_effects and r.state.exp>0 and r.state.phase=='blocked' and not empty and type(c.blocked_reason)=='string' and #c.blocked_reason>0 end
+    -- A released predecessor: a batch was planned, or its steps are pending.
+    if c.successor=='pending' or c.successor=='planned' then return c.go_effects and r.state.phase=='scheduled' and not empty and r.state.exp==0 and ol_absent(c.blocked_reason) and type(c.has_pending)=='boolean' and (c.successor=='planned' or c.has_pending) end
     if not c.go_effects or r.state.phase~='scheduled' or empty or r.state.exp~=0 or c.has_pending or not ol_absent(c.blocked_reason) then return false end
     -- Successful handoffs own a successor; blocked results above may retain
     -- an opposite-kind predecessor or no current item. Never cross their modes.
@@ -116,7 +119,8 @@ local function ol_record(key,initial,state,lastid)
     if cur.kind=='start' and cur.incoming=='$trigger' and cur.outgoing=='' then return last end
     return nil
   end
-  if (origin.kind~='continue' and origin.kind~='retry') or ol_absent(origin.result.lineage) or not ol_current(origin.result.lineage.current) then return nil end
+  -- A claim of another item of a parallel batch starts that item's lineage.
+  if (origin.kind~='continue' and origin.kind~='retry' and origin.kind~='claim') or ol_absent(origin.result.lineage) or not ol_current(origin.result.lineage.current) then return nil end
   local a=origin.result.lineage.current
   for _,f in ipairs({'id','kind','incoming','outgoing','job_id','provenance'}) do if a[f]~=cur[f] then return nil end end
   return last

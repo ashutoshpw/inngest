@@ -409,6 +409,15 @@ impl Harness {
             .unwrap()
     }
 
+    async fn valkey(&self) -> redis::aio::MultiplexedConnection {
+        let config = &self._store.config;
+        redis::Client::open(format!("redis://:{}@{}/", config.password, config.address))
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap()
+    }
+
     async fn shutdown(self) {
         self.stop.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), self.service)
@@ -1055,5 +1064,290 @@ async fn event_after_the_timeout_does_not_resume_again() {
     );
     assert_eq!(harness.pause_state().await, "timed_out");
     assert_eq!(harness.finish_output().await, json!({"done":true}));
+    harness.shutdown().await;
+}
+
+// Parallel steps (`Promise.all`). Go: HandleGeneratorResponse saves the pending
+// step IDs and enqueues one item per planned step; the SDK is asked for each by
+// `stepId`, and discovery runs once, when nothing is pending.
+
+/// (`stepId` query value, request body) of every SDK call. "step" is discovery.
+type Calls = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+/// Status, `x-inngest-no-retry`, body.
+type StubReply = (u16, bool, String);
+
+/// The first discovery returns `plan`; later ones finish the run. A planned
+/// step call is answered by `step(step_id, n)`, `n` counting planned calls.
+fn parallel_stub<F>(calls: Calls, plan: &'static str, step: F) -> Router
+where
+    F: Fn(&str, usize) -> StubReply + Clone + Send + Sync + 'static,
+{
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(
+            move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                  body: axum::body::Bytes| {
+                let (calls, step) = (calls.clone(), step.clone());
+                async move {
+                    let step_id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
+                        .unwrap();
+                    let (discoveries, planned) = {
+                        let mut calls = calls.lock().unwrap();
+                        let discoveries = calls.iter().filter(|c| c.0 == "step").count();
+                        let planned = calls.len() - discoveries;
+                        calls.push((step_id.clone(), serde_json::from_slice(&body).unwrap()));
+                        (discoveries, planned)
+                    };
+                    let (status, no_retry, text) = if step_id != "step" {
+                        step(&step_id, planned)
+                    } else if discoveries == 0 {
+                        (206, false, plan.to_owned())
+                    } else {
+                        (200, false, r#"{"done":true}"#.to_owned())
+                    };
+                    let status = axum::http::StatusCode::from_u16(status).unwrap();
+                    let mut response = (status, text).into_response();
+                    let headers = response.headers_mut();
+                    headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                    headers.insert("x-inngest-req-version", "2".parse().unwrap());
+                    if no_retry {
+                        headers.insert("x-inngest-no-retry", "true".parse().unwrap());
+                    }
+                    response
+                }
+            },
+        ),
+    )
+}
+
+fn step_ran(id: &str) -> StubReply {
+    (
+        206,
+        false,
+        format!(r#"[{{"op":"StepRun","id":"{id}","name":"{id}","data":"{id}-out"}}]"#),
+    )
+}
+
+fn request_failed(no_retry: bool) -> StubReply {
+    (500, no_retry, r#"{"error":"boom"}"#.to_owned())
+}
+
+const PLAN_AB: &str =
+    r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"StepPlanned","id":"b","name":"b"}]"#;
+
+fn step_ids(calls: &[(String, serde_json::Value)]) -> Vec<&str> {
+    calls.iter().map(|c| c.0.as_str()).collect()
+}
+
+/// The run is done and no further SDK call (a second discovery) follows.
+async fn assert_completed_once(harness: &Harness, calls: &Calls, expected: usize) {
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"done":true}));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), expected, "{:?}", step_ids(&calls));
+}
+
+#[tokio::test]
+async fn parallel_steps_completing_out_of_order_discover_once() {
+    let calls: Calls = Default::default();
+    // The first planned call fails retryably, so the other step finishes first
+    // and only the failed item is run again.
+    let stub = parallel_stub(calls.clone(), PLAN_AB, |id, n| {
+        if n == 0 {
+            request_failed(false)
+        } else {
+            step_ran(id)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 10).await;
+    assert_completed_once(&harness, &calls, 5).await;
+    {
+        let calls = calls.lock().unwrap();
+        let ids = step_ids(&calls);
+        let (first, second) = (ids[1], ids[2]);
+        assert_ne!(first, second);
+        assert_eq!(ids, ["step", first, second, first, "step"]);
+        assert_eq!(calls[1].1["ctx"]["disable_immediate_execution"], true);
+        assert_eq!(calls[1].1["ctx"]["attempt"], 0);
+        assert_eq!(calls[2].1["ctx"]["attempt"], 0);
+        assert_eq!(calls[3].1["ctx"]["attempt"], 1);
+        assert_eq!(
+            calls[3].1["steps"][second],
+            json!({"data": format!("{second}-out")})
+        );
+        let last = &calls[4].1;
+        assert_eq!(last["ctx"]["disable_immediate_execution"], false);
+        assert_eq!(last["steps"]["a"], json!({"data":"a-out"}));
+        assert_eq!(last["steps"]["b"], json!({"data":"b-out"}));
+        assert_eq!(last["ctx"]["stack"]["stack"], json!([second, first]));
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn erroring_parallel_step_waits_for_its_siblings_before_discovery() {
+    let calls: Calls = Default::default();
+    // Go handleStepError: the saved error has the same pending-steps gate.
+    let stub = parallel_stub(calls.clone(), PLAN_AB, |id, n| {
+        if n == 0 {
+            (
+                206,
+                true,
+                format!(
+                    r#"[{{"op":"StepError","id":"{id}","name":"{id}","error":{{"name":"Error","message":"bad"}}}}]"#
+                ),
+            )
+        } else {
+            step_ran(id)
+        }
+    });
+    let harness = Harness::start(stub).await;
+    assert_completed_once(&harness, &calls, 4).await;
+    {
+        let calls = calls.lock().unwrap();
+        let ids = step_ids(&calls);
+        assert_eq!((ids[0], ids[3]), ("step", "step"));
+        assert_eq!(calls[3].1["steps"][ids[1]]["error"]["message"], "bad");
+        assert_eq!(
+            calls[3].1["steps"][ids[2]],
+            json!({"data": format!("{}-out", ids[2])})
+        );
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_retriable_request_failure_of_a_parallel_step_fails_the_run() {
+    let calls: Calls = Default::default();
+    let stub = parallel_stub(calls.clone(), PLAN_AB, |_, _| request_failed(true));
+    let harness = Harness::start(stub).await;
+    harness.wait_status("failed").await;
+    // The queued sibling is removed with the run, never executed.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert_eq!(harness.finish_status().await, "Failed");
+    let mut connection = harness.valkey().await;
+    let items: usize = redis::cmd("HLEN")
+        .arg("{queue}:queue:item")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(items, 0);
+    harness.shutdown().await;
+}
+
+const PLAN_STEP_AND_SLEEP: &str = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"Sleep","id":"nap","name":"2s","opts":{"duration":"2s"}}]"#;
+
+#[tokio::test]
+async fn parallel_sleep_finishing_last_triggers_the_discovery() {
+    let calls: Calls = Default::default();
+    let stub = parallel_stub(calls.clone(), PLAN_STEP_AND_SLEEP, |id, _| step_ran(id));
+    let started = std::time::Instant::now();
+    let harness = Harness::start(stub).await;
+    assert_completed_once(&harness, &calls, 3).await;
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(step_ids(&calls), ["step", "a", "step"]);
+        assert_eq!(calls[2].1["steps"]["a"], json!({"data":"a-out"}));
+        assert_eq!(calls[2].1["steps"]["nap"], json!({"data":null}));
+        assert_eq!(calls[2].1["ctx"]["stack"]["stack"], json!(["a", "nap"]));
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_sleep_waking_first_does_not_trigger_discovery() {
+    let calls: Calls = Default::default();
+    // The step's retry (15s default backoff / 4) lands after the 2s sleep.
+    let stub = parallel_stub(calls.clone(), PLAN_STEP_AND_SLEEP, |id, n| {
+        if n == 0 {
+            request_failed(false)
+        } else {
+            step_ran(id)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 4).await;
+    assert_completed_once(&harness, &calls, 4).await;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(step_ids(&calls), ["step", "a", "a", "step"]);
+        assert_eq!(calls[2].1["steps"]["nap"], json!({"data":null}));
+        assert_eq!(calls[3].1["ctx"]["stack"]["stack"], json!(["nap", "a"]));
+    }
+    harness.shutdown().await;
+}
+
+fn plan_step_and_wait(timeout: &str) -> &'static str {
+    format!(
+        r#"[{{"op":"StepPlanned","id":"a","name":"a"}},{{"id":"wait","op":"WaitForEvent","name":"svc/continue","opts":{{"timeout":"{timeout}"}}}}]"#
+    )
+    .leak()
+}
+
+#[tokio::test]
+async fn parallel_wait_matched_while_a_step_is_outstanding_discovers_once() {
+    let calls: Calls = Default::default();
+    // Step "a" fails once, so the event arrives while it is still pending.
+    let stub = parallel_stub(calls.clone(), plan_step_and_wait("30s"), |id, n| {
+        if n == 0 {
+            request_failed(false)
+        } else {
+            step_ran(id)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 5).await;
+    harness.wait_pause().await;
+    harness.send("svc/continue", json!({"n": 5})).await;
+    assert_completed_once(&harness, &calls, 4).await;
+    assert_eq!(harness.pause_state().await, "consumed");
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(step_ids(&calls), ["step", "a", "a", "step"]);
+        assert_eq!(calls[3].1["steps"]["wait"]["data"], json!({"n": 5}));
+        assert_eq!(calls[3].1["steps"]["a"], json!({"data":"a-out"}));
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_wait_matched_last_wakes_the_discovery() {
+    let calls: Calls = Default::default();
+    let stub = parallel_stub(calls.clone(), plan_step_and_wait("30s"), |id, _| {
+        step_ran(id)
+    });
+    let harness = Harness::start(stub).await;
+    harness.wait_pause().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(calls.lock().unwrap().len(), 2, "discovery before the event");
+    harness.send("svc/continue", json!({"n": 7})).await;
+    assert_completed_once(&harness, &calls, 3).await;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(step_ids(&calls), ["step", "a", "step"]);
+        assert_eq!(calls[2].1["steps"]["wait"]["data"], json!({"n": 7}));
+        assert_eq!(calls[2].1["ctx"]["disable_immediate_execution"], false);
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_wait_timeout_resumes_with_null() {
+    let calls: Calls = Default::default();
+    let stub = parallel_stub(calls.clone(), plan_step_and_wait("2s"), |id, _| {
+        step_ran(id)
+    });
+    let harness = Harness::start(stub).await;
+    assert_completed_once(&harness, &calls, 3).await;
+    assert_eq!(harness.pause_state().await, "timed_out");
+    assert_eq!(
+        calls.lock().unwrap()[2].1["steps"]["wait"],
+        json!({"data":null})
+    );
     harness.shutdown().await;
 }

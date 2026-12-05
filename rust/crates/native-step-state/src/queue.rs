@@ -545,6 +545,7 @@ impl PreparedQueueOperation {
                 witness_facts["generated"]["trace"]
                     .as_str()
                     .ok_or(OperationError::InvalidSource)?,
+                &operation.raw,
             )?;
             if operation.continuation.as_ref().is_none_or(|c| {
                 c.generated.prepared_at_ms >= e.send_deadline_ms
@@ -589,7 +590,8 @@ impl PreparedQueueOperation {
                 operation.item_kind.as_str(),
                 "start" | "edge" | "edge-error"
             )
-            || operation.expected.cur != operation.item_id
+            || (operation.expected.cur != operation.item_id
+                && !(e.kind == OperationKind::Claim && claimable_sibling(&operation.expected)))
             || operation.item_id.is_empty()
             || operation.item_id.len() > 13
             || !operation
@@ -692,6 +694,7 @@ impl PreparedQueueOperation {
         self.operation.continuation.as_ref().map(|c| match c.v {
             2 => ContinuationKind::OrdinarySuccess,
             3 => ContinuationKind::ErrorCheckpoint,
+            4 => ContinuationKind::ParallelPlan,
             _ => unreachable!("validated continuation version"),
         })
     }
@@ -1594,6 +1597,10 @@ pub(crate) fn valid_result(result: &OperationResult, request: &PreparedQueueOper
         Some(started) => result.started_at_ms == started,
         None => false,
     };
+    // A claim of another item of a parallel batch (`cur` differs) starts that
+    // item's lineage from this operation.
+    let sibling = request.stored.envelope().kind == OperationKind::Claim
+        && operation.expected.cur != operation.item_id;
     let prior_lineage = prestate
         .as_ref()
         .and_then(|p| p.get(3))
@@ -1603,6 +1610,29 @@ pub(crate) fn valid_result(result: &OperationResult, request: &PreparedQueueOper
         .and_then(|r| r.get("lineage").cloned())
         .and_then(|l| serde_json::from_value::<OwnerLineageV1>(l).ok());
     match (prior_lineage, result.lineage.as_ref()) {
+        (_, after) if sibling => {
+            let Some(current) = after.and_then(|l| l.current.as_ref()) else {
+                return false;
+            };
+            let Some(item) = original_item.as_ref() else {
+                return false;
+            };
+            let witness = serde_json::from_str::<Value>(&request.source.witness).ok();
+            let job = item["jobID"]
+                .as_str()
+                .or_else(|| witness.as_ref().and_then(|w| w["job_id"].as_str()));
+            if current.id != operation.item_id
+                || current.provenance != request.id()
+                || current.kind != operation.item_kind
+                || item["data"]["payload"]["edge"]["incoming"].as_str()
+                    != Some(current.incoming.as_str())
+                || item["data"]["payload"]["edge"]["outgoing"].as_str()
+                    != Some(current.outgoing.as_str())
+                || job != Some(current.job_id.as_str())
+            {
+                return false;
+            }
+        }
         (None, None) => {}
         (Some(mut before), Some(after)) => {
             let Some(current) = before.current.as_mut() else {
@@ -1753,7 +1783,6 @@ fn decode_candidate(
     }
     let kind = text("/data/kind")?.to_owned();
     if !matches!(kind.as_str(), "start" | "edge" | "edge-error")
-        || get(9)? != item_id
         || !matches!(get(8)?, "scheduled" | "finalizing")
     {
         return Ok(None);
@@ -1773,6 +1802,9 @@ fn decode_candidate(
     if raw.len() > 262144 || state.epoch > MAX {
         return Err(invalid());
     }
+    if state.cur != item_id && !claimable_sibling(&state) {
+        return Ok(None);
+    }
     Ok(Some(QueueCandidate {
         identity,
         sched: get(1)?.into(),
@@ -1783,6 +1815,11 @@ fn decode_candidate(
         kind,
         scan_time_ms,
     }))
+}
+
+/// An unleased, started record: any queued item of the run may be claimed.
+fn claimable_sibling(state: &OwnerState) -> bool {
+    state.phase == "scheduled" && state.exp == 0 && state.epoch > 0 && !state.cur.is_empty()
 }
 
 /// DATA-only first-claim capacity check. No candidate, owner, applied receipt or

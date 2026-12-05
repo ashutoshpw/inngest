@@ -140,7 +140,8 @@ fn generators_validate_before_profile_admission_and_preserve_raw_facts() {
             );
             continue;
         }
-        if expected.len() > 1 || c.name == "parallel-wait" {
+        // Batches carrying results stay refused.
+        if expected.len() > 1 {
             assert_eq!(
                 result.unwrap_err().error,
                 SdkResponseError::UnsupportedParallel,
@@ -157,6 +158,14 @@ fn generators_validate_before_profile_admission_and_preserve_raw_facts() {
             continue;
         }
         let expected = &expected[0];
+        if expected.op == "StepPlanned" {
+            let SdkDisposition::Parallel(ops) = result.unwrap().disposition else {
+                panic!("{}", c.name)
+            };
+            assert_eq!(ops.len(), 1, "{}", c.name);
+            assert_eq!(ops[0].id, expected.id, "{}", c.name);
+            continue;
+        }
         if !matches!(
             expected.op.as_str(),
             "StepRun" | "StepError" | "StepFailed" | "Sleep"
@@ -624,4 +633,36 @@ fn run_complete_opcode_is_the_function_output() {
         d.disposition,
         SdkDisposition::RunComplete(ParsedOutput::Empty)
     ));
+}
+
+#[test]
+fn parallel_batches_admit_planned_sleep_and_wait_opcodes_only() {
+    let body = br#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"Sleep","id":"b","opts":{"duration":"1s"}},{"op":"WaitForEvent","id":"c","opts":{"event":"x/y","timeout":"1m","parallelMode":"wait"}}]"#;
+    let SdkDisposition::Parallel(ops) = decode(response(206, body)).unwrap().disposition else {
+        panic!("expected a parallel batch")
+    };
+    assert_eq!(
+        ops.iter().map(|op| op.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    for refused in [
+        br#"[{"op":"StepPlanned","id":"a"},{"op":"StepPlanned","id":"a"}]"#.as_slice(),
+        br#"[{"op":"StepPlanned","id":"a"},{"op":"StepPlanned"}]"#,
+        br#"[{"op":"StepPlanned","id":"a"},{"op":"InvokeFunction","id":"b"}]"#,
+        br#"[{"op":"StepPlanned","id":"a","opts":{"parallelMode":"race"}}]"#,
+    ] {
+        assert_eq!(
+            decode(response(206, refused)).unwrap_err().error,
+            SdkResponseError::UnsupportedParallel
+        );
+    }
+    assert_eq!(
+        decode(response(
+            206,
+            br#"[{"op":"StepPlanned","id":"a"},{"op":"Sleep","id":"b","opts":{"duration":"soon"}}]"#
+        ))
+        .unwrap_err()
+        .error,
+        SdkResponseError::InvalidSleep
+    );
 }

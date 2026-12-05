@@ -101,6 +101,15 @@ pub struct OwnedSdkFailure {
 pub enum OwnedSdkOutcome {
     Response(Box<OwnedSdkProposal>),
     Failure(OwnedSdkFailure),
+    /// The claimed item is the due sleep / waitForEvent timeout of a parallel
+    /// batch. There is no SDK call: its step completes with `null`.
+    Held(OwnedHeldStep),
+}
+
+pub struct OwnedHeldStep {
+    pub step_id: String,
+    request_version: i64,
+    authority: OwnedSdkAuthority,
 }
 
 impl std::fmt::Debug for OwnedSdkProposal {
@@ -199,6 +208,10 @@ struct SdkSnapshot {
     die: bool,
     state_size: usize,
     edge_step: String,
+    /// `edge.outgoing`; a parallel plan keeps it on the items it creates.
+    outgoing: String,
+    /// Set when the item is a parked sleep / wait of a parallel batch.
+    held: Option<String>,
     attempt: u32,
     max_attempts: u32,
     generation: u64,
@@ -232,6 +245,16 @@ impl EffectDispatcher {
                 {
                     return Err(DispatchError::Closed);
                 }
+                if let sdk_response::SdkDisposition::Parallel(ops) = &response.disposition {
+                    return state
+                        .continue_parallel(
+                            ops,
+                            response.source.request_version,
+                            owner,
+                            &mut _invocation,
+                        )
+                        .await;
+                }
                 // StepRun saves data; an exhausted StepError / StepFailed saves the
                 // error (Go handleStepFailed) and enqueues an edge-error item.
                 // Sleep saves null and enqueues the next edge at the wake time
@@ -254,44 +277,12 @@ impl EffectDispatcher {
                 let snapshot = state.sdk_snapshot(&facts, &authority.owner).await?;
                 let authority = state.http_authority(authority.owner).await?;
                 let sleep_until = match &response.disposition {
-                    sdk_response::SdkDisposition::Sleep(opcode) => {
-                        let now_ms = system_now_ms();
-                        let duration = opcode
-                            .sleep_duration(now_ms)
-                            .map_err(|_| DispatchError::Invariant)?;
-                        Some(now_ms.saturating_add(
-                            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
-                        ))
-                    }
+                    sdk_response::SdkDisposition::Sleep(opcode) => Some(sleep_wake_ms(opcode)?),
                     _ => None,
                 };
                 let hold_until = match &response.disposition {
                     sdk_response::SdkDisposition::WaitForEvent(opcode) => {
-                        let wait = opcode
-                            .wait_for_event(system_now_ms())
-                            .map_err(|_| DispatchError::Invariant)?;
-                        let identity = facts.retained.source.identity();
-                        let trigger_event = snapshot
-                            .events
-                            .first()
-                            .and_then(|event| std::str::from_utf8(event).ok())
-                            .ok_or(DispatchError::Invariant)?;
-                        let expires_at_ms = crate::pause::create(
-                            &state.pool,
-                            &crate::pause::NewPause {
-                                run_id: &identity.run_id,
-                                step_id: &opcode.id,
-                                function_id: &identity.function_id,
-                                account_id: &identity.account_id,
-                                event_name: &wait.event,
-                                expression: wait.expression.as_deref(),
-                                trigger_event,
-                                expires_at_ms: wait.expires_at_ms,
-                            },
-                        )
-                        .await
-                        .map_err(|_| DispatchError::Store)?;
-                        Some(expires_at_ms)
+                        Some(state.create_pause(opcode, &facts, &snapshot).await?)
                     }
                     _ => None,
                 };
@@ -395,6 +386,78 @@ impl EffectDispatcher {
         .await
         .map_err(OwnedSdkError::Dispatch)
     }
+    /// Go: executor.Execute on a due KindSleep item (SaveStep(null)) and
+    /// ResumePauseTimeout, for a member of a parallel batch. The continuation
+    /// only enqueues discovery when nothing else is pending.
+    pub async fn continue_held_step(
+        &self,
+        held: OwnedHeldStep,
+    ) -> Result<OperationDispatchResult, OwnedSdkError> {
+        self.bounded_http(move |state| {
+            Box::pin(async move {
+                let OwnedHeldStep {
+                    step_id,
+                    request_version,
+                    authority,
+                } = held;
+                let (owner, mut invocation) = authority.into_parts();
+                if !Arc::ptr_eq(&invocation.closed, &state.policy.closed)
+                    || !state
+                        .sdk_invocations
+                        .get(owner.run_id())
+                        .and_then(std::sync::Weak::upgrade)
+                        .is_some_and(|r| Arc::ptr_eq(&r, &invocation._reservation))
+                {
+                    return Err(DispatchError::Closed);
+                }
+                let authority = state.http_authority(owner).await?;
+                let (facts, running) = state.http_facts(authority.owner.run_id()).await?;
+                if !running {
+                    return Err(DispatchError::Closed);
+                }
+                let snapshot = state.sdk_snapshot(&facts, &authority.owner).await?;
+                let authority = state.http_authority(authority.owner).await?;
+                let raw_data = Some(b"null".as_slice());
+                let prepared = state
+                    .queue
+                    .prepare_continue(
+                        &authority.owner.native,
+                        native_step_state::continuation::OrdinaryStepRun {
+                            id: &step_id,
+                            raw_data,
+                            negotiated_request_version: request_version,
+                            metadata_delta: 0,
+                        },
+                    )
+                    .await;
+                let prepared = state.preparation(prepared)?.ok_or(DispatchError::Closed)?;
+                let successor_reader_size = state.successor_reader_size(&prepared).await?;
+                let output = native_step_state::prepare_step_run_output(
+                    &step_id,
+                    raw_data,
+                    native_step_state::StepOutputLimits {
+                        max_step_output_bytes:
+                            native_step_state::continuation::MAX_ORDINARY_OUTPUT_BYTES,
+                        loaded_state_bytes: 0,
+                        state_limit: None,
+                    },
+                )
+                .map_err(|_| DispatchError::Invariant)?;
+                validate_prospective_replay(
+                    &snapshot,
+                    &facts,
+                    &step_id,
+                    output.output(),
+                    request_version,
+                    &prepared,
+                    successor_reader_size,
+                )?;
+                state.arm_continue(prepared, &facts, &mut invocation).await
+            })
+        })
+        .await
+        .map_err(OwnedSdkError::Dispatch)
+    }
     /// Go: queue process retry path (Requeue with attempt+1 at the backoff or
     /// Retry-After time). Requeues the SAME claimed item and releases its lease.
     pub async fn retry_owned_sdk(
@@ -464,6 +527,8 @@ impl EffectDispatcher {
     ) -> Result<OwnedSdkProposal, OwnedSdkError> {
         match self.execute_owned_sdk_outcome(owner, config).await? {
             OwnedSdkOutcome::Response(proposal) => Ok(*proposal),
+            // This entry point only returns SDK responses.
+            OwnedSdkOutcome::Held(_) => Err(OwnedSdkError::Refused),
             // Dropping the authority closes the dispatcher, as before.
             OwnedSdkOutcome::Failure(OwnedSdkFailure { failure, .. }) => {
                 Err(match failure.class() {
@@ -516,6 +581,16 @@ impl EffectDispatcher {
             facts,
             snapshot,
         } = permit;
+        if let Some(step_id) = &snapshot.held {
+            return Ok(OwnedSdkOutcome::Held(OwnedHeldStep {
+                step_id: step_id.clone(),
+                request_version: snapshot.rv,
+                authority: OwnedSdkAuthority {
+                    owner: authority.owner,
+                    invocation,
+                },
+            }));
+        }
         let mut cancellation = CancellationFence::new(&authority.closed);
         let source = &facts.retained.source;
         let request_id = dispatch_request_id(
@@ -693,6 +768,86 @@ impl State {
             reconciled: false,
         }))
     }
+    /// Go: handleGeneratorWaitForEvent writes the pause; returns its expiry.
+    async fn create_pause(
+        &mut self,
+        opcode: &sdk_response::GeneratorOpcode,
+        facts: &TrustedRunFacts,
+        snapshot: &SdkSnapshot,
+    ) -> Result<i64, DispatchError> {
+        let wait = opcode
+            .wait_for_event(system_now_ms())
+            .map_err(|_| DispatchError::Invariant)?;
+        let identity = facts.retained.source.identity();
+        let trigger_event = snapshot
+            .events
+            .first()
+            .and_then(|event| std::str::from_utf8(event).ok())
+            .ok_or(DispatchError::Invariant)?;
+        crate::pause::create(
+            &self.pool,
+            &crate::pause::NewPause {
+                run_id: &identity.run_id,
+                step_id: &opcode.id,
+                function_id: &identity.function_id,
+                account_id: &identity.account_id,
+                event_name: &wait.event,
+                expression: wait.expression.as_deref(),
+                trigger_event,
+                expires_at_ms: wait.expires_at_ms,
+            },
+        )
+        .await
+        .map_err(|_| DispatchError::Store)
+    }
+
+    /// Go: HandleGeneratorResponse for a batch: handleGeneratorStepPlanned,
+    /// handleGeneratorSleep and handleGeneratorWaitForEvent each add one item.
+    async fn continue_parallel(
+        &mut self,
+        ops: &[sdk_response::GeneratorOpcode],
+        request_version: i64,
+        owner: ObservedOwner,
+        invocation: &mut SdkInvocationGuard,
+    ) -> Result<OperationDispatchResult, DispatchError> {
+        use native_step_state::continuation::{PlanBatch, PlanStep, PlanWake};
+        let authority = self.http_authority(owner).await?;
+        let (facts, running) = self.http_facts(authority.owner.run_id()).await?;
+        if !running {
+            return Err(DispatchError::Closed);
+        }
+        let snapshot = self.sdk_snapshot(&facts, &authority.owner).await?;
+        let mut steps = Vec::with_capacity(ops.len());
+        for opcode in ops {
+            let wake = match opcode.op.as_str() {
+                "StepPlanned" => PlanWake::Run,
+                "Sleep" => PlanWake::SleepUntil(sleep_wake_ms(opcode)?),
+                "WaitForEvent" => {
+                    PlanWake::WaitUntil(self.create_pause(opcode, &facts, &snapshot).await?)
+                }
+                _ => return Err(DispatchError::Invariant),
+            };
+            steps.push(PlanStep {
+                id: &opcode.id,
+                wake,
+            });
+        }
+        let authority = self.http_authority(authority.owner).await?;
+        let prepared = self
+            .queue
+            .prepare_plan_continue(
+                &authority.owner.native,
+                PlanBatch {
+                    steps: &steps,
+                    parent_outgoing: &snapshot.outgoing,
+                    negotiated_request_version: request_version,
+                },
+            )
+            .await;
+        let prepared = self.preparation(prepared)?.ok_or(DispatchError::Closed)?;
+        self.arm_continue(prepared, &facts, invocation).await
+    }
+
     pub(super) async fn http_facts(
         &mut self,
         run: &str,
@@ -847,7 +1002,7 @@ fn snapshot_from_redis(
     owner: &ObservedOwner,
 ) -> Result<SdkSnapshot, DispatchError> {
     use redis::from_redis_value;
-    if raw.len() != 6 {
+    if raw.len() != 7 {
         return Err(DispatchError::Invariant);
     }
     let events_raw: Vec<u8> =
@@ -862,6 +1017,8 @@ fn snapshot_from_redis(
         from_redis_value(raw[4].clone()).map_err(|_| DispatchError::Invariant)?;
     let item_raw: Vec<u8> =
         from_redis_value(raw[5].clone()).map_err(|_| DispatchError::Invariant)?;
+    let pending: Vec<String> =
+        from_redis_value(raw[6].clone()).map_err(|_| DispatchError::Invariant)?;
     let invariant = || DispatchError::Invariant;
     // Mirror the snapshot reader's charged bytes, including input and metadata
     // hashes that are not all present in the downstream request body.
@@ -871,6 +1028,7 @@ fn snapshot_from_redis(
         .chain(actions.iter().map(|(k, v)| k.len() + v.len()))
         .chain(inputs.iter().map(|(k, v)| k.len() + v.len()))
         .chain(stack.iter().map(String::len))
+        .chain(pending.iter().map(String::len))
         .try_fold(
             events_raw.len().saturating_add(item_raw.len()),
             usize::checked_add,
@@ -957,8 +1115,9 @@ fn snapshot_from_redis(
     let incoming = data["payload"]["edge"]["incoming"]
         .as_str()
         .ok_or_else(invariant)?;
+    // Go: Edge.IncomingGeneratorStep, set on a planned step's item.
     let generator = data["payload"]["edge"]
-        .get("incomingGeneratorStep")
+        .get("gen")
         .and_then(Value::as_str)
         .unwrap_or("");
     let (edge_step, max_attempts) = match (data["kind"].as_str(), incoming) {
@@ -1008,6 +1167,12 @@ fn snapshot_from_redis(
         .iter()
         .position(|id| id == outgoing)
         .map_or(0, |n| n + 1);
+    // While steps are pending the only items are planned steps (edge.gen) and
+    // the parked sleep / wait edges (edge.outgoing = their step).
+    let held = (!pending.is_empty() && generator.is_empty()).then(|| outgoing.to_owned());
+    if held.is_some() && (data["kind"] != "edge" || rv < 2) {
+        return Err(invariant());
+    }
     // Current item identity comes from the native-authorized owner tuple.
     // The surrounding authorization checks its actual lineage before and after
     // this bounded data read.
@@ -1027,6 +1192,8 @@ fn snapshot_from_redis(
         die,
         state_size,
         edge_step,
+        outgoing: outgoing.to_owned(),
+        held,
         attempt,
         max_attempts,
         generation,
@@ -1148,6 +1315,14 @@ fn validate_prospective_replay(
     })
     .map_err(|_| DispatchError::Invariant)?;
     Ok(())
+}
+/// Go: handleGeneratorSleep's wake time.
+fn sleep_wake_ms(opcode: &sdk_response::GeneratorOpcode) -> Result<i64, DispatchError> {
+    let now_ms = system_now_ms();
+    let duration = opcode
+        .sleep_duration(now_ms)
+        .map_err(|_| DispatchError::Invariant)?;
+    Ok(now_ms.saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)))
 }
 fn system_now_ms() -> i64 {
     std::time::SystemTime::now()

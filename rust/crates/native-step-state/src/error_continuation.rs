@@ -18,6 +18,8 @@ pub struct ErrorCheckpoint<'a> {
 pub enum ContinuationKind {
     OrdinarySuccess,
     ErrorCheckpoint,
+    /// Save nothing; enqueue one item per step of a parallel response.
+    ParallelPlan,
 }
 
 const LIMIT: usize = crate::continuation::MAX_ORDINARY_OUTPUT_BYTES;

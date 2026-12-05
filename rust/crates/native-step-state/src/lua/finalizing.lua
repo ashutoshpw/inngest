@@ -57,7 +57,9 @@ finalizing_snapshot=function(w)
   end
   -- Fresh source excludes adopted idempotency, legacy events and pauses. No
   -- generalized sweep, dynamic singleton key access or defer publication.
-  for _,i in ipairs({18,19,20,21,32,34,35,37}) do if redis.call('EXISTS',KEYS[i])~=0 then return nil end end
+  -- Pending steps (18) are legal: a request of a parallel batch can fail while
+  -- others are outstanding; checked against the run index below.
+  for _,i in ipairs({19,20,21,32,34,35,37}) do if redis.call('EXISTS',KEYS[i])~=0 then return nil end end
   local budget=4194304
   local function consume(n) budget=budget-n;return budget>=0 end
   local function content(i,t)
@@ -114,9 +116,26 @@ finalizing_snapshot=function(w)
   for _,i in ipairs({26,27,31,33}) do local n=redis.call('ZCARD',KEYS[i]);if n~=0 then return nil end;counts[#counts+1]=decimal(n) end
   local heads={}
   for _,i in ipairs({4,6,9}) do local rows=redis.call('ZRANGE',KEYS[i],0,1,'WITHSCORES');for _,v in ipairs(rows) do if #v>128 then return nil end end;heads[#heads+1]={#rows,rows} end
-  local rows=redis.call('ZRANGE',KEYS[10],0,2,'WITHSCORES')
-  if redis.call('ZCARD',KEYS[10])~=1 or #rows~=2 or rows[1]~=w.item_id then return nil end
+  local count=redis.call('ZCARD',KEYS[10])
+  if count<1 or count>101 then return nil end
+  local rows=redis.call('ZRANGE',KEYS[10],0,-1,'WITHSCORES')
   for _,v in ipairs(rows) do if #v>128 then return nil end end
+  local found=false
+  for i=1,#rows,2 do
+    if rows[i]==w.item_id then found=true
+    else
+      -- Only real items of this run (the rest of a parallel batch) may remain.
+      local other=redis.call('HSTRLEN',KEYS[2],rows[i])<=262144 and decode(redis.call('HGET',KEYS[2],rows[i]))
+      if not other or type(other.data)~='table' or type(other.data.identifier)~='table' or other.data.identifier.runID~=w.identity.runId then return nil end
+    end
+  end
+  if not found then return nil end
+  -- Alone, pending work is only explained by the current planned step itself.
+  if count==1 and redis.call('EXISTS',KEYS[18])~=0 then
+    local item=decode(redis.call('HGET',KEYS[2],w.item_id))
+    local gen=item and item.data and item.data.payload and item.data.payload.edge and item.data.payload.edge.gen
+    if type(gen)~='string' or redis.call('SISMEMBER',KEYS[18],gen)~=1 then return nil end
+  end
   local queue={seen,z(23,w.item_id),shadow,back,unsupported[3],unsupported[4],unsupported[5],unsupported[6],unsupported[7],unsupported[8],unsupported[9],unsupported[10],counts,heads,{#rows,rows},false,false,z(36,w.item_id),false}
   -- Opposite status membership would otherwise survive ACK with an orphan.
   if (w.item_kind=='start' and queue[2]~=false) or (w.item_kind~='start' and queue[18]~=false) then return nil end
@@ -142,6 +161,10 @@ cleanup_plan=function(e,w,sw,state,item,raw,started,partition,captured)
   local receipt='{"v":1,"id":'..cjson.encode(w.id)..',"digest":'..cjson.encode(ARGV[2])..',"kind":"finalize_cleanup","result":'..resultbytes..'}'
   if #receipt>65536 or not ol_receipt(decode(receipt),w.id) then return nil end
   plan.result=result;plan.resultbytes=resultbytes;plan.receipt=receipt
+  plan.siblings={}
+  local members=p[12][3][15]
+  if type(members)~='table' or type(members[2])~='table' then return nil end
+  for i=1,#members[2],2 do if members[2][i]~=w.item_id then plan.siblings[#plan.siblings+1]=members[2][i] end end
   plan.state_keys={KEYS[14],KEYS[13],KEYS[15],KEYS[16],KEYS[17],KEYS[18],KEYS[19],KEYS[20],KEYS[21]}
   return plan
 end
@@ -149,6 +172,13 @@ cleanup_write=function(plan,w)
   -- FIRST T3 WRITE. All state/type/expiry/content/queue plans, terminal/source
   -- equality, arithmetic and result/receipt/partition encoding precede this DEL.
   redis.call('DEL',unpack(plan.state_keys))
+  -- Queued items of a parallel batch end with their run.
+  for _,id in ipairs(plan.siblings) do
+    redis.call('HDEL',KEYS[2],id)
+    redis.call('ZREM',KEYS[4],id)
+    redis.call('ZREM',KEYS[10],id)
+    redis.call('ZREM',KEYS[23],id)
+  end
   owned_dequeue_write(plan,w,22)
   redis.call('HSET',KEYS[1],'phase','finished','cur','','tok','','exp','0','lease','','last_op',w.id)
   -- Permanent bytes, original schedule hashes and terminal digest/time survive.

@@ -2,7 +2,9 @@
 //! ownership cases own old four-kind semantics; support is shared without
 //! repeating their tests or manufacturing positive proof.
 use super::*;
-use native_step_state::continuation::{HoldStep, OrdinaryStepRun, SleepStep};
+use native_step_state::continuation::{
+    HoldStep, MAX_PARALLEL_STEPS, OrdinaryStepRun, PlanBatch, PlanStep, PlanWake, SleepStep,
+};
 
 mod errors;
 use native_step_state::error_continuation::{ContinuationKind, ErrorCheckpoint};
@@ -234,6 +236,199 @@ fn hold_continuation_saves_null_and_scores_the_runnable_successor_at_the_timeout
             hold_until as f64
         );
         assert!(client.scan(ScanMode::Ready).await.unwrap().is_empty());
+    });
+}
+#[test]
+fn parallel_plan_enqueues_each_step_and_discovers_once_after_the_last() {
+    // Go HandleGeneratorResponse: SavePending, one item per step and no
+    // discovery until shouldEnqueueDiscovery sees nothing pending.
+    let store = Store::with_config("hash-max-listpack-value 262144\n");
+    rt().block_on(async {
+        seed(&store).await;
+        let mut client = QueueClient::connect(&store.config).await.unwrap();
+        let (_, owner) = started(&store, &mut client).await;
+        let predecessor = owner.state().cur.clone();
+        let mut c = store.connection();
+        let run_at = client.server_time_ms().await.unwrap() + 1_500;
+        let steps = [
+            PlanStep {
+                id: "a",
+                wake: PlanWake::Run,
+            },
+            PlanStep {
+                id: "b",
+                wake: PlanWake::Run,
+            },
+            PlanStep {
+                id: "nap",
+                wake: PlanWake::SleepUntil(run_at),
+            },
+        ];
+        let request = client
+            .prepare_plan_continue(
+                &owner,
+                PlanBatch {
+                    steps: &steps,
+                    parent_outgoing: "",
+                    negotiated_request_version: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            request.continuation_kind(),
+            Some(ContinuationKind::ParallelPlan)
+        );
+        let outcome = client.apply(&request, &mut store.policy()).await;
+        let QueueOutcome::Applied(result) = &outcome else {
+            panic!("{outcome:?}")
+        };
+        let continuation = result.continuation.as_ref().unwrap();
+        assert_eq!(continuation.successor, "planned");
+        assert_eq!(continuation.has_pending, Some(true));
+        assert_eq!(result.state.cur, predecessor);
+        assert_eq!(result.state.exp, 0);
+        let mut pending: Vec<String> = c.smembers(state_key("pending")).unwrap();
+        pending.sort();
+        assert_eq!(pending, ["a", "b", "nap"]);
+        assert_eq!(c.hget::<_, _, String>(key("metadata"), "die").unwrap(), "1");
+        assert_eq!(c.hget::<_, _, String>(key("metadata"), "rv").unwrap(), "2");
+        assert!(!c.hexists::<_, _, bool>(key("items"), &predecessor).unwrap());
+        assert_eq!(c.zcard::<_, usize>(key("run_index")).unwrap(), 3);
+        let replay = client.apply(&request, &mut store.policy()).await;
+        assert!(matches!(replay, QueueOutcome::Already(_)), "{replay:?}");
+
+        // The two planned steps are claimable in either order; take the second
+        // first and fail it, then complete the other.
+        let mut finished = Vec::new();
+        for error in [true, false] {
+            let candidates = client.scan(ScanMode::Ready).await.unwrap();
+            assert_eq!(candidates.len(), 2 - finished.len());
+            let claim =
+                prepared_claim(candidates.into_iter().last().unwrap(), &store, &mut client).await;
+            let outcome = client.apply(&claim, &mut store.policy()).await;
+            assert!(matches!(outcome, QueueOutcome::Applied(_)), "{outcome:?}");
+            let replay = client.apply(&claim, &mut store.policy()).await;
+            assert!(matches!(replay, QueueOutcome::Already(_)), "{replay:?}");
+            let owner = claim.owner(&outcome).unwrap();
+            // A renewal carries the lineage the sibling claim started.
+            let renew = client.prepare_renew(&owner).await.unwrap();
+            let outcome = client.apply(&renew, &mut store.policy()).await;
+            assert!(matches!(outcome, QueueOutcome::Applied(_)), "{outcome:?}");
+            let owner = renew.owner(&outcome).unwrap();
+            let stored = item(&mut c, &owner.state().cur);
+            let step = stored["data"]["payload"]["edge"]["gen"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(stored["data"]["payload"]["edge"]["outgoing"], "$trigger");
+            let request = prepare_variant(&mut client, error, &owner, facts(&step, br#""done""#))
+                .await
+                .unwrap();
+            let outcome = client.apply(&request, &mut store.policy()).await;
+            let QueueOutcome::Applied(result) = &outcome else {
+                panic!("{outcome:?}")
+            };
+            let continuation = result.continuation.as_ref().unwrap();
+            assert_eq!(continuation.successor, "pending");
+            assert_eq!(continuation.has_pending, Some(true));
+            let replay = client.apply(&request, &mut store.policy()).await;
+            assert!(matches!(replay, QueueOutcome::Already(_)), "{replay:?}");
+            assert!(
+                !c.sismember::<_, _, bool>(state_key("pending"), &step)
+                    .unwrap()
+            );
+            assert!(
+                c.hexists::<_, _, bool>(state_key("actions"), &step)
+                    .unwrap()
+            );
+            finished.push(step);
+        }
+        finished.sort();
+        assert_eq!(finished, ["a", "b"]);
+        // Only the parked sleep item is left: no discovery was enqueued.
+        assert_eq!(c.zcard::<_, usize>(key("run_index")).unwrap(), 1);
+        assert_eq!(c.hlen::<_, usize>(key("items")).unwrap(), 1);
+        assert!(client.scan(ScanMode::Ready).await.unwrap().is_empty());
+
+        tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+        let (_, _, owner) = claim(&store, &mut client).await;
+        assert_eq!(
+            item(&mut c, &owner.state().cur)["data"]["payload"]["edge"]["outgoing"],
+            "nap"
+        );
+        let request = client
+            .prepare_continue(&owner, facts("nap", b"null"))
+            .await
+            .unwrap();
+        let outcome = client.apply(&request, &mut store.policy()).await;
+        let QueueOutcome::Applied(result) = &outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(result.continuation.as_ref().unwrap().successor, "new");
+        assert_eq!(c.scard::<_, usize>(state_key("pending")).unwrap(), 0);
+        assert_eq!(c.hget::<_, _, String>(key("metadata"), "die").unwrap(), "0");
+        assert_eq!(c.hlen::<_, usize>(key("items")).unwrap(), 1);
+        assert_eq!(
+            item(&mut c, &result.state.cur)["data"]["payload"]["edge"]["outgoing"],
+            "nap"
+        );
+        assert_eq!(
+            c.lrange::<_, Vec<String>>(state_key("stack"), 0, -1)
+                .unwrap()
+                .len(),
+            3
+        );
+    });
+}
+#[test]
+fn largest_parallel_plan_fits_the_journaled_operation() {
+    let store = Store::with_config("hash-max-listpack-value 262144\n");
+    rt().block_on(async {
+        seed(&store).await;
+        let mut client = QueueClient::connect(&store.config).await.unwrap();
+        let (_, owner) = started(&store, &mut client).await;
+        let ids: Vec<String> = (0..=MAX_PARALLEL_STEPS)
+            .map(|n| format!("{n:040x}"))
+            .collect();
+        let steps: Vec<PlanStep> = ids
+            .iter()
+            .map(|id| PlanStep {
+                id,
+                wake: PlanWake::Run,
+            })
+            .collect();
+        let batch = |steps| PlanBatch {
+            steps,
+            parent_outgoing: "",
+            negotiated_request_version: 2,
+        };
+        assert!(
+            client
+                .prepare_plan_continue(&owner, batch(&steps))
+                .await
+                .is_err()
+        );
+        let request = client
+            .prepare_plan_continue(&owner, batch(&steps[..MAX_PARALLEL_STEPS]))
+            .await
+            .unwrap();
+        let outcome = client.apply(&request, &mut store.policy()).await;
+        assert!(matches!(outcome, QueueOutcome::Applied(_)), "{outcome:?}");
+        let (_, _, owner) = {
+            let candidate = client.scan(ScanMode::Ready).await.unwrap().remove(0);
+            let claim = prepared_claim(candidate, &store, &mut client).await;
+            let outcome = client.apply(&claim, &mut store.policy()).await;
+            assert!(matches!(outcome, QueueOutcome::Applied(_)), "{outcome:?}");
+            let owner = claim.owner(&outcome).unwrap();
+            (claim, outcome, owner)
+        };
+        assert!(
+            store
+                .connection()
+                .hexists::<_, _, bool>(key("items"), &owner.state().cur)
+                .unwrap()
+        );
     });
 }
 fn oracle() -> Value {

@@ -39,7 +39,10 @@ local epoch,exp=state.epoch,state.exp
 local last=epoch>0 and ol_read(KEYS[1],r[15]) or nil
 if state.phase~=(w.finalizing and 'finalizing' or 'scheduled') then return reply(kind=='terminal_intent' and state.phase=='finalizing' and 'CONFLICT' or 'STALE') end
 if w.finalizing and not finalizing_record_matches(w) then return reply('INVARIANT') end
-if state.cur~=w.item_id then return reply('STALE') end
+-- A parallel batch has several queued items. While the record is unleased any
+-- of them may be claimed; the claim moves `cur` to that item.
+local sibling=kind=='claim' and state.cur~=w.item_id and state.exp==0 and epoch>0 and state.phase=='scheduled'
+if state.cur~=w.item_id and not sibling then return reply('STALE') end
 local captured=snapshot(w)
 if not captured then return reply('INVARIANT') end
 if mode=='apply' and captured~=envelope.prestate then return reply(same(state,w.expected) and 'INVARIANT' or 'STALE') end
@@ -51,7 +54,8 @@ local raw=redis.call('HGET',KEYS[2],itemid)
 if not raw then return reply(epoch>0 and 'INVARIANT' or 'STALE') end
 -- A fresh operation must not bless effects changed outside the ownership writer.
 -- Old operation receipts above remain read-only historical proof.
-if last and redis.sha1hex(raw)~=last.result.item_sha1 then return reply('INVARIANT') end
+-- The last receipt describes another item for a sibling claim.
+if last and not sibling and redis.sha1hex(raw)~=last.result.item_sha1 then return reply('INVARIANT') end
 if (kind=='claim' or kind=='scavenge') and raw~=w.raw then return reply('STALE') end
 if epoch==0 then
   local initial=redis.call('HGET',KEYS[1],'item_sha1')
@@ -59,7 +63,7 @@ if epoch==0 then
 end
 local item=decode(raw)
 if not item or type(item.data)~='table' or type(item.data.identifier)~='table' then return reply('INVARIANT') end
-if last and item.genID~=last.result.generation then return reply('INVARIANT') end
+if last and not sibling and item.genID~=last.result.generation then return reply('INVARIANT') end
 local data=item.data
 local ident=data.identifier
 if item.id~=itemid or item.wfID~=fn or item.wsID~=id.envId or ident.runID~=run or ident.wID~=fn or ident.aID~=account or ident.wsID~=id.envId or ident.appID~=id.appId or data.wsID~=id.envId then return reply('FOREIGN') end
@@ -80,8 +84,8 @@ if data.metadata~=nil then
 end
 if (ident.key~=nil and not str(ident.key,65536)) or type(data.payload)~='table' or not allowed(data.payload,{edge=true}) or type(data.payload.edge)~='table' then return reply('PREFLIGHT') end
 local edge=data.payload.edge
-if not allowed(edge,{incoming=true,outgoing=true}) or not str(edge.incoming,65536) or not str(edge.outgoing,65536) or (data.kind=='start' and not ((edge.incoming=='$trigger' and edge.outgoing=='') or (last and last.result.lineage and last.result.lineage.current~=cjson.null and last.result.lineage.current.incoming==edge.incoming and last.result.lineage.current.outgoing==edge.outgoing and edge.incoming==sw.source['function'].step_id and edge.outgoing=='$trigger'))) or ((data.kind=='edge' or data.kind=='edge-error') and (#edge.incoming==0 or #edge.outgoing==0)) then return reply('PREFLIGHT') end
-if last and last.result.lineage then
+if not allowed(edge,{incoming=true,outgoing=true,gen=true}) or (edge.gen~=nil and (not str(edge.gen,1024) or #edge.gen==0)) or not str(edge.incoming,65536) or not str(edge.outgoing,65536) or (data.kind=='start' and not ((edge.incoming=='$trigger' and edge.outgoing=='') or (last and last.result.lineage and last.result.lineage.current~=cjson.null and last.result.lineage.current.incoming==edge.incoming and last.result.lineage.current.outgoing==edge.outgoing and edge.incoming==sw.source['function'].step_id and edge.outgoing=='$trigger'))) or ((data.kind=='edge' or data.kind=='edge-error') and (#edge.incoming==0 or #edge.outgoing==0)) then return reply('PREFLIGHT') end
+if last and last.result.lineage and not sibling then
   local c=last.result.lineage.current
   if c==cjson.null or c.kind~=data.kind or c.incoming~=edge.incoming or c.outgoing~=edge.outgoing then return reply('INVARIANT') end
 end
@@ -247,7 +251,21 @@ local statusscore=score(KEYS[11],itemid)
 local concurrent=score(KEYS[5],fn)
 if ready==nil or scav==nil or global==nil or acctpart==nil or acct==nil or runscore==nil or statusscore==nil or concurrent==nil then return reply('PREFLIGHT') end
 if (ready and not integer(ready,1,MAX)) or (scav and not integer(scav,1,TIME_MAX)) or (runscore and not integer(runscore,1,MAX)) or (statusscore and not integer(statusscore,1,MAX)) then return reply('PREFLIGHT') end
-if not global or not acctpart or not acct or not runscore or not statusscore or runscore~=statusscore or (kind~='continue' and redis.call('ZCARD',KEYS[10])~=1) then return reply('INVARIANT') end
+if not global or not acctpart or not acct or not runscore or not statusscore or runscore~=statusscore then return reply('INVARIANT') end
+-- Every other member of the run index must be a real queued item of the run
+-- (the items of one parallel batch plus the predecessor).
+if kind~='continue' then
+  local count=redis.call('ZCARD',KEYS[10])
+  if count>101 then return reply('INVARIANT') end
+  if count~=1 then
+    for _,member in ipairs(redis.call('ZRANGE',KEYS[10],0,-1)) do
+      if member~=itemid then
+        local other=#member<=13 and redis.call('HSTRLEN',KEYS[2],member)<=262144 and decode(redis.call('HGET',KEYS[2],member))
+        if not other or type(other.data)~='table' or type(other.data.identifier)~='table' or other.data.identifier.runID~=run then return reply('INVARIANT') end
+      end
+    end
+  end
+end
 -- Bounded head lookups plan pointers without reading the whole queue. A second
 -- entry is needed only to compute the head after removal of our current item.
 local function headwithout(k,member)
@@ -335,7 +353,7 @@ if kind=='claim' or kind=='renew' then
   for i=10,1,-1 do chars[i]=alphabet:sub(t%32+1,t%32+1); t=math.floor(t/32) end
   local newlease=table.concat(chars)..w.entropy
   next.exp=expiry; next.tok=w.next_token; next.lease=newlease
-  if kind=='claim' then next.epoch=epoch+1; if not item.pt or item.pt==0 or item.pt>=now then item.pt=now end end
+  if kind=='claim' then next.epoch=epoch+1; next.cur=itemid; if not item.pt or item.pt==0 or item.pt>=now then item.pt=now end end
   item.leaseID=newlease
   nextscav=otherScav and math.min(otherScav,expiry) or expiry
 elseif kind=='scavenge' then
@@ -360,7 +378,10 @@ if kind~='mark_started' then
 end
 local result={state=next,item_sha1=redis.sha1hex(newraw),generation=item.genID,started_at_ms=started}
 if w.finalizing then result.terminal=w.finalizing; if kind=='scavenge' then result.finalizing_at_ms=now end end
-if last and last.result.lineage then
+if sibling then
+  result.result_version=2
+  result.lineage=new_lineage(item,newraw,w.id,item.jobID or sw.job_id)
+elseif last and last.result.lineage then
   result.result_version=2
   result.lineage=last.result.lineage
   result.lineage.current.sha1=result.item_sha1

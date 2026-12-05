@@ -1,10 +1,25 @@
--- Continue v2/capture2 ordinary and v3/capture7 error Go-effect planning.
+-- Continue v2/capture2 ordinary, v3/capture7 error and v4/capture2 parallel
+-- plan Go-effect planning.
 -- Output is an opaque UTF-8 JSON string: never decode or rewrite its tokens.
+local MAX_PARALLEL_STEPS=100
+local function plan_catalog(c)
+  if c.v~=4 then return c.plan==nil end
+  if type(c.plan)~='table' or #c.plan<1 or #c.plan>MAX_PARALLEL_STEPS or c.generated.run_at_ms~=nil or c.generated.hold_until_ms~=nil then return false end
+  local seen,count={},0
+  for _,_ in pairs(c.plan) do count=count+1 end
+  if count~=#c.plan then return false end
+  for _,p in ipairs(c.plan) do
+    if type(p)~='table' or not str(p.opcode_id,1024) or #p.opcode_id==0 or seen[p.opcode_id] or (p.kind~='run' and p.kind~='sleep' and p.kind~='wait') or (p.kind=='run')~=(p.at_ms==nil) or (p.at_ms~=nil and not integer(p.at_ms,c.generated.prepared_at_ms,TIME_MAX)) or not ol_itemid(p.successor_id) or seen[p.successor_id] or type(p.successor_args)~='table' or #p.successor_args~=14 or p.successor_args[2]~=p.successor_id or not str(p.successor_args[1],262144) then return false end
+    seen[p.opcode_id]=true; seen[p.successor_id]=true
+  end
+  local first=c.plan[1]
+  return first.opcode_id==c.opcode_id and first.successor_id==c.successor_id and first.successor_args[1]==c.successor_args[1]
+end
 local md_fields={'id','status','debugger','runType','version','rv','ctx','die','sid','sat','schat','hasAI','state_size','event_size','step_count','metadata_size'}
 continue_catalog=function(e,w,sw,base)
   local c=w.continuation
-  if #KEYS~=31 or type(c)~='table' or (c.v~=2 and c.v~=3) or not str(c.opcode_id,1024) or #c.opcode_id==0 or not integer(c.negotiated_rv,-1,COUNTER) or not integer(c.metadata_delta,-MAX,MAX) or not str(e.semantic.saved_output,65536) or not str(e.semantic.prepared_successor,262144) or type(c.generated)~='table' or not positive_uuid(c.generated.group) or not hex(c.generated.span,16) or not hex(c.generated.trace,32) or c.generated.trace~=sw.generated.trace or not integer(c.generated.prepared_at_ms,315532800000,TIME_MAX) or c.generated.prepared_at_ms>=e.send_deadline_ms or (c.generated.run_at_ms~=nil and not integer(c.generated.run_at_ms,c.generated.prepared_at_ms,TIME_MAX)) or (c.generated.hold_until_ms~=nil and (c.generated.run_at_ms~=nil or not integer(c.generated.hold_until_ms,c.generated.prepared_at_ms,TIME_MAX))) or not ol_itemid(c.successor_id) or type(c.successor_args)~='table' or #c.successor_args~=14 or type(c.successor_keys)~='table' or #c.successor_keys~=22 then return false end
-  if c.successor_args[1]~=e.semantic.prepared_successor or c.successor_args[2]~=c.successor_id then return false end
+  if #KEYS~=31 or type(c)~='table' or (c.v~=2 and c.v~=3 and c.v~=4) or not str(c.opcode_id,1024) or #c.opcode_id==0 or not integer(c.negotiated_rv,-1,COUNTER) or not integer(c.metadata_delta,-MAX,MAX) or not str(e.semantic.saved_output,65536) or not str(e.semantic.prepared_successor,262144) or type(c.generated)~='table' or not positive_uuid(c.generated.group) or not hex(c.generated.span,16) or not hex(c.generated.trace,32) or c.generated.trace~=sw.generated.trace or not integer(c.generated.prepared_at_ms,315532800000,TIME_MAX) or c.generated.prepared_at_ms>=e.send_deadline_ms or (c.generated.run_at_ms~=nil and not integer(c.generated.run_at_ms,c.generated.prepared_at_ms,TIME_MAX)) or (c.generated.hold_until_ms~=nil and (c.generated.run_at_ms~=nil or not integer(c.generated.hold_until_ms,c.generated.prepared_at_ms,TIME_MAX))) or not ol_itemid(c.successor_id) or type(c.successor_args)~='table' or #c.successor_args~=14 or type(c.successor_keys)~='table' or #c.successor_keys~=22 then return false end
+  if c.successor_args[1]~=e.semantic.prepared_successor or c.successor_args[2]~=c.successor_id or not plan_catalog(c) then return false end
   local id=w.identity
   local run,fn,account=id.runId,id.functionId,id.accountId
   local tag='{estate:'..run..'}'
@@ -85,6 +100,17 @@ continue_snapshot=function(w)
   end
   local e={v=w.continuation.v==3 and 7 or 2,md=md,metadata_fields=decimal(redis.call('HLEN',KEYS[13])),action=hget(14,c.opcode_id,65536),action_len=field_length(14),input=hget(15,c.opcode_id,65536),input_len=field_length(15),stack=decimal(stack),stack_rows=stack_rows,pending={decimal(scard),target==1},successor=successor,successor_members=members,run_members={#runrows,runrows},seen=stringvalue(18),peek=stringvalue(19),predecessor_seen=stringvalue(20),unsupported=unsupported,unsupported_counts={cardinality(24),cardinality(25),cardinality(29),cardinality(31)}}
   e.refusal=refusal
+  if c.v==4 then
+    -- A batch only ever creates new items; none may already be queued.
+    e.planned_free=true
+    for _,p in ipairs(c.plan) do
+      if p.successor_id==w.item_id or redis.call('HEXISTS',KEYS[2],p.successor_id)~=0 then e.planned_free=false end
+      for _,i in ipairs({4,6,10,21}) do
+        local t=redis.call('TYPE',KEYS[i]).ok
+        if t~='none' and (t~='zset' or redis.call('ZSCORE',KEYS[i],p.successor_id)) then e.planned_free=false end
+      end
+    end
+  end
   return e,types
 end
 -- Strict structural tokens for encoder-owned queue work. Opaque checkpoint
@@ -141,8 +167,9 @@ local function ordinary_item(raw,resolved_start)
   if item.rf~=nil and not str(item.rf,256) then return nil end
   if item.jobID~=nil and not str(item.jobID,131072) then return nil end
   if not ol_absent(item.leaseID) and not ulid(item.leaseID) then return nil end
-  if not only(d.payload,{edge=true}) or not only(d.payload.edge,{incoming=true,outgoing=true}) then return nil end
+  if not only(d.payload,{edge=true}) or not only(d.payload.edge,{incoming=true,outgoing=true,gen=true}) then return nil end
   local edge=d.payload.edge
+  if edge.gen~=nil and (not str(edge.gen,1024) or #edge.gen==0) then return nil end
   if not str(edge.incoming,65536) or #edge.incoming==0 or not str(edge.outgoing,65536) or (d.kind~='start' and #edge.outgoing==0) or (d.kind=='start' and not ((edge.incoming=='$trigger' and edge.outgoing=='') or (resolved_start and edge.incoming==resolved_start and edge.outgoing=='$trigger'))) then return nil end
   if d.metadata~=nil and (not only(d.metadata,{['user-otel-ctx']=true}) or (d.metadata['user-otel-ctx']~=nil and not str(d.metadata['user-otel-ctx'],65536))) then return nil end
   return item
@@ -150,6 +177,22 @@ end
 local function new_lineage(item,raw,provenance,job)
   local edge=item.data.payload.edge
   return {v=1,current={v=1,id=item.id,sha1=redis.sha1hex(raw),generation=item.genID,kind=item.data.kind,incoming=edge.incoming,outgoing=edge.outgoing,job_id=job,provenance=provenance}}
+end
+-- One item of a batch: Go handleGeneratorStepPlanned targets the step through
+-- edge.gen; sleep and waitForEvent members are parked on edge.outgoing.
+local function planned_item(p,c,w,sw,parent_outgoing,mdid)
+  local a=p.successor_args
+  local fresh=ordinary_item(a[1])
+  if not fresh then return nil end
+  local fid,edge=fresh.data.identifier,fresh.data.payload.edge
+  local run_at=p.kind=='sleep' and p.at_ms or c.generated.prepared_at_ms
+  local score_at=p.at_ms or c.generated.prepared_at_ms
+  local score,pointer=number(a[3],1,MAX),number(a[4],1,MAX)
+  if fresh.id~=p.successor_id or fresh.data.kind~='edge' or fresh.genID~=1 or fresh.data.atts~=0 or fresh.data.maxAtts~=sw.source['function'].retries+1 or fresh.data.groupID~=c.generated.group or fresh.at~=run_at or fresh.eat~=c.generated.prepared_at_ms or fresh.wt~=run_at or edge.incoming~=sw.source['function'].step_id or fid.runID~=w.identity.runId or fid.wID~=w.identity.functionId or fid.aID~=w.identity.accountId or fid.wsID~=w.identity.envId or fid.appID~=w.identity.appId or fid.wv~=sw.source['function'].version or fid.evtID~=sw.source.internal_event_id or (fid.key~=nil and fid.key~=mdid.key) or not score or not pointer or pointer~=math.floor(score_at/1000) or (p.at_ms and score~=p.at_ms) or a[5]~=decimal(c.generated.prepared_at_ms) or a[7]~=w.identity.functionId or a[8]~=w.identity.accountId or a[9]~=w.identity.runId or a[10]~='0' or a[11]~='{"fv":0}' or a[12]~='{}' or a[13]~='' or a[14]~='' then return nil end
+  if p.kind=='run' then
+    if edge.gen~=p.opcode_id or edge.outgoing~=parent_outgoing then return nil end
+  elseif edge.gen~=nil or edge.outgoing~=p.opcode_id then return nil end
+  return {id=p.successor_id,opcode=p.opcode_id,raw=a[1],score=score,pointer=pointer}
 end
 local function positive_score(s,integral)
   local n=tonumber(s)
@@ -173,6 +216,7 @@ continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last
   local x,c=p[12],w.continuation
   local out=e.semantic.saved_output
   local reason=x.refusal or nil
+  local planning=c.v==4
   local state_size=number(x.md[13],0,MAX)
   local step_count=number(x.md[15],0,COUNTER)
   local metadata_size=number(x.md[16],0,MAX)
@@ -182,85 +226,121 @@ continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last
   -- Output admission uses the actual loaded size, just like validateStateSize;
   -- subtraction of retained input happens only in the first-save accounting.
   if state_size and (state_size+#out>33554432 or state_size+#out>MAX) then reason=reason or 'state_overflow' end
-  local save=x.action==false and 'new' or (x.action==out and 'same' or 'different')
-  -- Go handleStepFailed returns on ErrDuplicateResponse; unlike ordinary
-  -- success this must never discover or ACK the predecessor.
-  if c.v==3 and save=='different' then reason=reason or 'different_error_output' end
-  local has_pending=false
-  if pending then has_pending=save=='different' and false or (save=='new' and (pending-(x.pending[2] and 1 or 0)>0) or (save=='same' and pending>0)) end
-  local action_type=p[2][14][1]
-  local pending_type=p[2][17][1]
-  if (action_type~='hash' and action_type~='none') or not number(x.action_len,0,65536) or (save~='different' and pending_type~='set' and pending_type~='none') then
-    save='not_applied'; has_pending=cjson.null
+  local run_count=number(p[9],1,MAX)
+  local save,has_pending,gated='new',false,false
+  if planning then
+    -- Go SavePending replaces the set; a batch is only planned from a
+    -- discovery item, when nothing is outstanding and it is the only item.
+    has_pending=#c.plan>1
+    if pending~=0 then reason=reason or 'unsupported_pending_topology' end
+    if x.planned_free~=true then reason=reason or 'invalid_successor_topology' end
+  else
+    save=x.action==false and 'new' or (x.action==out and 'same' or 'different')
+    -- Go handleStepFailed returns on ErrDuplicateResponse; unlike ordinary
+    -- success this must never discover or ACK the predecessor.
+    if c.v==3 and save=='different' then reason=reason or 'different_error_output' end
+    if pending then has_pending=save=='different' and false or (save=='new' and (pending-(x.pending[2] and 1 or 0)>0) or (save=='same' and pending>0)) end
+    local action_type=p[2][14][1]
+    local pending_type=p[2][17][1]
+    if (action_type~='hash' and action_type~='none') or not number(x.action_len,0,65536) or (save~='different' and pending_type~='set' and pending_type~='none') then
+      save='not_applied'; has_pending=cjson.null
+    end
+    local remaining=pending and pending-((save=='new' and x.pending[2]) and 1 or 0)
+    -- Go shouldEnqueueDiscovery: no discovery while steps are pending. The
+    -- other items of the batch must still exist to make progress.
+    if remaining and remaining>0 and (save=='new' or save=='same') and run_count and run_count>=2 then gated=true
+    elseif not remaining or remaining>0 then reason=reason or 'unsupported_pending_topology' end
+    if save=='new' and stack and stack>=1000 then reason=reason or 'stack_bound' end
   end
-  local remaining=pending and pending-((save=='new' and x.pending[2]) and 1 or 0)
-  if not remaining or remaining>0 then reason=reason or 'unsupported_pending_topology' end
-  if save=='new' and stack and stack>=1000 then reason=reason or 'stack_bound' end
   local next_size=state_size and state_size+#out-(x.input and #x.input or 0)
   local next_metadata=metadata_size and metadata_size+math.max(c.metadata_delta,0)
-  if save=='new' and (not next_size or not integer(next_size,0,MAX) or not step_count or step_count>=COUNTER or not next_metadata or not integer(next_metadata,0,MAX)) then reason=reason or 'accounting_overflow' end
+  if not planning and save=='new' and (not next_size or not integer(next_size,0,MAX) or not step_count or step_count>=COUNTER or not next_metadata or not integer(next_metadata,0,MAX)) then reason=reason or 'accounting_overflow' end
   for _,v in ipairs(x.unsupported_counts) do if v~='0' then reason=reason or 'unsupported_queue_topology' end end
   for _,v in ipairs(x.unsupported) do if v~=false then reason=reason or 'unsupported_queue_topology' end end
   if x.md[12]=='true' or x.md[12]=='1' then reason=reason or 'unsupported_ai_profile' end
   if not integer(started,315532800000,TIME_MAX) then reason=reason or 'unstarted_continuation' end
-  local fresh=ordinary_item(e.semantic.prepared_successor)
-  if not fresh then return nil end
-  local fid=fresh.data.identifier
   local mdid=decode(sw.metadata.id)
-  local successor_kind=c.v==3 and 'edge-error' or 'edge'
   local job=w.identity.functionId..':'..mdid.key..'-'..c.opcode_id..(c.v==3 and '-failure' or '')
-  local a=c.successor_args
-  local successor_score=number(a[3],1,MAX)
-  -- A sleep successor runs at run_at_ms (item at, wall time and score); every other
-  -- successor runs at preparation time.
-  local run_at=c.generated.run_at_ms or c.generated.prepared_at_ms
-  -- A held (WaitForEvent) successor is runnable now but scored at hold_until_ms.
-  local score_at=c.generated.hold_until_ms or run_at
-  local pointer=number(a[4],1,MAX)
-  if fresh.id~=c.successor_id or fresh.data.kind~=successor_kind or fresh.genID~=1 or fresh.data.atts~=0 or fresh.data.maxAtts~=sw.source['function'].retries+1 or fresh.data.groupID~=c.generated.group or fresh.at~=run_at or fresh.eat~=c.generated.prepared_at_ms or fresh.wt~=run_at or fresh.data.payload.edge.incoming~=sw.source['function'].step_id or fresh.data.payload.edge.outgoing~=c.opcode_id or fid.runID~=w.identity.runId or fid.wID~=w.identity.functionId or fid.aID~=w.identity.accountId or fid.wsID~=w.identity.envId or fid.appID~=w.identity.appId or fid.wv~=sw.source['function'].version or fid.evtID~=sw.source.internal_event_id or not successor_score or not pointer or pointer~=math.floor(score_at/1000) or ((c.generated.run_at_ms or c.generated.hold_until_ms) and successor_score~=score_at) or a[5]~=decimal(c.generated.prepared_at_ms) or a[7]~=w.identity.functionId or a[8]~=w.identity.accountId or a[9]~=w.identity.runId or a[10]~='0' or a[11]~='{"fv":0}' or a[12]~='{}' or a[13]~='' or a[14]~='' then return nil end
-  local handoff='new'
-  local currentraw=e.semantic.prepared_successor
-  local successor=fresh
-  if c.successor_id==w.item_id then handoff='none'
-  elseif x.successor then
-    successor=ordinary_item(x.successor)
-    if not successor then reason=reason or 'malformed_successor'
-    else
-      local i=successor.data.identifier
-      if successor.id~=c.successor_id then reason=reason or 'malformed_successor'
-      elseif not ol_absent(successor.leaseID) then reason=reason or 'leased_successor'
-      elseif i.runID~=w.identity.runId or i.wID~=w.identity.functionId or i.aID~=w.identity.accountId or i.wsID~=w.identity.envId or i.appID~=w.identity.appId then handoff='none'
+  local successor_kind=c.v==3 and 'edge-error' or 'edge'
+  local handoff,currentraw,successor,successor_score,pointer,fresh,fid='new',nil,nil,nil,nil,nil,nil
+  local planned={}
+  if planning then
+    handoff='planned'
+    local parent=item.data.payload.edge.outgoing
+    if parent=='' then parent='$trigger' end
+    local rv=x.md[6]=='-1' and c.negotiated_rv or tonumber(x.md[6])
+    if #c.plan>1 and (not rv or rv<2) then reason=reason or 'unsupported_parallel_request_version' end
+    for _,member in ipairs(c.plan) do
+      local built=planned_item(member,c,w,sw,parent,mdid)
+      if not built then return nil end
+      planned[#planned+1]=built
+      successor_score=successor_score and math.min(successor_score,built.score) or built.score
+      pointer=pointer and math.min(pointer,built.pointer) or built.pointer
+    end
+  else
+    fresh=ordinary_item(e.semantic.prepared_successor)
+    if not fresh then return nil end
+    fid=fresh.data.identifier
+    local a=c.successor_args
+    successor_score=number(a[3],1,MAX)
+    -- A sleep successor runs at run_at_ms (item at, wall time and score); every other
+    -- successor runs at preparation time.
+    local run_at=c.generated.run_at_ms or c.generated.prepared_at_ms
+    -- A held (WaitForEvent) successor is runnable now but scored at hold_until_ms.
+    local score_at=c.generated.hold_until_ms or run_at
+    pointer=number(a[4],1,MAX)
+    if fresh.id~=c.successor_id or fresh.data.kind~=successor_kind or fresh.genID~=1 or fresh.data.atts~=0 or fresh.data.maxAtts~=sw.source['function'].retries+1 or fresh.data.groupID~=c.generated.group or fresh.at~=run_at or fresh.eat~=c.generated.prepared_at_ms or fresh.wt~=run_at or fresh.data.payload.edge.incoming~=sw.source['function'].step_id or fresh.data.payload.edge.outgoing~=c.opcode_id or fresh.data.payload.edge.gen~=nil or fid.runID~=w.identity.runId or fid.wID~=w.identity.functionId or fid.aID~=w.identity.accountId or fid.wsID~=w.identity.envId or fid.appID~=w.identity.appId or fid.wv~=sw.source['function'].version or fid.evtID~=sw.source.internal_event_id or not successor_score or not pointer or pointer~=math.floor(score_at/1000) or ((c.generated.run_at_ms or c.generated.hold_until_ms) and successor_score~=score_at) or a[5]~=decimal(c.generated.prepared_at_ms) or a[7]~=w.identity.functionId or a[8]~=w.identity.accountId or a[9]~=w.identity.runId or a[10]~='0' or a[11]~='{"fv":0}' or a[12]~='{}' or a[13]~='' or a[14]~='' then return nil end
+  end
+  if gated then handoff='pending'
+  elseif not planning then
+    currentraw=e.semantic.prepared_successor
+    successor=fresh
+    if c.successor_id==w.item_id then handoff='none'
+    elseif x.successor then
+      successor=ordinary_item(x.successor)
+      if not successor then reason=reason or 'malformed_successor'
       else
-        local se=successor.data.payload.edge
-        local rs,sc,ri,st=positive_score(x.successor_members[1],true),x.successor_members[2],positive_score(x.successor_members[3],true),positive_score(x.successor_members[4],true)
-        if successor.id~=c.successor_id or successor.data.kind~=successor_kind or successor.genID~=1 or successor.data.atts~=0 or successor.data.maxAtts~=fresh.data.maxAtts or i.wv~=fid.wv or i.evtID~=fid.evtID or (i.key~=nil and i.key~=mdid.key) or se.incoming~=fresh.data.payload.edge.incoming or se.outgoing~=c.opcode_id or (successor.jobID~=nil and successor.jobID~=job) or not rs or rs~=successor_score or (not c.generated.run_at_ms and (successor.at>successor.eat or successor.wt~=successor.eat)) or (c.generated.run_at_ms and successor.wt~=successor.at) or sc~=false or rs~=ri or rs~=st then reason=reason or 'invalid_successor_topology' end
-        handoff='preserved'; currentraw=x.successor
+        local i=successor.data.identifier
+        if successor.id~=c.successor_id then reason=reason or 'malformed_successor'
+        elseif not ol_absent(successor.leaseID) then reason=reason or 'leased_successor'
+        elseif i.runID~=w.identity.runId or i.wID~=w.identity.functionId or i.aID~=w.identity.accountId or i.wsID~=w.identity.envId or i.appID~=w.identity.appId then handoff='none'
+        else
+          local se=successor.data.payload.edge
+          local rs,sc,ri,st=positive_score(x.successor_members[1],true),x.successor_members[2],positive_score(x.successor_members[3],true),positive_score(x.successor_members[4],true)
+          if successor.id~=c.successor_id or successor.data.kind~=successor_kind or successor.genID~=1 or successor.data.atts~=0 or successor.data.maxAtts~=fresh.data.maxAtts or i.wv~=fid.wv or i.evtID~=fid.evtID or (i.key~=nil and i.key~=mdid.key) or se.incoming~=fresh.data.payload.edge.incoming or se.outgoing~=c.opcode_id or se.gen~=nil or (successor.jobID~=nil and successor.jobID~=job) or not rs or rs~=successor_score or (not c.generated.run_at_ms and (successor.at>successor.eat or successor.wt~=successor.eat)) or (c.generated.run_at_ms and successor.wt~=successor.at) or sc~=false or rs~=ri or rs~=st then reason=reason or 'invalid_successor_topology' end
+          handoff='preserved'; currentraw=x.successor
+        end
+      end
+    elseif x.seen~=false then handoff='none' end
+    -- An absent item cannot legitimize orphan queue/index memberships. In
+    -- particular a seen collision must not ACK us while leaving corrupt work,
+    -- and a new enqueue must not silently overwrite that unsupported topology.
+    if c.successor_id~=w.item_id and x.successor==false then
+      for _,member in ipairs(x.successor_members) do
+        if member~=false then reason=reason or 'invalid_successor_topology' end
       end
     end
-  elseif x.seen~=false then handoff='none' end
-  -- An absent item cannot legitimize orphan queue/index memberships. In
-  -- particular a seen collision must not ACK us while leaving corrupt work,
-  -- and a new enqueue must not silently overwrite that unsupported topology.
-  if c.successor_id~=w.item_id and x.successor==false then
-    for _,member in ipairs(x.successor_members) do
-      if member~=false then reason=reason or 'invalid_successor_topology' end
-    end
+    if not run_count or run_count~=(handoff=='preserved' and 2 or 1) then reason=reason or 'extra_run_work' end
+    if type(x.run_members)~='table' or not run_count or x.run_members[1]~=run_count*2 then reason=reason or 'invalid_run_index' end
   end
-  local run_count=number(p[9],1,MAX)
-  if not run_count or run_count~=(handoff=='preserved' and 2 or 1) then reason=reason or 'extra_run_work' end
-  if type(x.run_members)~='table' or x.run_members[1]~=run_count*2 then reason=reason or 'invalid_run_index' end
   local next={phase='scheduled',cur=c.successor_id,epoch=state.epoch,tok='',exp=0,lease=''}
   local lineage
+  local provenance=last and last.id
+  local prevjob=raw and item.jobID or nil
+  if last and last.result.lineage then provenance=last.result.lineage.current.provenance; prevjob=last.result.lineage.current.job_id end
   if reason then
     next={phase='blocked',cur=state.cur,epoch=state.epoch,tok=state.tok,exp=state.exp,lease=state.lease}
-    local provenance=last and last.id
-    local prevjob=raw and item.jobID or nil
-    if last and last.result.lineage then provenance=last.result.lineage.current.provenance; prevjob=last.result.lineage.current.job_id end
     lineage=new_lineage(item,raw,provenance,prevjob or sw.job_id)
     handoff='not_applied'
+    if planning then save='not_applied'; has_pending=cjson.null end
+  elseif handoff=='planned' or handoff=='pending' then
+    -- ACK without a single successor: the released predecessor stays `cur`
+    -- and any queued item of the run may be claimed next.
+    next.cur=w.item_id
+    lineage=new_lineage(item,raw,w.id,prevjob or sw.job_id)
   elseif handoff=='none' then next.phase='blocked'; next.cur=''; lineage={v=1,current=cjson.null}; reason='duplicate_no_viable_successor'
   else lineage=new_lineage(successor,currentraw,w.id,job) end
-  local result={state=next,item_sha1=lineage.current==cjson.null and cjson.null or lineage.current.sha1,generation=lineage.current==cjson.null and cjson.null or lineage.current.generation,started_at_ms=started,result_version=2,lineage=lineage,continuation={v=c.v==3 and 2 or 1,save=save,has_pending=has_pending,successor=handoff,go_effects=handoff~='not_applied',blocked_reason=reason or cjson.null}}
+  local result={state=next,item_sha1=lineage.current==cjson.null and cjson.null or lineage.current.sha1,generation=lineage.current==cjson.null and cjson.null or lineage.current.generation,started_at_ms=started,result_version=2,lineage=lineage,continuation={v=(c.v==3 and 2) or (planning and 3) or 1,save=save,has_pending=has_pending,successor=handoff,go_effects=handoff~='not_applied',blocked_reason=reason or cjson.null}}
   -- Plan every enqueue/dequeue pointer, partition re-encoding and receipt before
   -- the first write. No Go helper with additional reads runs during commit.
   local global=positive_score(p[8][4])
@@ -283,9 +363,10 @@ continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last
     planned_global=v; planned_accountpart=v
     planned_account=other_account and math.min(other_account,v) or v
   end
-  if handoff=='new' and global>pointer and c.generated.prepared_at_ms>(partition.forceAtMS or 0) then set_pointer(pointer) end
+  local enqueues=handoff=='new' or handoff=='planned'
+  if enqueues and global>pointer and c.generated.prepared_at_ms>(partition.forceAtMS or 0) then set_pointer(pointer) end
   local ready=other_ready
-  if handoff=='new' then ready=ready and math.min(ready,successor_score) or successor_score end
+  if enqueues then ready=ready and math.min(ready,successor_score) or successor_score end
   local ack=owned_dequeue_plan(p,w,partition,planned_global,planned_accountpart,planned_account,ready,other_scav,other_account)
   if not ack then return nil end
   local resultbytes=resultjson(result)
@@ -293,10 +374,13 @@ continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last
   if #receipt>65536 or not ol_receipt(decode(receipt),w.id) then return nil end
   local effective_rv=x.md[6]=='-1' and c.negotiated_rv or tonumber(x.md[6])
   local force_plan=x.md[8]=='1' or x.md[8]=='true'
-  local reset=effective_rv>=2 and force_plan
-  local update=x.md[6]=='-1' or reset
-  local die=force_plan and not reset and '1' or '0'
-  return {result=result,resultbytes=resultbytes,receipt=receipt,save=save,metadata_update=update,next_size=next_size,next_metadata=next_metadata,next_count=step_count and step_count+1,go_effects=handoff~='not_applied',handoff=handoff,partitionraw=ack.partitionraw,global=ack.global,accountpart=ack.accountpart,account=ack.account,scavenger=ack.scavenger,score=successor_score,rv=decimal(effective_rv),die=die,raw=currentraw}
+  -- Go: HandleGeneratorResponse sets ForceStepPlan for a batch;
+  -- maybeResetForceStepPlan only runs when discovery is enqueued.
+  local reset=effective_rv>=2 and force_plan and handoff~='pending' and not planning
+  local set=planning and #c.plan>1
+  local update=x.md[6]=='-1' or reset or set
+  local die=(set or (force_plan and not reset)) and '1' or '0'
+  return {planned=planned,result=result,resultbytes=resultbytes,receipt=receipt,save=save,metadata_update=update,next_size=next_size,next_metadata=next_metadata,next_count=step_count and step_count+1,go_effects=handoff~='not_applied',handoff=handoff,partitionraw=ack.partitionraw,global=ack.global,accountpart=ack.accountpart,account=ack.account,scavenger=ack.scavenger,score=successor_score,rv=decimal(effective_rv),die=die,raw=currentraw}
 end
 owned_dequeue_write=function(plan,w,seen_key)
     redis.call('HDEL',KEYS[2],w.item_id)
@@ -316,7 +400,17 @@ continue_write=function(plan,e,w)
   local c=w.continuation
   local state=plan.result.state
   if plan.go_effects then
-    if plan.save=='new' then
+    if plan.handoff=='planned' then
+      -- Go savePending.lua, then one queue item per step of the batch.
+      redis.call('DEL',KEYS[17])
+      for _,member in ipairs(plan.planned) do
+        if #plan.planned>1 then redis.call('SADD',KEYS[17],member.opcode) end
+        redis.call('HSET',KEYS[2],member.id,member.raw)
+        redis.call('ZADD',KEYS[4],member.score,member.id)
+        redis.call('ZADD',KEYS[10],member.score,member.id)
+        redis.call('ZADD',KEYS[21],member.score,member.id)
+      end
+    elseif plan.save=='new' then
       redis.call('HSET',KEYS[13],'state_size',decimal(plan.next_size),'step_count',decimal(plan.next_count))
       if c.metadata_delta>0 then redis.call('HSET',KEYS[13],'metadata_size',decimal(plan.next_metadata)) end
       redis.call('HSET',KEYS[14],c.opcode_id,e.semantic.saved_output)

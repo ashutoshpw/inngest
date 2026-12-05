@@ -8,6 +8,8 @@ use serde_json::{Value, value::RawValue};
 use std::collections::BTreeMap;
 
 pub const MAX_M2_OUTPUT_SIZE: usize = 64 * 1024;
+/// Largest admitted parallel batch (Go: consts.DefaultMaxStepLimit, 1000).
+pub const MAX_PARALLEL_OPS: usize = 100;
 
 #[derive(Debug)]
 pub struct DecodedSdkResponse {
@@ -28,6 +30,10 @@ pub enum SdkDisposition {
     /// step.waitForEvent. Options were validated at decode; callers read them
     /// with `GeneratorOpcode::wait_for_event`.
     WaitForEvent(GeneratorOpcode),
+    /// A parallel batch (e.g. Promise.all), or a single StepPlanned. Every op
+    /// is StepPlanned, Sleep or WaitForEvent with a distinct ID, validated at
+    /// decode like the single forms.
+    Parallel(Vec<GeneratorOpcode>),
     RunComplete(ParsedOutput),
 }
 
@@ -190,8 +196,8 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
             if !response.is_sdk {
                 return Err(SdkResponseError::NotSdk);
             }
-            if ops.len() != 1 {
-                return Err(SdkResponseError::UnsupportedParallel);
+            if ops.len() > 1 || ops[0].op == "StepPlanned" {
+                return decode_parallel(ops);
             }
             let op = ops.remove(0);
             // TS SDK 4.x reports the function result as a RunComplete opcode in
@@ -215,30 +221,10 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
             ) {
                 return Err(SdkResponseError::UnsupportedOpcode(op.op));
             }
-            admit_ordinary(&op)?;
-            if op.op == "Sleep" {
-                // Go handleGeneratorSleep fails the request on a bad duration.
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as i64);
-                op.sleep_duration(now_ms)
-                    .map_err(|_| SdkResponseError::InvalidSleep)?;
-                return Ok(SdkDisposition::Sleep(op));
-            }
-            if op.op == "WaitForEvent" {
-                // Go handleGeneratorWaitForEvent returns an error (the request
-                // is retried) when the opts or timeout do not parse.
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as i64);
-                op.wait_for_event(now_ms)
-                    .map_err(|_| SdkResponseError::InvalidWaitForEvent)?;
-                return Ok(SdkDisposition::WaitForEvent(op));
-            }
-            if opcode_output(&op).len() > MAX_M2_OUTPUT_SIZE {
-                return Err(SdkResponseError::ProfileSizeLimit);
-            }
+            admit_step(&op)?;
             return Ok(match op.op.as_str() {
+                "Sleep" => SdkDisposition::Sleep(op),
+                "WaitForEvent" => SdkDisposition::WaitForEvent(op),
                 "StepRun" => SdkDisposition::StepRun(op),
                 "StepError" => SdkDisposition::StepError(op),
                 _ => SdkDisposition::StepFailed(op),
@@ -576,10 +562,11 @@ fn admit_ordinary(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
     }
     if let Some(opts) = op.opts.as_ref().filter(|v| v.get().starts_with('{')) {
         let opts = fields(opts)?;
+        // "wait" is the default discovery gate; "race" is not implemented.
         if opts
             .get("parallelmode")
             .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("race") || v.eq_ignore_ascii_case("wait"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("race"))
         {
             return Err(SdkResponseError::UnsupportedParallel);
         }
@@ -592,6 +579,51 @@ fn admit_ordinary(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
         }
     }
     Ok(())
+}
+fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
+    admit_ordinary(op)?;
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64)
+    };
+    match op.op.as_str() {
+        // Go handleGeneratorSleep fails the request on a bad duration.
+        "Sleep" => {
+            op.sleep_duration(now_ms())
+                .map_err(|_| SdkResponseError::InvalidSleep)?;
+        }
+        // Go handleGeneratorWaitForEvent returns an error (the request is
+        // retried) when the opts or timeout do not parse.
+        "WaitForEvent" => {
+            op.wait_for_event(now_ms())
+                .map_err(|_| SdkResponseError::InvalidWaitForEvent)?;
+        }
+        _ => {
+            if opcode_output(op).len() > MAX_M2_OUTPUT_SIZE {
+                return Err(SdkResponseError::ProfileSizeLimit);
+            }
+        }
+    }
+    Ok(())
+}
+/// Go HandleGeneratorResponse's multi-opcode case. Only planned steps, sleeps
+/// and waits are admitted: batches that carry results (StepRun) are not.
+fn decode_parallel(ops: Vec<GeneratorOpcode>) -> Result<SdkDisposition, SdkResponseError> {
+    if ops.len() > MAX_PARALLEL_OPS {
+        return Err(SdkResponseError::ProfileSizeLimit);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for op in &ops {
+        if !matches!(op.op.as_str(), "StepPlanned" | "Sleep" | "WaitForEvent")
+            || op.id.is_empty()
+            || !ids.insert(op.id.as_str())
+        {
+            return Err(SdkResponseError::UnsupportedParallel);
+        }
+        admit_step(op)?;
+    }
+    Ok(SdkDisposition::Parallel(ops))
 }
 fn opcode_output(op: &GeneratorOpcode) -> Vec<u8> {
     match op.op.as_str() {

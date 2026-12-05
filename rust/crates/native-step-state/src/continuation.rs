@@ -12,6 +12,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MAX_ORDINARY_OUTPUT_BYTES: usize = 64 * 1024;
+/// Largest parallel batch one plan operation admits. Go allows up to
+/// consts.DefaultMaxStepLimit; this keeps the journaled operation bounded.
+pub const MAX_PARALLEL_STEPS: usize = 100;
+/// How a member of a parallel batch gets its result.
+#[derive(Clone, Copy)]
+pub enum PlanWake {
+    /// StepPlanned: an item that asks the SDK to run the step now.
+    Run,
+    /// Sleep: an item due at the wake time.
+    SleepUntil(i64),
+    /// WaitForEvent: an item held until the timeout.
+    WaitUntil(i64),
+}
+#[derive(Clone, Copy)]
+pub struct PlanStep<'a> {
+    pub id: &'a str,
+    pub wake: PlanWake,
+}
+/// A parallel discovery response. Go: executor.HandleGeneratorResponse with
+/// handleGeneratorStepPlanned / handleGeneratorSleep / handleGeneratorWaitForEvent.
+#[derive(Clone, Copy)]
+pub struct PlanBatch<'a> {
+    pub steps: &'a [PlanStep<'a>],
+    /// `edge.outgoing` of the item whose response is being handled.
+    pub parent_outgoing: &'a str,
+    pub negotiated_request_version: i64,
+}
 #[derive(Clone, Copy)]
 pub struct OrdinaryStepRun<'a> {
     pub id: &'a str,
@@ -79,6 +106,20 @@ pub(crate) struct ContinueMutationV2 {
     pub generated: GeneratedV1,
     pub successor_id: String,
     pub successor_keys: Vec<String>,
+    pub successor_args: Vec<String>,
+    /// v4 only: every item of the batch. The fields above repeat the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlannedItemV1>,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlannedItemV1 {
+    pub opcode_id: String,
+    /// "run", "sleep" or "wait".
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
+    pub successor_id: String,
     pub successor_args: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -233,6 +274,120 @@ impl QueueClient {
         .await
     }
 
+    /// Go: HandleGeneratorResponse for several opcodes (or StepPlanned) sets
+    /// ForceStepPlan, SavePending and one queue item per step. Nothing is saved.
+    pub async fn prepare_plan_continue(
+        &mut self,
+        latest_owner: &OwnerLease,
+        batch: PlanBatch<'_>,
+    ) -> Result<PreparedQueueOperation, PrepareError> {
+        let distinct: std::collections::BTreeSet<_> = batch.steps.iter().map(|s| s.id).collect();
+        if latest_owner.state.phase != "scheduled"
+            || batch.steps.is_empty()
+            || batch.steps.len() > MAX_PARALLEL_STEPS
+            || distinct.len() != batch.steps.len()
+            || distinct.iter().any(|id| id.is_empty() || id.len() > 1024)
+            || !(-1..=i32::MAX as i64).contains(&batch.negotiated_request_version)
+        {
+            return Err(PrepareError::Invalid);
+        }
+        let (source, metadata_key, generated) = self.successor_facts(latest_owner).await?;
+        let now = generated.prepared_at_ms;
+        let mut plan = Vec::with_capacity(batch.steps.len());
+        let mut keys = Vec::new();
+        for step in batch.steps {
+            // A wake time in the past runs immediately.
+            let (kind, at_ms) = match step.wake {
+                PlanWake::Run => ("run", None),
+                PlanWake::SleepUntil(at) => ("sleep", Some(at.max(now))),
+                PlanWake::WaitUntil(at) => ("wait", Some(at.max(now))),
+            };
+            let enqueue = encode_planned(
+                &source,
+                &metadata_key,
+                &generated,
+                step.id,
+                kind,
+                at_ms,
+                batch.parent_outgoing,
+            )
+            .map_err(|_| PrepareError::Invalid)?;
+            if keys.is_empty() {
+                keys = enqueue.keys;
+            }
+            plan.push(PlannedItemV1 {
+                opcode_id: step.id.into(),
+                kind: kind.into(),
+                at_ms,
+                successor_id: enqueue.stored_id,
+                successor_args: enqueue
+                    .args
+                    .into_iter()
+                    .map(|b| String::from_utf8(b).map_err(|_| PrepareError::Invalid))
+                    .collect::<Result<_, _>>()?,
+            });
+        }
+        let first = plan[0].clone();
+        let successor = first.successor_args[0].clone();
+        let output = pending_ids(&plan)?;
+        let mutation = ContinueMutationV2 {
+            v: 4,
+            opcode_id: first.opcode_id,
+            negotiated_rv: batch.negotiated_request_version,
+            metadata_delta: 0,
+            generated,
+            successor_id: first.successor_id,
+            successor_keys: keys,
+            successor_args: first.successor_args,
+            plan,
+        };
+        let draft =
+            PreparedQueueOperation::continue_draft(latest_owner, mutation, output, successor)
+                .map_err(PrepareError::Codec)?;
+        self.capture_prepared(draft).await
+    }
+
+    async fn successor_facts(
+        &mut self,
+        latest_owner: &OwnerLease,
+    ) -> Result<(ScheduleSource, String, GeneratedV1), PrepareError> {
+        let source =
+            ScheduleSource::from_bytes(latest_owner.source.facts.source_payload.as_bytes())
+                .map_err(|_| PrepareError::Invalid)?;
+        let witness: Value = serde_json::from_str(&latest_owner.source.witness)
+            .map_err(|_| PrepareError::Invalid)?;
+        let md: Value = serde_json::from_str(
+            witness["metadata"]["id"]
+                .as_str()
+                .ok_or(PrepareError::Invalid)?,
+        )
+        .map_err(|_| PrepareError::Invalid)?;
+        // This is deliberately the unprefixed id.key. The existing encoder
+        // adds function UUID exactly once before hashing the discovery job.
+        let metadata_key = md["key"].as_str().ok_or(PrepareError::Invalid)?.to_owned();
+        let now = self
+            .server_time_ms()
+            .await
+            .map_err(|_| PrepareError::Transport)?;
+        if now >= latest_owner.state.exp {
+            return Err(PrepareError::Rejected(
+                crate::queue::PreparationRejection::Deadline,
+            ));
+        }
+        let generated = GeneratedV1 {
+            group: uuid::Uuid::new_v4().to_string(),
+            span: uuid::Uuid::new_v4().simple().to_string()[..16].to_owned(),
+            trace: witness["generated"]["trace"]
+                .as_str()
+                .ok_or(PrepareError::Invalid)?
+                .to_owned(),
+            prepared_at_ms: now,
+            run_at_ms: None,
+            hold_until_ms: None,
+        };
+        Ok((source, metadata_key, generated))
+    }
+
     async fn prepare_continuation(
         &mut self,
         latest_owner: &OwnerLease,
@@ -255,43 +410,20 @@ impl QueueClient {
         {
             return Err(PrepareError::Invalid);
         }
-        let source =
-            ScheduleSource::from_bytes(latest_owner.source.facts.source_payload.as_bytes())
-                .map_err(|_| PrepareError::Invalid)?;
-        let witness: Value = serde_json::from_str(&latest_owner.source.witness)
-            .map_err(|_| PrepareError::Invalid)?;
-        let md: Value = serde_json::from_str(
-            witness["metadata"]["id"]
-                .as_str()
-                .ok_or(PrepareError::Invalid)?,
+        let (source, metadata_key, mut generated) = self.successor_facts(latest_owner).await?;
+        // A wake time in the past runs immediately.
+        let now = generated.prepared_at_ms;
+        generated.run_at_ms = run_at_ms.map(|at| at.max(now));
+        generated.hold_until_ms = hold_until_ms.map(|at| at.max(now));
+        let enqueue = encode_successor(
+            &source,
+            &metadata_key,
+            &output,
+            &generated,
+            version == 3,
+            enqueue::Successor::Next,
         )
         .map_err(|_| PrepareError::Invalid)?;
-        // This is deliberately the unprefixed id.key. The existing encoder
-        // adds function UUID exactly once before hashing the discovery job.
-        let metadata_key = md["key"].as_str().ok_or(PrepareError::Invalid)?;
-        let now = self
-            .server_time_ms()
-            .await
-            .map_err(|_| PrepareError::Transport)?;
-        if now >= latest_owner.state.exp {
-            return Err(PrepareError::Rejected(
-                crate::queue::PreparationRejection::Deadline,
-            ));
-        }
-        let generated = GeneratedV1 {
-            group: uuid::Uuid::new_v4().to_string(),
-            span: uuid::Uuid::new_v4().simple().to_string()[..16].to_owned(),
-            trace: witness["generated"]["trace"]
-                .as_str()
-                .ok_or(PrepareError::Invalid)?
-                .to_owned(),
-            prepared_at_ms: now,
-            // A wake time in the past runs immediately.
-            run_at_ms: run_at_ms.map(|at| at.max(now)),
-            hold_until_ms: hold_until_ms.map(|at| at.max(now)),
-        };
-        let enqueue = encode_successor(&source, metadata_key, &output, &generated, version == 3)
-            .map_err(|_| PrepareError::Invalid)?;
         let successor =
             String::from_utf8(enqueue.args[0].clone()).map_err(|_| PrepareError::Invalid)?;
         let mutation = ContinueMutationV2 {
@@ -307,6 +439,7 @@ impl QueueClient {
                 .into_iter()
                 .map(|b| String::from_utf8(b).map_err(|_| PrepareError::Invalid))
                 .collect::<Result<_, _>>()?,
+            plan: Vec::new(),
         };
         let output =
             String::from_utf8(output.output().to_vec()).map_err(|_| PrepareError::Invalid)?;
@@ -317,12 +450,64 @@ impl QueueClient {
     }
 }
 
+/// The SavePending data of a plan: the batch's step IDs.
+fn pending_ids(plan: &[PlannedItemV1]) -> Result<String, PrepareError> {
+    let ids: Vec<&str> = plan.iter().map(|p| p.opcode_id.as_str()).collect();
+    serde_json::to_string(&ids).map_err(|_| PrepareError::Invalid)
+}
+
+fn encode_planned(
+    source: &ScheduleSource,
+    metadata_key: &str,
+    generated: &GeneratedV1,
+    id: &str,
+    kind: &str,
+    at_ms: Option<i64>,
+    parent_outgoing: &str,
+) -> Result<EnqueueRequest, PreparationError> {
+    // Only the step ID of the output reaches the item.
+    let output = prepare_step_run_output(
+        id,
+        Some(b"null"),
+        StepOutputLimits {
+            max_step_output_bytes: MAX_ORDINARY_OUTPUT_BYTES,
+            loaded_state_bytes: 0,
+            state_limit: None,
+        },
+    )?;
+    let mut generated = generated.clone();
+    let successor = match kind {
+        "run" => enqueue::Successor::Planned {
+            // Go's start edge is {outgoing: "$trigger"}.
+            parent_outgoing: if parent_outgoing.is_empty() {
+                "$trigger"
+            } else {
+                parent_outgoing
+            },
+        },
+        "sleep" => {
+            generated.run_at_ms = at_ms;
+            enqueue::Successor::Parked { suffix: "-sleep" }
+        }
+        "wait" => {
+            generated.hold_until_ms = at_ms;
+            enqueue::Successor::Parked { suffix: "-wait" }
+        }
+        _ => return Err(PreparationError::InvalidConfiguration),
+    };
+    if (kind == "run") != at_ms.is_none() {
+        return Err(PreparationError::InvalidConfiguration);
+    }
+    encode_successor(source, metadata_key, &output, &generated, false, successor)
+}
+
 fn encode_successor(
     source: &ScheduleSource,
     metadata_key: &str,
     output: &PreparedStep,
     generated: &GeneratedV1,
     error: bool,
+    successor: enqueue::Successor<'_>,
 ) -> Result<EnqueueRequest, PreparationError> {
     let carrier = String::from_utf8(enqueue::encode(&serde_json::json!({
         "ctx":{"sid":generated.span,"traceparent":format!("00-{}-{}-01",generated.trace,generated.span)},
@@ -366,6 +551,7 @@ fn encode_successor(
             event_ids: std::slice::from_ref(source.internal_event_id()),
             run_at_ms: generated.run_at_ms,
             hold_until_ms: generated.hold_until_ms,
+            successor,
         },
         &mut || Ok(std::time::Duration::from_millis(pinned_ms)),
     )
@@ -418,9 +604,11 @@ pub(crate) fn validate(
     source: &ScheduleSource,
     metadata_key: &str,
     trace: &str,
+    predecessor: &str,
 ) -> Result<(), OperationError> {
     let fail = || OperationError::InvalidCatalog;
-    if !matches!(c.v, 2 | 3)
+    if !matches!(c.v, 2..=4)
+        || (c.v == 4) == c.plan.is_empty()
         || c.opcode_id.is_empty()
         || c.opcode_id.len() > 1024
         || !(-1..=i32::MAX as i64).contains(&c.negotiated_rv)
@@ -441,6 +629,9 @@ pub(crate) fn validate(
             })
     {
         return Err(fail());
+    }
+    if c.v == 4 {
+        return validate_plan(c, output, source, metadata_key, predecessor);
     }
     let formatted = if c.v == 3 {
         let error = output
@@ -468,8 +659,15 @@ pub(crate) fn validate(
     if formatted.output() != output.as_bytes() {
         return Err(fail());
     }
-    let exact = encode_successor(source, metadata_key, &formatted, &c.generated, c.v == 3)
-        .map_err(|_| fail())?;
+    let exact = encode_successor(
+        source,
+        metadata_key,
+        &formatted,
+        &c.generated,
+        c.v == 3,
+        enqueue::Successor::Next,
+    )
+    .map_err(|_| fail())?;
     if exact.stored_id != c.successor_id
         || exact.keys != c.successor_keys
         || exact
@@ -493,6 +691,65 @@ pub(crate) fn validate(
         || output.len() > MAX_ORDINARY_OUTPUT_BYTES
     {
         return Err(fail());
+    }
+    Ok(())
+}
+
+fn validate_plan(
+    c: &ContinueMutationV2,
+    output: &str,
+    source: &ScheduleSource,
+    metadata_key: &str,
+    predecessor: &str,
+) -> Result<(), OperationError> {
+    let fail = || OperationError::InvalidCatalog;
+    let predecessor: Value = serde_json::from_str(predecessor).map_err(|_| fail())?;
+    let parent_outgoing = predecessor["data"]["payload"]["edge"]["outgoing"]
+        .as_str()
+        .ok_or_else(fail)?;
+    let first = c.plan.first().ok_or_else(fail)?;
+    let distinct: std::collections::BTreeSet<_> = c.plan.iter().map(|p| &p.opcode_id).collect();
+    if c.plan.len() > MAX_PARALLEL_STEPS
+        || distinct.len() != c.plan.len()
+        || (c.plan.len() == 1 && first.kind != "run")
+        || c.metadata_delta != 0
+        || c.generated.run_at_ms.is_some()
+        || c.generated.hold_until_ms.is_some()
+        || c.opcode_id != first.opcode_id
+        || c.successor_id != first.successor_id
+        || c.successor_args != first.successor_args
+        || pending_ids(&c.plan).map_err(|_| fail())? != output
+        || output.len() > MAX_ORDINARY_OUTPUT_BYTES
+    {
+        return Err(fail());
+    }
+    for item in &c.plan {
+        if item.opcode_id.is_empty()
+            || item.opcode_id.len() > 1024
+            || item.at_ms.is_some_and(|at| at < c.generated.prepared_at_ms)
+        {
+            return Err(fail());
+        }
+        let exact = encode_planned(
+            source,
+            metadata_key,
+            &c.generated,
+            &item.opcode_id,
+            &item.kind,
+            item.at_ms,
+            parent_outgoing,
+        )
+        .map_err(|_| fail())?;
+        if exact.stored_id != item.successor_id
+            || (item.successor_id == c.successor_id && exact.keys != c.successor_keys)
+            || exact
+                .args
+                .iter()
+                .map(Vec::as_slice)
+                .ne(item.successor_args.iter().map(String::as_bytes))
+        {
+            return Err(fail());
+        }
     }
     Ok(())
 }
@@ -527,7 +784,7 @@ pub(crate) fn valid_lineage(result: &crate::queue::OperationResult) -> bool {
     if let Some(c) = &result.continuation {
         // These relations mirror the writer's result-mode table. A refused
         // error duplicate can retain any supported predecessor kind.
-        if !matches!(c.v, 1 | 2)
+        if !matches!(c.v, 1..=3)
             || !matches!(
                 c.save.as_str(),
                 "new" | "same" | "different" | "not_applied"
@@ -557,10 +814,23 @@ pub(crate) fn valid_lineage(result: &crate::queue::OperationResult) -> bool {
                     && c.blocked_reason.as_deref() == Some("duplicate_no_viable_successor")
             }
             "new" | "preserved" => {
-                state.phase == "scheduled"
+                c.v != 3
+                    && state.phase == "scheduled"
                     && !state.cur.is_empty()
                     && state.exp == 0
                     && c.has_pending == Some(false)
+                    && c.blocked_reason.is_none()
+            }
+            // "pending": saved, other steps of the batch still outstanding.
+            // "planned": a batch was enqueued. The released predecessor stays
+            // as `cur`; any item of the run may be claimed next.
+            "pending" | "planned" => {
+                (c.successor == "planned") == (c.v == 3)
+                    && state.phase == "scheduled"
+                    && !state.cur.is_empty()
+                    && state.exp == 0
+                    && c.has_pending.is_some()
+                    && (c.successor == "planned" || c.has_pending == Some(true))
                     && c.blocked_reason.is_none()
             }
             _ => false,
@@ -646,7 +916,12 @@ pub(crate) fn valid_result(
     let Some(m) = request.continue_mutation() else {
         return false;
     };
-    if c.v != if m.v == 3 { 2 } else { 1 }
+    if c.v
+        != match m.v {
+            3 => 2,
+            4 => 3,
+            _ => 1,
+        }
         || (m.v == 3 && c.save == "different" && (c.go_effects || c.successor != "not_applied"))
     {
         return false;
@@ -658,6 +933,9 @@ pub(crate) fn valid_result(
     let Some(x) = p.get(11) else {
         return false;
     };
+    if m.v == 4 {
+        return valid_plan_result(result, request, &p);
+    }
     let Some(action) = x.get("action") else {
         return false;
     };
@@ -792,6 +1070,15 @@ pub(crate) fn valid_result(
                 && result.state.lease.is_empty()
                 && result.lineage.as_ref().is_some_and(|l| l.current.is_none());
         }
+        "pending" => {
+            if c.has_pending != Some(true)
+                || c.save == "different"
+                || !released_predecessor(result, request)
+            {
+                return false;
+            }
+            p.get(4).and_then(Value::as_str)
+        }
         "not_applied" => {
             let mut state = request.expected().clone();
             state.phase = "blocked".into();
@@ -802,9 +1089,71 @@ pub(crate) fn valid_result(
         }
         _ => return false,
     };
-    let Some(raw) = raw else {
+    raw.is_some_and(|raw| describes_item(result, raw))
+}
+
+/// The predecessor was ACKed with no single successor to hand ownership to.
+fn released_predecessor(
+    result: &crate::queue::OperationResult,
+    request: &PreparedQueueOperation,
+) -> bool {
+    let mut state = request.expected().clone();
+    state.tok.clear();
+    state.exp = 0;
+    state.lease.clear();
+    result.state == state
+        && result
+            .continuation
+            .as_ref()
+            .is_some_and(|c| c.go_effects && c.blocked_reason.is_none())
+        && result
+            .lineage
+            .as_ref()
+            .and_then(|l| l.current.as_ref())
+            .is_some_and(|current| current.provenance == request.id())
+}
+
+fn valid_plan_result(
+    result: &crate::queue::OperationResult,
+    request: &PreparedQueueOperation,
+    prestate: &[Value],
+) -> bool {
+    let (Some(c), Some(m)) = (result.continuation.as_ref(), request.continue_mutation()) else {
         return false;
     };
+    let started = prestate
+        .get(6)
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(1))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<i64>().ok());
+    if started != Some(result.started_at_ms) {
+        return false;
+    }
+    let valid = match c.successor.as_str() {
+        "planned" => {
+            c.save == "new"
+                && c.has_pending == Some(m.plan.len() > 1)
+                && released_predecessor(result, request)
+        }
+        "not_applied" => {
+            let mut state = request.expected().clone();
+            state.phase = "blocked".into();
+            c.save == "not_applied"
+                && result.state == state
+                && c.blocked_reason.as_ref().is_some_and(|s| !s.is_empty())
+        }
+        _ => false,
+    };
+    valid
+        && prestate
+            .get(4)
+            .and_then(Value::as_str)
+            .is_some_and(|raw| describes_item(result, raw))
+}
+
+/// The result's item fingerprint and lineage describe exactly `raw`.
+fn describes_item(result: &crate::queue::OperationResult, raw: &str) -> bool {
     let Ok(item) = serde_json::from_str::<Value>(raw) else {
         return false;
     };
@@ -868,7 +1217,13 @@ pub(crate) fn validate_capture(p: &[Value], version: u32) -> bool {
         "refusal",
         "unsupported_counts",
     ];
-    if x.len() != names.len() || names.iter().any(|n| !x.contains_key(*n)) || x["v"] != capture {
+    // v4 additionally observes that none of the batch's items exists yet.
+    let planned = version == 4;
+    if x.len() != names.len() + usize::from(planned)
+        || names.iter().any(|n| !x.contains_key(*n))
+        || (planned && !x.get("planned_free").is_some_and(Value::is_boolean))
+        || x["v"] != capture
+    {
         return false;
     }
     let observed =

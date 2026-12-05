@@ -341,7 +341,6 @@ impl SharedDispatcher {
 /// Moves accepted outbox rows into Valkey state/queue until shutdown. Errors are
 /// logged and retried; cancellation drops the in-flight future.
 async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext) {
-    let mut pauses = Resumer::new(shared.pool.clone(), shared.config.clone());
     let work = async {
         loop {
             let generation = match shared.get().await {
@@ -360,10 +359,6 @@ async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext)
             if let Some(generation) = generation {
                 // Reconnect rather than reuse a possibly broken connection.
                 shared.reset(generation).await;
-            }
-            // Go: Resume for events matched at intake (step.waitForEvent).
-            if let Err(error) = pauses.resume_consumed().await {
-                eprintln!("inngest-service: pause resume: {error}");
             }
             tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
         }
@@ -442,6 +437,14 @@ async fn worker_once(
             .map_err(|error| format!("scavenge: {error:?}"))?;
     }
     loop {
+        // Go: Resume and ResumePauseTimeout (step.waitForEvent). Run between
+        // queue operations, never while one is prepared or in flight. A failure
+        // must stop here: claiming a held item whose matched event was not
+        // applied would replay the wait as timed out.
+        pauses
+            .settle_due()
+            .await
+            .map_err(|error| format!("pause resume: {error}"))?;
         match dispatcher
             .claim_next()
             .await
@@ -452,9 +455,6 @@ async fn worker_once(
             } => {
                 // execute_owned_sdk renews the lease while the call is in flight.
                 let run_id = owner.run_id().to_owned();
-                // A held waitForEvent edge firing is the pause timeout, unless an
-                // event consumed the pause first; settle that before replaying.
-                pauses.settle_claimed(&run_id).await?;
                 let outcome = dispatcher
                     .execute_owned_sdk_outcome(&owner, sdk)
                     .await
@@ -488,6 +488,16 @@ async fn handle_outcome(
             .map_err(|error| format!("retry run {run_id}: {error}"))
     };
     match outcome {
+        // Go: Execute on a due sleep item / ResumePauseTimeout inside a
+        // parallel batch: save null; discovery only once nothing is pending.
+        OwnedSdkOutcome::Held(held) => {
+            eprintln!("inngest-service: run {run_id} step {} woke", held.step_id);
+            dispatcher
+                .continue_held_step(held)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("continue run {run_id}: {error}"))
+        }
         OwnedSdkOutcome::Response(proposal) => match &proposal.response().disposition {
             SdkDisposition::RunComplete(_) => {
                 finalize("finalized", dispatcher.complete_owned_sdk(*proposal).await)
@@ -517,6 +527,28 @@ async fn handle_outcome(
                     "inngest-service: run {run_id} step {} waiting for event",
                     opcode.id
                 );
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
+            // Go: HandleGeneratorResponse with several opcodes (Promise.all):
+            // pending steps are saved and one item enqueued per step.
+            SdkDisposition::Parallel(ops) => {
+                let count = ops.len();
+                // Go ShouldCoalesceParallelism: older SDKs expect one
+                // discovery per finished step, which is not implemented.
+                if count > 1 && proposal.response().source.request_version < 2 {
+                    let (_, authority) = (*proposal).into_authority();
+                    let message = "parallel steps require SDK request version 2".to_owned();
+                    eprintln!("inngest-service: run {run_id}: {message}");
+                    return finalize(
+                        "failed",
+                        dispatcher.fail_owned_sdk(authority, message).await,
+                    );
+                }
+                eprintln!("inngest-service: run {run_id} planned {count} parallel steps");
                 dispatcher
                     .continue_owned_sdk(*proposal)
                     .await
