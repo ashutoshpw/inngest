@@ -99,10 +99,14 @@ struct Scan {
 }
 
 /// One application execution mutex, shared by all handles. Do not construct
-/// independent coordinators over the same live SQL/Valkey resources.
+/// independent coordinators over the same live SQL/Valkey resources. The mutex
+/// covers SQL and Valkey phases only; SDK HTTP runs outside it, so queue items
+/// of different runs execute concurrently.
 #[derive(Clone)]
 pub struct EffectDispatcher {
     state: Arc<Mutex<State>>,
+    /// The same flag as `ServicePolicy::closed`, readable without the mutex.
+    closed: Arc<AtomicBool>,
 }
 struct State {
     pool: SqlitePool,
@@ -115,6 +119,10 @@ struct State {
     budget_end: Instant,
     sdk_state: Option<redis::aio::MultiplexedConnection>,
     sdk_invocations: HashMap<String, std::sync::Weak<owned_sdk::SdkInvocation>>,
+    /// Runs whose SDK invocation was abandoned under their current ownership.
+    sdk_spent: owned_sdk::SpentRuns,
+    /// Set when this unit armed an operation whose native effect is unknown.
+    unresolved_arm: bool,
 }
 /// The production BlockingPolicy: close memory first, then atomically persist
 /// both resource blocks. A failed write never reopens this process.
@@ -203,11 +211,13 @@ impl EffectDispatcher {
                 .await
                 .map_err(|_| DispatchError::Native)?;
         let sdk_state = owned_sdk::connect_state_reader(config).await?;
+        let closed = Arc::new(AtomicBool::new(false));
         let policy = ServicePolicy {
             pool: pool.clone(),
-            closed: Arc::new(AtomicBool::new(false)),
+            closed: closed.clone(),
         };
         Ok(Self {
+            closed,
             state: Arc::new(Mutex::new(State {
                 pool,
                 publisher,
@@ -219,8 +229,30 @@ impl EffectDispatcher {
                 budget_end: Instant::now(),
                 sdk_state: Some(sdk_state),
                 sdk_invocations: HashMap::new(),
+                sdk_spent: Default::default(),
+                unresolved_arm: false,
             })),
         })
+    }
+    /// True once any unit closed this coordinator; it must then be rebuilt.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+    /// Closes this coordinator and waits until no unit holds its mutex, so a
+    /// replacement never runs concurrently with an operation of this one.
+    /// Holders of other handles then fail their next unit with `Closed`.
+    pub async fn retire(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        drop(self.state.lock().await);
+    }
+    /// Holds the execution mutex until the guard is dropped or consumed. Work
+    /// awaited while holding it never interleaves with any queue operation.
+    pub async fn exclusive(&self) -> Result<ExclusiveGuard<'_>, DispatchError> {
+        let end = Instant::now() + TOTAL_BUDGET;
+        tokio::time::timeout_at(end, self.state.lock())
+            .await
+            .map(ExclusiveGuard)
+            .map_err(|_| DispatchError::Closed)
     }
     async fn bounded<T>(
         &self,
@@ -234,14 +266,7 @@ impl EffectDispatcher {
         let mut state = tokio::time::timeout_at(end, self.state.lock())
             .await
             .map_err(|_| DispatchError::Closed)?;
-        state.budget_end = end;
-        match tokio::time::timeout_at(end, action(&mut state)).await {
-            Ok(result) => result,
-            Err(_) => {
-                state.policy.close();
-                Err(DispatchError::Closed)
-            }
-        }
+        run_bounded(&mut state, end, action).await
     }
     pub async fn admit_execution(&self) -> Result<Option<AdmissionGuard>, DispatchError> {
         self.bounded(|state| {
@@ -264,6 +289,26 @@ impl EffectDispatcher {
         self.bounded(|state| Box::pin(state.reconcile())).await
     }
 }
+async fn run_bounded<T>(
+    state: &mut State,
+    end: Instant,
+    action: impl for<'a> FnOnce(
+        &'a mut State,
+    )
+        -> Pin<Box<dyn Future<Output = Result<T, DispatchError>> + Send + 'a>>,
+) -> Result<T, DispatchError> {
+    state.budget_end = end;
+    state.unresolved_arm = false;
+    match tokio::time::timeout_at(end, action(state)).await {
+        Ok(result) => result,
+        Err(_) => {
+            state.policy.close();
+            Err(DispatchError::Closed)
+        }
+    }
+}
+/// The held execution mutex; see `EffectDispatcher::exclusive`.
+pub struct ExclusiveGuard<'a>(tokio::sync::MutexGuard<'a, State>);
 impl State {
     fn reserve_send(&self) -> Result<(), DispatchError> {
         if self.budget_end.saturating_duration_since(Instant::now()) < SEND_HEADROOM {

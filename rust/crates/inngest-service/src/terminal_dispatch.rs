@@ -83,7 +83,6 @@ impl EffectDispatcher {
     ) -> Result<TerminalDispatchResult, OwnedSdkError> {
         self.bounded(move |state| {
             Box::pin(async move {
-                let mut fence = ArmFence::new(state);
                 if !Arc::ptr_eq(&invocation.closed, &state.policy.closed)
                     || !state
                         .sdk_invocations
@@ -204,6 +203,10 @@ impl EffectDispatcher {
                     return Err(DispatchError::Closed);
                 }
                 let admission = state.schedule_admission(&facts, at)?;
+                // Failures before arming touch no shared state and stay with
+                // this run (its invocation is marked spent). From here on an
+                // unconfirmed exit closes the coordinator.
+                let mut fence = ArmFence::new(state);
                 let armed = state
                     .policy
                     .sql(store::arm_trusted(

@@ -283,11 +283,14 @@ local otherReady=headwithout(KEYS[4],itemid)
 local otherAccount=headwithout(KEYS[9],fn)
 if otherScav==nil or otherReady==nil or otherAccount==nil then return reply('PREFLIGHT') end
 if epoch==0 then
+  -- Other runs of this function may hold leases (concurrency pointer set);
+  -- Go leases items of one partition concurrently. Only this item's own
+  -- memberships are checked.
   local initial=decode(sw.queue_args[1])
   -- Go FIFO membership can use run-ID time while item.at keeps scheduled time.
   -- Bind all initial memberships to the exact published schedule witness score.
   local initial_score=number(sw.queue_args[3],1,MAX)
-  if kind~='claim' or not initial or not initial_score or raw~=sw.queue_args[1] or data.kind~='start' or data.atts~=0 or item.genID~=1 or started~=0 or metadata[3]~=sw.metadata.rv or metadata[4]~=sw.metadata.die or metadata[5]~=sw.metadata.hasAI or state.phase~='scheduled' or state.cur~=sw.item_id or not ready or scav or concurrent or ready~=initial_score or runscore~=initial_score or statusscore~=initial_score then return reply('INVARIANT') end
+  if kind~='claim' or not initial or not initial_score or raw~=sw.queue_args[1] or data.kind~='start' or data.atts~=0 or item.genID~=1 or started~=0 or metadata[3]~=sw.metadata.rv or metadata[4]~=sw.metadata.die or metadata[5]~=sw.metadata.hasAI or state.phase~='scheduled' or state.cur~=sw.item_id or not ready or scav or ready~=initial_score or runscore~=initial_score or statusscore~=initial_score then return reply('INVARIANT') end
 end
 if kind=='claim' then
   if state.exp>now then return reply('BUSY') end

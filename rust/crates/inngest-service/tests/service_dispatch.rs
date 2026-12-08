@@ -289,6 +289,22 @@ impl Harness {
     /// `retries` is the registered function retry count; `backoff_divisor`
     /// shrinks the default retry backoff table so tests need not wait 15s.
     async fn start_with(stub: Router, retries: Option<i64>, backoff_divisor: u32) -> Self {
+        Self::start_full(
+            stub,
+            retries,
+            backoff_divisor,
+            inngest_service::DEFAULT_QUEUE_WORKERS,
+        )
+        .await
+    }
+
+    /// `workers` bounds how many queue items execute at once.
+    async fn start_full(
+        stub: Router,
+        retries: Option<i64>,
+        backoff_divisor: u32,
+        workers: usize,
+    ) -> Self {
         let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sdk_addr = sdk_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
@@ -320,6 +336,7 @@ impl Harness {
         );
         session.start_dispatcher();
         session.set_retry_backoff_divisor(backoff_divisor);
+        session.set_queue_workers(workers);
         session
             .start_worker(&config, AddressPolicy::AllowLoopback)
             .unwrap();
@@ -379,10 +396,13 @@ impl Harness {
 
     /// Waits for the native run status to reach `want`; returns the full body.
     async fn wait_status(&self, want: &str) -> serde_json::Value {
+        self.wait_run_status(&self.run_id, want).await
+    }
+
+    async fn wait_run_status(&self, run_id: &str, want: &str) -> serde_json::Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let (status, body) =
-                http_get(self.addr, &format!("/native/v1/runs/{}", self.run_id)).await;
+            let (status, body) = http_get(self.addr, &format!("/native/v1/runs/{run_id}")).await;
             if status.contains("200") && body["status"] == want {
                 return body;
             }
@@ -1349,5 +1369,131 @@ async fn parallel_wait_timeout_resumes_with_null() {
         calls.lock().unwrap()[2].1["steps"]["wait"],
         json!({"data":null})
     );
+    harness.shutdown().await;
+}
+
+/// Peak number of SDK calls in flight at once.
+#[derive(Default)]
+struct Overlap {
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+/// Each call waits (up to `hold`) for a second call to be in flight at the
+/// same time, then answers with `reply(step_id, discoveries_before)`. Calls
+/// that can run concurrently meet quickly; serialized calls never do.
+fn overlap_stub<F>(calls: Calls, overlap: Arc<Overlap>, hold: Duration, reply: F) -> Router
+where
+    F: Fn(&str, usize) -> StubReply + Clone + Send + Sync + 'static,
+{
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(
+            move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                  body: axum::body::Bytes| {
+                let (calls, overlap, reply) = (calls.clone(), overlap.clone(), reply.clone());
+                async move {
+                    let step_id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
+                        .unwrap();
+                    let discoveries = {
+                        let mut calls = calls.lock().unwrap();
+                        let discoveries = calls.iter().filter(|c| c.0 == "step").count();
+                        calls.push((step_id.clone(), serde_json::from_slice(&body).unwrap()));
+                        discoveries
+                    };
+                    let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    overlap.peak.fetch_max(now, Ordering::SeqCst);
+                    let end = tokio::time::Instant::now() + hold;
+                    while overlap.peak.load(Ordering::SeqCst) < 2
+                        && tokio::time::Instant::now() < end
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    overlap.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let (status, _, text) = reply(&step_id, discoveries);
+                    let status = axum::http::StatusCode::from_u16(status).unwrap();
+                    let mut response = (status, text).into_response();
+                    let headers = response.headers_mut();
+                    headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                    headers.insert("x-inngest-req-version", "2".parse().unwrap());
+                    response
+                }
+            },
+        ),
+    )
+}
+
+#[tokio::test]
+async fn sdk_calls_of_different_runs_run_concurrently() {
+    // Go: queueProcessor runs numWorkers workers; items of different runs are
+    // executed at the same time. Each call holds until the other arrives, so
+    // a sequential worker would answer the first only after `hold` passed.
+    let calls: Calls = Default::default();
+    let overlap = Arc::new(Overlap::default());
+    let stub = overlap_stub(
+        calls.clone(),
+        overlap.clone(),
+        Duration::from_secs(5),
+        |_, _| (200, false, r#"{"done":true}"#.to_owned()),
+    );
+    let harness = Harness::start_full(stub, None, 1, 4).await;
+    harness.send("svc/event", json!({"second": true})).await;
+    let started = tokio::time::Instant::now();
+    let runs: Vec<String> = sqlx::query_scalar("SELECT payload FROM native_outbox ORDER BY rowid")
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|payload: String| {
+            ScheduleSourceV1::from_bytes(payload.as_bytes())
+                .unwrap()
+                .identity
+                .run_id
+        })
+        .collect();
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        harness.wait_run_status(run, "completed").await;
+    }
+    assert_eq!(
+        overlap.peak.load(Ordering::SeqCst),
+        2,
+        "the two runs' SDK calls never overlapped"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn items_of_one_run_never_execute_concurrently() {
+    // Three planned steps are three queue items of one run. The run's single
+    // native lease serializes them even with idle workers to spare.
+    let calls: Calls = Default::default();
+    let overlap = Arc::new(Overlap::default());
+    const PLAN_ABC: &str = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"StepPlanned","id":"b","name":"b"},{"op":"StepPlanned","id":"c","name":"c"}]"#;
+    let stub = overlap_stub(
+        calls.clone(),
+        overlap.clone(),
+        Duration::from_millis(300),
+        |id, discoveries| match (id, discoveries) {
+            ("step", 0) => (206, false, PLAN_ABC.to_owned()),
+            ("step", _) => (200, false, r#"{"done":true}"#.to_owned()),
+            (id, _) => step_ran(id),
+        },
+    );
+    let harness = Harness::start_full(stub, None, 1, 4).await;
+    assert_completed_once(&harness, &calls, 5).await;
+    assert_eq!(overlap.peak.load(Ordering::SeqCst), 1);
+    {
+        let calls = calls.lock().unwrap();
+        let mut planned = step_ids(&calls)[1..4].to_vec();
+        planned.sort_unstable();
+        assert_eq!(planned, ["a", "b", "c"]);
+    }
     harness.shutdown().await;
 }

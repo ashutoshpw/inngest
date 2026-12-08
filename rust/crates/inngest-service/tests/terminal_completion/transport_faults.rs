@@ -147,22 +147,36 @@ async fn cleanup_partial_boundaries_survive_all_failed_sql_diagnostics_and_resta
 }
 // Authoring gate: completion must use the same actual reservation/controller;
 // an observed owner, equal SQL bytes or a second dispatcher cannot consume it.
+// An abandoned reservation spends its run's ownership (no further SDK call
+// under it) without closing the controller other runs share.
 #[tokio::test]
 async fn completion_rejects_foreign_dispatcher_and_abandoned_reservation() {
     let f = Fixture::start("internal-source").await;
     let original = f.dispatcher().await;
     let proposal = completion(&f, &original).await;
+    let owner = proposal.owner().clone();
     let foreign = f.dispatcher().await;
     assert!(foreign.complete_owned_sdk(proposal).await.is_err());
     assert!(
-        original.admit_execution().await.is_err(),
-        "foreign consumption drops original guard and closes its actual controller"
+        original.admit_execution().await.unwrap().is_some(),
+        "foreign consumption drops original guard without closing other runs"
     );
+    assert!(matches!(
+        original.execute_owned_sdk(&owner, &f.config()).await,
+        Err(OwnedSdkError::Refused)
+    ));
+    assert_eq!(f.sdk.post_count(), 2);
     assert_eq!(count(&f, "native_finalizations").await, 0);
     let f = Fixture::start("internal-source").await;
     let d = f.dispatcher().await;
     let proposal = completion(&f, &d).await;
+    let owner = proposal.owner().clone();
     drop(proposal);
-    assert!(d.admit_execution().await.is_err());
+    assert!(d.admit_execution().await.unwrap().is_some());
+    assert!(matches!(
+        d.execute_owned_sdk(&owner, &f.config()).await,
+        Err(OwnedSdkError::Refused)
+    ));
+    assert_eq!(f.sdk.post_count(), 2);
     assert_eq!(count(&f, "native_finalizations").await, 0);
 }

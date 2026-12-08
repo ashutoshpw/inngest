@@ -16,7 +16,7 @@ pub mod schedule_store;
 mod terminal_retention;
 mod valkey;
 
-pub use config::{Config, ValkeyConfig};
+pub use config::{Config, DEFAULT_QUEUE_WORKERS, ValkeyConfig, queue_workers_from_env};
 pub use lifecycle::ShutdownContext;
 
 use axum::{
@@ -116,6 +116,7 @@ pub struct ServiceSession {
     dispatcher: Option<tokio::task::JoinHandle<()>>,
     worker: Option<tokio::task::JoinHandle<()>>,
     retry_backoff_divisor: u32,
+    queue_workers: usize,
     incomplete: bool,
 }
 

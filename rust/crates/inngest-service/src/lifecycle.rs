@@ -2,8 +2,9 @@ use crate::pause::Resumer;
 use crate::{
     Config, SHUTDOWN_DRAIN_TIMEOUT, ServiceSession, initialize_resources,
     schedule_dispatch::effect_dispatch::{
-        DispatchError, DispatchResult, EffectDispatcher as Dispatcher, OperationDispatchResult,
-        OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome, SdkExecutionConfig,
+        DispatchError, DispatchResult, EffectDispatcher as Dispatcher, ObservedOwner,
+        OperationDispatchResult, OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome,
+        SdkExecutionConfig,
     },
 };
 use native_step_state::{
@@ -22,7 +23,11 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::Notify};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+};
 
 const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -83,6 +88,7 @@ impl ServiceSession {
             dispatcher: None,
             worker: None,
             retry_backoff_divisor: 1,
+            queue_workers: crate::DEFAULT_QUEUE_WORKERS,
             incomplete: false,
         }
     }
@@ -128,6 +134,12 @@ impl ServiceSession {
         self.retry_backoff_divisor = divisor.max(1);
     }
 
+    /// How many queue items may execute at once. Go: queue WithNumWorkers
+    /// (default 100). Call before `start_worker`.
+    pub fn set_queue_workers(&mut self, workers: usize) {
+        self.queue_workers = workers.max(1);
+    }
+
     /// Spawns the queue worker: claim, call the SDK, finalize. Go: the executor
     /// queue consumer (queue.Run -> executor.Execute). Call after `initialize`.
     pub fn start_worker(
@@ -146,8 +158,9 @@ impl ServiceSession {
         .map_err(|error| error.to_string())?;
         self.worker = Some(tokio::spawn(worker_loop(
             shared.clone(),
-            sdk,
+            Arc::new(sdk),
             self.retry_backoff_divisor,
+            self.queue_workers,
             self.shutdown.clone(),
         )));
         Ok(())
@@ -302,9 +315,10 @@ fn schedule_store_config(config: &Config) -> Option<ScheduleStoreConfig> {
     })
 }
 
-/// One coordinator shared by the dispatch and worker loops: the dispatcher
-/// documents that independent coordinators must not share SQL/Valkey. Any failed
-/// unit closes it, so the failing loop asks for a rebuild.
+/// One coordinator shared by the dispatch loop, the claimer and every item
+/// task: the dispatcher documents that independent coordinators must not share
+/// SQL/Valkey. A connection or store failure closes it, so the loop that sees
+/// the failure asks for a rebuild.
 pub(crate) struct SharedDispatcher {
     pool: SqlitePool,
     config: ScheduleStoreConfig,
@@ -329,13 +343,23 @@ impl SharedDispatcher {
         Ok((slot.0, slot.1.clone().expect("connected above")))
     }
 
-    /// Drops the coordinator unless another loop already replaced it.
+    /// Retires the coordinator unless another loop already replaced it. Item
+    /// tasks still holding it fail their next unit; their leases expire and
+    /// are scavenged.
     async fn reset(&self, generation: u64) {
         let mut slot = self.slot.lock().await;
-        if slot.0 == generation {
-            slot.1 = None;
+        if slot.0 == generation
+            && let Some(old) = slot.1.take()
+        {
+            old.retire().await;
         }
     }
+}
+
+/// Rebuild only for a closed coordinator or a broken connection; a busy mutex
+/// or one item's refusal is not a reason to abort every other item.
+fn needs_rebuild(dispatcher: &Dispatcher, error: &DispatchError) -> bool {
+    dispatcher.is_closed() || matches!(error, DispatchError::Native | DispatchError::Store)
 }
 
 /// Moves accepted outbox rows into Valkey state/queue until shutdown. Errors are
@@ -348,7 +372,7 @@ async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext)
                     Ok(()) => None,
                     Err(error) => {
                         eprintln!("inngest-service: effect dispatch: {error}");
-                        Some(generation)
+                        needs_rebuild(&dispatcher, &error).then_some(generation)
                     }
                 },
                 Err(error) => {
@@ -380,38 +404,74 @@ async fn dispatch_once(dispatcher: &Dispatcher) -> Result<(), DispatchError> {
     Ok(())
 }
 
-/// Claims queue items and runs them until shutdown. Errors are logged and the
-/// connection rebuilt; cancellation drops any in-flight SDK call, whose lease
-/// then expires and is reclaimed by scavenging.
+/// Claims queue items and runs up to `workers` of them at once until
+/// shutdown. Go: queueProcessor.Run starts numWorkers workers; leaseItem
+/// takes worker capacity (sem.TryAcquire) before leasing, and each worker runs
+/// ProcessItem, extending the lease while the item executes. Here one claimer
+/// owns claiming, scavenging and pause settling, and each claimed item runs in
+/// its own task. The SDK call and lease renewal hold no shared lock; SQL and
+/// Valkey units stay serialized by the coordinator's mutex. Items of one run
+/// stay serialized by the run's single native lease. An item's error is
+/// logged and does not stop the others; its lease expires and is scavenged.
+/// Cancellation aborts in-flight items the same way.
 async fn worker_loop(
     shared: Arc<SharedDispatcher>,
-    sdk: SdkExecutionConfig,
+    sdk: Arc<SdkExecutionConfig>,
     backoff_divisor: u32,
+    workers: usize,
     shutdown: ShutdownContext,
 ) {
     let mut pauses = Resumer::new(shared.pool.clone(), shared.config.clone());
+    let capacity = Arc::new(Semaphore::new(workers));
+    let mut items = JoinSet::new();
     let work = async {
         let mut last_scavenge = Instant::now();
         loop {
-            match shared.get().await {
+            while let Some(joined) = items.try_join_next() {
+                log_item_exit(joined);
+            }
+            // Go leaseItem: no worker capacity, no lease.
+            let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                if let Some(joined) = items.join_next().await {
+                    log_item_exit(joined);
+                }
+                continue;
+            };
+            let claimed = match shared.get().await {
                 Ok((generation, dispatcher)) => {
-                    if let Err(error) = worker_once(
-                        &dispatcher,
-                        &sdk,
-                        backoff_divisor,
-                        &mut last_scavenge,
-                        &mut pauses,
-                    )
-                    .await
-                    {
-                        eprintln!("inngest-service: queue worker: {error}");
-                        // A failed unit closes its dispatcher; rebuild it.
-                        shared.reset(generation).await;
+                    match claim_once(&dispatcher, &mut last_scavenge, &mut pauses).await {
+                        Ok(owner) => owner.map(|owner| (dispatcher, owner)),
+                        Err(error) => {
+                            eprintln!("inngest-service: queue worker: {error}");
+                            if needs_rebuild(&dispatcher, &error) {
+                                shared.reset(generation).await;
+                            }
+                            None
+                        }
                     }
                 }
-                Err(error) => eprintln!("inngest-service: queue worker: connect: {error}"),
+                Err(error) => {
+                    eprintln!("inngest-service: queue worker: connect: {error}");
+                    None
+                }
+            };
+            if let Some((dispatcher, owner)) = claimed {
+                items.spawn(process_item(
+                    dispatcher,
+                    owner,
+                    sdk.clone(),
+                    backoff_divisor,
+                    permit,
+                ));
+                continue;
             }
-            tokio::time::sleep(WORKER_POLL_INTERVAL).await;
+            drop(permit);
+            // Idle: poll again, or as soon as an item finishes, since it may
+            // have enqueued its run's next item.
+            tokio::select! {
+                _ = tokio::time::sleep(WORKER_POLL_INTERVAL) => {}
+                Some(joined) = items.join_next() => log_item_exit(joined),
+            }
         }
     };
     tokio::select! {
@@ -419,50 +479,71 @@ async fn worker_loop(
         _ = shutdown.cancelled() => {}
         _ = work => {}
     }
+    // Drop in-flight items before the pool closes under them.
+    items.shutdown().await;
 }
 
-async fn worker_once(
+fn log_item_exit(joined: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = joined
+        && error.is_panic()
+    {
+        eprintln!("inngest-service: queue worker: item task panicked: {error}");
+    }
+}
+
+/// Scavenges when due, settles pauses and claims one ready item. Pause
+/// settling and the claim share one hold of the coordinator's mutex: the
+/// Resumer (owned by the claimer alone) then never runs while a queue
+/// operation of any run is prepared or in flight, and a held item that is
+/// about to become due has a decided pause before it can be claimed.
+async fn claim_once(
     dispatcher: &Dispatcher,
-    sdk: &SdkExecutionConfig,
-    backoff_divisor: u32,
     last_scavenge: &mut Instant,
     pauses: &mut Resumer,
-) -> Result<(), String> {
+) -> Result<Option<ObservedOwner>, DispatchError> {
     // Reclaim expired leases (Go: queue scavenger) so crashed work is retried.
     if last_scavenge.elapsed() >= SCAVENGE_INTERVAL {
         *last_scavenge = Instant::now();
-        dispatcher
-            .scavenge_next()
-            .await
-            .map_err(|error| format!("scavenge: {error:?}"))?;
+        dispatcher.scavenge_next().await?;
     }
-    loop {
-        // Go: Resume and ResumePauseTimeout (step.waitForEvent). Run between
-        // queue operations, never while one is prepared or in flight. A failure
-        // must stop here: claiming a held item whose matched event was not
-        // applied would replay the wait as timed out.
-        pauses
-            .settle_due()
+    let exclusive = dispatcher.exclusive().await?;
+    // Go: Resume and ResumePauseTimeout (step.waitForEvent). A failure must
+    // stop here: claiming a held item whose matched event was not applied
+    // would replay the wait as timed out. The Resumer reconnects on its own.
+    if let Err(error) = pauses.settle_due().await {
+        eprintln!("inngest-service: queue worker: pause resume: {error}");
+        return Ok(None);
+    }
+    match exclusive.claim_next().await? {
+        OperationDispatchResult::Confirmed {
+            owner: Some(owner), ..
+        } => Ok(Some(owner)),
+        _ => Ok(None),
+    }
+}
+
+/// Go: worker -> ProcessItem for one claimed item. Holds one unit of worker
+/// capacity until the item is handed off, failed or abandoned.
+async fn process_item(
+    dispatcher: Dispatcher,
+    owner: ObservedOwner,
+    sdk: Arc<SdkExecutionConfig>,
+    backoff_divisor: u32,
+    _capacity: OwnedSemaphorePermit,
+) {
+    let run_id = owner.run_id().to_owned();
+    let result = async {
+        // execute_owned_sdk renews the lease while the call is in flight.
+        let outcome = dispatcher
+            .execute_owned_sdk_outcome(&owner, &sdk)
             .await
-            .map_err(|error| format!("pause resume: {error}"))?;
-        match dispatcher
-            .claim_next()
-            .await
-            .map_err(|error| format!("claim: {error:?}"))?
-        {
-            OperationDispatchResult::Confirmed {
-                owner: Some(owner), ..
-            } => {
-                // execute_owned_sdk renews the lease while the call is in flight.
-                let run_id = owner.run_id().to_owned();
-                let outcome = dispatcher
-                    .execute_owned_sdk_outcome(&owner, sdk)
-                    .await
-                    .map_err(|error| format!("run {run_id}: {error}"))?;
-                handle_outcome(dispatcher, &run_id, outcome, backoff_divisor).await?;
-            }
-            _ => return Ok(()),
-        }
+            .map_err(|error| format!("run {run_id}: {error}"))?;
+        handle_outcome(&dispatcher, &run_id, outcome, backoff_divisor).await
+    }
+    .await;
+    // Go worker: "error processing queue item"; the other workers carry on.
+    if let Err(error) = result {
+        eprintln!("inngest-service: queue worker: {error}");
     }
 }
 

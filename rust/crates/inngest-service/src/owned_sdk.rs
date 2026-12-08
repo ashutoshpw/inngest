@@ -164,7 +164,26 @@ pub(super) struct SdkInvocation;
 pub(super) struct SdkInvocationGuard {
     pub(super) _reservation: Arc<SdkInvocation>,
     pub(super) closed: Arc<AtomicBool>,
+    run: String,
+    spent: SpentRuns,
     reconciled: bool,
+}
+/// Runs whose invocation was dropped without an accepted continuation or
+/// terminal handoff. Their current ownership never calls the SDK again; the
+/// lease expires, scavenging requeues the item and a fresh claim clears the
+/// mark. Go: a failed item is retried by the queue while other workers carry
+/// on, so this is per run rather than closing the whole coordinator.
+#[derive(Clone, Default)]
+pub(super) struct SpentRuns(Arc<std::sync::Mutex<HashSet<String>>>);
+impl SpentRuns {
+    fn runs(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(super) fn release(&self, run: &str) {
+        self.runs().remove(run);
+    }
 }
 impl SdkInvocationGuard {
     pub(super) fn consume_terminal(&mut self, _proof: &store::terminal_store::ConfirmedT2) {
@@ -178,10 +197,12 @@ impl SdkInvocationGuard {
 impl Drop for SdkInvocationGuard {
     fn drop(&mut self) {
         // This runs BEFORE fields/strong Arc drop. Putting this on the Arc's
-        // inner value would allow weak.strong_count()==0 before gate closure.
-        // An abandoned proposal has no accepted continuation/terminal handoff.
+        // inner value would allow weak.strong_count()==0 before the run is
+        // marked. An abandoned proposal has no accepted continuation/terminal
+        // handoff; an armed but unresolved operation stays in the SQL journal,
+        // which every later unit scans before any native mutation.
         if !self.reconciled {
-            self.closed.store(true, Ordering::SeqCst);
+            self.spent.runs().insert(std::mem::take(&mut self.run));
         }
     }
 }
@@ -495,8 +516,12 @@ impl EffectDispatcher {
         .map_err(OwnedSdkError::Dispatch)
     }
     // Fence belongs INSIDE the shared mutex lifetime. Original A cancellation
-    // remains inspectable; only these new HTTP units close on cancellation or
-    // any unconfirmed/error result, before another handle can acquire State.
+    // remains inspectable; these HTTP units close on cancellation and on
+    // connection/store failures before another handle can acquire State.
+    // Refusals and invalid item data (Closed, Invariant) belong to their run:
+    // its invocation is marked spent and other runs keep executing. An armed
+    // operation with an unknown native effect is shared-state uncertainty and
+    // closes, whatever the unit returns.
     async fn bounded_http<T>(
         &self,
         action: impl for<'a> FnOnce(
@@ -510,7 +535,9 @@ impl EffectDispatcher {
             Box::pin(async move {
                 let mut fence = CancellationFence::new(&state.policy.closed);
                 let result = action(state).await;
-                if result.is_ok() {
+                if !state.unresolved_arm
+                    && !matches!(result, Err(DispatchError::Native | DispatchError::Store))
+                {
                     fence.confirm();
                 }
                 result
@@ -529,7 +556,7 @@ impl EffectDispatcher {
             OwnedSdkOutcome::Response(proposal) => Ok(*proposal),
             // This entry point only returns SDK responses.
             OwnedSdkOutcome::Held(_) => Err(OwnedSdkError::Refused),
-            // Dropping the authority closes the dispatcher, as before.
+            // Dropping the authority marks the run spent for this ownership.
             OwnedSdkOutcome::Failure(OwnedSdkFailure { failure, .. }) => {
                 Err(match failure.class() {
                     sdk_response::FailureClass::Request => OwnedSdkError::Request(failure),
@@ -591,7 +618,8 @@ impl EffectDispatcher {
                 },
             }));
         }
-        let mut cancellation = CancellationFence::new(&authority.closed);
+        // The HTTP phase holds no State: dropping it (shutdown) or a failed
+        // call only spends this run's invocation; the lease expires.
         let source = &facts.retained.source;
         let request_id = dispatch_request_id(
             authority.sampled_server_ms,
@@ -695,8 +723,10 @@ impl EffectDispatcher {
                     renewal = None;
                     next_renewal = Instant::now() + RENEW_INTERVAL;
                 }
+                // A failed call still waits for an in-flight renewal, so
+                // that its journaled operation is never dropped mid-unit.
                 result = &mut http, if response.is_none() => {
-                    response = Some(result.map_err(OwnedSdkError::Transport)?);
+                    response = Some(result);
                 }
                 _ = tokio::time::sleep_until(next_renewal), if response.is_none() && renewal.is_none() => {
                     let dispatcher = self.clone();
@@ -713,6 +743,9 @@ impl EffectDispatcher {
                 }
             }
         }
+        let response = response
+            .expect("completed HTTP")
+            .map_err(OwnedSdkError::Transport)?;
         // Stop new renewals first, then fresh SQL/native authorization with the
         // latest confirmed tuple. No response is handed off through a closed gate.
         let current = authority.owner.clone();
@@ -722,8 +755,7 @@ impl EffectDispatcher {
         if authority.closed.load(Ordering::SeqCst) || Instant::now() >= authority.cutoff {
             return Err(OwnedSdkError::AuthorityLost);
         }
-        let decoded = sdk_response::decode(response.expect("completed HTTP"));
-        cancellation.confirm();
+        let decoded = sdk_response::decode(response);
         let authority = OwnedSdkAuthority {
             owner: authority.owner,
             invocation,
@@ -754,9 +786,11 @@ impl State {
         }
         self.sdk_invocations
             .retain(|_, reservation| reservation.strong_count() != 0);
-        // One active item is the admitted fresh-store profile. Key by RUN so
-        // token/epoch rotation cannot obtain a second invocation reservation.
-        if self.sdk_invocations.contains_key(run) || !self.sdk_invocations.is_empty() {
+        // One active invocation per RUN (items of different runs execute
+        // concurrently, Go: queue workers). Keyed by run so token/epoch
+        // rotation cannot obtain a second reservation; a spent run waits for
+        // a fresh claim.
+        if self.sdk_invocations.contains_key(run) || self.sdk_spent.runs().contains(run) {
             return Ok(None);
         }
         let reservation = Arc::new(SdkInvocation);
@@ -765,6 +799,8 @@ impl State {
         Ok(Some(SdkInvocationGuard {
             _reservation: reservation,
             closed: self.policy.closed.clone(),
+            run: run.to_owned(),
+            spent: self.sdk_spent.clone(),
             reconciled: false,
         }))
     }

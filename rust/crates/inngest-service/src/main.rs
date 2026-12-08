@@ -89,6 +89,7 @@ async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(
     } else {
         AddressPolicy::AllowLoopback
     };
+    session.set_queue_workers(inngest_service::queue_workers_from_env()?);
     session.start_worker(&config, policy)?;
     let listener = tokio::select! {
         biased;

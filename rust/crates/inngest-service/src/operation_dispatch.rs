@@ -171,6 +171,17 @@ impl EffectDispatcher {
     }
 }
 
+impl ExclusiveGuard<'_> {
+    /// `EffectDispatcher::claim_next` under the mutex this guard already holds.
+    pub async fn claim_next(mut self) -> Result<OperationDispatchResult, DispatchError> {
+        let end = Instant::now() + TOTAL_BUDGET;
+        run_bounded(&mut self.0, end, |state| {
+            Box::pin(state.discover_operation(ScanMode::Ready))
+        })
+        .await
+    }
+}
+
 impl State {
     pub(super) async fn trusted(&mut self, run: &str) -> Result<TrustedRunFacts, DispatchError> {
         let bytes = run_bytes(run).ok_or_else(|| {
@@ -437,7 +448,15 @@ impl State {
             Some(p) => p,
             None => return Ok(OperationDispatchResult::Refused),
         };
-        self.arm_operation(prepared, &facts).await
+        let result = self.arm_operation(prepared, &facts).await?;
+        if let OperationDispatchResult::Confirmed {
+            owner: Some(owner), ..
+        } = &result
+        {
+            // A fresh lease: the run may invoke its SDK again.
+            self.sdk_spent.release(owner.run_id());
+        }
+        Ok(result)
     }
     pub(super) async fn owned_operation(
         &mut self,
@@ -573,14 +592,18 @@ impl State {
             ))
             .await?;
         acknowledgement.confirm();
-        match result {
+        let result = match result {
             store::ArmResult::Inserted(permit) => {
                 self.send_operation_inner(prepared, permit, invocation)
                     .await
             }
             // Existing/equal, lost insertion and unconfirmed COMMIT never send.
             _ => Ok(OperationDispatchResult::Unresolved),
+        };
+        if matches!(result, Ok(OperationDispatchResult::Unresolved)) {
+            self.unresolved_arm = true;
         }
+        result
     }
     async fn send_operation(
         &mut self,

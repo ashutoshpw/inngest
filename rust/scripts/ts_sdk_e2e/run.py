@@ -110,6 +110,18 @@ def napped_in_parallel(output: object) -> bool:
     return 1500 <= waited < 20000
 
 
+def runs_overlapped(outputs: list[object]) -> bool:
+    """Both 2s steps were running at the same moment, so the pair took ~1x."""
+    try:
+        starts = [o["start"] for o in outputs]
+        ends = [o["end"] for o in outputs]
+    except (KeyError, TypeError):
+        return False
+    print(f"[concurrent-runs] steps ran {starts[0]}..{ends[0]} and {starts[1]}..{ends[1]};"
+          f" together {max(ends) - min(starts)} ms")
+    return len(outputs) == 2 and max(starts) < min(ends)
+
+
 def wait_for_pause(db: sqlite3.Connection, rid: str) -> None:
     wait_for(lambda: db.execute("SELECT 1 FROM native_pauses WHERE run_id = ?", (rid,)).fetchone(),
              "waitForEvent pause", 20)
@@ -251,6 +263,30 @@ def main() -> int:
                 results[name] = ("PASS" if good else f"FAIL (want {want} {json.dumps(expect)})") + f" run={rid} status={got}"
             except Exception as e:  # noqa: BLE001
                 results[name] = f"FAIL {e}"
+
+        # Two runs at once: their SDK calls must overlap, not run back to back.
+        try:
+            before = set(run_ids())
+            for i in range(2):
+                status, raw = http("POST", f"{svc}/e/{EVENT_KEY}", {"name": "e2e/slow", "data": {"i": i}},
+                                   key=None)
+                if status != 200:
+                    raise RuntimeError(f"event POST {status} {raw[:200]!r}")
+            rids = wait_for(lambda: (set(run_ids()) - before) if len(set(run_ids()) - before) == 2 else None,
+                            "two run creations", 15)
+            finals = []
+            for rid in sorted(rids):
+                def done(rid=rid):
+                    s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                    j = json.loads(body)
+                    return j if s == 200 and j["status"] in ("completed", "failed") else None
+                finals.append(wait_for(done, "concurrent-runs terminal", 30))
+            good = all(f["status"] == "completed" for f in finals) and \
+                runs_overlapped([f.get("output") for f in finals])
+            results["concurrent-runs"] = ("PASS" if good else "FAIL (runs did not overlap)") + \
+                f" runs={sorted(rids)}"
+        except Exception as e:  # noqa: BLE001
+            results["concurrent-runs"] = f"FAIL {e}"
 
         db.close()
         print()

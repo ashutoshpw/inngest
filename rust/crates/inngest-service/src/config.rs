@@ -25,6 +25,31 @@ pub struct ValkeyConfig {
 
 const MAX_DEPENDENCY_TIMEOUT_MS: u64 = 60_000;
 
+/// Go: queue defaultNumWorkers (consts.go), overridden with WithNumWorkers.
+pub const DEFAULT_QUEUE_WORKERS: usize = 100;
+const MAX_QUEUE_WORKERS: usize = 10_000;
+
+/// `INGEST_QUEUE_WORKERS`: how many queue items may execute at once.
+pub fn queue_workers_from_env() -> Result<usize, String> {
+    match std::env::var("INGEST_QUEUE_WORKERS") {
+        Ok(value) => parse_queue_workers(&value),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_QUEUE_WORKERS),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("INGEST_QUEUE_WORKERS must contain UTF-8 text".to_owned())
+        }
+    }
+}
+
+fn parse_queue_workers(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|workers| (1..=MAX_QUEUE_WORKERS).contains(workers))
+        .ok_or_else(|| {
+            format!("INGEST_QUEUE_WORKERS must be an integer from 1 to {MAX_QUEUE_WORKERS}")
+        })
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         // Read only owned keys: an unrelated non-UTF-8 environment value must
@@ -168,7 +193,7 @@ fn timeout(
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, parse_queue_workers};
     use std::collections::HashMap;
 
     fn valid() -> HashMap<&'static str, &'static str> {
@@ -177,6 +202,14 @@ mod tests {
             ("INGEST_SIGNING_KEY", "signkey-test-secret"),
             ("INGEST_VALKEY_PASSWORD", "valkey-secret"),
         ])
+    }
+
+    #[test]
+    fn queue_workers_are_bounded() {
+        assert_eq!(parse_queue_workers("4"), Ok(4));
+        for value in ["0", "-1", "10001", "many", ""] {
+            assert!(parse_queue_workers(value).is_err(), "{value}");
+        }
     }
 
     #[test]

@@ -139,6 +139,19 @@ const parallelError = inngest.createFunction(
   },
 );
 
+// Two runs are triggered at once. Each step holds for 2s and reports when it
+// ran, so the driver can check the runs' SDK calls overlapped (Go: queue
+// items of different runs execute on concurrent workers).
+const slow = inngest.createFunction(
+  { id: "slow", triggers: [{ event: "e2e/slow" }] },
+  async ({ step }) =>
+    step.run("hold", async () => {
+      const start = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      return { start, end: Date.now() };
+    }),
+);
+
 export const functions = [
   multiStep,
   retryThenOk,
@@ -149,6 +162,7 @@ export const functions = [
   parallel,
   parallelSleep,
   parallelError,
+  slow,
 ];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 

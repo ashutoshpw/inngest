@@ -1645,14 +1645,17 @@ async fn unconfirmed_real_renewal_cancels_socket_and_discards_even_valid_sdk_res
     fixture.app.close().await;
 }
 
+// The HTTP phase holds no shared state: dropping it spends only this run's
+// ownership (no second SDK call under it) and leaves other runs executing.
 #[tokio::test]
-async fn caller_drop_closes_gate_and_no_detached_renewal_survives() {
+async fn caller_drop_spends_run_and_no_detached_renewal_survives() {
     let mut fixture = Fixture::start("no-response").await;
     let dispatcher = fixture.dispatcher().await;
     let owner = fixture.claim(&dispatcher).await;
     let sending = dispatcher.clone();
     let config = fixture.config();
-    let call = tokio::spawn(async move { sending.execute_owned_sdk(&owner, &config).await });
+    let held = owner.clone();
+    let call = tokio::spawn(async move { sending.execute_owned_sdk(&held, &config).await });
     fixture
         .sdk
         .wait("received.json", Duration::from_secs(5))
@@ -1663,7 +1666,13 @@ async fn caller_drop_closes_gate_and_no_detached_renewal_survives() {
         .sdk
         .wait("socket-closed", Duration::from_secs(2))
         .await;
-    assert!(dispatcher.admit_execution().await.is_err());
+    assert!(dispatcher.admit_execution().await.unwrap().is_some());
+    assert!(matches!(
+        dispatcher
+            .execute_owned_sdk(&owner, &fixture.config())
+            .await,
+        Err(OwnedSdkError::Refused)
+    ));
     tokio::time::sleep(Duration::from_millis(8250)).await;
     let renewals: i64 =
         sqlx::query_scalar("SELECT count(*) FROM native_operation_intents WHERE kind='renew'")
@@ -1997,10 +2006,16 @@ async fn same_run_reservation_excludes_held_http_and_proposal_even_with_renewed_
     assert_eq!(fixture.sdk.post_count(), 1);
     assert!(dispatcher.admit_execution().await.unwrap().is_some());
     drop(proposal);
-    assert!(
-        dispatcher.admit_execution().await.is_err(),
-        "abandonment closes before releasing reservation"
-    );
+    // Abandonment spends the run's ownership rather than closing the gate
+    // other runs share: the released reservation still cannot call again.
+    assert!(dispatcher.admit_execution().await.unwrap().is_some());
+    assert!(matches!(
+        dispatcher
+            .execute_owned_sdk(&renewed, &fixture.config())
+            .await,
+        Err(OwnedSdkError::Refused)
+    ));
+    assert_eq!(fixture.sdk.post_count(), 1);
     fixture.no_finish().await;
     fixture.app.close().await;
 }
