@@ -171,6 +171,63 @@ const parallelSlow = inngest.createFunction(
   }),
 );
 
+// step.invoke: InvokeFunction opcode -> pause on inngest/function.finished
+// keyed by the correlation ID, and inngest/function.invoked runs the target
+// function. The step resolves with the invoked run's result, throws its error,
+// or throws InngestInvokeTimeoutError at the timeout.
+const invokedChild = inngest.createFunction(
+  { id: "invoked-child", triggers: [{ event: "e2e/invoked-child" }] },
+  async ({ event }) => ({ doubled: event.data.n * 2, invoked: event.name }),
+);
+const invoker = inngest.createFunction(
+  { id: "invoker", triggers: [{ event: "e2e/invoke" }] },
+  async ({ event, step }) => {
+    const res = await step.invoke("call-child", {
+      function: invokedChild,
+      data: { n: event.data.n },
+      timeout: "30s",
+    });
+    return { res };
+  },
+);
+
+const failingChild = inngest.createFunction(
+  { id: "failing-child", retries: 0, triggers: [{ event: "e2e/failing-child" }] },
+  async () => {
+    throw new NonRetriableError("child boom");
+  },
+);
+const invokerCatch = inngest.createFunction(
+  { id: "invoker-catch", retries: 0, triggers: [{ event: "e2e/invoke-catch" }] },
+  async ({ step }) => {
+    try {
+      await step.invoke("call-failing", { function: failingChild, data: {}, timeout: "30s" });
+    } catch (err) {
+      return { caught: true, name: err.name, message: String(err.message) };
+    }
+    return { caught: false };
+  },
+);
+
+const sleepyChild = inngest.createFunction(
+  { id: "sleepy-child", triggers: [{ event: "e2e/sleepy-child" }] },
+  async ({ step }) => {
+    await step.sleep("long", "20s");
+    return { late: true };
+  },
+);
+const invokerTimeout = inngest.createFunction(
+  { id: "invoker-timeout", retries: 0, triggers: [{ event: "e2e/invoke-timeout" }] },
+  async ({ step }) => {
+    try {
+      await step.invoke("call-sleepy", { function: sleepyChild, data: {}, timeout: "2s" });
+    } catch (err) {
+      return { timedOut: true, name: err.name, message: String(err.message) };
+    }
+    return { timedOut: false };
+  },
+);
+
 export const functions = [
   multiStep,
   retryThenOk,
@@ -183,6 +240,12 @@ export const functions = [
   parallelError,
   slow,
   parallelSlow,
+  invokedChild,
+  invoker,
+  failingChild,
+  invokerCatch,
+  sleepyChild,
+  invokerTimeout,
 ];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 

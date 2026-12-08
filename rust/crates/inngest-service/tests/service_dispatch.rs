@@ -305,6 +305,18 @@ impl Harness {
         backoff_divisor: u32,
         workers: usize,
     ) -> Self {
+        Self::start_app(stub, retries, backoff_divisor, workers, |_| vec![]).await
+    }
+
+    /// Registers `extra(sdk_addr)` in the same app after the triggered
+    /// "svc-function".
+    async fn start_app(
+        stub: Router,
+        retries: Option<i64>,
+        backoff_divisor: u32,
+        workers: usize,
+        extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
+    ) -> Self {
         let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sdk_addr = sdk_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
@@ -355,12 +367,14 @@ impl Harness {
         if let Some(retries) = retries {
             function["retries"] = json!(retries);
         }
+        let mut functions = vec![function];
+        functions.extend(extra(sdk_addr));
         let url = format!("http://{sdk_addr}/serve");
         http_post(
             addr,
             "/fn/register",
             json!({"v":"1", "url":url, "deployType":"ping", "sdk":"js:v3.0.0", "framework":"test", "appName":"svc",
-                "functions":[function],
+                "functions":functions,
                 "headers":{}, "capabilities":{}}),
         )
         .await;
@@ -543,7 +557,7 @@ async fn unsupported_opcode_fails_the_run_without_redelivery() {
                 (
                     axum::http::StatusCode::PARTIAL_CONTENT,
                     SDK_HEADERS,
-                    r#"[{"op":"InvokeFunction","id":"invoke","name":"invoke","opts":{"function_id":"other"}}]"#,
+                    r#"[{"op":"WaitForSignal","id":"signal","name":"signal","opts":{"signal":"s","timeout":"1m"}}]"#,
                 )
             }
         }),
@@ -1673,5 +1687,337 @@ async fn failing_sibling_fails_the_run_once_and_late_siblings_do_nothing() {
         .identity
         .run_id;
     harness.wait_run_status(&second, "completed").await;
+    harness.shutdown().await;
+}
+
+// step.invoke. Go: handleGeneratorInvokeFunction writes a pause on
+// inngest/function.finished keyed by the correlation ID and publishes
+// inngest/function.invoked, which runs the target function (found by ID or
+// slug); finalizeEvents emits function.finished with the correlation ID and
+// the result or error, which resumes the invoking step (Pause.GetResumeData).
+// The timeout fails the step with InngestInvokeTimeoutError.
+
+/// Every SDK call: (path and stepId, wall-clock ms, request body).
+type InvokeCalls = Arc<std::sync::Mutex<Vec<(String, u128, serde_json::Value)>>>;
+type Reply = Arc<dyn Fn(&str, usize) -> StubReply + Send + Sync>;
+
+/// "/serve" is the invoking function, "/child" the invoked one. Each is
+/// answered by its closure with (stepId, index of the call to that path).
+fn invoke_stub(calls: InvokeCalls, parent: Reply, child: Reply) -> Router {
+    use axum::response::IntoResponse;
+    let route = |path: &'static str, reply: Reply, calls: InvokeCalls| {
+        post(
+            move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                  body: axum::body::Bytes| {
+                let (calls, reply) = (calls.clone(), reply.clone());
+                async move {
+                    let step_id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
+                        .unwrap_or_default();
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis();
+                    let index = {
+                        let mut calls = calls.lock().unwrap();
+                        let index = calls.iter().filter(|c| c.0.starts_with(path)).count();
+                        calls.push((
+                            format!("{path}:{step_id}"),
+                            now,
+                            serde_json::from_slice(&body).unwrap(),
+                        ));
+                        index
+                    };
+                    let (status, no_retry, text) = reply(&step_id, index);
+                    let mut response =
+                        (axum::http::StatusCode::from_u16(status).unwrap(), text).into_response();
+                    let headers = response.headers_mut();
+                    headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                    headers.insert("x-inngest-req-version", "2".parse().unwrap());
+                    if no_retry {
+                        headers.insert("x-inngest-no-retry", "true".parse().unwrap());
+                    }
+                    response
+                }
+            },
+        )
+    };
+    Router::new()
+        .route("/serve", route("/serve", parent, calls.clone()))
+        .route("/child", route("/child", child, calls))
+}
+
+/// The opcode the TS SDK sends for `step.invoke("inv", {function, data, timeout})`.
+fn invoke_opcode(function_id: &str, timeout: &str) -> String {
+    format!(
+        r#"[{{"id":"inv","op":"InvokeFunction","displayName":"inv","opts":{{"payload":{{"data":{{"n":2}}}},"function_id":"{function_id}","timeout":"{timeout}"}},"userland":{{"id":"inv"}}}}]"#
+    )
+}
+
+/// The invoking function answers `first` once, then finishes with its
+/// replayed `inv` step: `{"got": steps.inv}`.
+fn invoker(first: String) -> Reply {
+    Arc::new(move |_, n| {
+        if n == 0 {
+            (206, false, first.clone())
+        } else {
+            (200, false, r#"{"done":true}"#.to_owned())
+        }
+    })
+}
+
+impl Harness {
+    /// Registers the invokable "svc-child" (served at /child) next to the
+    /// invoking "svc-function".
+    async fn start_invoke(stub: Router, child_retries: i64) -> Self {
+        Self::start_app(stub, None, 1, 4, move |sdk| {
+            vec![json!({"id":"svc-child", "name":"Svc Child", "retries": child_retries,
+                "triggers":[{"event":"svc/child"}],
+                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk}/child")}}}})]
+        })
+        .await
+    }
+
+    /// The ID of the run of "svc-child" the invoke scheduled.
+    async fn child_run(&self) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let payloads: Vec<String> = sqlx::query_scalar(
+                "SELECT payload FROM native_outbox WHERE kind = 'schedule_run' ORDER BY id",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .unwrap();
+            if let Some(source) = payloads
+                .iter()
+                .map(|p| ScheduleSourceV1::from_bytes(p.as_bytes()).unwrap())
+                .find(|source| source.function.slug == "svc-child")
+            {
+                return source.identity.run_id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "invoked run never scheduled"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn path_calls(calls: &InvokeCalls, prefix: &str) -> Vec<(u128, serde_json::Value)> {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.0.starts_with(prefix))
+        .map(|c| (c.1, c.2.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn invoke_resumes_the_step_with_the_invoked_run_result() {
+    let calls: InvokeCalls = Default::default();
+    let child: Reply = Arc::new(|_, _| (200, false, r#"{"child":4}"#.to_owned()));
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-child", "30s")),
+        child,
+    );
+    let harness = Harness::start_invoke(stub, 0).await;
+    let body = harness.wait_status("completed").await;
+    assert_eq!(body["output"], json!({"done":true}), "{body}");
+    let child_run = harness.child_run().await;
+    harness.wait_run_status(&child_run, "completed").await;
+    assert_eq!(harness.pause_state().await, "consumed");
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    assert_eq!(parent[1].1["steps"]["inv"], json!({"data":{"child":4}}));
+    assert!(
+        parent[1].0 - parent[0].0 < 15_000,
+        "resumed by the timeout, not the finished run"
+    );
+    // The invoked run's event: payload data plus the `_inngest` metadata.
+    let child = path_calls(&calls, "/child");
+    assert_eq!(child.len(), 1);
+    let event = &child[0].1["event"];
+    let correlation = format!("{}.inv", harness.run_id);
+    assert_eq!(event["name"], "inngest/function.invoked", "{event}");
+    assert_eq!(event["data"]["n"], json!(2), "{event}");
+    let meta = &event["data"]["_inngest"];
+    assert_eq!(meta["fn_id"], "svc-child", "{meta}");
+    assert_eq!(meta["correlation_id"], json!(correlation), "{meta}");
+    assert_eq!(meta["name"], "inv", "{meta}");
+    // function.finished carries the correlation ID and the result.
+    let finished: String = sqlx::query_scalar(
+        "SELECT event_data FROM events WHERE event_name = 'inngest/function.finished'",
+    )
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    let finished: serde_json::Value = serde_json::from_str(&finished).unwrap();
+    assert_eq!(finished["correlation_id"], json!(correlation), "{finished}");
+    assert_eq!(finished["result"], json!({"child":4}), "{finished}");
+    assert_eq!(finished["run_id"], json!(child_run), "{finished}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_invoked_run_resumes_the_step_with_its_error() {
+    // The SDK rethrows the step error from step.invoke; user code may catch it
+    // (here the second call finishes the run).
+    let calls: InvokeCalls = Default::default();
+    let child: Reply = Arc::new(|_, _| request_failed(true));
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-child", "30s")),
+        child,
+    );
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    let child_run = harness.child_run().await;
+    harness.wait_run_status(&child_run, "failed").await;
+    assert_eq!(harness.pause_state().await, "consumed");
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    let step = &parent[1].1["steps"]["inv"];
+    assert!(step.get("data").is_none(), "{step}");
+    assert_eq!(step["error"]["name"], "Error", "{step}");
+    assert!(
+        step["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("500")),
+        "{step}"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn invoke_timeout_fails_the_step_with_a_timeout_error() {
+    let calls: InvokeCalls = Default::default();
+    // The invoked run sleeps far longer than the invoke timeout.
+    let child: Reply = Arc::new(|_, n| {
+        if n == 0 {
+            (
+                206,
+                false,
+                r#"[{"op":"Sleep","id":"nap","name":"1m","opts":{"duration":"1m"}}]"#.to_owned(),
+            )
+        } else {
+            (200, false, r#"{"late":true}"#.to_owned())
+        }
+    });
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-child", "2s")),
+        child,
+    );
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.pause_state().await, "timed_out");
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    assert!(
+        parent[1].0 - parent[0].0 >= 2_000,
+        "resumed after {}ms, before the 2s timeout",
+        parent[1].0 - parent[0].0
+    );
+    assert_eq!(
+        parent[1].1["steps"]["inv"],
+        json!({"error":{
+            "error":"InngestInvokeTimeoutError: Timed out waiting for invoked function to complete",
+            "name":"InngestInvokeTimeoutError",
+            "message":"Timed out waiting for invoked function to complete"}})
+    );
+    // The invoked run is still running; it was not cancelled.
+    let (_, body) = http_get(
+        harness.addr,
+        &format!("/native/v1/runs/{}", harness.child_run().await),
+    )
+    .await;
+    assert_ne!(body["status"], "completed", "{body}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn invoking_an_unknown_function_resumes_the_step_with_an_error() {
+    // Go runner: FindInvokedFunction fails, InvokeFailHandler emits
+    // function.finished with the error and the correlation ID.
+    let calls: InvokeCalls = Default::default();
+    let child: Reply = Arc::new(|_, _| (200, false, "{}".to_owned()));
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-missing", "30s")),
+        child,
+    );
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    assert_eq!(
+        parent[1].1["steps"]["inv"],
+        json!({"error":{"name":"Error","message":"could not find function with ID: svc-missing"}})
+    );
+    assert!(parent[1].0 - parent[0].0 < 15_000);
+    assert!(path_calls(&calls, "/child").is_empty());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_invoke_resumes_and_discovers_once() {
+    // Promise.all([step.run("a"), step.invoke("inv")]): the invoke is parked
+    // like a parallel waitForEvent; discovery runs once both are done.
+    let calls: InvokeCalls = Default::default();
+    let plan = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"id":"inv","op":"InvokeFunction","displayName":"inv","opts":{"payload":{"data":{"n":2}},"function_id":"svc-child","timeout":"30s"}}]"#;
+    let parent: Reply = Arc::new(move |step, n| match step {
+        "a" => step_ran("a"),
+        _ if n == 0 => (206, false, plan.to_owned()),
+        _ => (200, false, r#"{"done":true}"#.to_owned()),
+    });
+    let child: Reply = Arc::new(|_, _| (200, false, r#"{"child":4}"#.to_owned()));
+    let stub = invoke_stub(calls.clone(), parent, child);
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let parent = path_calls(&calls, "/serve");
+    let ids: Vec<&str> = parent
+        .iter()
+        .map(|c| c.1["ctx"]["stack"]["current"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(parent.len(), 3, "{ids:?}");
+    let last = &parent[2].1["steps"];
+    assert_eq!(last["a"], json!({"data":"a-out"}), "{last}");
+    assert_eq!(last["inv"], json!({"data":{"child":4}}), "{last}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_invoke_timeout_resumes_with_the_timeout_error() {
+    let calls: InvokeCalls = Default::default();
+    let plan = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"id":"inv","op":"InvokeFunction","displayName":"inv","opts":{"payload":{"data":{}},"function_id":"svc-child","timeout":"2s"}}]"#;
+    let parent: Reply = Arc::new(move |step, n| match step {
+        "a" => step_ran("a"),
+        _ if n == 0 => (206, false, plan.to_owned()),
+        _ => (200, false, r#"{"done":true}"#.to_owned()),
+    });
+    let child: Reply = Arc::new(|_, _| {
+        (
+            206,
+            false,
+            r#"[{"op":"Sleep","id":"nap","name":"1m","opts":{"duration":"1m"}}]"#.to_owned(),
+        )
+    });
+    let stub = invoke_stub(calls.clone(), parent, child);
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.pause_state().await, "timed_out");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 3);
+    assert_eq!(
+        parent[2].1["steps"]["inv"]["error"]["name"],
+        "InngestInvokeTimeoutError"
+    );
     harness.shutdown().await;
 }

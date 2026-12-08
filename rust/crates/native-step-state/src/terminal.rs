@@ -492,6 +492,7 @@ impl InternalSourceV2 {
                     "events",
                     "result",
                     "error",
+                    "correlation_id",
                     "_inngest",
                 ]
                 .contains(&k.as_str())
@@ -507,7 +508,9 @@ impl InternalSourceV2 {
         if matches!(
             triggering.name.as_str(),
             "inngest/function.finished" | "inngest/function.failed"
-        ) || projection::encode(&data["event"])? != triggering.map_json()?
+        ) || data.get("correlation_id").and_then(Value::as_str)
+            != projection::invoke_correlation_id(&triggering)
+            || projection::encode(&data["event"])? != triggering.map_json()?
             || projection::encode(&data["events"][0])? != triggering.reflection_json()?
         {
             return Err(TerminalError::InvalidSource);

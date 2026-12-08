@@ -1321,3 +1321,53 @@ fn typed_resource_preflight_and_complete_wrapper_bounds() {
     );
     // Source/witness/SDK caps retain their existing owners; no invented constructor-positive at an unreachable terminal size.
 }
+
+// Go finalizeEvents: a run started by step.invoke (its event carries
+// `_inngest.correlation_id`) finishes with function.finished (and
+// function.failed) data carrying `correlation_id`; other runs do not.
+#[test]
+fn invoked_run_finish_events_carry_the_correlation_id() {
+    let failed = &literals()[15];
+    let mut i = input(failed);
+    let mut data = i.event.data.clone().unwrap();
+    data["_inngest"] =
+        json!({"fn_id": "app-child", "correlation_id": "01HF7YAT000000000000000009.inv"});
+    i.event.data = Some(data);
+    let projected = project(&i).unwrap();
+    assert_eq!(projected.generated_events.len(), 2);
+    for g in &projected.generated_events {
+        let event: Value = serde_json::from_str(&g.delivery_event_json).unwrap();
+        assert_eq!(
+            event["data"]["correlation_id"],
+            json!("01HF7YAT000000000000000009.inv")
+        );
+        assert_eq!(
+            event["data"]["event"]["data"]["_inngest"]["fn_id"],
+            json!("app-child")
+        );
+    }
+    // An internal child of that function.finished validates the same way.
+    let mut source = internal_source();
+    let g = &projected.generated_events[0];
+    source.event_json = g.delivery_event_json.clone();
+    source.internal_event_id = g.internal_id.clone();
+    source.provenance.internal_event_id = g.internal_id.clone();
+    source.provenance.external_event_id = g.external_id.clone();
+    let encoded = source.to_bytes().unwrap();
+    assert!(InternalSourceV2::from_bytes(&encoded, &sha(&encoded)).is_ok());
+    // A correlation ID the triggering event does not carry is refused.
+    source.event_json = g.delivery_event_json.replacen(
+        "\"correlation_id\":\"01HF7YAT000000000000000009.inv\",",
+        "",
+        1,
+    );
+    assert_ne!(source.event_json, g.delivery_event_json);
+    assert!(source.to_bytes().is_err(), "{}", source.event_json);
+    // Without `_inngest` there is no correlation_id (unchanged Go literals).
+    let plain = project(&input(failed)).unwrap();
+    assert!(
+        !plain.generated_events[0]
+            .delivery_event_json
+            .contains("correlation_id")
+    );
+}

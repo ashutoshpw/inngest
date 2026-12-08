@@ -3,7 +3,8 @@
 //! repeating their tests or manufacturing positive proof.
 use super::*;
 use native_step_state::continuation::{
-    HoldStep, MAX_PARALLEL_STEPS, OrdinaryStepRun, PlanBatch, PlanStep, PlanWake, SleepStep,
+    HoldStep, INVOKE_TIMEOUT_OUTPUT, MAX_PARALLEL_STEPS, OrdinaryStepRun, PlanBatch, PlanStep,
+    PlanWake, SleepStep,
 };
 
 mod errors;
@@ -210,6 +211,7 @@ fn hold_continuation_saves_null_and_scores_the_runnable_successor_at_the_timeout
                     id: "wait",
                     hold_until_ms: hold_until,
                     negotiated_request_version: 0,
+                    invoke: false,
                 },
             )
             .await
@@ -237,6 +239,51 @@ fn hold_continuation_saves_null_and_scores_the_runnable_successor_at_the_timeout
             hold_until as f64
         );
         assert!(client.scan(ScanMode::Ready).await.unwrap().is_empty());
+    });
+}
+#[test]
+fn invoke_hold_saves_the_timeout_error_and_holds_an_edge_successor() {
+    // Go handleGeneratorInvokeFunction + handlePauseTimeout: the timed-out
+    // invoke resumes with the InngestInvokeTimeoutError step error and an
+    // ordinary edge (not edge-error), so the SDK throws it from step.invoke.
+    let store = Store::with_config("hash-max-listpack-value 262144\n");
+    rt().block_on(async {
+        seed(&store).await;
+        let mut client = QueueClient::connect(&store.config).await.unwrap();
+        let (_, owner) = started(&store, &mut client).await;
+        let hold_until = client.server_time_ms().await.unwrap() + 3_000;
+        let request = client
+            .prepare_hold_continue(
+                &owner,
+                HoldStep {
+                    id: "inv",
+                    hold_until_ms: hold_until,
+                    negotiated_request_version: 0,
+                    invoke: true,
+                },
+            )
+            .await
+            .unwrap();
+        let outcome = client.apply(&request, &mut store.policy()).await;
+        assert!(matches!(outcome, QueueOutcome::Applied(_)), "{outcome:?}");
+        let mut c = store.connection();
+        assert_eq!(
+            c.hget::<_, _, String>(state_key("actions"), "inv").unwrap(),
+            INVOKE_TIMEOUT_OUTPUT
+        );
+        let successor = match &outcome {
+            QueueOutcome::Applied(r) => r.state.cur.clone(),
+            _ => unreachable!(),
+        };
+        let stored: Value =
+            serde_json::from_str(&c.hget::<_, _, String>(key("items"), &successor).unwrap())
+                .unwrap();
+        assert_eq!(stored["data"]["kind"], "edge");
+        assert_eq!(stored["data"]["payload"]["edge"]["outgoing"], "inv");
+        assert_eq!(
+            c.zscore::<_, _, f64>(key("ready"), &successor).unwrap(),
+            hold_until as f64
+        );
     });
 }
 #[test]

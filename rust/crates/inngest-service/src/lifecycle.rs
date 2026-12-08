@@ -623,6 +623,20 @@ async fn handle_outcome(
                     .map(|_| ())
                     .map_err(|error| format!("continue run {run_id}: {error}"))
             }
+            // Go: handleGeneratorInvokeFunction writes the pause and publishes
+            // the invocation event; the run resumes when the invoked run
+            // finishes (function.finished) or fails the step at the timeout.
+            SdkDisposition::InvokeFunction(opcode) => {
+                eprintln!(
+                    "inngest-service: run {run_id} step {} invoking a function",
+                    opcode.id
+                );
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
             // Go: HandleGeneratorResponse with several opcodes (Promise.all):
             // pending steps are saved and one item enqueued per step.
             SdkDisposition::Parallel(ops) => {

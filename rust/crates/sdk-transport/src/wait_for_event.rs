@@ -73,18 +73,24 @@ fn expires_at_ms(timeout: &str, now_ms: i64) -> Result<i64, WaitForEventError> {
     if timeout.is_empty() {
         return Ok(now_ms);
     }
-    // strtimeout.ParseTimeout: a str2duration duration, else an RFC 3339 time.
-    let expires = if let Some(nanos) = parse_duration_ns(timeout) {
-        now_ms.saturating_add(i64::try_from(nanos / 1_000_000).unwrap_or(i64::MAX))
-    } else if let Ok(at) = DateTime::parse_from_rfc3339(timeout) {
-        at.timestamp_millis()
-    } else {
-        return Err(WaitForEventError::InvalidTimeout(timeout.to_owned()));
-    };
+    let expires = parse_timeout_ms(timeout, now_ms)
+        .ok_or_else(|| WaitForEventError::InvalidTimeout(timeout.to_owned()))?;
     if expires.saturating_sub(now_ms) > MAX_TIMEOUT_MS {
         return Err(WaitForEventError::TimeoutTooLong(timeout.to_owned()));
     }
     Ok(expires)
+}
+
+/// Go: strtimeout.ParseTimeout. A str2duration duration from `now_ms`, else
+/// an RFC 3339 time. Returns Unix milliseconds.
+pub(crate) fn parse_timeout_ms(timeout: &str, now_ms: i64) -> Option<i64> {
+    if let Some(nanos) = parse_duration_ns(timeout) {
+        Some(now_ms.saturating_add(i64::try_from(nanos / 1_000_000).unwrap_or(i64::MAX)))
+    } else {
+        DateTime::parse_from_rfc3339(timeout)
+            .ok()
+            .map(|at| at.timestamp_millis())
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
--- Resume a waitForEvent pause with a matched event (Go: executor.Resume ->
--- ConsumePause saves the event as the step output and enqueues the next edge).
--- The step was saved as {"data":null} when the opcode was handled and its
+-- Resume a waitForEvent or invoke pause with a matched event (Go:
+-- executor.Resume -> ConsumePause saves the resume data as the step output and
+-- enqueues the next edge). The step was saved with its timeout result (the
+-- placeholder) when the opcode was handled and its
 -- successor edge is held in the queue until the pause timeout; replace the
 -- step output with the event and make that edge due now. Idempotent.
 -- A wait of a parallel batch has no placeholder: the step is pending and its
@@ -10,7 +11,9 @@
 -- KEYS: actions, metadata, queue items, ready, run index, in-progress status,
 --       partition pointers, account partition pointers, account pointers,
 --       pending steps, stack
--- ARGV: step id, event JSON, function id, account id
+-- ARGV: step id, resume data JSON, function id, account id, placeholder (the
+--       timeout result saved with the held edge: {"data":null} for a wait, the
+--       invoke timeout error for step.invoke)
 local function now_ms()
   local t = redis.call('TIME')
   return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
@@ -64,7 +67,7 @@ if redis.call('SISMEMBER', KEYS[10], ARGV[1]) == 1 then
   end
   return 'NO_STEP'
 end
-local placeholder = '{"data":null}'
+local placeholder = ARGV[5]
 local current = redis.call('HGET', KEYS[1], ARGV[1])
 if not current then return 'NO_STEP' end
 if current == placeholder then

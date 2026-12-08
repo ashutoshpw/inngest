@@ -56,15 +56,32 @@ pub struct SleepStep<'a> {
     pub run_at_ms: i64,
     pub negotiated_request_version: i64,
 }
-/// A WaitForEvent opcode: the step is saved with a null placeholder and the
-/// successor edge is enqueued but held (queue score `hold_until_ms`) until the
-/// wait times out. A matching event rewrites the step output and lowers the score
-/// to now. Go enqueues a KindPause timeout item at the pause expiry instead.
+/// A WaitForEvent or InvokeFunction opcode: the step is saved with its timeout
+/// result as a placeholder and the successor edge is enqueued but held (queue
+/// score `hold_until_ms`) until the pause times out. A matching event rewrites
+/// the step output and lowers the score to now. Go enqueues a KindPause
+/// timeout item at the pause expiry instead.
 #[derive(Clone, Copy)]
 pub struct HoldStep<'a> {
     pub id: &'a str,
     pub hold_until_ms: i64,
     pub negotiated_request_version: i64,
+    /// step.invoke: the timeout result is `INVOKE_TIMEOUT_OUTPUT`, not
+    /// `{"data":null}` (Go handlePauseTimeout -> SetInvokeTimeoutError).
+    pub invoke: bool,
+}
+/// Go execution.ResumeRequest.SetInvokeTimeoutError: the step output of a
+/// timed-out step.invoke, a state.StandardError under "error" (json.Marshal
+/// field order error, name, message). The SDK throws it from step.invoke.
+pub const INVOKE_TIMEOUT_OUTPUT: &str = r#"{"error":{"error":"InngestInvokeTimeoutError: Timed out waiting for invoked function to complete","name":"InngestInvokeTimeoutError","message":"Timed out waiting for invoked function to complete"}}"#;
+fn invoke_timeout_output(id: &str) -> Result<PreparedStep, PrepareError> {
+    if id.is_empty() || id.len() > 1024 {
+        return Err(PrepareError::Invalid);
+    }
+    Ok(PreparedStep {
+        step_id: id.into(),
+        output: INVOKE_TIMEOUT_OUTPUT.as_bytes().to_vec(),
+    })
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -187,24 +204,29 @@ impl QueueClient {
         .await
     }
 
-    /// Go handleGeneratorWaitForEvent: the pause is written and the run waits for
-    /// an event or the timeout. The step is saved as `{"data":null}` (the timeout
-    /// result) and the successor is held until `hold_until_ms`.
+    /// Go handleGeneratorWaitForEvent / handleGeneratorInvokeFunction: the
+    /// pause is written and the run waits for an event or the timeout. The step
+    /// is saved with the timeout result (`{"data":null}`, or the invoke timeout
+    /// error) and the successor is held until `hold_until_ms`.
     pub async fn prepare_hold_continue(
         &mut self,
         latest_owner: &OwnerLease,
         facts: HoldStep<'_>,
     ) -> Result<PreparedQueueOperation, PrepareError> {
-        let output = prepare_step_run_output(
-            facts.id,
-            Some(b"null"),
-            StepOutputLimits {
-                max_step_output_bytes: MAX_ORDINARY_OUTPUT_BYTES,
-                loaded_state_bytes: 0,
-                state_limit: None,
-            },
-        )
-        .map_err(|_| PrepareError::Invalid)?;
+        let output = if facts.invoke {
+            invoke_timeout_output(facts.id)?
+        } else {
+            prepare_step_run_output(
+                facts.id,
+                Some(b"null"),
+                StepOutputLimits {
+                    max_step_output_bytes: MAX_ORDINARY_OUTPUT_BYTES,
+                    loaded_state_bytes: 0,
+                    state_limit: None,
+                },
+            )
+            .map_err(|_| PrepareError::Invalid)?
+        };
         self.prepare_continuation(
             latest_owner,
             facts.id,
@@ -215,6 +237,31 @@ impl QueueClient {
                 version: 2,
                 run_at_ms: None,
                 hold_until_ms: Some(facts.hold_until_ms),
+            },
+        )
+        .await
+    }
+
+    /// Go ResumePauseTimeout for a step.invoke of a parallel batch: saves the
+    /// invoke timeout error for its parked item; like `prepare_continue`, the
+    /// next edge is only enqueued when nothing else is pending.
+    pub async fn prepare_invoke_timeout_continue(
+        &mut self,
+        latest_owner: &OwnerLease,
+        id: &str,
+        negotiated_request_version: i64,
+    ) -> Result<PreparedQueueOperation, PrepareError> {
+        let output = invoke_timeout_output(id)?;
+        self.prepare_continuation(
+            latest_owner,
+            id,
+            output,
+            ContinuationParams {
+                negotiated_rv: negotiated_request_version,
+                metadata_delta: 0,
+                version: 2,
+                run_at_ms: None,
+                hold_until_ms: None,
             },
         )
         .await
@@ -633,7 +680,9 @@ pub(crate) fn validate(
     if c.v == 4 {
         return validate_plan(c, output, source, metadata_key, predecessor);
     }
-    let formatted = if c.v == 3 {
+    let formatted = if c.v == 2 && output == INVOKE_TIMEOUT_OUTPUT {
+        invoke_timeout_output(&c.opcode_id).map_err(|_| fail())?
+    } else if c.v == 3 {
         let error = output
             .strip_prefix("{\"error\":")
             .and_then(|s| s.strip_suffix('}'))

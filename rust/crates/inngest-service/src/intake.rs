@@ -9,7 +9,7 @@ use native_step_state::{
 use serde::Serialize;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Number, Value};
-use sqlx::{Connection, Row, Sqlite, SqlitePool};
+use sqlx::{Connection, Row, Sqlite, SqliteConnection, SqlitePool};
 use std::{
     collections::HashSet,
     fmt,
@@ -128,6 +128,32 @@ pub async fn accept(
     prune_expired_function_event_keys(&mut transaction, idempotency_now_ms).await?;
 
     let schedules = matching_functions(&mut transaction, &event.name).await?;
+    record_event(&mut transaction, &internal_id, &event, now_ms).await?;
+    schedule_runs(
+        &mut transaction,
+        schedules,
+        &internal_id,
+        &event,
+        now_ms,
+        idempotency_now_ms,
+    )
+    .await?;
+
+    transaction
+        .commit()
+        .await
+        .map_err(|_| error(500, "could not commit event transaction"))?;
+    Ok(response_value)
+}
+
+/// Stores an accepted event and consumes the pauses it satisfies (Go:
+/// executor.HandlePauses), in the caller's transaction.
+async fn record_event(
+    transaction: &mut SqliteConnection,
+    internal_id: &[u8; 16],
+    event: &EventInput,
+    now_ms: i64,
+) -> Result<(), IntakeError> {
     let data_json = serde_json::to_string(&event.data)
         .map_err(|_| error(500, "could not encode normalized event data"))?;
     let user_json = serde_json::to_string(&event.user)
@@ -159,10 +185,25 @@ pub async fn accept(
     if let Some(version) = &event.version {
         async_event.insert("v".into(), Value::String(version.clone()));
     }
-    crate::pause::match_event(&mut transaction, &Value::Object(async_event), now_ms)
+    crate::pause::match_event(&mut *transaction, &Value::Object(async_event), now_ms)
         .await
         .map_err(|_| error(500, "could not match event against waiting runs"))?;
 
+    Ok(())
+}
+
+/// Creates a run, its status and its schedule outbox row for each function,
+/// skipping a function that already ran for this event ID (Go: the
+/// function-scoped 24-hour event idempotency key).
+async fn schedule_runs(
+    transaction: &mut SqliteConnection,
+    schedules: Vec<FunctionSchedule>,
+    internal_id: &[u8; 16],
+    event: &EventInput,
+    now_ms: i64,
+    idempotency_now_ms: i64,
+) -> Result<(), IntakeError> {
+    let internal_id_text = ulid_string(internal_id);
     // An outbox becomes eligible at receipt time. The immutable source keeps
     // future scheduling separately, so state can exist before its queue is due.
     let available_at = sqlite_timestamp(now_ms);
@@ -274,11 +315,193 @@ pub async fn accept(
         .map_err(|_| error(500, "could not persist schedule source"))?;
     }
 
+    Ok(())
+}
+
+/// What step.invoke publishes (Go handleGeneratorInvokeFunction ->
+/// event.NewInvocationEvent).
+pub(crate) struct InvokeRequest<'a> {
+    /// The invoke pause: event `inngest/function.finished`, opcode
+    /// InvokeFunction.
+    pub pause: crate::pause::NewPause<'a>,
+    pub correlation_id: &'a str,
+    /// opts.function_id: the target function's ID or slug.
+    pub target: &'a str,
+    pub payload: &'a sdk_transport::invoke::InvokePayload,
+    /// The `_inngest` metadata (Go event.InngestMetadata).
+    pub metadata: Value,
+}
+
+/// Go handleGeneratorInvokeFunction (pause write, then handleInvokeEvent)
+/// and the runner's handling of the published `inngest/function.invoked`
+/// event (FindInvokedFunction + initialize), in one transaction. Writes the
+/// pause, stores the invocation event and schedules a run of the target
+/// function, chosen by function ID or slug rather than by trigger. Returns the
+/// pause expiry. Publishes once per pause: when the opcode is handled again
+/// (Go relies on the pause/timeout job already existing) nothing new is
+/// published.
+///
+/// When the target cannot be found or scheduled, Go's runner calls
+/// InvokeFailHandler, which emits `inngest/function.finished` with the error
+/// and the correlation ID; that event resumes the invoking step with the error
+/// here as well.
+pub(crate) async fn publish_invoke(
+    db: &SqlitePool,
+    request: &InvokeRequest<'_>,
+) -> Result<i64, IntakeError> {
+    let now_ms = now_millis().ok_or_else(|| error(500, "could not read system clock"))?;
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|_| error(500, "event database is unavailable"))?;
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| error(500, "could not begin invoke transaction"))?;
+    let (inserted, expires_at_ms) = crate::pause::insert(&mut transaction, &request.pause)
+        .await
+        .map_err(|_| error(500, "could not persist invoke pause"))?;
+    if !inserted {
+        transaction
+            .rollback()
+            .await
+            .map_err(|_| error(500, "could not end invoke transaction"))?;
+        return Ok(expires_at_ms);
+    }
+    prune_expired_function_event_keys(&mut transaction, now_ms).await?;
+
+    let internal_id = random_ulid(now_ms)?;
+    let payload = request.payload;
+    let mut data = payload.data.clone();
+    data.insert("_inngest".into(), request.metadata.clone());
+    let mut data = Value::Object(data);
+    let mut user = Value::Object(payload.user.clone().unwrap_or_default());
+    normalize_go_numbers(&mut data);
+    normalize_go_numbers(&mut user);
+    let event = EventInput {
+        external_id: payload
+            .id
+            .clone()
+            .unwrap_or_else(|| ulid_string(&internal_id)),
+        name: native_step_state::schedule::INVOKE_EVENT_NAME.to_owned(),
+        data,
+        user,
+        version: payload.v.clone(),
+        timestamp_ms: payload.ts.unwrap_or(now_ms),
+    };
+    record_event(&mut transaction, &internal_id, &event, now_ms).await?;
+
+    let failure = match invoked_function(&mut transaction, request.target).await? {
+        Err(message) => Some(message),
+        Ok(schedule) => {
+            // A run the M2 schedule profile cannot represent fails the
+            // invoke like an unknown function instead of aborting the caller.
+            sqlx::query("SAVEPOINT invoke_schedule")
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| error(500, "could not begin invoke schedule"))?;
+            match schedule_runs(
+                &mut transaction,
+                vec![schedule],
+                &internal_id,
+                &event,
+                now_ms,
+                now_ms,
+            )
+            .await
+            {
+                Ok(()) => None,
+                Err(failed) if failed.status == 501 => {
+                    sqlx::query("ROLLBACK TO invoke_schedule")
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(|_| error(500, "could not undo invoke schedule"))?;
+                    Some(format!(
+                        "could not invoke function with ID: {}: {}",
+                        request.target, failed.message
+                    ))
+                }
+                Err(failed) => return Err(failed),
+            }
+        }
+    };
+    if let Some(message) = failure {
+        eprintln!(
+            "inngest-service: run {} step {}: {message}",
+            request.pause.run_id, request.pause.step_id
+        );
+        // Go util.CreateInvokeFailedEvent.
+        let failed_id = random_ulid(now_ms)?;
+        let failed = EventInput {
+            external_id: ulid_string(&failed_id),
+            name: crate::pause::FUNCTION_FINISHED.to_owned(),
+            data: serde_json::json!({
+                "function_id": "",
+                "run_id": "",
+                "correlation_id": request.correlation_id,
+                "error": {"name": "Error", "message": message},
+            }),
+            user: Value::Object(Map::new()),
+            version: None,
+            timestamp_ms: now_ms,
+        };
+        record_event(&mut transaction, &failed_id, &failed, now_ms).await?;
+    }
     transaction
         .commit()
         .await
-        .map_err(|_| error(500, "could not commit event transaction"))?;
-    Ok(response_value)
+        .map_err(|_| error(500, "could not commit invoke transaction"))?;
+    Ok(expires_at_ms)
+}
+
+/// Go runner.FindInvokedFunction: the active function whose ID or slug is the
+/// invoke's function ID, whatever its triggers. The error is the message Go
+/// sends to the invoking run.
+async fn invoked_function(
+    transaction: &mut SqliteConnection,
+    function_id: &str,
+) -> Result<Result<FunctionSchedule, String>, IntakeError> {
+    let row = sqlx::query(
+        "SELECT functions.id, functions.app_id, functions.config, apps.method
+         FROM functions JOIN apps ON apps.id = functions.app_id
+         WHERE functions.archived_at IS NULL AND apps.archived_at IS NULL
+           AND (functions.id = ? OR functions.slug = ?)
+         ORDER BY functions.id = ? DESC LIMIT 1",
+    )
+    .bind(function_id)
+    .bind(function_id)
+    .bind(function_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| error(500, "could not read registered functions"))?;
+    let Some(row) = row.filter(|_| !function_id.is_empty()) else {
+        return Ok(Err(format!(
+            "could not find function with ID: {function_id}"
+        )));
+    };
+    let invalid = |_| error(500, "invalid registered function");
+    let method: String = row.try_get("method").map_err(invalid)?;
+    if method == "connect" {
+        return Ok(Err(format!(
+            "could not invoke function with ID: {function_id}: Connect functions are outside the M2 execution profile"
+        )));
+    }
+    let config: Value = serde_json::from_str(&row.try_get::<String, _>("config").map_err(invalid)?)
+        .map_err(|_| error(500, "invalid registered function configuration"))?;
+    let config = config
+        .as_object()
+        .ok_or_else(|| error(500, "invalid registered function configuration"))?;
+    Ok(select_function_schedule(
+        row.try_get("id").map_err(invalid)?,
+        row.try_get("app_id").map_err(invalid)?,
+        config,
+    )
+    .map_err(|failed| {
+        format!(
+            "could not invoke function with ID: {function_id}: {}",
+            failed.message
+        )
+    }))
 }
 
 pub(crate) async fn prune_expired_function_event_keys(

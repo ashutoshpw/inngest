@@ -30,9 +30,12 @@ pub enum SdkDisposition {
     /// step.waitForEvent. Options were validated at decode; callers read them
     /// with `GeneratorOpcode::wait_for_event`.
     WaitForEvent(GeneratorOpcode),
+    /// step.invoke. Options were validated at decode; callers read them with
+    /// `GeneratorOpcode::invoke_function`.
+    InvokeFunction(GeneratorOpcode),
     /// A parallel batch (e.g. Promise.all), or a single StepPlanned. Every op
-    /// is StepPlanned, Sleep or WaitForEvent with a distinct ID, validated at
-    /// decode like the single forms.
+    /// is StepPlanned, Sleep, WaitForEvent or InvokeFunction with a distinct
+    /// ID, validated at decode like the single forms.
     Parallel(Vec<GeneratorOpcode>),
     RunComplete(ParsedOutput),
 }
@@ -130,6 +133,9 @@ pub enum SdkResponseError {
     InvalidSleep,
     /// A WaitForEvent opcode whose options Go's WaitForEventOpts rejects.
     InvalidWaitForEvent,
+    /// An InvokeFunction opcode whose options Go's InvokeFunctionOpts or
+    /// Expires rejects.
+    InvalidInvokeFunction,
     MissingStepError,
     UnsupportedOpcode(String),
     UnsupportedParallel,
@@ -165,6 +171,7 @@ impl SdkResponseFailure {
             | SdkResponseError::InvalidGenerator
             | SdkResponseError::InvalidSleep
             | SdkResponseError::InvalidWaitForEvent
+            | SdkResponseError::InvalidInvokeFunction
             | SdkResponseError::MissingStepError => FailureClass::Request,
             SdkResponseError::UnsupportedJsonRepresentation
             | SdkResponseError::ProfileSizeLimit => FailureClass::Unrepresentable,
@@ -217,7 +224,12 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
             }
             if !matches!(
                 op.op.as_str(),
-                "StepRun" | "StepError" | "StepFailed" | "Sleep" | "WaitForEvent"
+                "StepRun"
+                    | "StepError"
+                    | "StepFailed"
+                    | "Sleep"
+                    | "WaitForEvent"
+                    | "InvokeFunction"
             ) {
                 return Err(SdkResponseError::UnsupportedOpcode(op.op));
             }
@@ -225,6 +237,7 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
             return Ok(match op.op.as_str() {
                 "Sleep" => SdkDisposition::Sleep(op),
                 "WaitForEvent" => SdkDisposition::WaitForEvent(op),
+                "InvokeFunction" => SdkDisposition::InvokeFunction(op),
                 "StepRun" => SdkDisposition::StepRun(op),
                 "StepError" => SdkDisposition::StepError(op),
                 _ => SdkDisposition::StepFailed(op),
@@ -599,6 +612,16 @@ fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
             op.wait_for_event(now_ms())
                 .map_err(|_| SdkResponseError::InvalidWaitForEvent)?;
         }
+        // Go handleGeneratorInvokeFunction returns an error (the request is
+        // retried) when the opts or timeout do not parse.
+        "InvokeFunction" => {
+            op.invoke_function(now_ms()).map_err(|error| match error {
+                crate::invoke::InvokeFunctionError::UnsupportedMeta => {
+                    SdkResponseError::UnsupportedMetadata
+                }
+                _ => SdkResponseError::InvalidInvokeFunction,
+            })?;
+        }
         _ => {
             if opcode_output(op).len() > MAX_M2_OUTPUT_SIZE {
                 return Err(SdkResponseError::ProfileSizeLimit);
@@ -607,16 +630,18 @@ fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
     }
     Ok(())
 }
-/// Go HandleGeneratorResponse's multi-opcode case. Only planned steps, sleeps
-/// and waits are admitted: batches that carry results (StepRun) are not.
+/// Go HandleGeneratorResponse's multi-opcode case. Only planned steps, sleeps,
+/// waits and invokes are admitted: batches that carry results (StepRun) are not.
 fn decode_parallel(ops: Vec<GeneratorOpcode>) -> Result<SdkDisposition, SdkResponseError> {
     if ops.len() > MAX_PARALLEL_OPS {
         return Err(SdkResponseError::ProfileSizeLimit);
     }
     let mut ids = std::collections::BTreeSet::new();
     for op in &ops {
-        if !matches!(op.op.as_str(), "StepPlanned" | "Sleep" | "WaitForEvent")
-            || op.id.is_empty()
+        if !matches!(
+            op.op.as_str(),
+            "StepPlanned" | "Sleep" | "WaitForEvent" | "InvokeFunction"
+        ) || op.id.is_empty()
             || !ids.insert(op.id.as_str())
         {
             return Err(SdkResponseError::UnsupportedParallel);

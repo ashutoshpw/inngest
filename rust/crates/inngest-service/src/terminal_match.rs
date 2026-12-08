@@ -178,6 +178,14 @@ pub(super) async fn match_generated(
             Some(&internal),
         )
         .await?;
+        // Go finalizeEvents -> HandleInvokeFinish (and HandlePauses for the
+        // published event): function.finished resumes the step.invoke pause
+        // waiting on its correlation ID, in the transaction that stores it.
+        if event.name == crate::pause::FUNCTION_FINISHED {
+            let incoming: Value = serde_json::from_str(&g.delivery_event_json)
+                .map_err(|_| StoreError::InvalidSource)?;
+            crate::pause::match_event(c, &incoming, now).await?;
+        }
         for reg in &regs {
             let (version, indices, selection) = selected(reg, &event.name);
             let disposition = match selection {

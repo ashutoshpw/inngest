@@ -2903,7 +2903,7 @@ let archived=StoredOperation::new(e).unwrap();
 
             assert_eq!(
                 after.iter().map(|r| r.0).collect::<Vec<_>>(),
-                [1, 2, 3, 4, 5, 6, 7]
+                [1, 2, 3, 4, 5, 6, 7, 8]
             );
 
             for (name, sql) in ddl {

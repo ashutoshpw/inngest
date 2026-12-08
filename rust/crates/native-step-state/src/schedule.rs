@@ -24,6 +24,10 @@ const MAX_MS: i64 = (1_i64 << 53) - 1;
 // Go intake normalizes ts=0 before this bounded source format is constructed.
 const MIN_EVENT_MS: i64 = 315_532_800_000;
 const MAX_EVENT_MS: i64 = 4_102_444_800_000;
+/// Go event.InvokeFnName (consts.FnInvokeName). step.invoke publishes it with
+/// `_inngest` metadata (event.NewInvocationEvent); public intake refuses
+/// `inngest/` names and strips `_inngest`, so only the executor creates it.
+pub const INVOKE_EVENT_NAME: &str = "inngest/function.invoked";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -315,10 +319,11 @@ impl ScheduleSourceV1 {
             || url.fragment().is_some()
             || self.event.id.is_empty()
             || self.event.name.is_empty()
-            || self.event.name.to_ascii_lowercase().starts_with("inngest/")
+            || (self.event.name.to_ascii_lowercase().starts_with("inngest/")
+                && self.event.name != INVOKE_EVENT_NAME)
             || !self.event.data.is_object()
             || !self.event.user.is_object()
-            || self.event.data.get("_inngest").is_some()
+            || (self.event.data.get("_inngest").is_some() && self.event.name != INVOKE_EVENT_NAME)
             || event_size > 65536
         {
             return Err(ScheduleError::InvalidSource);

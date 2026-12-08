@@ -233,6 +233,8 @@ struct SdkSnapshot {
     outgoing: String,
     /// Set when the item is a parked sleep / wait of a parallel batch.
     held: Option<String>,
+    /// The queue item's group ID (Go runCtx.GroupID).
+    group: String,
     attempt: u32,
     max_attempts: u32,
     generation: u64,
@@ -282,10 +284,14 @@ impl EffectDispatcher {
                 // (Go handleGeneratorSleep). WaitForEvent writes a pause, saves
                 // null (the timeout result) and holds the next edge until the
                 // timeout (Go handleGeneratorWaitForEvent; see pause.rs).
+                // InvokeFunction does the same with the invoke timeout error
+                // and publishes the invocation event (Go
+                // handleGeneratorInvokeFunction).
                 let (opcode, is_error) = match &response.disposition {
                     sdk_response::SdkDisposition::StepRun(opcode)
                     | sdk_response::SdkDisposition::Sleep(opcode)
-                    | sdk_response::SdkDisposition::WaitForEvent(opcode) => (opcode, false),
+                    | sdk_response::SdkDisposition::WaitForEvent(opcode)
+                    | sdk_response::SdkDisposition::InvokeFunction(opcode) => (opcode, false),
                     sdk_response::SdkDisposition::StepFailed(opcode)
                     | sdk_response::SdkDisposition::StepError(opcode) => (opcode, true),
                     _ => return Err(DispatchError::Invariant),
@@ -305,8 +311,15 @@ impl EffectDispatcher {
                     sdk_response::SdkDisposition::WaitForEvent(opcode) => {
                         Some(state.create_pause(opcode, &facts, &snapshot).await?)
                     }
+                    sdk_response::SdkDisposition::InvokeFunction(opcode) => {
+                        Some(state.create_invoke(opcode, &facts, &snapshot).await?)
+                    }
                     _ => None,
                 };
+                let invoke = matches!(
+                    response.disposition,
+                    sdk_response::SdkDisposition::InvokeFunction(_)
+                );
                 let raw_data = if sleep_until.is_some() || hold_until.is_some() {
                     Some(b"null".as_slice())
                 } else {
@@ -339,6 +352,7 @@ impl EffectDispatcher {
                                 id: &opcode.id,
                                 hold_until_ms,
                                 negotiated_request_version: response.source.request_version,
+                                invoke,
                             },
                         )
                         .await
@@ -370,12 +384,18 @@ impl EffectDispatcher {
                 };
                 let prepared = state.preparation(prepared)?.ok_or(DispatchError::Closed)?;
                 let successor_reader_size = state.successor_reader_size(&prepared).await?;
-                let output = if is_error {
+                let output = if invoke {
+                    native_step_state::continuation::INVOKE_TIMEOUT_OUTPUT
+                        .as_bytes()
+                        .to_vec()
+                } else if is_error {
                     native_step_state::error_continuation::prepare_output(
                         &opcode.id,
                         raw_error.as_deref(),
                     )
                     .map_err(|_| DispatchError::Invariant)?
+                    .output()
+                    .to_vec()
                 } else {
                     native_step_state::prepare_step_run_output(
                         &opcode.id,
@@ -388,12 +408,14 @@ impl EffectDispatcher {
                         },
                     )
                     .map_err(|_| DispatchError::Invariant)?
+                    .output()
+                    .to_vec()
                 };
                 validate_prospective_replay(
                     &snapshot,
                     &facts,
                     &opcode.id,
-                    output.output(),
+                    &output,
                     response.source.request_version,
                     &prepared,
                     successor_reader_size,
@@ -437,38 +459,63 @@ impl EffectDispatcher {
                     return Err(DispatchError::Closed);
                 }
                 let snapshot = state.sdk_snapshot(&facts, &authority.owner).await?;
+                // A parked step.invoke times out with the invoke timeout error
+                // (Go handlePauseTimeout -> SetInvokeTimeoutError).
+                let invoke =
+                    crate::pause::is_invoke(&state.pool, authority.owner.run_id(), &step_id)
+                        .await
+                        .map_err(|_| DispatchError::Store)?;
                 let authority = state.http_authority(authority.owner).await?;
                 let raw_data = Some(b"null".as_slice());
-                let prepared = state
-                    .queue
-                    .prepare_continue(
-                        &authority.owner.native,
-                        native_step_state::continuation::OrdinaryStepRun {
-                            id: &step_id,
-                            raw_data,
-                            negotiated_request_version: request_version,
-                            metadata_delta: 0,
-                        },
-                    )
-                    .await;
+                let prepared = if invoke {
+                    state
+                        .queue
+                        .prepare_invoke_timeout_continue(
+                            &authority.owner.native,
+                            &step_id,
+                            request_version,
+                        )
+                        .await
+                } else {
+                    state
+                        .queue
+                        .prepare_continue(
+                            &authority.owner.native,
+                            native_step_state::continuation::OrdinaryStepRun {
+                                id: &step_id,
+                                raw_data,
+                                negotiated_request_version: request_version,
+                                metadata_delta: 0,
+                            },
+                        )
+                        .await
+                };
                 let prepared = state.preparation(prepared)?.ok_or(DispatchError::Closed)?;
                 let successor_reader_size = state.successor_reader_size(&prepared).await?;
-                let output = native_step_state::prepare_step_run_output(
-                    &step_id,
-                    raw_data,
-                    native_step_state::StepOutputLimits {
-                        max_step_output_bytes:
-                            native_step_state::continuation::MAX_ORDINARY_OUTPUT_BYTES,
-                        loaded_state_bytes: 0,
-                        state_limit: None,
-                    },
-                )
-                .map_err(|_| DispatchError::Invariant)?;
+                let output = if invoke {
+                    native_step_state::continuation::INVOKE_TIMEOUT_OUTPUT
+                        .as_bytes()
+                        .to_vec()
+                } else {
+                    native_step_state::prepare_step_run_output(
+                        &step_id,
+                        raw_data,
+                        native_step_state::StepOutputLimits {
+                            max_step_output_bytes:
+                                native_step_state::continuation::MAX_ORDINARY_OUTPUT_BYTES,
+                            loaded_state_bytes: 0,
+                            state_limit: None,
+                        },
+                    )
+                    .map_err(|_| DispatchError::Invariant)?
+                    .output()
+                    .to_vec()
+                };
                 validate_prospective_replay(
                     &snapshot,
                     &facts,
                     &step_id,
-                    output.output(),
+                    &output,
                     request_version,
                     &prepared,
                     successor_reader_size,
@@ -831,14 +878,83 @@ impl State {
                 expression: wait.expression.as_deref(),
                 trigger_event,
                 expires_at_ms: wait.expires_at_ms,
+                opcode: crate::pause::PauseOpcode::WaitForEvent,
             },
         )
         .await
         .map_err(|_| DispatchError::Store)
     }
 
+    /// Go: handleGeneratorInvokeFunction. Writes the invoke pause (event
+    /// `inngest/function.finished`, expression on the correlation ID
+    /// `<run>.<step>`) and publishes `inngest/function.invoked` with the
+    /// payload and `_inngest` metadata, which schedules the target function.
+    /// Returns the pause expiry.
+    async fn create_invoke(
+        &mut self,
+        opcode: &sdk_response::GeneratorOpcode,
+        facts: &TrustedRunFacts,
+        snapshot: &SdkSnapshot,
+    ) -> Result<i64, DispatchError> {
+        let invoke = opcode
+            .invoke_function(system_now_ms())
+            .map_err(|_| DispatchError::Invariant)?;
+        let source = &facts.retained.source;
+        let identity = source.identity();
+        let trigger_event = snapshot
+            .events
+            .first()
+            .and_then(|event| std::str::from_utf8(event).ok())
+            .ok_or(DispatchError::Invariant)?;
+        // consts.InvokeCorrelationId; Go quotes it with strconv.Quote.
+        let correlation_id = format!("{}.{}", identity.run_id, opcode.id);
+        let expression = format!(
+            "async.data.correlation_id == {}",
+            serde_json::to_string(&correlation_id).map_err(|_| DispatchError::Invariant)?
+        );
+        // Go event.InngestMetadata (NewInvocationEvent). No trace carrier.
+        let metadata = serde_json::json!({
+            "source_app_id": identity.app_id,
+            "source_fn_id": identity.function_id,
+            "source_fn_v": source.function().version,
+            "fn_id": invoke.function_id,
+            "correlation_id": correlation_id,
+            "expire": invoke.expires_at_ms,
+            "gid": snapshot.group,
+            // GeneratorOpcode.UserDefinedName.
+            "name": opcode.display_name.as_deref().unwrap_or(&opcode.name),
+        });
+        let request = crate::intake::InvokeRequest {
+            pause: crate::pause::NewPause {
+                run_id: &identity.run_id,
+                step_id: &opcode.id,
+                function_id: &identity.function_id,
+                account_id: &identity.account_id,
+                event_name: crate::pause::FUNCTION_FINISHED,
+                expression: Some(&expression),
+                trigger_event,
+                expires_at_ms: invoke.expires_at_ms,
+                opcode: crate::pause::PauseOpcode::InvokeFunction,
+            },
+            correlation_id: &correlation_id,
+            target: &invoke.function_id,
+            payload: &invoke.payload,
+            metadata,
+        };
+        crate::intake::publish_invoke(&self.pool, &request)
+            .await
+            .map_err(|failed| {
+                eprintln!(
+                    "inngest-service: run {} step {}: invoke: {}",
+                    identity.run_id, opcode.id, failed.message
+                );
+                DispatchError::Store
+            })
+    }
+
     /// Go: HandleGeneratorResponse for a batch: handleGeneratorStepPlanned,
-    /// handleGeneratorSleep and handleGeneratorWaitForEvent each add one item.
+    /// handleGeneratorSleep, handleGeneratorWaitForEvent and
+    /// handleGeneratorInvokeFunction each add one item.
     async fn continue_parallel(
         &mut self,
         ops: &[sdk_response::GeneratorOpcode],
@@ -860,6 +976,10 @@ impl State {
                 "Sleep" => PlanWake::SleepUntil(sleep_wake_ms(opcode)?),
                 "WaitForEvent" => {
                     PlanWake::WaitUntil(self.create_pause(opcode, &facts, &snapshot).await?)
+                }
+                // A parked invoke waits like a parked waitForEvent.
+                "InvokeFunction" => {
+                    PlanWake::WaitUntil(self.create_invoke(opcode, &facts, &snapshot).await?)
                 }
                 _ => return Err(DispatchError::Invariant),
             };
@@ -1230,6 +1350,7 @@ fn snapshot_from_redis(
         edge_step,
         outgoing: outgoing.to_owned(),
         held,
+        group: data["groupID"].as_str().unwrap_or_default().to_owned(),
         attempt,
         max_attempts,
         generation,

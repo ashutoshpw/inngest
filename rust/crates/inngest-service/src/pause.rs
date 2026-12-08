@@ -19,6 +19,13 @@
 //! event, clears the step from pending and, as Go's shouldEnqueueDiscovery,
 //! only wakes the item when nothing else is pending. Resumption runs in the
 //! worker, between queue operations.
+//!
+//! `step.invoke` (Go handleGeneratorInvokeFunction) uses the same pauses with
+//! opcode `InvokeFunction`: event `inngest/function.finished`, expression
+//! `async.data.correlation_id == "<run>.<step>"`. A match resumes with the
+//! finished run's `{"data": result}` or `{"error": error}` (Go
+//! Pause.GetResumeData) and the timeout placeholder is the
+//! InngestInvokeTimeoutError step error (Go handlePauseTimeout).
 use crate::expression::Expression;
 use native_step_state::schedule::ScheduleStoreConfig;
 use redis::aio::MultiplexedConnection;
@@ -27,6 +34,8 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 use std::time::Duration;
 
 const RESUME_SCRIPT: &str = include_str!("pause_resume.lua");
+/// Go event.FnFinishedName.
+pub(crate) const FUNCTION_FINISHED: &str = "inngest/function.finished";
 /// Valkey step values are read back with a 64 KiB bound.
 const MAX_RESUME_DATA: usize = 65_000;
 /// A matched event whose run state never appears (the run ended first).
@@ -40,6 +49,31 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Go state.Pause.Opcode for the pauses this service writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PauseOpcode {
+    WaitForEvent,
+    InvokeFunction,
+}
+
+impl PauseOpcode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitForEvent => "WaitForEvent",
+            Self::InvokeFunction => "InvokeFunction",
+        }
+    }
+
+    /// The step output saved with the held edge, which a match replaces.
+    fn placeholder(opcode: &str) -> &'static str {
+        if opcode == Self::InvokeFunction.as_str() {
+            native_step_state::continuation::INVOKE_TIMEOUT_OUTPUT
+        } else {
+            r#"{"data":null}"#
+        }
+    }
+}
+
 pub(crate) struct NewPause<'a> {
     pub run_id: &'a str,
     pub step_id: &'a str,
@@ -50,12 +84,23 @@ pub(crate) struct NewPause<'a> {
     /// The run's trigger event JSON, the expression's `event` variable.
     pub trigger_event: &'a str,
     pub expires_at_ms: i64,
+    pub opcode: PauseOpcode,
 }
 
 /// Writes the pause and returns its expiry. Idempotent per (run, step): when
 /// the opcode is delivered again the existing pause, state and expiry win (Go
 /// ignores ErrPauseAlreadyExists).
 pub(crate) async fn create(pool: &SqlitePool, pause: &NewPause<'_>) -> Result<i64, sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    Ok(insert(&mut connection, pause).await?.1)
+}
+
+/// Inserts the pause unless (run, step) already has one; returns whether this
+/// call wrote it, and the stored expiry.
+pub(crate) async fn insert(
+    connection: &mut SqliteConnection,
+    pause: &NewPause<'_>,
+) -> Result<(bool, i64), sqlx::Error> {
     if let Some(expression) = pause.expression
         && let Err(error) = Expression::parse(expression)
     {
@@ -64,11 +109,11 @@ pub(crate) async fn create(pool: &SqlitePool, pause: &NewPause<'_>) -> Result<i6
             pause.run_id, pause.step_id
         );
     }
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT OR IGNORE INTO native_pauses
          (run_id, step_id, function_id, account_id, event_name, expression, trigger_event,
-          created_at_ms, expires_at_ms, state)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+          created_at_ms, expires_at_ms, state, opcode)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
     )
     .bind(pause.run_id)
     .bind(pause.step_id)
@@ -79,13 +124,54 @@ pub(crate) async fn create(pool: &SqlitePool, pause: &NewPause<'_>) -> Result<i6
     .bind(pause.trigger_event)
     .bind(now_ms())
     .bind(pause.expires_at_ms)
-    .execute(pool)
+    .bind(pause.opcode.as_str())
+    .execute(&mut *connection)
+    .await?
+    .rows_affected()
+        == 1;
+    let expires_at_ms = sqlx::query_scalar(
+        "SELECT expires_at_ms FROM native_pauses WHERE run_id = ? AND step_id = ?",
+    )
+    .bind(pause.run_id)
+    .bind(pause.step_id)
+    .fetch_one(&mut *connection)
     .await?;
-    sqlx::query_scalar("SELECT expires_at_ms FROM native_pauses WHERE run_id = ? AND step_id = ?")
-        .bind(pause.run_id)
-        .bind(pause.step_id)
-        .fetch_one(pool)
-        .await
+    Ok((inserted, expires_at_ms))
+}
+
+/// Whether the run's pause for `step_id` is a step.invoke.
+pub(crate) async fn is_invoke(
+    pool: &SqlitePool,
+    run_id: &str,
+    step_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let opcode: Option<String> =
+        sqlx::query_scalar("SELECT opcode FROM native_pauses WHERE run_id = ? AND step_id = ?")
+            .bind(run_id)
+            .bind(step_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(opcode.as_deref() == Some(PauseOpcode::InvokeFunction.as_str()))
+}
+
+/// Go state.Pause.GetResumeData: the step data a matched event resumes with.
+/// A waitForEvent resumes with the event; an invoke resumed by
+/// function.finished unwraps it to `{"error": error}` when the invoked run
+/// failed, else `{"data": result}`. With neither field (the run returned
+/// nothing) the event itself is the data, as in Go.
+fn resume_data(opcode: &str, incoming: &Value) -> Value {
+    if opcode == PauseOpcode::InvokeFunction.as_str()
+        && incoming.get("name").and_then(Value::as_str) == Some(FUNCTION_FINISHED)
+        && let Some(data) = incoming.get("data").and_then(Value::as_object)
+    {
+        if let Some(error) = data.get("error") {
+            return serde_json::json!({ "error": error });
+        }
+        if let Some(result) = data.get("result") {
+            return serde_json::json!({ "data": result });
+        }
+    }
+    incoming.clone()
 }
 
 /// Go: executor.HandlePauses for one accepted event. Consumes every pending,
@@ -102,7 +188,7 @@ pub(crate) async fn match_event(
         return Ok(0);
     };
     let rows = sqlx::query(
-        "SELECT run_id, step_id, expression, trigger_event FROM native_pauses
+        "SELECT run_id, step_id, expression, trigger_event, opcode FROM native_pauses
          WHERE event_name = ? AND state = 'pending' AND expires_at_ms > ?
          ORDER BY created_at_ms",
     )
@@ -113,13 +199,13 @@ pub(crate) async fn match_event(
     if rows.is_empty() {
         return Ok(0);
     }
-    let resume_data = incoming.to_string();
     let mut consumed = 0;
     for row in rows {
         let run_id: String = row.try_get("run_id")?;
         let step_id: String = row.try_get("step_id")?;
         let expression: Option<String> = row.try_get("expression")?;
         let trigger_event: String = row.try_get("trigger_event")?;
+        let opcode: String = row.try_get("opcode")?;
         if let Some(expression) = expression {
             let trigger = serde_json::from_str::<Value>(&trigger_event).unwrap_or(Value::Null);
             let outcome = Expression::parse(&expression)
@@ -133,6 +219,7 @@ pub(crate) async fn match_event(
                 }
             }
         }
+        let resume_data = resume_data(&opcode, incoming).to_string();
         if resume_data.len() > MAX_RESUME_DATA {
             eprintln!(
                 "inngest-service: run {run_id} step {step_id}: matched event is {} bytes, over the {MAX_RESUME_DATA} byte step limit; not resuming",
@@ -161,6 +248,7 @@ struct Consumed {
     account_id: String,
     resume_data: String,
     created_at_ms: i64,
+    opcode: String,
 }
 
 /// Decides timeouts and moves consumed pauses into run state in Valkey. Owned
@@ -218,7 +306,7 @@ impl Resumer {
 
     async fn consumed(&self) -> Result<Vec<Consumed>, String> {
         let rows = sqlx::query(
-            "SELECT run_id, step_id, function_id, account_id, resume_data, created_at_ms
+            "SELECT run_id, step_id, function_id, account_id, resume_data, created_at_ms, opcode
              FROM native_pauses
              WHERE state = 'consumed' AND applied = 0
              ORDER BY created_at_ms LIMIT 64",
@@ -235,6 +323,7 @@ impl Resumer {
                     account_id: row.try_get("account_id")?,
                     resume_data: row.try_get("resume_data")?,
                     created_at_ms: row.try_get("created_at_ms")?,
+                    opcode: row.try_get("opcode")?,
                 })
             })
             .collect::<Result<_, sqlx::Error>>()
@@ -249,9 +338,17 @@ impl Resumer {
             account_id,
             resume_data,
             created_at_ms,
+            opcode,
         } = pause;
         let reply = self
-            .run_script(run_id, step_id, function_id, account_id, resume_data)
+            .run_script(
+                run_id,
+                step_id,
+                function_id,
+                account_id,
+                resume_data,
+                PauseOpcode::placeholder(opcode),
+            )
             .await?;
         let applied = match reply.as_str() {
             "WOKEN" | "NOT_WOKEN" => 1,
@@ -286,6 +383,7 @@ impl Resumer {
         function: &str,
         account: &str,
         data: &str,
+        placeholder: &str,
     ) -> Result<String, String> {
         if self.connection.is_none() {
             self.connection = Some(connect(&self.config).await?);
@@ -307,6 +405,7 @@ impl Resumer {
             .arg(data)
             .arg(function)
             .arg(account)
+            .arg(placeholder)
             .invoke_async::<String>(connection)
             .await;
         match result {
@@ -358,6 +457,12 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../native_migrations/000008_invoke_pauses.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         pool
     }
 
@@ -371,6 +476,7 @@ mod tests {
             expression,
             trigger_event: r#"{"name":"e2e/start","data":{"id":"u1"}}"#,
             expires_at_ms: expires,
+            opcode: PauseOpcode::WaitForEvent,
         }
     }
 

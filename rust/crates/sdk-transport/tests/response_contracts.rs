@@ -636,19 +636,19 @@ fn run_complete_opcode_is_the_function_output() {
 }
 
 #[test]
-fn parallel_batches_admit_planned_sleep_and_wait_opcodes_only() {
-    let body = br#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"Sleep","id":"b","opts":{"duration":"1s"}},{"op":"WaitForEvent","id":"c","opts":{"event":"x/y","timeout":"1m","parallelMode":"wait"}}]"#;
+fn parallel_batches_admit_planned_sleep_wait_and_invoke_opcodes_only() {
+    let body = br#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"Sleep","id":"b","opts":{"duration":"1s"}},{"op":"WaitForEvent","id":"c","opts":{"event":"x/y","timeout":"1m","parallelMode":"wait"}},{"op":"InvokeFunction","id":"d","opts":{"function_id":"app-child","payload":{"data":{}},"timeout":"1m"}}]"#;
     let SdkDisposition::Parallel(ops) = decode(response(206, body)).unwrap().disposition else {
         panic!("expected a parallel batch")
     };
     assert_eq!(
         ops.iter().map(|op| op.id.as_str()).collect::<Vec<_>>(),
-        ["a", "b", "c"]
+        ["a", "b", "c", "d"]
     );
     for refused in [
         br#"[{"op":"StepPlanned","id":"a"},{"op":"StepPlanned","id":"a"}]"#.as_slice(),
         br#"[{"op":"StepPlanned","id":"a"},{"op":"StepPlanned"}]"#,
-        br#"[{"op":"StepPlanned","id":"a"},{"op":"InvokeFunction","id":"b"}]"#,
+        br#"[{"op":"StepPlanned","id":"a"},{"op":"WaitForSignal","id":"b"}]"#,
         br#"[{"op":"StepPlanned","id":"a","opts":{"parallelMode":"race"}}]"#,
     ] {
         assert_eq!(
@@ -665,4 +665,35 @@ fn parallel_batches_admit_planned_sleep_and_wait_opcodes_only() {
         .error,
         SdkResponseError::InvalidSleep
     );
+    assert_eq!(
+        decode(response(
+            206,
+            br#"[{"op":"StepPlanned","id":"a"},{"op":"InvokeFunction","id":"b","opts":{"function_id":"f","timeout":"soon"}}]"#
+        ))
+        .unwrap_err()
+        .error,
+        SdkResponseError::InvalidInvokeFunction
+    );
+}
+
+// Go handleGeneratorInvokeFunction: a single InvokeFunction opcode; bad opts
+// or timeout fail the request (retried).
+#[test]
+fn invoke_function_opcode_is_admitted_with_valid_opts() {
+    let d = decode(response(
+        206,
+        br#"[{"op":"InvokeFunction","id":"inv","name":"inv","opts":{"function_id":"app-child","payload":{"data":{"n":1}},"timeout":"1h"}}]"#,
+    ))
+    .unwrap();
+    let SdkDisposition::InvokeFunction(op) = d.disposition else {
+        panic!("{:?}", d.disposition)
+    };
+    assert_eq!(op.invoke_function(0).unwrap().function_id, "app-child");
+    let failed = decode(response(
+        206,
+        br#"[{"op":"InvokeFunction","id":"inv","opts":{"function_id":"f","timeout":"soon"}}]"#,
+    ))
+    .unwrap_err();
+    assert_eq!(failed.error, SdkResponseError::InvalidInvokeFunction);
+    assert!(failed.retryable());
 }

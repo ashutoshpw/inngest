@@ -134,6 +134,16 @@ def steps_overlapped(output: object) -> bool:
     return len(starts) == 3 and max(starts) < min(ends) and took < 4000
 
 
+def caught_child_failure(output: object) -> bool:
+    """step.invoke of a child that failed threw a step error the function caught."""
+    try:
+        ok = output["caught"] is True and output["name"] == "Error" and output["message"]
+    except (KeyError, TypeError):
+        return False
+    print(f"[invoke-catch] caught {output['name']}: {output['message']}")
+    return bool(ok)
+
+
 def wait_for_pause(db: sqlite3.Connection, rid: str) -> None:
     wait_for(lambda: db.execute("SELECT 1 FROM native_pauses WHERE run_id = ?", (rid,)).fetchone(),
              "waitForEvent pause", 20)
@@ -246,6 +256,13 @@ def main() -> int:
              {"caught": True, "message": "boom"}),
             ("parallel-slow", {"name": "e2e/parallel-slow", "data": {}}, "completed",
              steps_overlapped),
+            ("invoke", {"name": "e2e/invoke", "data": {"n": 21}}, "completed",
+             {"res": {"doubled": 42, "invoked": "inngest/function.invoked"}}),
+            ("invoke-catch", {"name": "e2e/invoke-catch", "data": {}}, "completed",
+             caught_child_failure),
+            ("invoke-timeout", {"name": "e2e/invoke-timeout", "data": {}}, "completed",
+             {"timedOut": True, "name": "InngestInvokeTimeoutError",
+              "message": "Timed out waiting for invoked function to complete"}),
         ]
         if args.with_retry:
             cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",
@@ -258,7 +275,9 @@ def main() -> int:
                 results[name] = f"FAIL event POST {status} {raw[:200]!r}"
                 continue
             try:
-                rid = wait_for(lambda: next(iter(set(run_ids()) - before), None), "run creation", 15)
+                # The earliest new run: a step.invoke case also creates the
+                # invoked run, later.
+                rid = wait_for(lambda: min(set(run_ids()) - before, default=None), "run creation", 15)
                 for step in follow:
                     step(rid)
                 timeout = 90 if name == "retry-then-ok" else 30

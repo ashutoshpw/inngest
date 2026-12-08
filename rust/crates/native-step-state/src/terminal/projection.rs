@@ -241,6 +241,12 @@ fn project_prepared(
         ("function_id", quote(&input.function_slug)?),
         ("run_id", quote(&input.parent_run_id)?),
     ]);
+    // Go finalizeEvents: the run's event carries an invoke correlation ID
+    // (executor correlationID) when step.invoke started it; function.finished
+    // repeats it so the invoking run's pause matches.
+    if let Some(id) = invoke_correlation_id(&input.event) {
+        data.insert("correlation_id", quote(id)?);
+    }
     if let Some(result) = result {
         data.insert("result", result);
     }
@@ -309,6 +315,15 @@ fn project_prepared(
         finish_output: finish,
         generated_events: generated,
     })
+}
+/// Go executor.correlationID: `data._inngest.correlation_id` when it is a string.
+pub(crate) fn invoke_correlation_id(event: &ProjectionEventV1) -> Option<&str> {
+    event
+        .data
+        .as_ref()?
+        .get("_inngest")?
+        .get("correlation_id")?
+        .as_str()
 }
 fn output(out: &TerminalOutputV1) -> Result<(String, Option<String>), TerminalError> {
     Ok(match out {
