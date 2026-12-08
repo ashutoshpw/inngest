@@ -317,6 +317,29 @@ impl Harness {
         workers: usize,
         extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
     ) -> Self {
+        Self::start_custom(
+            stub,
+            retries,
+            backoff_divisor,
+            workers,
+            json!({}),
+            json!({}),
+            extra,
+        )
+        .await
+    }
+
+    /// `options` are merged into the "svc-function" registration and
+    /// `trigger_data` is the data of the event that triggers it.
+    async fn start_custom(
+        stub: Router,
+        retries: Option<i64>,
+        backoff_divisor: u32,
+        workers: usize,
+        options: serde_json::Value,
+        trigger_data: serde_json::Value,
+        extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
+    ) -> Self {
         let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sdk_addr = sdk_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
@@ -367,6 +390,9 @@ impl Harness {
         if let Some(retries) = retries {
             function["retries"] = json!(retries);
         }
+        for (key, value) in options.as_object().unwrap() {
+            function[key] = value.clone();
+        }
         let mut functions = vec![function];
         functions.extend(extra(sdk_addr));
         let url = format!("http://{sdk_addr}/serve");
@@ -381,7 +407,7 @@ impl Harness {
         http_post(
             addr,
             "/e/event-key",
-            json!({"id":"evt-1", "name":"svc/event", "data":{}}),
+            json!({"id":"evt-1", "name":"svc/event", "data":trigger_data}),
         )
         .await;
         let pool = SqlitePoolOptions::new()
@@ -2048,5 +2074,289 @@ async fn parallel_invoke_timeout_resumes_with_the_timeout_error() {
         parent[2].1["steps"]["inv"]["error"]["name"],
         "InngestInvokeTimeoutError"
     );
+    harness.shutdown().await;
+}
+
+// Function cancellation (`cancelOn`). Go: Schedule -> createCancellationPauses
+// writes one cancel pause per `cancel` entry; HandlePauses -> executor.Cancel
+// finalizes the run Cancelled when a matching event arrives: no further SDK
+// calls, its queue items and pauses removed, function.finished and
+// function.cancelled emitted.
+
+/// `step.sleep("nap", "30s")`, far longer than any test waits.
+const SLEEP_30S: &str = r#"[{"id":"nap","op":"Sleep","name":"30s","displayName":"nap"}]"#;
+
+/// The TS SDK's `cancelOn: [{event: "svc/cancel", match: "data.id"}]`.
+fn cancel_on_matching_id() -> serde_json::Value {
+    json!({"cancel":[{"event":"svc/cancel","if":"event.data.id == async.data.id"}]})
+}
+
+impl Harness {
+    async fn start_cancel(stub: Router) -> Self {
+        Self::start_custom(
+            stub,
+            None,
+            1,
+            4,
+            cancel_on_matching_id(),
+            json!({"id":"u1"}),
+            |_| vec![],
+        )
+        .await
+    }
+
+    async fn run_pauses(&self, run_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM native_pauses WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Scores of the run's queue items.
+    async fn run_items(&self, run_id: &str) -> Vec<(String, f64)> {
+        redis::cmd("ZRANGE")
+            .arg(format!("{{queue}}:idx:run:{run_id}"))
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES")
+            .query_async(&mut self.valkey().await)
+            .await
+            .unwrap()
+    }
+
+    /// Waits until the run's next item is held at least 5s in the future
+    /// (the 30s sleep was handled).
+    async fn wait_held(&self, run_id: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as f64;
+            if self
+                .run_items(run_id)
+                .await
+                .iter()
+                .any(|(_, score)| *score > now + 5_000.0)
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sleep never held the run"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// (external event id, data) of every stored event named `name`.
+    async fn events_named(&self, name: &str) -> Vec<(String, serde_json::Value)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT event_id, event_data FROM events WHERE event_name = ?")
+                .bind(name)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap();
+        rows.into_iter()
+            .map(|(id, data)| (id, serde_json::from_str(&data).unwrap()))
+            .collect()
+    }
+
+    /// Go finalizeEvents for a cancelled run: one function.finished and one
+    /// function.cancelled (ID = run ID), status Cancelled, no result/error.
+    async fn assert_cancelled_once(&self, run_id: &str) {
+        let finished: Vec<_> = self
+            .events_named("inngest/function.finished")
+            .await
+            .into_iter()
+            .filter(|(_, data)| data["run_id"] == run_id)
+            .collect();
+        let cancelled: Vec<_> = self
+            .events_named("inngest/function.cancelled")
+            .await
+            .into_iter()
+            .filter(|(_, data)| data["run_id"] == run_id)
+            .collect();
+        assert_eq!((finished.len(), cancelled.len()), (1, 1));
+        assert_eq!(cancelled[0].0, run_id);
+        for (_, data) in finished.iter().chain(&cancelled) {
+            assert_eq!(data["_inngest"], json!({"status":"Cancelled"}), "{data}");
+            assert!(
+                data.get("result").is_none() && data.get("error").is_none(),
+                "{data}"
+            );
+        }
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM function_finishes WHERE output = '{}'")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Cancelled");
+    }
+}
+
+#[tokio::test]
+async fn matching_event_cancels_a_sleeping_run() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_cancel(wait_stub(calls.clone(), SLEEP_30S.into())).await;
+    let run = harness.run_id.clone();
+    harness.wait_held(&run).await;
+    assert_eq!(harness.run_pauses(&run).await, 1, "one cancel pause");
+    // A cancellation for another ID leaves the run alone.
+    harness.send("svc/cancel", json!({"id":"u2"})).await;
+    harness.send("svc/cancel", json!({"id":"u1"})).await;
+    let body = harness.wait_status("cancelled").await;
+    assert!(
+        body.get("output").is_none() && body.get("error").is_none(),
+        "{body}"
+    );
+    assert!(
+        body["finalization_reconciled"].as_bool().is_some(),
+        "{body}"
+    );
+    harness.assert_cancelled_once(&run).await;
+    // Its held item and pauses are gone; the SDK is never called again.
+    assert_eq!(harness.run_pauses(&run).await, 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(harness.run_items(&run).await, vec![]);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancellation_discards_the_result_of_an_in_flight_step() {
+    // The SDK call is held until the cancel event is accepted; its StepRun
+    // result must neither be saved nor continue the run.
+    use axum::response::IntoResponse;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (seen, release) = (calls.clone(), gate.clone());
+    let stub = Router::new().route(
+        "/serve",
+        post(move || {
+            let (seen, release) = (seen.clone(), release.clone());
+            async move {
+                let (status, body) = if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _permit = release.acquire().await.unwrap();
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        r#"[{"op":"StepRun","id":"a","name":"a","data":{"x":1}}]"#,
+                    )
+                } else {
+                    (axum::http::StatusCode::OK, r#"{"done":true}"#)
+                };
+                let mut response = (status, body).into_response();
+                for (name, value) in sdk_headers() {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    );
+    let harness = Harness::start_cancel(stub).await;
+    let run = harness.run_id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while calls.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "SDK never called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    harness.send("svc/cancel", json!({"id":"u1"})).await;
+    gate.add_permits(1);
+    harness.wait_status("cancelled").await;
+    harness.assert_cancelled_once(&run).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the run continued");
+    assert_eq!(harness.run_items(&run).await, vec![]);
+    assert_eq!(harness.run_pauses(&run).await, 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_matching_cancellation_lets_the_run_finish_and_its_pause_is_removed() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let sleep_2s = r#"[{"id":"nap","op":"Sleep","name":"2s","displayName":"nap"}]"#;
+    let harness = Harness::start_cancel(wait_stub(calls.clone(), sleep_2s.into())).await;
+    let run = harness.run_id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while calls.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "SDK never called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The `if` (event.data.id == async.data.id) is false for this event.
+    harness.send("svc/cancel", json!({"id":"u2"})).await;
+    let body = harness.wait_status("completed").await;
+    assert_eq!(body["output"], json!({"done":true}), "{body}");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    // The finished run's cancel pause is gone; a later match is a no-op.
+    assert_eq!(harness.run_pauses(&run).await, 0);
+    harness.send("svc/cancel", json!({"id":"u1"})).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        harness.wait_status("completed").await["status"],
+        "completed"
+    );
+    assert!(
+        harness
+            .events_named("inngest/function.cancelled")
+            .await
+            .is_empty()
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_invoked_run_resumes_the_invoking_step() {
+    // Go Cancel -> finalizeEvents sends the child's function.finished with its
+    // correlation ID and status Cancelled but neither `result` nor `error`;
+    // Pause.GetResumeData then resumes the invoke with the event itself.
+    let calls: InvokeCalls = Default::default();
+    let child: Reply = Arc::new(|_, n| {
+        if n == 0 {
+            (206, false, SLEEP_30S.to_owned())
+        } else {
+            (200, false, r#"{"child":1}"#.to_owned())
+        }
+    });
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-child", "60s")),
+        child,
+    );
+    let harness = Harness::start_app(stub, None, 1, 4, move |sdk| {
+        vec![json!({"id":"svc-child", "name":"Svc Child", "retries": 0,
+            "triggers":[{"event":"svc/child"}],
+            "cancel":[{"event":"svc/cancel-child"}],
+            "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk}/child")}}}})]
+    })
+    .await;
+    let child_run = harness.child_run().await;
+    harness.wait_held(&child_run).await;
+    harness.send("svc/cancel-child", json!({})).await;
+    harness.wait_run_status(&child_run, "cancelled").await;
+    let body = harness.wait_status("completed").await;
+    assert_eq!(body["output"], json!({"done":true}), "{body}");
+    assert_eq!(path_calls(&calls, "/child").len(), 1);
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    let step = &parent[1].1["steps"]["inv"];
+    assert_eq!(step["name"], "inngest/function.finished", "{step}");
+    assert_eq!(step["data"]["run_id"], json!(child_run), "{step}");
+    assert_eq!(
+        step["data"]["correlation_id"],
+        json!(format!("{}.inv", harness.run_id)),
+        "{step}"
+    );
+    assert_eq!(
+        step["data"]["_inngest"],
+        json!({"status":"Cancelled"}),
+        "{step}"
+    );
+    assert!(step.get("error").is_none(), "{step}");
+    assert!(
+        parent[1].0 - parent[0].0 < 20_000,
+        "resumed by the invoke timeout, not the cancellation"
+    );
+    assert_eq!(harness.run_pauses(&child_run).await, 0);
     harness.shutdown().await;
 }

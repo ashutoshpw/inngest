@@ -83,7 +83,7 @@ fn expires_at_ms(timeout: &str, now_ms: i64) -> Result<i64, WaitForEventError> {
 
 /// Go: strtimeout.ParseTimeout. A str2duration duration from `now_ms`, else
 /// an RFC 3339 time. Returns Unix milliseconds.
-pub(crate) fn parse_timeout_ms(timeout: &str, now_ms: i64) -> Option<i64> {
+pub fn parse_timeout_ms(timeout: &str, now_ms: i64) -> Option<i64> {
     if let Some(nanos) = parse_duration_ns(timeout) {
         Some(now_ms.saturating_add(i64::try_from(nanos / 1_000_000).unwrap_or(i64::MAX)))
     } else {

@@ -2903,10 +2903,21 @@ let archived=StoredOperation::new(e).unwrap();
 
             assert_eq!(
                 after.iter().map(|r| r.0).collect::<Vec<_>>(),
-                [1, 2, 3, 4, 5, 6, 7, 8]
+                [1, 2, 3, 4, 5, 6, 7, 8, 9]
             );
 
             for (name, sql) in ddl {
+                // Migration 9 recreates the two terminal triggers only to admit
+                // the Cancelled status; every other object is unchanged.
+                let sql = sql
+                    .replace(
+                        "NOT IN ('Completed','Failed'))",
+                        "NOT IN ('Completed','Failed','Cancelled'))",
+                    )
+                    .replace(
+                        "OLD.status IN ('completed','failed','skipped')",
+                        "OLD.status IN ('completed','failed','cancelled','skipped')",
+                    );
                 assert_eq!(
                     sqlx::query_scalar::<_, String>("SELECT sql FROM sqlite_master WHERE name=?")
                         .bind(name)

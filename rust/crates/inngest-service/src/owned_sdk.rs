@@ -104,6 +104,11 @@ pub enum OwnedSdkOutcome {
     /// The claimed item is the due sleep / waitForEvent timeout of a parallel
     /// batch. There is no SDK call: its step completes with `null`.
     Held(OwnedHeldStep),
+    /// A cancellation event matched the run (Go `pause.Cancel` ->
+    /// executor.Cancel). There is no SDK call, or the response of the call
+    /// that was in flight is discarded; the caller finalizes the run as
+    /// cancelled with this authority.
+    Cancelled(OwnedSdkAuthority),
 }
 
 pub struct OwnedHeldStep {
@@ -602,7 +607,7 @@ impl EffectDispatcher {
         match self.execute_owned_sdk_outcome(owner, config).await? {
             OwnedSdkOutcome::Response(proposal) => Ok(*proposal),
             // This entry point only returns SDK responses.
-            OwnedSdkOutcome::Held(_) => Err(OwnedSdkError::Refused),
+            OwnedSdkOutcome::Held(_) | OwnedSdkOutcome::Cancelled(_) => Err(OwnedSdkError::Refused),
             // Dropping the authority marks the item spent for this lease.
             OwnedSdkOutcome::Failure(OwnedSdkFailure { failure, .. }) => {
                 Err(match failure.class() {
@@ -647,14 +652,29 @@ impl EffectDispatcher {
         let Some((owner, invocation)) = started else {
             return Err(OwnedSdkError::Refused);
         };
-        let permit = self
-            .bounded_http(move |state| Box::pin(state.http_permit(owner)))
+        let (permit, cancelled) = self
+            .bounded_http(move |state| {
+                Box::pin(async move {
+                    let permit = state.http_permit(owner).await?;
+                    let cancelled = state
+                        .cancellation_requested(permit.authority.owner.run_id())
+                        .await?;
+                    Ok((permit, cancelled))
+                })
+            })
             .await?;
         let HttpPermit {
             mut authority,
             facts,
             snapshot,
         } = permit;
+        // Go executor.Cancel: a cancelled run makes no further SDK calls.
+        if cancelled {
+            return Ok(OwnedSdkOutcome::Cancelled(OwnedSdkAuthority {
+                owner: authority.owner,
+                invocation,
+            }));
+        }
         if let Some(step_id) = &snapshot.held {
             return Ok(OwnedSdkOutcome::Held(OwnedHeldStep {
                 step_id: step_id.clone(),
@@ -796,17 +816,32 @@ impl EffectDispatcher {
         // Stop new renewals first, then fresh SQL/native authorization with the
         // latest confirmed tuple. No response is handed off through a closed gate.
         let current = authority.owner.clone();
-        authority = self
-            .bounded_http(move |state| Box::pin(state.http_authority(current)))
+        let cancelled;
+        (authority, cancelled) = self
+            .bounded_http(move |state| {
+                Box::pin(async move {
+                    let authority = state.http_authority(current).await?;
+                    let cancelled = state
+                        .cancellation_requested(authority.owner.run_id())
+                        .await?;
+                    Ok((authority, cancelled))
+                })
+            })
             .await?;
         if authority.closed.load(Ordering::SeqCst) || Instant::now() >= authority.cutoff {
             return Err(OwnedSdkError::AuthorityLost);
         }
-        let decoded = sdk_response::decode(response);
         let authority = OwnedSdkAuthority {
             owner: authority.owner,
             invocation,
         };
+        // Cancelled while the call was in flight: its result never reaches
+        // run state (Go: the step's state write fails once the run is
+        // cancelled), the run is finalized as cancelled instead.
+        if cancelled {
+            return Ok(OwnedSdkOutcome::Cancelled(authority));
+        }
+        let decoded = sdk_response::decode(response);
         Ok(match decoded {
             Ok(response) => OwnedSdkOutcome::Response(Box::new(OwnedSdkProposal {
                 response,
@@ -827,6 +862,13 @@ impl EffectDispatcher {
 }
 
 impl State {
+    /// Go: the run was cancelled by a matching `cancelOn` event.
+    async fn cancellation_requested(&self, run_id: &str) -> Result<bool, DispatchError> {
+        crate::pause::cancellation_requested(&self.pool, run_id)
+            .await
+            .map_err(|_| DispatchError::Store)
+    }
+
     fn reserve_sdk(&mut self, item: &str) -> Result<Option<SdkInvocationGuard>, DispatchError> {
         if self.policy.closed() {
             return Err(DispatchError::Closed);

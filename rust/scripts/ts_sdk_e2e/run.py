@@ -239,6 +239,29 @@ def main() -> int:
                     if state != ("pending",):
                         raise RuntimeError(f"non-matching event changed the pause: {state}")
 
+        def cancel_pauses(rid: str) -> list[tuple[str]]:
+            return db.execute("SELECT state FROM native_pauses WHERE run_id = ?", (rid,)).fetchall()
+
+        def send(name: str, data: dict) -> None:
+            status, raw = http("POST", f"{svc}/e/{EVENT_KEY}", {"name": name, "data": data}, key=None)
+            if status != 200:
+                raise RuntimeError(f"{name} event POST {status} {raw[:200]!r}")
+
+        def cancel_during_sleep(match: bool):
+            """The run's cancel pause exists from schedule; once the run sleeps, an
+            e2e/cancel for another id leaves it pending, and a matching one (if
+            `match`) cancels the run."""
+            def follow(rid: str) -> None:
+                wait_for(lambda: cancel_pauses(rid) == [("pending",)], "cancel pause", 20)
+                time.sleep(2)  # step "a" ran; the run is in step.sleep
+                send("e2e/cancel", {"id": "someone-else"})
+                time.sleep(0.5)
+                if cancel_pauses(rid) != [("pending",)]:
+                    raise RuntimeError(f"non-matching cancel changed the pause: {cancel_pauses(rid)}")
+                if match:
+                    send("e2e/cancel", {"id": "c-1"})
+            return follow
+
         cases = [
             ("multi-step", {"name": "e2e/multi", "data": {"n": 20}}, "completed",
              {"first": {"doubled": 40}, "second": {"total": 41}, "done": True}),
@@ -266,6 +289,10 @@ def main() -> int:
             ("invoke-timeout", {"name": "e2e/invoke-timeout", "data": {}}, "completed",
              {"timedOut": True, "name": "InngestInvokeTimeoutError",
               "message": "Timed out waiting for invoked function to complete"}),
+            ("cancel-on", {"name": "e2e/cancellable", "data": {"id": "c-1", "sleep": "20s"}},
+             "cancelled", None, cancel_during_sleep(True)),
+            ("cancel-on-non-matching", {"name": "e2e/cancellable", "data": {"id": "c-2", "sleep": "3s"}},
+             "completed", {"a": {"ran": True}, "late": True}, cancel_during_sleep(False)),
         ]
         if args.with_retry:
             cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",
@@ -288,12 +315,17 @@ def main() -> int:
                 def terminal():
                     s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
                     j = json.loads(body)
-                    return j if s == 200 and j["status"] in ("completed", "failed") else None
+                    return j if s == 200 and j["status"] in ("completed", "failed", "cancelled") else None
 
                 final = wait_for(terminal, f"{name} terminal", timeout)
                 got = final["status"]
                 output = final.get("output")
                 matches = expect(output) if callable(expect) else output == expect
+                if name.startswith("cancel-on"):
+                    # The run's cancel pause goes when it ends, either way.
+                    pauses = cancel_pauses(rid)
+                    print(f"[{name}] pauses after the run ended: {pauses}")
+                    matches = matches and pauses == []
                 good = got == want and matches
                 print(f"[{name}] output: {json.dumps(output)}")
                 results[name] = ("PASS" if good else f"FAIL (want {want} {json.dumps(expect)})") + f" run={rid} status={got}"

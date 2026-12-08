@@ -195,6 +195,76 @@ fn sleep_continuation_saves_null_and_enqueues_the_successor_at_the_wake_time() {
     });
 }
 #[test]
+fn sleeping_successor_made_due_by_score_is_claimed_with_its_bytes_unchanged() {
+    // Go Lease admits a queue item by its score; item at/wt keep the wake
+    // time. Cancellation makes a sleeping run's edge due this way.
+    let store = Store::with_config("hash-max-listpack-value 262144\n");
+    rt().block_on(async {
+        seed(&store).await;
+        let mut client = QueueClient::connect(&store.config).await.unwrap();
+        let (_, owner) = started(&store, &mut client).await;
+        let run_at = client.server_time_ms().await.unwrap() + 60_000;
+        let request = client
+            .prepare_sleep_continue(
+                &owner,
+                SleepStep {
+                    id: "nap",
+                    run_at_ms: run_at,
+                    negotiated_request_version: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let outcome = client.apply(&request, &mut store.policy()).await;
+        let successor = match &outcome {
+            QueueOutcome::Applied(r) => r.state.cur.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut c = store.connection();
+        let raw: String = c.hget(key("items"), &successor).unwrap();
+        let now = client.server_time_ms().await.unwrap();
+        let status = format!("{{queue}}:queue:status:{FN}:in-progress");
+        for index in [key("ready"), key("run_index"), status] {
+            let _: usize = redis::cmd("ZADD")
+                .arg(index)
+                .arg("XX")
+                .arg(now)
+                .arg(&successor)
+                .query(&mut c)
+                .unwrap();
+        }
+        for (index, member) in [
+            (key("global"), FN),
+            (key("account_partitions"), FN),
+            (key("accounts"), ACCOUNT),
+        ] {
+            let _: usize = redis::cmd("ZADD")
+                .arg(index)
+                .arg("XX")
+                .arg("LT")
+                .arg(now / 1000)
+                .arg(member)
+                .query(&mut c)
+                .unwrap();
+        }
+        let (claimed, claim_outcome, _) = claim(&store, &mut client).await;
+        assert!(matches!(claim_outcome, QueueOutcome::Applied(ref r) if r.state.cur == successor));
+        let item: Value = serde_json::from_str(&raw).unwrap();
+        let after = super::item(&mut c, &successor);
+        assert_eq!(
+            (after["at"].clone(), after["wt"].clone()),
+            (item["at"].clone(), item["wt"].clone())
+        );
+        assert_eq!(after["at"], run_at);
+        let mut inspector = OperationInspector::connect(&store.config).await.unwrap();
+        assert!(matches!(
+            inspector.inspect_operation(claimed.stored()).await.unwrap(),
+            OperationInspection::Proven(_)
+        ));
+        assert!(!store.policy().0.exists());
+    });
+}
+#[test]
 fn hold_continuation_saves_null_and_scores_the_runnable_successor_at_the_timeout() {
     // WaitForEvent: the successor item is runnable now (at/wt) but its ready
     // score and pointer are the timeout, so it is not scanned until then.

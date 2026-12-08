@@ -256,6 +256,8 @@ struct ParsedFunction {
     triggers: Value,
     step: ParsedStep,
     idempotency: Option<String>,
+    /// Go inngest.Function.Cancel (`cancelOn`), canonical `[{event, if?, timeout?}]`.
+    cancel: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -408,7 +410,6 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             "batchEvents",
             "rateLimit",
             "throttle",
-            "cancel",
             "singleton",
         ] {
             if function.get(field).is_some_and(|value| !value.is_null()) {
@@ -490,6 +491,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             Some(_) => return Err("M1 supports only event.data.id idempotency"),
         };
         let triggers = parse_event_triggers(function.get("triggers"))?;
+        let cancel = parse_cancellations(function.get("cancel"))?;
         functions.push(ParsedFunction {
             slug: slug.to_owned(),
             name: name.to_owned(),
@@ -501,6 +503,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
                 retries,
             },
             idempotency,
+            cancel,
         });
     }
 
@@ -581,6 +584,57 @@ fn parse_event_triggers(value: Option<&Value>) -> Result<Value, &'static str> {
         }
     }
     Ok(Value::Array(triggers.clone()))
+}
+
+/// Go inngest.Function.Cancel: `[{event, if?, timeout?}]`. Function.Validate
+/// allows at most consts.MaxCancellations (5) entries. Go parses the timeout
+/// (strtimeout.ParseTimeout) only when a run is scheduled and then fails the
+/// schedule; it is checked here instead so that no accepted event can fail.
+/// Other fields are ignored, as Go's JSON decoding does.
+fn parse_cancellations(value: Option<&Value>) -> Result<Option<Value>, &'static str> {
+    const MAX_CANCELLATIONS: usize = 5;
+    let entries = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(entries)) => entries,
+        Some(_) => return Err("function cancel must be an array"),
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    if entries.len() > MAX_CANCELLATIONS {
+        return Err("This function exceeds the max number of cancellation events: 5");
+    }
+    let mut canonical = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let entry = entry
+            .as_object()
+            .ok_or("each cancellation must be an object")?;
+        let event = entry
+            .get("event")
+            .and_then(Value::as_str)
+            .filter(|event| !event.is_empty() && event.len() <= 255 && !event.contains('\0'))
+            .ok_or("cancellation event name is invalid")?;
+        let mut cancel = Map::new();
+        cancel.insert("event".to_owned(), json!(event));
+        match entry.get("if") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(expression)) if !expression.trim().is_empty() => {
+                cancel.insert("if".to_owned(), json!(expression));
+            }
+            Some(_) => return Err("Cancellation expression is invalid"),
+        }
+        match entry.get("timeout") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(timeout))
+                if sdk_transport::wait_for_event::parse_timeout_ms(timeout, 0).is_some() =>
+            {
+                cancel.insert("timeout".to_owned(), json!(timeout));
+            }
+            Some(_) => return Err("cancellation timeout is invalid"),
+        }
+        canonical.push(Value::Object(cancel));
+    }
+    Ok(Some(Value::Array(canonical)))
 }
 
 fn normalize_app_url(input: &str) -> Result<String, &'static str> {
@@ -788,6 +842,9 @@ fn canonical_function(function: &ParsedFunction, id: &str, version: i64) -> Stri
     config.insert("name".to_owned(), json!(function.name));
     config.insert("slug".to_owned(), json!(function.slug));
     config.insert("triggers".to_owned(), function.triggers.clone());
+    if let Some(cancel) = &function.cancel {
+        config.insert("cancel".to_owned(), cancel.clone());
+    }
     if let Some(key) = &function.idempotency {
         config.insert(
             "rateLimit".to_owned(),

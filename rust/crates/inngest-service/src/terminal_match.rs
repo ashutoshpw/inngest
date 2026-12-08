@@ -184,7 +184,7 @@ pub(super) async fn match_generated(
         if event.name == crate::pause::FUNCTION_FINISHED {
             let incoming: Value = serde_json::from_str(&g.delivery_event_json)
                 .map_err(|_| StoreError::InvalidSource)?;
-            crate::pause::match_event(c, &incoming, now).await?;
+            crate::pause::match_event(c, &incoming, &g.internal_id, now).await?;
         }
         for reg in &regs {
             let (version, indices, selection) = selected(reg, &event.name);
@@ -296,6 +296,28 @@ pub(super) async fn match_generated(
                                 .await?;
                                 link(c, &parent.run_id, "status", &role, None, Some(&child))
                                     .await?;
+                                // Go Schedule -> createCancellationPauses for
+                                // the run this lifecycle event triggers.
+                                let trigger: Value =
+                                    native_step_state::terminal::ProjectionEventV1::from_json(
+                                        &g.delivery_event_json,
+                                    )
+                                    .and_then(|e| e.map_json())
+                                    .ok()
+                                    .and_then(|map| serde_json::from_str(&map).ok())
+                                    .ok_or(StoreError::InvalidSource)?;
+                                crate::pause::create_cancellations(
+                                    c,
+                                    &crate::pause::NewCancellations {
+                                        run_id: &run,
+                                        function_id: &reg.id,
+                                        account_id: &ident.account_id,
+                                        cancel: &schedule.cancel,
+                                        trigger_event: &trigger,
+                                    },
+                                    now,
+                                )
+                                .await?;
                                 MatchDisposition::Scheduled {
                                     reservation,
                                     run_association: Box::new(assoc),

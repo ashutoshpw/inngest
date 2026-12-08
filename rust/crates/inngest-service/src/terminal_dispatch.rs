@@ -37,6 +37,9 @@ enum RunEnd {
         output: TerminalOutputV1,
         fallback: String,
     },
+    /// Go executor.Cancel: Finalize with Optional.Cancel and an empty driver
+    /// response, so function.finished has neither `result` nor `error`.
+    Cancelled,
 }
 struct ArmFence {
     closed: Arc<AtomicBool>,
@@ -125,6 +128,18 @@ impl EffectDispatcher {
         self.finish_owned(owner, invocation, end).await
     }
 
+    /// Finalizes the run as Cancelled after a matching cancellation event
+    /// (Go executor.Cancel -> Finalize with Optional.Cancel). No SDK response
+    /// is used: a response already received for this item is discarded.
+    pub async fn cancel_owned_sdk(
+        &self,
+        authority: OwnedSdkAuthority,
+    ) -> Result<TerminalDispatchResult, OwnedSdkError> {
+        let (owner, invocation) = authority.into_parts();
+        self.finish_owned(owner, invocation, RunEnd::Cancelled)
+            .await
+    }
+
     async fn finish_owned(
         &self,
         owner: ObservedOwner,
@@ -171,7 +186,7 @@ impl EffectDispatcher {
                         internal_id: id()?,
                     }];
                     if !matches!(end, RunEnd::Completed(_)) {
-                        // The function.failed event reuses the run id.
+                        // function.failed / function.cancelled reuse the run id.
                         pins.push(PinnedEventIdentityV1 {
                             external_id: source.identity().run_id.clone(),
                             internal_id: id()?,
@@ -205,6 +220,18 @@ impl EffectDispatcher {
                     )
                     .map_err(|_| DispatchError::Invariant)?,
                     RunEnd::Failed(message) => generic_failure(&binding, now, text, pins, message)?,
+                    RunEnd::Cancelled => TerminalPayload::new(
+                        &binding,
+                        TerminalInputV1 {
+                            status: TerminalStatus::Cancelled,
+                            finished_at_ms: now,
+                            finished_at: text,
+                            output: TerminalOutputV1::Absent,
+                            error_json: None,
+                            pinned_ids: pins,
+                        },
+                    )
+                    .map_err(|_| DispatchError::Invariant)?,
                     // Untyped error_json: the SQL retention seal admits no
                     // typed error_encoding.
                     RunEnd::DriverFailed {

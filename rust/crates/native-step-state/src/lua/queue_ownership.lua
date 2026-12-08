@@ -304,7 +304,9 @@ if kind=='claim' then
   -- Expired ownership is recovered by scavenge, never overwritten by claim.
   if state.exp~=0 or lease or scav then return reply('STALE') end
   if not ready then return reply('STALE') end
-  if ready>now or item.at>now or item.wt>now then return reply('NOT_DUE') end
+  -- Go queue Lease admits by the queue score alone; item at/wt keep the
+  -- scheduled time (a cancelled run's sleep is made due before its wake).
+  if ready>now then return reply('NOT_DUE') end
   if epoch==MAX then return reply('PREFLIGHT') end
 elseif kind=='scavenge' then
   if state.exp==0 or not lease or scav~=state.exp or ready then return reply('STALE') end

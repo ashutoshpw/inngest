@@ -66,6 +66,8 @@ pub(crate) struct FunctionSchedule {
     pub(crate) step_name: String,
     pub(crate) step_uri: String,
     pub(crate) retries: i64,
+    /// Go inngest.Function.Cancel entries (`cancelOn`).
+    pub(crate) cancel: Vec<Value>,
 }
 
 pub async fn accept(
@@ -176,20 +178,30 @@ async fn record_event(
 
     // Go: executor.HandlePauses. Resume step.waitForEvent pauses this event
     // satisfies, in the transaction that accepts it.
-    let mut async_event = Map::new();
-    async_event.insert("name".into(), Value::String(event.name.clone()));
-    async_event.insert("data".into(), event.data.clone());
-    async_event.insert("user".into(), event.user.clone());
-    async_event.insert("id".into(), Value::String(event.external_id.clone()));
-    async_event.insert("ts".into(), Value::Number(event.timestamp_ms.into()));
-    if let Some(version) = &event.version {
-        async_event.insert("v".into(), Value::String(version.clone()));
-    }
-    crate::pause::match_event(&mut *transaction, &Value::Object(async_event), now_ms)
-        .await
-        .map_err(|_| error(500, "could not match event against waiting runs"))?;
+    crate::pause::match_event(
+        &mut *transaction,
+        &event_map(event),
+        &ulid_string(internal_id),
+        now_ms,
+    )
+    .await
+    .map_err(|_| error(500, "could not match event against waiting runs"))?;
 
     Ok(())
+}
+
+/// Go `Event.Map()`: the `event` / `async` value of pause expressions.
+fn event_map(event: &EventInput) -> Value {
+    let mut map = Map::new();
+    map.insert("name".into(), Value::String(event.name.clone()));
+    map.insert("data".into(), event.data.clone());
+    map.insert("user".into(), event.user.clone());
+    map.insert("id".into(), Value::String(event.external_id.clone()));
+    map.insert("ts".into(), Value::Number(event.timestamp_ms.into()));
+    if let Some(version) = &event.version {
+        map.insert("v".into(), Value::String(version.clone()));
+    }
+    Value::Object(map)
 }
 
 /// Creates a run, its status and its schedule outbox row for each function,
@@ -313,6 +325,20 @@ async fn schedule_runs(
         .execute(&mut *transaction)
         .await
         .map_err(|_| error(500, "could not persist schedule source"))?;
+        // Go Schedule -> createCancellationPauses, before the run starts.
+        crate::pause::create_cancellations(
+            &mut *transaction,
+            &crate::pause::NewCancellations {
+                run_id: &run_id_text,
+                function_id: &schedule.function_id,
+                account_id: ACCOUNT_ID,
+                cancel: &schedule.cancel,
+                trigger_event: &event_map(event),
+            },
+            now_ms,
+        )
+        .await
+        .map_err(|_| error(500, "could not persist cancellation pauses"))?;
     }
 
     Ok(())
@@ -612,7 +638,7 @@ pub(crate) fn select_function_schedule(
     app_id: String,
     function: &Map<String, Value>,
 ) -> Result<FunctionSchedule, IntakeError> {
-    const SUPPORTED_FUNCTION_FIELDS: [&str; 5] = ["id", "fv", "name", "slug", "triggers"];
+    const SUPPORTED_FUNCTION_FIELDS: [&str; 6] = ["id", "fv", "name", "slug", "triggers", "cancel"];
     if function
         .keys()
         .any(|field| field != "steps" && !SUPPORTED_FUNCTION_FIELDS.contains(&field.as_str()))
@@ -675,7 +701,13 @@ pub(crate) fn select_function_schedule(
             "registered retry count is outside the M2 profile",
         ));
     }
+    let cancel = match function.get("cancel") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(cancel)) => cancel.clone(),
+        Some(_) => return Err(error(500, "invalid registered cancellation configuration")),
+    };
     Ok(FunctionSchedule {
+        cancel,
         app_id,
         function_id: id,
         function_version,

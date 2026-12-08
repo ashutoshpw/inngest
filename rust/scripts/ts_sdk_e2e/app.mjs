@@ -228,6 +228,22 @@ const invokerTimeout = inngest.createFunction(
   },
 );
 
+// cancelOn: one cancel pause per entry is stored when the run is scheduled
+// (Go createCancellationPauses); an e2e/cancel event whose id matches the
+// trigger's cancels the run during its sleep, so the SDK is not called again.
+const cancellable = inngest.createFunction(
+  {
+    id: "cancellable",
+    triggers: [{ event: "e2e/cancellable" }],
+    cancelOn: [{ event: "e2e/cancel", if: "async.data.id == event.data.id", timeout: "1h" }],
+  },
+  async ({ event, step }) => {
+    const a = await step.run("a", () => ({ ran: true }));
+    await step.sleep("nap", event.data.sleep);
+    return { a, late: true };
+  },
+);
+
 export const functions = [
   multiStep,
   retryThenOk,
@@ -246,6 +262,7 @@ export const functions = [
   invokerCatch,
   sleepyChild,
   invokerTimeout,
+  cancellable,
 ];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 

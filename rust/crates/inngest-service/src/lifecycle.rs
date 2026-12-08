@@ -578,6 +578,11 @@ async fn handle_outcome(
             .map_err(|error| format!("retry run {run_id}: {error}"))
     };
     match outcome {
+        // Go: HandlePauses -> executor.Cancel for a matching cancelOn event.
+        OwnedSdkOutcome::Cancelled(authority) => {
+            eprintln!("inngest-service: run {run_id} cancelling");
+            finalize("cancelled", dispatcher.cancel_owned_sdk(authority).await)
+        }
         // Go: Execute on a due sleep item / ResumePauseTimeout inside a
         // parallel batch: save null; discovery only once nothing is pending.
         OwnedSdkOutcome::Held(held) => {

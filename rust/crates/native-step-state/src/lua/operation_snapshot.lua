@@ -293,9 +293,10 @@ local function operation_result_matches(e,w,result)
     if not current or current==cjson.null or current.id~=w.item_id or current.provenance~=w.id then return false end
   end
   if w.kind=='claim' then
+    -- Claim admits by the ready score alone (as Go Lease does).
     local now=state.exp-30000
     local ready=type(p[8])=='table' and tonumber(p[8][1])
-    return possible_time(now,false) and integer(original.at,1,TIME_MAX) and integer(original.wt,1,TIME_MAX) and integer(ready,1,MAX) and now>=original.at and now>=original.wt and now>=ready and state.epoch==w.expected.epoch+1 and state.tok==w.next_token and state.lease:sub(11)==w.entropy
+    return possible_time(now,false) and integer(original.at,1,TIME_MAX) and integer(original.wt,1,TIME_MAX) and integer(ready,1,MAX) and now>=ready and state.epoch==w.expected.epoch+1 and state.tok==w.next_token and state.lease:sub(11)==w.entropy
   end
   if w.kind=='renew' then return possible_time(state.exp-30000,true) and state.epoch==w.expected.epoch and state.tok==w.next_token and state.lease:sub(11)==w.entropy end
   if w.kind=='scavenge' then return state.epoch==w.expected.epoch and state.exp==0 and state.tok=='' and state.lease=='' end

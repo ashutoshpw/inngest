@@ -87,6 +87,33 @@ impl Expression {
     }
 }
 
+impl Expression {
+    /// The result when the expression reads only the run's trigger event:
+    /// Go's expressions.Interpolate then reduces it to a literal, and
+    /// createCancellationPauses skips a cancel pause whose expression is
+    /// `false`. None when it reads `async` or does not evaluate to a boolean.
+    pub(crate) fn constant(&self, event: &Value) -> Option<bool> {
+        if reads_async(&self.0) {
+            return None;
+        }
+        match eval(&self.0, event, &Value::Null) {
+            Ok(Value::Bool(result)) => Some(result),
+            _ => None,
+        }
+    }
+}
+
+fn reads_async(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => false,
+        Expr::Path(root, _) => root == "async",
+        Expr::Not(inner) => reads_async(inner),
+        Expr::And(left, right) | Expr::Or(left, right) | Expr::Compare(_, left, right) => {
+            reads_async(left) || reads_async(right)
+        }
+    }
+}
+
 fn unsupported(what: impl Into<String>) -> ExpressionError {
     ExpressionError::Unsupported(what.into())
 }
@@ -527,6 +554,16 @@ mod tests {
                 "{text:?} should be unsupported"
             );
         }
+    }
+
+    #[test]
+    fn expressions_without_async_reduce_to_a_constant() {
+        let (event, _) = pair();
+        let constant = |text: &str| Expression::parse(text).unwrap().constant(&event);
+        assert_eq!(constant("event.data.id == 'nope'"), Some(false));
+        assert_eq!(constant("event.data.id == event.data.id"), Some(true));
+        assert_eq!(constant("event.data.id == async.data.id"), None);
+        assert_eq!(constant("event.data.missing == 1"), None);
     }
 
     #[test]

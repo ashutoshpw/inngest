@@ -51,18 +51,32 @@ impl std::error::Error for TerminalError {}
 pub enum TerminalStatus {
     Completed,
     Failed,
+    /// Go enums.StepStatusCancelled: executor.Cancel finalizes with
+    /// FinalizeOptional.Cancel and an empty driver response.
+    Cancelled,
 }
 impl TerminalStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Completed => "Completed",
             Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
         }
     }
     pub fn native_status(self) -> &'static str {
         match self {
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+    /// The second lifecycle event finalizeEvents sends after
+    /// `inngest/function.finished`, with the run ID as its event ID.
+    pub fn lifecycle_event(self) -> Option<&'static str> {
+        match self {
+            Self::Completed => None,
+            Self::Failed => Some("inngest/function.failed"),
+            Self::Cancelled => Some("inngest/function.cancelled"),
         }
     }
 }
@@ -440,7 +454,10 @@ impl InternalSourceV2 {
             .ok_or(TerminalError::InvalidSource)?;
         let name = match p.generated_index {
             0 => "inngest/function.finished",
-            1 if p.status == TerminalStatus::Failed => "inngest/function.failed",
+            1 => p
+                .status
+                .lifecycle_event()
+                .ok_or(TerminalError::InvalidSource)?,
             _ => return Err(TerminalError::InvalidSource),
         };
         if self.v != 2

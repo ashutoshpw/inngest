@@ -2271,18 +2271,10 @@ fn temporal_history_claim_and_renew_refuse_impossible_issuance() {
                     ]);
                 }
                 if kind == OperationKind::Claim {
-                    let mutation: Value =
-                        serde_json::from_str(&target.stored().envelope().semantic.mutation)
-                            .unwrap();
-                    let raw: Value =
-                        serde_json::from_str(mutation["raw"].as_str().unwrap()).unwrap();
+                    // Claim admits by the captured ready score (Go Lease).
                     let p: Value =
                         serde_json::from_str(&target.stored().envelope().prestate).unwrap();
-                    let due = raw["at"]
-                        .as_i64()
-                        .unwrap()
-                        .max(raw["wt"].as_i64().unwrap())
-                        .max(p[7][0].as_str().unwrap().parse::<i64>().unwrap());
+                    let due = p[7][0].as_str().unwrap().parse::<i64>().unwrap();
                     probes.push(("before_captured_due_time", due + 30000 - 1));
                 }
                 if kind == OperationKind::Renew {
@@ -2350,18 +2342,14 @@ fn temporal_history_first_start_refuses_time_before_captured_owner_issuance() {
 fn temporal_rust_endpoints(target: &PreparedQueueOperation, original: &OperationResult) {
     let e = target.stored().envelope();
     let mutation: Value = serde_json::from_str(&e.semantic.mutation).unwrap();
-    let raw: Value = serde_json::from_str(mutation["raw"].as_str().unwrap()).unwrap();
     let prestate: Value = serde_json::from_str(&e.prestate).unwrap();
     let time_min = 315_532_800_000_i64;
     let time_max = 4_102_444_800_000_i64;
     let owner_issued = mutation["expected"]["exp"].as_i64().unwrap() - 30000;
     let (lower, upper) = match e.kind {
+        // Claim admits by the captured ready score alone (Go Lease).
         OperationKind::Claim => (
-            time_min
-                .max(raw["at"].as_i64().unwrap())
-                .max(raw["wt"].as_i64().unwrap())
-                .max(prestate[7][0].as_str().unwrap().parse::<i64>().unwrap())
-                + 30000,
+            time_min.max(prestate[7][0].as_str().unwrap().parse::<i64>().unwrap()) + 30000,
             time_max.min(e.send_deadline_ms + 29999),
         ),
         OperationKind::Renew => (

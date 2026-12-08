@@ -197,7 +197,7 @@ fn project_prepared(
     );
     let count = if suppressed {
         0
-    } else if input.status == TerminalStatus::Failed {
+    } else if input.status.lifecycle_event().is_some() {
         2
     } else {
         1
@@ -268,10 +268,15 @@ fn project_prepared(
         {
             return Err(TerminalError::InvalidIdentity);
         }
+        // Go finalizeEvents: function.finished, then function.cancelled or
+        // function.failed for those statuses.
         let name = if index == 0 {
             "inngest/function.finished"
         } else {
-            "inngest/function.failed"
+            input
+                .status
+                .lifecycle_event()
+                .ok_or(TerminalError::InvalidIdentity)?
         };
         let event = format!(
             "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}}}",

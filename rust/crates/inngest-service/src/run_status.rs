@@ -149,10 +149,10 @@ async fn snapshot(
     let status: String = row.try_get("status")?;
     let outcome: Option<String> = row.try_get("outcome")?;
     let completed_at: Option<String> = row.try_get("completed_at")?;
-    let terminal = matches!(status.as_str(), "completed" | "failed");
+    let terminal = matches!(status.as_str(), "completed" | "failed" | "cancelled");
     if !matches!(
         status.as_str(),
-        "queued" | "running" | "completed" | "failed" | "skipped"
+        "queued" | "running" | "completed" | "failed" | "cancelled" | "skipped"
     ) || !matches!(
         outcome.as_deref(),
         None | Some("applied" | "skipped" | "blocked")

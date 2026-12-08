@@ -1576,19 +1576,13 @@ pub(crate) fn valid_result(result: &OperationResult, request: &PreparedQueueOper
         (315_532_800_000..=4_102_444_800_000 - 30_000).contains(&time)
             && time < request.stored.envelope().send_deadline_ms
     };
-    // Claim also requires both captured item times and ready score to be due.
-    // These bounded integer values are exact in the writer's numeric profile.
+    // Claim also requires the captured ready score to be due (Go Lease admits
+    // by score alone). This bounded integer is exact in the writer's profile.
     let possible_claim_time = |time: i64| {
         let due = |value: f64| {
             value.is_finite() && value >= 1.0 && value.fract() == 0.0 && value <= time as f64
         };
         possible_time(time)
-            && ["at", "wt"].iter().all(|field| {
-                original_item
-                    .as_ref()
-                    .and_then(|item| item.get(field).and_then(Value::as_f64))
-                    .is_some_and(due)
-            })
             && prestate
                 .as_ref()
                 .and_then(|p| p.get(7))
