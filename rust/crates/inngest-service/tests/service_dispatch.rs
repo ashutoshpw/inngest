@@ -531,11 +531,11 @@ async fn non_retriable_sdk_failure_fails_the_run_once() {
     let harness = Harness::start(stub).await;
     let body = harness.wait_status("failed").await;
     assert_eq!(harness.finish_status().await, "Failed");
-    assert_eq!(body["error"]["name"], json!("Error"), "{body}");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("500")),
+    // Go DriverResponse.StandardError(): the SDK's name and message; `error`
+    // is resp.Err, which x-inngest-no-retry sets to "NonRetriableError".
+    assert_eq!(
+        body["error"],
+        json!({"error":"NonRetriableError","name":"Error","message":"boom"}),
         "{body}"
     );
     assert!(body.get("output").is_none(), "{body}");
@@ -863,8 +863,14 @@ async fn retries_are_exhausted_then_run_fails() {
         )
     });
     let harness = Harness::start_with(stub, Some(1), 1000).await;
-    harness.wait_status("failed").await;
+    let body = harness.wait_status("failed").await;
     assert_eq!(harness.finish_status().await, "Failed");
+    // The last attempt's error; Go resp.Err is "invalid status code: 500".
+    assert_eq!(
+        body["error"],
+        json!({"error":"invalid status code: 500","name":"Error","message":"boom"}),
+        "{body}"
+    );
     tokio::time::sleep(Duration::from_secs(1)).await;
     let attempts: Vec<i64> = seen.lock().unwrap().iter().map(|c| c.1).collect();
     assert_eq!(attempts, [0, 1]);
@@ -1863,12 +1869,18 @@ async fn invoke_resumes_the_step_with_the_invoked_run_result() {
     harness.shutdown().await;
 }
 
+/// What the TS SDK 4.x sends when the function throws
+/// `new NonRetriableError("child boom")`: 400, x-inngest-no-retry: true and
+/// the serialized error (InngestCommHandler "function-rejected").
+const TS_FUNCTION_ERROR: &str = r#"{"name":"NonRetriableError","message":"child boom","stack":"NonRetriableError: child boom\n    at fn (app.mjs:197:11)","__serialized":true}"#;
+
 #[tokio::test]
 async fn failed_invoked_run_resumes_the_step_with_its_error() {
     // The SDK rethrows the step error from step.invoke; user code may catch it
-    // (here the second call finishes the run).
+    // (here the second call finishes the run). The error is the one the
+    // child's SDK reported (Go: DriverResponse.StandardError()).
     let calls: InvokeCalls = Default::default();
-    let child: Reply = Arc::new(|_, _| request_failed(true));
+    let child: Reply = Arc::new(|_, _| (400, true, TS_FUNCTION_ERROR.to_owned()));
     let stub = invoke_stub(
         calls.clone(),
         invoker(invoke_opcode("svc-child", "30s")),
@@ -1877,19 +1889,36 @@ async fn failed_invoked_run_resumes_the_step_with_its_error() {
     let harness = Harness::start_invoke(stub, 0).await;
     harness.wait_status("completed").await;
     let child_run = harness.child_run().await;
-    harness.wait_run_status(&child_run, "failed").await;
+    let expected = json!({
+        "error": "NonRetriableError",
+        "name": "NonRetriableError",
+        "message": "child boom",
+        "stack": "NonRetriableError: child boom\n    at fn (app.mjs:197:11)",
+    });
+    let child_status = harness.wait_run_status(&child_run, "failed").await;
+    assert_eq!(child_status["error"], expected, "{child_status}");
     assert_eq!(harness.pause_state().await, "consumed");
+    // Go finalizeEvents/functionFinishedData.setResponse: `error` is the
+    // StandardError and `result` the parsed response body.
+    for name in ["inngest/function.finished", "inngest/function.failed"] {
+        let data: String = sqlx::query_scalar("SELECT event_data FROM events WHERE event_name = ?")
+            .bind(name)
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(data["error"], expected, "{name}: {data}");
+        assert_eq!(
+            data["result"],
+            serde_json::from_str::<serde_json::Value>(TS_FUNCTION_ERROR).unwrap(),
+            "{name}: {data}"
+        );
+    }
     let parent = path_calls(&calls, "/serve");
     assert_eq!(parent.len(), 2);
     let step = &parent[1].1["steps"]["inv"];
     assert!(step.get("data").is_none(), "{step}");
-    assert_eq!(step["error"]["name"], "Error", "{step}");
-    assert!(
-        step["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("500")),
-        "{step}"
-    );
+    assert_eq!(step["error"], expected, "{step}");
     harness.shutdown().await;
 }
 

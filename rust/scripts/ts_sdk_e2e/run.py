@@ -135,9 +135,12 @@ def steps_overlapped(output: object) -> bool:
 
 
 def caught_child_failure(output: object) -> bool:
-    """step.invoke of a child that failed threw a step error the function caught."""
+    """step.invoke of a child that failed threw the child's own error (Go:
+    function.finished `error` is the SDK's StandardError), which the invoking
+    function caught. The child throws NonRetriableError("child boom")."""
     try:
-        ok = output["caught"] is True and output["name"] == "Error" and output["message"]
+        ok = (output["caught"] is True and output["name"] == "NonRetriableError"
+              and output["message"] == "child boom")
     except (KeyError, TypeError):
         return False
     print(f"[invoke-catch] caught {output['name']}: {output['message']}")

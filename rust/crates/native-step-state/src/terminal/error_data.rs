@@ -616,6 +616,21 @@ impl TerminalErrorDataV1 {
     pub fn publication_json(&self) -> &str {
         &self.wire
     }
+    /// The error's string fields as an untyped terminal `error_json`: the
+    /// object Go publishes in function.finished `error` once
+    /// functionFinishedData.Map (fatih/structs) has turned the struct into a
+    /// map, i.e. sorted keys and Go string escaping. Non-string members (a
+    /// StandardError cause, a UserError data/noRetry) are left out: the
+    /// untyped projection admits only string fields.
+    pub fn string_fields_json(&self) -> Result<String, ErrorDataError> {
+        let Value::Object(mut fields) =
+            serde_json::from_str(&self.wire).map_err(|_| ErrorDataError::InvalidErrorRaw)?
+        else {
+            return Err(ErrorDataError::UnsupportedGoValue);
+        };
+        fields.retain(|_, v| v.is_string());
+        go_json(&Value::Object(fields)).map_err(|_| ErrorDataError::UnsupportedGoValue)
+    }
     pub(super) fn reload(kind: TerminalErrorEncodingV1, raw: &str) -> Result<Self, TerminalError> {
         let read = || -> Result<Self, ErrorDataError> {
             raw_profile(raw, 0)?;

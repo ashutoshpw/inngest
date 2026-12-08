@@ -741,6 +741,8 @@ async fn handle_outcome(
             }
             // Non-retriable (x-inngest-no-retry), exhausted attempts or an
             // unsupported opcode: finalize as failed instead of redelivering.
+            // Go stores the SDK's own error (resp.StandardError()); the
+            // message is kept only where Go has no driver response.
             let message = format!(
                 "SDK response not supported or not retriable: {:?}",
                 failure.error
@@ -748,7 +750,9 @@ async fn handle_outcome(
             eprintln!("inngest-service: run {run_id}: {message}");
             finalize(
                 "failed",
-                dispatcher.fail_owned_sdk(authority, message).await,
+                dispatcher
+                    .fail_owned_sdk_response(authority, &failure, message)
+                    .await,
             )
         }
     }

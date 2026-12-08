@@ -7,11 +7,14 @@ use native_step_state::{
     operation_inspect::{OperationInspection, OperationProof},
     queue::{FinalizingOwner, PreparedQueueOperation, QueueOutcome, ScanMode},
     terminal::{
-        PinnedEventIdentityV1, TerminalBinding, TerminalInputV1, TerminalOutputV1, TerminalPayload,
-        TerminalStatus,
+        GoDriverOutputDataV1, GoErrorFieldDataV1, PinnedEventIdentityV1, TerminalBinding,
+        TerminalInputV1, TerminalOutputV1, TerminalPayload, TerminalStatus,
+        history_result_output_from_driver_data, standard_error_from_driver_data,
     },
 };
-use sdk_transport::sdk_response::{ParsedOutput, SdkDisposition};
+use sdk_transport::sdk_response::{
+    ParsedOutput, SdkDisposition, SdkResponseError, SdkResponseFailure,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TerminalDispatchResult {
@@ -24,7 +27,16 @@ pub enum TerminalDispatchResult {
 /// How the run ends: the SDK's final result, or a non-retriable failure.
 enum RunEnd {
     Completed(ParsedOutput),
+    /// No Go driver response carries an error: a generic message.
     Failed(String),
+    /// Go DriverResponse.StandardError() (as `error_json`) and Output of a
+    /// failed SDK request. `fallback` is used when the payload cannot carry
+    /// them.
+    DriverFailed {
+        error_json: String,
+        output: TerminalOutputV1,
+        fallback: String,
+    },
 }
 struct ArmFence {
     closed: Arc<AtomicBool>,
@@ -75,6 +87,44 @@ impl EffectDispatcher {
             .await
     }
 
+    /// Finalizes the run as Failed after an SDK request failed for good.
+    /// Go: HandleResponse with a non-retryable resp.Err -> Finalize; the
+    /// function.finished/failed `error` is resp.StandardError() and its
+    /// `result` resp.Output (functionFinishedData.setResponse). `message` is
+    /// stored instead when Go has no driver response for the failure
+    /// (generator parse errors, Rust-only profile refusals).
+    pub async fn fail_owned_sdk_response(
+        &self,
+        authority: OwnedSdkAuthority,
+        failure: &SdkResponseFailure,
+        message: String,
+    ) -> Result<TerminalDispatchResult, OwnedSdkError> {
+        let end = match driver_failure(failure).map(|(err, output)| {
+            Ok::<_, String>((
+                standard_error_from_driver_data(Some(&err), &output)
+                    .and_then(|error| error.string_fields_json())
+                    .map_err(|e| e.to_string())?,
+                history_result_output_from_driver_data(Some(&err), &output)
+                    .map_err(|e| format!("{e:?}"))?,
+            ))
+        }) {
+            Some(Ok((error_json, output))) => RunEnd::DriverFailed {
+                error_json,
+                output,
+                fallback: message,
+            },
+            Some(Err(error)) => {
+                eprintln!(
+                    "inngest-service: SDK error not representable ({error}); storing {message:?}"
+                );
+                RunEnd::Failed(message)
+            }
+            None => RunEnd::Failed(message),
+        };
+        let (owner, invocation) = authority.into_parts();
+        self.finish_owned(owner, invocation, end).await
+    }
+
     async fn finish_owned(
         &self,
         owner: ObservedOwner,
@@ -120,7 +170,7 @@ impl EffectDispatcher {
                         external_id: id()?,
                         internal_id: id()?,
                     }];
-                    if matches!(end, RunEnd::Failed(_)) {
+                    if !matches!(end, RunEnd::Completed(_)) {
                         // The function.failed event reuses the run id.
                         pins.push(PinnedEventIdentityV1 {
                             external_id: source.identity().run_id.clone(),
@@ -152,40 +202,35 @@ impl EffectDispatcher {
                             error_json: None,
                             pinned_ids: pins,
                         },
-                    ),
-                    RunEnd::Failed(message) => {
-                        // Plain object-of-strings error_json: the SQL retention
-                        // seal admits no typed error_encoding yet.
-                        let message: String = message
-                            .chars()
-                            .map(|c| {
-                                if "<>&\u{2028}\u{2029}".contains(c) {
-                                    '?'
-                                } else {
-                                    c
-                                }
-                            })
-                            .collect();
-                        let error_json =
-                            serde_json::to_string(&std::collections::BTreeMap::from([
-                                ("message", message.as_str()),
-                                ("name", "Error"),
-                            ]))
-                            .map_err(|_| DispatchError::Invariant)?;
-                        TerminalPayload::new(
-                            &binding,
-                            TerminalInputV1 {
-                                status: TerminalStatus::Failed,
-                                finished_at_ms: now,
-                                finished_at: text,
-                                output: TerminalOutputV1::Text(message),
-                                error_json: Some(error_json),
-                                pinned_ids: pins,
-                            },
-                        )
-                    }
-                }
-                .map_err(|_| DispatchError::Invariant)?;
+                    )
+                    .map_err(|_| DispatchError::Invariant)?,
+                    RunEnd::Failed(message) => generic_failure(&binding, now, text, pins, message)?,
+                    // Untyped error_json: the SQL retention seal admits no
+                    // typed error_encoding.
+                    RunEnd::DriverFailed {
+                        error_json,
+                        output,
+                        fallback,
+                    } => match TerminalPayload::new(
+                        &binding,
+                        TerminalInputV1 {
+                            status: TerminalStatus::Failed,
+                            finished_at_ms: now,
+                            finished_at: text.clone(),
+                            output,
+                            error_json: Some(error_json),
+                            pinned_ids: pins.clone(),
+                        },
+                    ) {
+                        Ok(terminal) => terminal,
+                        Err(e) => {
+                            eprintln!(
+                                "inngest-service: SDK error not representable ({e:?}); storing {fallback:?}"
+                            );
+                            generic_failure(&binding, now, text, pins, fallback)?
+                        }
+                    },
+                };
                 let prepared = state
                     .queue
                     .prepare_terminal(&authority.owner.native, &terminal)
@@ -555,6 +600,93 @@ pub(super) fn is_c_operation(op: &store::StoredOperation) -> bool {
         .is_some_and(|m| !m["finalizing"].is_null())
 }
 
+/// The terminal payload of a failure without a Go driver error.
+fn generic_failure(
+    binding: &TerminalBinding,
+    now: i64,
+    finished_at: String,
+    pins: Vec<PinnedEventIdentityV1>,
+    message: String,
+) -> Result<TerminalPayload, DispatchError> {
+    // Plain object-of-strings error_json: the untyped projection admits only
+    // string fields.
+    let message: String = message
+        .chars()
+        .map(|c| {
+            if "<>&\u{2028}\u{2029}".contains(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let error_json = serde_json::to_string(&std::collections::BTreeMap::from([
+        ("message", message.as_str()),
+        ("name", "Error"),
+    ]))
+    .map_err(|_| DispatchError::Invariant)?;
+    TerminalPayload::new(
+        binding,
+        TerminalInputV1 {
+            status: TerminalStatus::Failed,
+            finished_at_ms: now,
+            finished_at,
+            output: TerminalOutputV1::Text(message),
+            error_json: Some(error_json),
+            pinned_ids: pins,
+        },
+    )
+    .map_err(|_| DispatchError::Invariant)
+}
+
+/// Go httpdriver.HandleHttpResponse for a failed non-generator response:
+/// the DriverResponse Err (SetError) and Output (ParseResponse(body), or
+/// state.FatalUpstreamError for a non-SDK non-2xx, which decode already
+/// built). None where Go has no such driver response: generator parse
+/// errors and Rust-only profile refusals.
+fn driver_failure(failure: &SdkResponseFailure) -> Option<(String, GoDriverOutputDataV1)> {
+    if !matches!(
+        failure.error,
+        SdkResponseError::HttpStatus(_)
+            | SdkResponseError::NoRetry
+            | SdkResponseError::RetryAt
+            | SdkResponseError::NotSdk
+    ) {
+        return None;
+    }
+    let output = match failure.output.as_ref()? {
+        ParsedOutput::Empty => GoDriverOutputDataV1::Nil,
+        // ParseResponse's map[string]any.
+        ParsedOutput::Object(raw) => GoDriverOutputDataV1::Map(
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(raw)
+                .ok()?
+                .into_iter()
+                .map(|(k, v)| (k, GoErrorFieldDataV1::Json(v)))
+                .collect(),
+        ),
+        ParsedOutput::RawJson(raw) => {
+            GoDriverOutputDataV1::RawJson(String::from_utf8(raw.clone()).ok()?)
+        }
+        ParsedOutput::Text(text) => GoDriverOutputDataV1::Text(text.clone()),
+    };
+    let source = &failure.source;
+    let success = (200..300).contains(&source.status);
+    // The order of SetError calls in HandleHttpResponse; the last one wins.
+    let mut err = (!success).then(|| format!("invalid status code: {}", source.status));
+    if source.no_retry {
+        err = Some("NonRetriableError".to_owned());
+    }
+    if source.retry_at_ms.is_some() {
+        // queue.RetryAtError keeps its cause's message ("retry at" for nil).
+        err = Some(err.unwrap_or_else(|| "retry at".to_owned()));
+    }
+    if success && !source.is_sdk {
+        // httpdriver.ErrNotSDK (syscode.Error.Error() is its Message).
+        err = Some("The response did not come from an Inngest SDK".to_owned());
+    }
+    Some((err?, output))
+}
+
 fn terminal_output(output: ParsedOutput) -> Result<TerminalOutputV1, DispatchError> {
     Ok(match output {
         ParsedOutput::Empty => TerminalOutputV1::Empty,
@@ -571,6 +703,105 @@ fn terminal_output(output: ParsedOutput) -> Result<TerminalOutputV1, DispatchErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sdk_transport::sdk_http::SdkHttpResponse;
+
+    fn failure(
+        status: u16,
+        is_sdk: bool,
+        no_retry: bool,
+        retry_at: bool,
+        body: &str,
+    ) -> SdkResponseFailure {
+        sdk_transport::sdk_response::decode(SdkHttpResponse {
+            status,
+            body: body.as_bytes().to_vec(),
+            sdk_version: is_sdk.then(|| "js:v4.26.2".to_owned()),
+            request_version: 2,
+            is_sdk,
+            no_retry,
+            retry_after: retry_at.then(|| "120".to_owned()),
+            retry_at_ms: retry_at.then_some(1_800_000_120_000),
+            content_type: Some("application/json".to_owned()),
+        })
+        .unwrap_err()
+    }
+
+    /// The `error_json` Go would publish for the failure, or None.
+    fn error_json(failure: &SdkResponseFailure) -> Option<String> {
+        let (err, output) = driver_failure(failure)?;
+        Some(
+            standard_error_from_driver_data(Some(&err), &output)
+                .and_then(|e| e.string_fields_json())
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn driver_failure_err_follows_go_handle_http_response() {
+        const BODY: &str = r#"{"name":"Error","message":"boom"}"#;
+        let err = |f: SdkResponseFailure| driver_failure(&f).map(|(err, _)| err);
+        // SetError order: status, then NonRetriableError, RetryAtError keeps
+        // its cause, ErrNotSDK for a 2xx that is not from an SDK.
+        assert_eq!(
+            err(failure(500, true, false, false, BODY)).as_deref(),
+            Some("invalid status code: 500")
+        );
+        assert_eq!(
+            err(failure(400, true, true, false, BODY)).as_deref(),
+            Some("NonRetriableError")
+        );
+        assert_eq!(
+            err(failure(500, true, false, true, BODY)).as_deref(),
+            Some("invalid status code: 500")
+        );
+        assert_eq!(
+            err(failure(200, true, true, false, BODY)).as_deref(),
+            Some("NonRetriableError")
+        );
+        assert_eq!(
+            err(failure(200, true, false, true, BODY)).as_deref(),
+            Some("retry at")
+        );
+        assert_eq!(
+            err(failure(200, false, false, false, BODY)).as_deref(),
+            Some("The response did not come from an Inngest SDK")
+        );
+        // A generator parse error has no Go driver response.
+        assert_eq!(err(failure(206, true, false, false, "[{")), None);
+    }
+
+    #[test]
+    fn sdk_error_body_becomes_the_go_standard_error() {
+        // TS SDK 4.x function-rejected body: name, message and stack win over
+        // the defaults; `error` is resp.Err. Keys are sorted and strings use
+        // Go's escaping, as in the published function.finished event.
+        let body = r#"{"name":"NonRetriableError","message":"child <boom>","stack":"NonRetriableError: child <boom>\n    at fn","__serialized":true}"#;
+        assert_eq!(
+            error_json(&failure(400, true, true, false, body)).unwrap(),
+            r#"{"error":"NonRetriableError","message":"child \u003cboom\u003e","name":"NonRetriableError","stack":"NonRetriableError: child \u003cboom\u003e\n    at fn"}"#
+        );
+        // An {"error": {...}} body: Go processErrorFields reads the inner map.
+        assert_eq!(
+            error_json(&failure(
+                500,
+                true,
+                false,
+                false,
+                r#"{"error":{"name":"TypeError","message":"x is undefined"}}"#
+            ))
+            .unwrap(),
+            r#"{"error":"invalid status code: 500","message":"x is undefined","name":"TypeError"}"#
+        );
+        // A non-SDK upstream error: decode built Go's FatalUpstreamError.
+        let upstream = error_json(&failure(502, false, false, false, "bad gateway")).unwrap();
+        assert!(
+            upstream.starts_with(
+                r#"{"error":"Your server returned HTTP 502 before the SDK responded.","message":"Your server returned HTTP 502 before the SDK responded.","name":"Server returned a fatal error","stack":"#
+            ),
+            "{upstream}"
+        );
+    }
+
     // DATA adapter only, not sealed SDK authority. The native codec cannot
     // catch a service adapter changing Empty to raw null or compacting tokens.
     #[test]
