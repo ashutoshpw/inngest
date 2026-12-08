@@ -119,8 +119,8 @@ struct State {
     budget_end: Instant,
     sdk_state: Option<redis::aio::MultiplexedConnection>,
     sdk_invocations: HashMap<String, std::sync::Weak<owned_sdk::SdkInvocation>>,
-    /// Runs whose SDK invocation was abandoned under their current ownership.
-    sdk_spent: owned_sdk::SpentRuns,
+    /// Queue items whose SDK invocation was abandoned under their current lease.
+    sdk_spent: owned_sdk::SpentItems,
     /// Set when this unit armed an operation whose native effect is unknown.
     unresolved_arm: bool,
 }

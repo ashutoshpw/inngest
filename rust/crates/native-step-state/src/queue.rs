@@ -590,8 +590,7 @@ impl PreparedQueueOperation {
                 operation.item_kind.as_str(),
                 "start" | "edge" | "edge-error"
             )
-            || (operation.expected.cur != operation.item_id
-                && !(e.kind == OperationKind::Claim && claimable_sibling(&operation.expected)))
+            || operation.expected.cur != operation.item_id
             || operation.item_id.is_empty()
             || operation.item_id.len() > 13
             || !operation
@@ -937,8 +936,20 @@ impl QueueClient {
                     if record[0].is_none() {
                         continue;
                     }
+                    // An item other than `cur` keeps its own lease (see
+                    // item_state in operation_snapshot.lua).
+                    let slot: Option<String> = if record[9].as_deref() == Some(item_id.as_str()) {
+                        None
+                    } else {
+                        self.read(
+                            redis::cmd("HGET")
+                                .arg(format!("{{estate:{run}}}:native:run:{run}"))
+                                .arg(format!("o:{item_id}")),
+                        )
+                        .await?
+                    };
                     if let Some(candidate) =
-                        decode_candidate(&item_id, &function, raw, &record, now)?
+                        decode_candidate(&item_id, &function, raw, &record, slot, now)?
                         && candidate.state.phase == phase
                     {
                         candidates.push(candidate);
@@ -1597,10 +1608,11 @@ pub(crate) fn valid_result(result: &OperationResult, request: &PreparedQueueOper
         Some(started) => result.started_at_ms == started,
         None => false,
     };
-    // A claim of another item of a parallel batch (`cur` differs) starts that
-    // item's lineage from this operation.
+    // The first claim of a free item (a step of a parallel batch, which has
+    // no receipt of its own yet) starts that item's lineage.
     let sibling = request.stored.envelope().kind == OperationKind::Claim
-        && operation.expected.cur != operation.item_id;
+        && operation.expected.epoch > 0
+        && prestate.as_ref().and_then(|p| p.get(3)) == Some(&Value::Bool(false));
     let prior_lineage = prestate
         .as_ref()
         .and_then(|p| p.get(3))
@@ -1747,11 +1759,24 @@ fn parse_reply(reply: &[String], request: &PreparedQueueOperation) -> QueueOutco
     }
 }
 
+/// Lease fields of an item other than the record's `cur`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemLease {
+    epoch: u64,
+    tok: String,
+    exp: i64,
+    lease: String,
+    #[allow(dead_code)]
+    last: String,
+}
+
 fn decode_candidate(
     item_id: &str,
     function: &str,
     raw: String,
     r: &[Option<String>],
+    slot: Option<String>,
     scan_time_ms: i64,
 ) -> Result<Option<QueueCandidate>, ScheduleError> {
     let invalid = || ScheduleError::InvalidWitness;
@@ -1787,7 +1812,7 @@ fn decode_candidate(
     {
         return Ok(None);
     }
-    let state = OwnerState {
+    let mut state = OwnerState {
         phase: get(8)?.into(),
         cur: get(9)?.into(),
         epoch: get(10)?.parse().map_err(|_| invalid())?,
@@ -1802,8 +1827,26 @@ fn decode_candidate(
     if raw.len() > 262144 || state.epoch > MAX {
         return Err(invalid());
     }
-    if state.cur != item_id && !claimable_sibling(&state) {
-        return Ok(None);
+    if state.cur != item_id {
+        // Go leases each queue item on its own: another item of a started
+        // run carries its own lease, or none yet at the record epoch.
+        if state.phase != "scheduled" || state.epoch == 0 {
+            return Ok(None);
+        }
+        state.cur = item_id.into();
+        state.tok.clear();
+        state.exp = 0;
+        state.lease.clear();
+        if let Some(slot) = slot {
+            let lease: ItemLease = serde_json::from_str(&slot).map_err(|_| invalid())?;
+            if lease.epoch == 0 || lease.epoch > MAX {
+                return Err(invalid());
+            }
+            state.epoch = lease.epoch;
+            state.tok = lease.tok;
+            state.exp = lease.exp;
+            state.lease = lease.lease;
+        }
     }
     Ok(Some(QueueCandidate {
         identity,
@@ -1815,11 +1858,6 @@ fn decode_candidate(
         kind,
         scan_time_ms,
     }))
-}
-
-/// An unleased, started record: any queued item of the run may be claimed.
-fn claimable_sibling(state: &OwnerState) -> bool {
-    state.phase == "scheduled" && state.exp == 0 && state.epoch > 0 && !state.cur.is_empty()
 }
 
 /// DATA-only first-claim capacity check. No candidate, owner, applied receipt or

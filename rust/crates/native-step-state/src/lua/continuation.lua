@@ -429,7 +429,14 @@ continue_write=function(plan,e,w)
     owned_dequeue_write(plan,w,20)
   end
   -- Record release/block/current before the insert-once receipt, which is last.
-  redis.call('HSET',KEYS[1],'phase',state.phase,'cur',state.cur,'epoch',decimal(state.epoch),'tok',state.tok,'exp',decimal(state.exp),'lease',state.lease,'last_op',w.id)
+  -- A step of a batch that leaves others pending only drops its own lease (the
+  -- item is gone). Any other outcome of an item with its own lease (discovery,
+  -- a new batch, a block) moves the record to that outcome, like Go's single
+  -- discovery item after the last pending step is saved.
+  if w.owned~='main' then redis.call('HDEL',KEYS[1],'o:'..w.item_id) end
+  if w.owned=='main' or plan.handoff~='pending' then
+    redis.call('HSET',KEYS[1],'phase',state.phase,'cur',state.cur,'epoch',decimal(state.epoch),'tok',state.tok,'exp',decimal(state.exp),'lease',state.lease,'last_op',w.id)
+  end
   if plan.result.continuation.blocked_reason~=cjson.null then redis.call('HSET',KEYS[1],'blocked_reason',plan.result.continuation.blocked_reason) end
   redis.call('HSET',KEYS[1],'op:'..w.id,plan.receipt)
 end

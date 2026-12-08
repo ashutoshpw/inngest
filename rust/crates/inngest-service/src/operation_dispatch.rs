@@ -30,6 +30,11 @@ impl ObservedOwner {
     pub fn run_id(&self) -> &str {
         self.native.run_id()
     }
+    /// The leased queue item; SDK invocations are reserved per item (Go: each
+    /// queue item is leased and processed on its own).
+    pub(super) fn item_key(&self) -> String {
+        format!("{}/{}", self.native.run_id(), self.native.item_id())
+    }
     pub fn state(&self) -> &OwnerState {
         self.native.state()
     }
@@ -453,8 +458,8 @@ impl State {
             owner: Some(owner), ..
         } = &result
         {
-            // A fresh lease: the run may invoke its SDK again.
-            self.sdk_spent.release(owner.run_id());
+            // A fresh lease: the item may invoke its SDK again.
+            self.sdk_spent.release(&owner.item_key());
         }
         Ok(result)
     }

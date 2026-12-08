@@ -86,7 +86,7 @@ impl EffectDispatcher {
                 if !Arc::ptr_eq(&invocation.closed, &state.policy.closed)
                     || !state
                         .sdk_invocations
-                        .get(owner.run_id())
+                        .get(&owner.item_key())
                         .and_then(std::sync::Weak::upgrade)
                         .is_some_and(|r| Arc::ptr_eq(&r, &invocation._reservation))
                 {

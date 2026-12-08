@@ -81,7 +81,7 @@ local function load_catalog()
   for _,f in ipairs({'runId','functionId','accountId','envId','appId'}) do if sw.source.identity[f]~=id[f] then return nil end end
   if e.kind~='claim' and e.kind~='renew' and e.kind~='scavenge' and e.kind~='mark_started' and e.kind~='continue' and e.kind~='retry' and e.kind~='terminal_intent' and e.kind~='finalize_cleanup' then return nil end
   local w={v=1,id=e.operation_id,kind=e.kind,identity=id,sched=s.schedule_sha256,source=s.source_sha256,expected=m.expected,raw=m.raw,item_id=m.item_id,item_kind=m.item_kind,next_token=m.next_token,entropy=m.entropy}
-  if not validstate(w.expected) or not str(w.raw,262144) or not positive_uuid(w.next_token) or not str(w.entropy,16) or #w.entropy~=16 or not w.entropy:match('^[0-9A-HJKMNP-TV-Z]+$') or not str(w.item_id,13) or not w.item_id:match('^[a-z0-9]+$') or (w.expected.cur~=w.item_id and not (e.kind=='claim' and w.expected.exp==0 and w.expected.epoch>0 and w.expected.phase=='scheduled')) or (w.item_kind~='start' and w.item_kind~='edge' and w.item_kind~='edge-error') then return nil end
+  if not validstate(w.expected) or not str(w.raw,262144) or not positive_uuid(w.next_token) or not str(w.entropy,16) or #w.entropy~=16 or not w.entropy:match('^[0-9A-HJKMNP-TV-Z]+$') or not str(w.item_id,13) or not w.item_id:match('^[a-z0-9]+$') or w.expected.cur~=w.item_id or (w.item_kind~='start' and w.item_kind~='edge' and w.item_kind~='edge-error') then return nil end
   if e.kind=='renew' or e.kind=='mark_started' or e.kind=='continue' or e.kind=='retry' or e.kind=='terminal_intent' or e.kind=='finalize_cleanup' then
     local owner=decode(e.semantic.expected_owner)
     if not owner or not same(owner,w.expected) or e.semantic.owner_expiry_ms~=w.expected.exp or e.send_deadline_ms>w.expected.exp then return nil end
@@ -125,6 +125,42 @@ local function live_state(r,sw)
   if not ol_record(KEYS[1],sw.item_id,state,r[15]) then return nil end
   return state
 end
+-- Per-item leases. Go queue Lease/ExtendLease/Requeue/Dequeue address one
+-- item by its ID, so items of one run are leased independently. The record's
+-- cur/epoch/tok/exp/lease belong to `cur`; any other item of the run (a step
+-- of a parallel batch) keeps its own lease in field o:<item> while it is
+-- leased or requeued. A free item (no field) is unowned at the record epoch.
+local function slot_json(s,last)
+  return '{"epoch":'..decimal(s.epoch)..',"tok":'..cjson.encode(s.tok)..',"exp":'..decimal(s.exp)..',"lease":'..cjson.encode(s.lease)..',"last":'..cjson.encode(last)..'}'
+end
+-- Returns the item's state, its mode ('main', 'slot' or 'free') and the ID of
+-- the operation that last wrote it.
+local function item_state(r,sw,itemid)
+  local main=live_state(r,sw)
+  if not main then return nil end
+  if itemid==main.cur then return main,'main',(main.epoch>0 and r[15] or nil) end
+  local free={phase=main.phase,cur=itemid,epoch=main.epoch,tok='',exp=0,lease=''}
+  -- An ended run holds no item leases; late operations of its items are stale.
+  if main.phase~='scheduled' then return free,'free',nil end
+  local raw=bounded_hget(KEYS[1],'o:'..itemid,1024)
+  if raw==nil then return nil end
+  if raw==false then return free,'free',nil end
+  local s=decode(raw,1024)
+  if not s or not ol_fields(s,{epoch=true,tok=true,exp=true,lease=true,last=true}) or not integer(s.epoch,1,MAX) then return nil end
+  local state={phase='scheduled',cur=itemid,epoch=s.epoch,tok=s.tok,exp=s.exp,lease=s.lease}
+  if raw~=slot_json(state,s.last) or not ol_record(KEYS[1],sw.item_id,state,s.last) then return nil end
+  return state,'slot',s.last
+end
+-- The ID of the operation that last wrote this item's state.
+local function last_id(w,r)
+  if w.item_id==r[10] or r[9]~='scheduled' then return r[15] or '' end
+  local raw=bounded_hget(KEYS[1],'o:'..w.item_id,1024)
+  if raw==nil then return nil end
+  if raw==false then return '' end
+  local s=decode(raw,1024)
+  if not s or type(s.last)~='string' then return nil end
+  return s.last
+end
 local function snapshot(w)
   local types={'hash','hash','hash','zset','zset','zset','zset','zset','zset','zset','zset','string','hash'}
   local kt={}
@@ -137,7 +173,9 @@ local function snapshot(w)
   end
   local r={}
   for i,f in ipairs(record_fields) do r[i]=bounded_hget(KEYS[1],f,128); if r[i]==nil then return nil end end
-  local last=bounded_hget(KEYS[1],'op:'..(r[15] or ''),65536)
+  local lastid=last_id(w,r)
+  if not lastid then return nil end
+  local last=bounded_hget(KEYS[1],'op:'..lastid,65536)
   local raw=bounded_hget(KEYS[2],w.item_id,262144)
   local partition=bounded_hget(KEYS[3],w.identity.functionId,65536)
   if last==nil or raw==nil or partition==nil then return nil end
@@ -248,8 +286,9 @@ local function operation_result_matches(e,w,result)
     if redis.sha1hex(cjson.encode(original))~=result.item_sha1 then return false end
   end
   if state.cur~=w.item_id or state.phase~=w.expected.phase then return false end
-  -- A sibling claim starts the claimed item's lineage from this operation.
-  if w.kind=='claim' and w.expected.cur~=w.item_id then
+  -- The first claim of a free item (a step of a parallel batch) starts its
+  -- lineage from this operation; it has no previous receipt of its own.
+  if w.kind=='claim' and w.expected.epoch>0 and p[4]==false then
     local current=result.lineage and result.lineage.current
     if not current or current==cjson.null or current.id~=w.item_id or current.provenance~=w.id then return false end
   end

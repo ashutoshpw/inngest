@@ -129,7 +129,12 @@ retry_write=function(plan,w)
   if plan.pointer then redis.call('ZADD',KEYS[7],plan.pointer,w.identity.functionId);redis.call('ZADD',KEYS[9],plan.pointer,w.identity.functionId);redis.call('ZADD',KEYS[8],plan.account,w.identity.accountId) end
   redis.call('ZADD',KEYS[10],r.due_at_ms,w.item_id);redis.call('ZADD',KEYS[11],r.due_at_ms,w.item_id)
   local state=plan.result.state
-  redis.call('HSET',KEYS[1],'phase',state.phase,'cur',state.cur,'epoch',decimal(state.epoch),'tok','','exp','0','lease','','last_op',w.id)
+  if w.owned=='main' then
+    redis.call('HSET',KEYS[1],'phase',state.phase,'cur',state.cur,'epoch',decimal(state.epoch),'tok','','exp','0','lease','','last_op',w.id)
+  else
+    -- Go Requeue: only this item goes back to the queue, unleased.
+    redis.call('HSET',KEYS[1],'o:'..w.item_id,slot_json(state,w.id))
+  end
   redis.call('HSET',KEYS[1],'op:'..w.id,plan.receipt)
 end
 retry_matches=function(e,w,sw,result)

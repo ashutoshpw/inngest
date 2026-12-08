@@ -7,6 +7,7 @@ use native_step_state::continuation::{
 };
 
 mod errors;
+mod item_leases;
 use native_step_state::error_continuation::{ContinuationKind, ErrorCheckpoint};
 async fn prepare_variant(
     client: &mut QueueClient,

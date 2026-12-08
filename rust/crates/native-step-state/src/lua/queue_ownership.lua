@@ -16,9 +16,9 @@ local r=permanent(w,sw)
 if not r then return reply('INVARIANT') end
 -- Historical proof precedes mutable current/item requirements. It never
 -- confers dispatch authority and remains valid after later continuations.
-local state=nil
+local state,owned,lastid=nil,'main',nil
 if kind~='terminal_intent' and kind~='finalize_cleanup' and not w.finalizing then
-  state=live_state(r,sw)
+  state,owned,lastid=item_state(r,sw,itemid)
   if not state then return reply('INVARIANT') end
 end
 local saved=bounded_hget(KEYS[1],'op:'..w.id,65536)
@@ -30,19 +30,27 @@ if saved and mode=='apply' then
   if kind=='terminal_intent' and not terminal_record_matches(w) then return reply('CONFLICT') end
   if w.finalizing and not finalizing_record_matches(w) then return reply('CONFLICT') end
   if w.kind=='finalize_cleanup' then local finished=live_state(r,sw);if not finished or finished.phase~='finished' then return reply('INVARIANT') end end
-  if state and receipt.result.state.epoch>state.epoch then return reply('INVARIANT') end
+  -- Item epochs are only ordered against the record's own lease.
+  if state and owned=='main' and receipt.result.state.epoch>state.epoch then return reply('INVARIANT') end
   return {'ALREADY',resultjson(receipt.result)}
 end
-state=state or live_state(r,sw)
+if not state then
+  if kind=='terminal_intent' then
+    state,owned,lastid=item_state(r,sw,itemid)
+  else
+    state=live_state(r,sw)
+    lastid=state and state.epoch>0 and r[15] or nil
+  end
+end
 if not state then return reply('INVARIANT') end
+w.owned=owned
 local epoch,exp=state.epoch,state.exp
-local last=epoch>0 and ol_read(KEYS[1],r[15]) or nil
+local last=lastid and ol_read(KEYS[1],lastid) or nil
 if state.phase~=(w.finalizing and 'finalizing' or 'scheduled') then return reply(kind=='terminal_intent' and state.phase=='finalizing' and 'CONFLICT' or 'STALE') end
 if w.finalizing and not finalizing_record_matches(w) then return reply('INVARIANT') end
--- A parallel batch has several queued items. While the record is unleased any
--- of them may be claimed; the claim moves `cur` to that item.
-local sibling=kind=='claim' and state.cur~=w.item_id and state.exp==0 and epoch>0 and state.phase=='scheduled'
-if state.cur~=w.item_id and not sibling then return reply('STALE') end
+if state.cur~=w.item_id then return reply('STALE') end
+-- The first claim of a free item starts that item's lineage.
+local fresh=owned=='free'
 local captured=snapshot(w)
 if not captured then return reply('INVARIANT') end
 if mode=='apply' and captured~=envelope.prestate then return reply(same(state,w.expected) and 'INVARIANT' or 'STALE') end
@@ -54,8 +62,7 @@ local raw=redis.call('HGET',KEYS[2],itemid)
 if not raw then return reply(epoch>0 and 'INVARIANT' or 'STALE') end
 -- A fresh operation must not bless effects changed outside the ownership writer.
 -- Old operation receipts above remain read-only historical proof.
--- The last receipt describes another item for a sibling claim.
-if last and not sibling and redis.sha1hex(raw)~=last.result.item_sha1 then return reply('INVARIANT') end
+if last and redis.sha1hex(raw)~=last.result.item_sha1 then return reply('INVARIANT') end
 if (kind=='claim' or kind=='scavenge') and raw~=w.raw then return reply('STALE') end
 if epoch==0 then
   local initial=redis.call('HGET',KEYS[1],'item_sha1')
@@ -63,7 +70,7 @@ if epoch==0 then
 end
 local item=decode(raw)
 if not item or type(item.data)~='table' or type(item.data.identifier)~='table' then return reply('INVARIANT') end
-if last and not sibling and item.genID~=last.result.generation then return reply('INVARIANT') end
+if last and item.genID~=last.result.generation then return reply('INVARIANT') end
 local data=item.data
 local ident=data.identifier
 if item.id~=itemid or item.wfID~=fn or item.wsID~=id.envId or ident.runID~=run or ident.wID~=fn or ident.aID~=account or ident.wsID~=id.envId or ident.appID~=id.appId or data.wsID~=id.envId then return reply('FOREIGN') end
@@ -85,7 +92,7 @@ end
 if (ident.key~=nil and not str(ident.key,65536)) or type(data.payload)~='table' or not allowed(data.payload,{edge=true}) or type(data.payload.edge)~='table' then return reply('PREFLIGHT') end
 local edge=data.payload.edge
 if not allowed(edge,{incoming=true,outgoing=true,gen=true}) or (edge.gen~=nil and (not str(edge.gen,1024) or #edge.gen==0)) or not str(edge.incoming,65536) or not str(edge.outgoing,65536) or (data.kind=='start' and not ((edge.incoming=='$trigger' and edge.outgoing=='') or (last and last.result.lineage and last.result.lineage.current~=cjson.null and last.result.lineage.current.incoming==edge.incoming and last.result.lineage.current.outgoing==edge.outgoing and edge.incoming==sw.source['function'].step_id and edge.outgoing=='$trigger'))) or ((data.kind=='edge' or data.kind=='edge-error') and (#edge.incoming==0 or #edge.outgoing==0)) then return reply('PREFLIGHT') end
-if last and last.result.lineage and not sibling then
+if last and last.result.lineage then
   local c=last.result.lineage.current
   if c==cjson.null or c.kind~=data.kind or c.incoming~=edge.incoming or c.outgoing~=edge.outgoing then return reply('INVARIANT') end
 end
@@ -333,6 +340,13 @@ if kind=='terminal_intent' then
   -- FIRST T1 WRITE. All parsing, result/receipt construction and fences above.
   -- The owner/current item and every Go state/queue byte remain retained.
   redis.call('HSET',KEYS[1],'phase','finalizing','term',w.terminal.payload,'term_sha',w.terminal.sha256,'fin_at',decimal(w.terminal.finished_at_ms),'last_op',w.id)
+  -- An item holding its own lease (a step of a batch) takes over the record
+  -- with that lease; the finalizing owner is always the record's `cur`.
+  if owned~='main' then
+    local t=plan.result.state
+    redis.call('HSET',KEYS[1],'cur',t.cur,'epoch',decimal(t.epoch),'tok',t.tok,'exp',decimal(t.exp),'lease',t.lease)
+    redis.call('HDEL',KEYS[1],'o:'..itemid)
+  end
   redis.call('HSET',KEYS[1],'op:'..w.id,plan.receipt)
   return {'APPLIED',plan.resultbytes}
 end
@@ -381,7 +395,7 @@ if kind~='mark_started' then
 end
 local result={state=next,item_sha1=redis.sha1hex(newraw),generation=item.genID,started_at_ms=started}
 if w.finalizing then result.terminal=w.finalizing; if kind=='scavenge' then result.finalizing_at_ms=now end end
-if sibling then
+if fresh then
   result.result_version=2
   result.lineage=new_lineage(item,newraw,w.id,item.jobID or sw.job_id)
 elseif last and last.result.lineage then
@@ -415,5 +429,9 @@ elseif kind=='scavenge' then
 elseif kind=='mark_started' then
   redis.call('HSET',KEYS[13],'sat',decimal(started))
 end
-redis.call('HSET',KEYS[1],'phase',next.phase,'cur',next.cur,'epoch',decimal(next.epoch),'tok',next.tok,'exp',decimal(next.exp),'lease',next.lease,'last_op',w.id,'op:'..w.id,receiptbytes)
+if owned=='main' then
+  redis.call('HSET',KEYS[1],'phase',next.phase,'cur',next.cur,'epoch',decimal(next.epoch),'tok',next.tok,'exp',decimal(next.exp),'lease',next.lease,'last_op',w.id,'op:'..w.id,receiptbytes)
+else
+  redis.call('HSET',KEYS[1],'o:'..itemid,slot_json(next,w.id),'op:'..w.id,receiptbytes)
+end
 return {'APPLIED',resultbytes}

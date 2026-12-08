@@ -410,10 +410,11 @@ async fn dispatch_once(dispatcher: &Dispatcher) -> Result<(), DispatchError> {
 /// ProcessItem, extending the lease while the item executes. Here one claimer
 /// owns claiming, scavenging and pause settling, and each claimed item runs in
 /// its own task. The SDK call and lease renewal hold no shared lock; SQL and
-/// Valkey units stay serialized by the coordinator's mutex. Items of one run
-/// stay serialized by the run's single native lease. An item's error is
-/// logged and does not stop the others; its lease expires and is scavenged.
-/// Cancellation aborts in-flight items the same way.
+/// Valkey units stay serialized by the coordinator's mutex. Every queue item
+/// has its own native lease, so the steps of one parallel batch execute at
+/// the same time. An item's error is logged and does not stop the others; its
+/// lease expires and is scavenged. Cancellation aborts in-flight items the
+/// same way.
 async fn worker_loop(
     shared: Arc<SharedDispatcher>,
     sdk: Arc<SdkExecutionConfig>,
@@ -518,6 +519,14 @@ async fn claim_once(
         OperationDispatchResult::Confirmed {
             owner: Some(owner), ..
         } => Ok(Some(owner)),
+        // A journaled operation whose effect is not known yet holds every
+        // claim back. Once its deadline has passed unchanged it is replaced:
+        // an expired claim is carried, an expired owner is scavenged. Go: an
+        // item whose lease expired is simply re-leased by the scavenger.
+        OperationDispatchResult::Waiting => {
+            dispatcher.recover_operation().await?;
+            Ok(None)
+        }
         _ => Ok(None),
     }
 }

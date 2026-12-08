@@ -1241,26 +1241,6 @@ async fn erroring_parallel_step_waits_for_its_siblings_before_discovery() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
-async fn non_retriable_request_failure_of_a_parallel_step_fails_the_run() {
-    let calls: Calls = Default::default();
-    let stub = parallel_stub(calls.clone(), PLAN_AB, |_, _| request_failed(true));
-    let harness = Harness::start(stub).await;
-    harness.wait_status("failed").await;
-    // The queued sibling is removed with the run, never executed.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(calls.lock().unwrap().len(), 2);
-    assert_eq!(harness.finish_status().await, "Failed");
-    let mut connection = harness.valkey().await;
-    let items: usize = redis::cmd("HLEN")
-        .arg("{queue}:queue:item")
-        .query_async(&mut connection)
-        .await
-        .unwrap();
-    assert_eq!(items, 0);
-    harness.shutdown().await;
-}
-
 const PLAN_STEP_AND_SLEEP: &str = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"Sleep","id":"nap","name":"2s","opts":{"duration":"2s"}}]"#;
 
 #[tokio::test]
@@ -1469,17 +1449,108 @@ async fn sdk_calls_of_different_runs_run_concurrently() {
     harness.shutdown().await;
 }
 
+/// Planned (non-discovery) calls wait at a barrier until `need` of them are
+/// in flight, then answer with `reply(step_id, discoveries_before)`. A call
+/// that is still alone after `hold` gives up and records the timeout, so a
+/// serialized worker fails the test instead of hanging it. Steps named in
+/// `late` then wait `late_by` more before answering.
+struct Barrier {
+    need: usize,
+    late: &'static [&'static str],
+    late_by: Duration,
+    arrived: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    timed_out: std::sync::atomic::AtomicBool,
+}
+
+impl Barrier {
+    fn new(need: usize) -> Arc<Self> {
+        Self::with_late(need, &[], Duration::ZERO)
+    }
+
+    fn with_late(need: usize, late: &'static [&'static str], late_by: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            need,
+            late,
+            late_by,
+            arrived: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            timed_out: Default::default(),
+        })
+    }
+}
+
+fn barrier_stub<F>(calls: Calls, barrier: Arc<Barrier>, hold: Duration, reply: F) -> Router
+where
+    F: Fn(&str, usize) -> StubReply + Clone + Send + Sync + 'static,
+{
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(
+            move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                  body: axum::body::Bytes| {
+                let (calls, barrier, reply) = (calls.clone(), barrier.clone(), reply.clone());
+                async move {
+                    let step_id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
+                        .unwrap();
+                    let discoveries = {
+                        let mut calls = calls.lock().unwrap();
+                        let discoveries = calls.iter().filter(|c| c.0 == "step").count();
+                        calls.push((step_id.clone(), serde_json::from_slice(&body).unwrap()));
+                        discoveries
+                    };
+                    if step_id != "step" {
+                        let now = barrier.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        barrier.peak.fetch_max(now, Ordering::SeqCst);
+                        barrier.arrived.fetch_add(1, Ordering::SeqCst);
+                        let end = tokio::time::Instant::now() + hold;
+                        while barrier.arrived.load(Ordering::SeqCst) < barrier.need {
+                            if tokio::time::Instant::now() >= end {
+                                barrier.timed_out.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        if barrier.late.contains(&step_id.as_str()) {
+                            tokio::time::sleep(barrier.late_by).await;
+                        }
+                        barrier.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let (status, no_retry, text) = reply(&step_id, discoveries);
+                    let status = axum::http::StatusCode::from_u16(status).unwrap();
+                    let mut response = (status, text).into_response();
+                    let headers = response.headers_mut();
+                    headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                    headers.insert("x-inngest-req-version", "2".parse().unwrap());
+                    if no_retry {
+                        headers.insert("x-inngest-no-retry", "true".parse().unwrap());
+                    }
+                    response
+                }
+            },
+        ),
+    )
+}
+
+const PLAN_ABC: &str = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"StepPlanned","id":"b","name":"b"},{"op":"StepPlanned","id":"c","name":"c"}]"#;
+
 #[tokio::test]
-async fn items_of_one_run_never_execute_concurrently() {
-    // Three planned steps are three queue items of one run. The run's single
-    // native lease serializes them even with idle workers to spare.
+async fn planned_steps_of_one_run_execute_concurrently() {
+    // Go: each queue item is leased on its own, so the three items of one
+    // Promise.all call their SDK at the same time. Every planned call waits
+    // until all three have arrived; one worker at a time could never meet.
     let calls: Calls = Default::default();
-    let overlap = Arc::new(Overlap::default());
-    const PLAN_ABC: &str = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"StepPlanned","id":"b","name":"b"},{"op":"StepPlanned","id":"c","name":"c"}]"#;
-    let stub = overlap_stub(
+    let barrier = Barrier::new(3);
+    let stub = barrier_stub(
         calls.clone(),
-        overlap.clone(),
-        Duration::from_millis(300),
+        barrier.clone(),
+        Duration::from_secs(10),
         |id, discoveries| match (id, discoveries) {
             ("step", 0) => (206, false, PLAN_ABC.to_owned()),
             ("step", _) => (200, false, r#"{"done":true}"#.to_owned()),
@@ -1488,12 +1559,119 @@ async fn items_of_one_run_never_execute_concurrently() {
     );
     let harness = Harness::start_full(stub, None, 1, 4).await;
     assert_completed_once(&harness, &calls, 5).await;
-    assert_eq!(overlap.peak.load(Ordering::SeqCst), 1);
+    assert!(
+        !barrier.timed_out.load(Ordering::SeqCst),
+        "a planned step ran alone"
+    );
+    assert_eq!(barrier.peak.load(Ordering::SeqCst), 3);
     {
         let calls = calls.lock().unwrap();
         let mut planned = step_ids(&calls)[1..4].to_vec();
         planned.sort_unstable();
         assert_eq!(planned, ["a", "b", "c"]);
+        let last = &calls[4].1;
+        for id in ["a", "b", "c"] {
+            assert_eq!(last["steps"][id], json!({"data": format!("{id}-out")}));
+        }
     }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn simultaneous_completion_of_the_last_two_steps_discovers_once() {
+    // Go SaveStep computes hasPendingSteps atomically with the save, so when
+    // both remaining steps finish at the same instant exactly one of them
+    // enqueues the discovery. Both calls are released together.
+    let calls: Calls = Default::default();
+    let barrier = Barrier::new(2);
+    let stub = barrier_stub(
+        calls.clone(),
+        barrier.clone(),
+        Duration::from_secs(10),
+        |id, discoveries| match (id, discoveries) {
+            ("step", 0) => (206, false, PLAN_AB.to_owned()),
+            ("step", _) => (200, false, r#"{"done":true}"#.to_owned()),
+            (id, _) => step_ran(id),
+        },
+    );
+    let harness = Harness::start_full(stub, None, 1, 4).await;
+    assert_completed_once(&harness, &calls, 4).await;
+    assert!(!barrier.timed_out.load(Ordering::SeqCst));
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            step_ids(&calls).iter().filter(|id| **id == "step").count(),
+            2
+        );
+        let last = &calls[3].1;
+        assert_eq!(last["steps"]["a"], json!({"data":"a-out"}));
+        assert_eq!(last["steps"]["b"], json!({"data":"b-out"}));
+        assert_eq!(last["ctx"]["stack"]["stack"].as_array().unwrap().len(), 2);
+    }
+    let mut connection = harness.valkey().await;
+    let items: usize = redis::cmd("HLEN")
+        .arg("{queue}:queue:item")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(items, 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn failing_sibling_fails_the_run_once_and_late_siblings_do_nothing() {
+    // Go: a non-retriable failure of one step finalizes the run while its
+    // siblings are still executing; their late responses find the run ended
+    // and change nothing (finalization is idempotent).
+    let calls: Calls = Default::default();
+    // "b" and "c" answer two seconds after "a" has failed the run.
+    let barrier = Barrier::with_late(3, &["b", "c"], Duration::from_secs(2));
+    let stub = barrier_stub(
+        calls.clone(),
+        barrier.clone(),
+        Duration::from_secs(10),
+        |id, discoveries| match (id, discoveries) {
+            ("step", 0) => (206, false, PLAN_ABC.to_owned()),
+            ("step", _) => (200, false, r#"{"done":true}"#.to_owned()),
+            ("a", _) => request_failed(true),
+            (id, _) => step_ran(id),
+        },
+    );
+    let harness = Harness::start_full(stub, None, 1, 4).await;
+    harness.wait_status("failed").await;
+    assert!(!barrier.timed_out.load(Ordering::SeqCst));
+    // The siblings' responses arrive after the failure; give them time to
+    // be handled before checking that nothing changed.
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    let finishes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_finishes")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(finishes, 1);
+    {
+        let calls = calls.lock().unwrap();
+        // The discovery and the three steps; no discovery after the failure.
+        assert_eq!(calls.len(), 4, "{:?}", step_ids(&calls));
+    }
+    let mut connection = harness.valkey().await;
+    let items: usize = redis::cmd("HLEN")
+        .arg("{queue}:queue:item")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(items, 0);
+    // The service keeps executing other runs.
+    harness.send("svc/event", json!({"second": true})).await;
+    let second: String =
+        sqlx::query_scalar("SELECT payload FROM native_outbox ORDER BY rowid DESC LIMIT 1")
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+    let second = ScheduleSourceV1::from_bytes(second.as_bytes())
+        .unwrap()
+        .identity
+        .run_id;
+    harness.wait_run_status(&second, "completed").await;
     harness.shutdown().await;
 }

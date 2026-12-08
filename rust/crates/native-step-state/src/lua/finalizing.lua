@@ -172,14 +172,22 @@ cleanup_write=function(plan,w)
   -- FIRST T3 WRITE. All state/type/expiry/content/queue plans, terminal/source
   -- equality, arithmetic and result/receipt/partition encoding precede this DEL.
   redis.call('DEL',unpack(plan.state_keys))
-  -- Queued items of a parallel batch end with their run.
+  -- Other items of a parallel batch, queued or leased, end with their run
+  -- (Go: the run's queue items are dequeued when it finishes). A sibling still
+  -- executing finds its item and lease gone and does nothing.
   for _,id in ipairs(plan.siblings) do
     redis.call('HDEL',KEYS[2],id)
+    redis.call('HDEL',KEYS[1],'o:'..id)
     redis.call('ZREM',KEYS[4],id)
+    redis.call('ZREM',KEYS[6],id)
     redis.call('ZREM',KEYS[10],id)
     redis.call('ZREM',KEYS[23],id)
   end
   owned_dequeue_write(plan,w,22)
+  if #plan.siblings>0 then
+    local head=redis.call('ZRANGE',KEYS[6],0,0,'WITHSCORES')
+    if #head==2 then redis.call('ZADD',KEYS[5],head[2],w.identity.functionId) else redis.call('ZREM',KEYS[5],w.identity.functionId) end
+  end
   redis.call('HSET',KEYS[1],'phase','finished','cur','','tok','','exp','0','lease','','last_op',w.id)
   -- Permanent bytes, original schedule hashes and terminal digest/time survive.
   redis.call('HSET',KEYS[1],'op:'..w.id,plan.receipt)

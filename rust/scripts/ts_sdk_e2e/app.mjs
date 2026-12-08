@@ -152,6 +152,25 @@ const slow = inngest.createFunction(
     }),
 );
 
+// Promise.all of three 2s steps of one run: each planned step is its own
+// queue item, leased and executed concurrently (Go: per-item queue leases), so
+// the batch takes ~1x the hold, not 3x.
+const hold = () => async () => {
+  const start = Date.now();
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  return { start, end: Date.now() };
+};
+const parallelSlow = inngest.createFunction(
+  { id: "parallel-slow", triggers: [{ event: "e2e/parallel-slow" }] },
+  async ({ step }) => ({
+    steps: await Promise.all([
+      step.run("s1", hold()),
+      step.run("s2", hold()),
+      step.run("s3", hold()),
+    ]),
+  }),
+);
+
 export const functions = [
   multiStep,
   retryThenOk,
@@ -163,6 +182,7 @@ export const functions = [
   parallelSleep,
   parallelError,
   slow,
+  parallelSlow,
 ];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 

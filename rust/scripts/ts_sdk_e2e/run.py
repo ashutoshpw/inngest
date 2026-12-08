@@ -122,6 +122,18 @@ def runs_overlapped(outputs: list[object]) -> bool:
     return len(outputs) == 2 and max(starts) < min(ends)
 
 
+def steps_overlapped(output: object) -> bool:
+    """The three 2s steps of one Promise.all ran at once: ~1x the hold, not 3x."""
+    try:
+        starts = [s["start"] for s in output["steps"]]
+        ends = [s["end"] for s in output["steps"]]
+    except (KeyError, TypeError):
+        return False
+    took = max(ends) - min(starts)
+    print(f"[parallel-slow] 3 x 2000 ms steps took {took} ms together")
+    return len(starts) == 3 and max(starts) < min(ends) and took < 4000
+
+
 def wait_for_pause(db: sqlite3.Connection, rid: str) -> None:
     wait_for(lambda: db.execute("SELECT 1 FROM native_pauses WHERE run_id = ?", (rid,)).fetchone(),
              "waitForEvent pause", 20)
@@ -232,6 +244,8 @@ def main() -> int:
              napped_in_parallel),
             ("parallel-error", {"name": "e2e/parallel-error", "data": {}}, "completed",
              {"caught": True, "message": "boom"}),
+            ("parallel-slow", {"name": "e2e/parallel-slow", "data": {}}, "completed",
+             steps_overlapped),
         ]
         if args.with_retry:
             cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",

@@ -1645,7 +1645,7 @@ async fn unconfirmed_real_renewal_cancels_socket_and_discards_even_valid_sdk_res
     fixture.app.close().await;
 }
 
-// The HTTP phase holds no shared state: dropping it spends only this run's
+// The HTTP phase holds no shared state: dropping it spends only this item's
 // ownership (no second SDK call under it) and leaves other runs executing.
 #[tokio::test]
 async fn caller_drop_spends_run_and_no_detached_renewal_survives() {
@@ -1927,7 +1927,7 @@ async fn dropping_http_during_armed_renewal_closes_gate_before_waiter_and_retain
 }
 
 // Public entry-point concurrency, beyond consuming one permit: only one
-// invocation/proposal may reserve a run, even after its owner token rotates.
+// invocation/proposal may reserve a queue item, even after its owner token rotates.
 #[tokio::test]
 async fn same_run_reservation_excludes_held_http_and_proposal_even_with_renewed_tuple() {
     let mut fixture = Fixture::start("hold").await;
@@ -1994,7 +1994,7 @@ async fn same_run_reservation_excludes_held_http_and_proposal_even_with_renewed_
             .await,
         Err(OwnedSdkError::Refused)
     ));
-    // Real native renewal rotates tuple but the reservation belongs to the RUN.
+    // Real native renewal rotates tuple but the reservation belongs to the queue ITEM.
     let renewed = confirmed_owner(dispatcher.renew(proposal.owner()).await.unwrap());
     assert_ne!(renewed.state().tok, proposal.owner().state().tok);
     assert!(matches!(
@@ -2006,7 +2006,7 @@ async fn same_run_reservation_excludes_held_http_and_proposal_even_with_renewed_
     assert_eq!(fixture.sdk.post_count(), 1);
     assert!(dispatcher.admit_execution().await.unwrap().is_some());
     drop(proposal);
-    // Abandonment spends the run's ownership rather than closing the gate
+    // Abandonment spends the item's ownership rather than closing the gate
     // other runs share: the released reservation still cannot call again.
     assert!(dispatcher.admit_execution().await.unwrap().is_some());
     assert!(matches!(
