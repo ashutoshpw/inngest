@@ -1,3 +1,5 @@
+//go:build ignore
+
 // One-shot actual Go owner oracle. M7 transitional tooling debt, never used
 // by production or default Rust tests. Reproduce off-tree with Go 1.26.4.
 package main

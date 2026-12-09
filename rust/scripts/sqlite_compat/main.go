@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Temporary Go migration oracle. Remove at the final zero-Go tooling gate.
 package main
 

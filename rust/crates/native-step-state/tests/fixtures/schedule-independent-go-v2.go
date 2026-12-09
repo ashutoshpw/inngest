@@ -1,3 +1,5 @@
+//go:build ignore
+
 // One-shot independent oracle: actual repository Go key generator, Event.Validate,
 // QueuePartition decoder, and unmodified new.lua on isolated Valkey. Not a build dependency.
 package main
