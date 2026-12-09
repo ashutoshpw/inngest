@@ -1,0 +1,299 @@
+{
+  "contract": "Actual pkg/execution/state.Identifier encoding/json on Go 1.26.4; native admitted profile is deliberately narrower. Literal tags go_valid/go_error are filled only from the actual Go decoder; native expectations are explicit.",
+  "cases": [
+    {
+      "name": "integer",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": true,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "negative_zero_pf",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":-0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": true,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "null_pf",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":null,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": true,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "absent_pf",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": true,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "escaped_tags_and_values",
+      "raw": "{\"w\\u0076\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YA\\u0054000000000000000002\",\"runID\":\"01HF7YA\\u0054000000000000000001\",\"event\\u0049Ds\":[\"01HF7YA\\u0054000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": true,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "whitespace",
+      "raw": "{\"wv\" : \n1,\t\"wID\" : \n\"00000000-0000-0000-0000-000000000001\",\t\"evtID\" : \n\"01HF7YAT000000000000000002\",\t\"runID\" : \n\"01HF7YAT000000000000000001\",\t\"eventIDs\" : \n[\"01HF7YAT000000000000000002\"],\t\"appID\" : \n\"00000000-0000-4000-c000-000000000000\",\t\"key\" : \n\"4wqboayfmub1-1umjt9ush421n\",\t\"aID\" : \n\"00000000-0000-4000-a000-000000000000\",\t\"pf\" : \n0,\t\"wsID\" : \n\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": true,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "key_string_delimiters",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"braces{},[]:\\\"\\\\\\u0077v\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": true,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "wv_decimal",
+      "raw": "{\"wv\":1.0,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 1.0 into Go struct field Identifier.wv of type int"
+    },
+    {
+      "name": "wv_exponent",
+      "raw": "{\"wv\":1e0,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 1e0 into Go struct field Identifier.wv of type int"
+    },
+    {
+      "name": "wv_upper_exponent",
+      "raw": "{\"wv\":1E+0,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 1E+0 into Go struct field Identifier.wv of type int"
+    },
+    {
+      "name": "pf_decimal",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0.0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 0.0 into Go struct field Identifier.pf of type int64"
+    },
+    {
+      "name": "pf_exponent",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0e0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 0e0 into Go struct field Identifier.pf of type int64"
+    },
+    {
+      "name": "pf_negative_decimal",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":-0.0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number -0.0 into Go struct field Identifier.pf of type int64"
+    },
+    {
+      "name": "wv_string",
+      "raw": "{\"wv\":\"1\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal string into Go struct field Identifier.wv of type int"
+    },
+    {
+      "name": "pf_string",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":\"0\",\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal string into Go struct field Identifier.pf of type int64"
+    },
+    {
+      "name": "wv_leading_zero",
+      "raw": "{\"wv\":01,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "invalid character '1' after object key:value pair"
+    },
+    {
+      "name": "wv_plus",
+      "raw": "{\"wv\":+1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "invalid character '+' looking for beginning of value"
+    },
+    {
+      "name": "wv_overflow",
+      "raw": "{\"wv\":9223372036854775808,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 9223372036854775808 into Go struct field Identifier.wv of type int"
+    },
+    {
+      "name": "pf_overflow",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":9223372036854775808,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 9223372036854775808 into Go struct field Identifier.pf of type int64"
+    },
+    {
+      "name": "sticky_wv",
+      "raw": "{\"wv\":1.0,\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 1.0 into Go struct field Identifier.wv of type int"
+    },
+    {
+      "name": "sticky_wv_reversed",
+      "raw": "{\"wv\":1,\"wv\":1.0,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 1.0 into Go struct field Identifier.wv of type int"
+    },
+    {
+      "name": "escaped_duplicate_wv",
+      "raw": "{\"wv\":1.0,\"w\\u0076\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 1.0 into Go struct field Identifier.wv of type int"
+    },
+    {
+      "name": "sticky_pf",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0.0,\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 0.0 into Go struct field Identifier.pf of type int64"
+    },
+    {
+      "name": "duplicate_valid_wv",
+      "raw": "{\"wv\":1,\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "duplicate_event_ids",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[],\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "event_ids_object",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":{\"1\":\"01HF7YAT000000000000000002\"},\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal object into Go struct field Identifier.eventIDs of type []ulid.ULID"
+    },
+    {
+      "name": "event_ids_empty",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "event_ids_null",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":null,\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "event_ids_extra",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\",\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "event_ids_nested",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[[\"01HF7YAT000000000000000002\"]],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal array into Go struct field Identifier.eventIDs of type ulid.ULID"
+    },
+    {
+      "name": "missing_account",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "null_account",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":null,\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "null_version",
+      "raw": "{\"wv\":null,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "bad_key_shape",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":{},\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal object into Go struct field Identifier.key of type string"
+    },
+    {
+      "name": "alias_overrides_version",
+      "raw": "{\"wv\":1,\"WV\":2,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "alias_sticky_version",
+      "raw": "{\"WV\":1.0,\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "json: cannot unmarshal number 1.0 into Go struct field Identifier.wv of type int"
+    },
+    {
+      "name": "go_field_name_alias",
+      "raw": "{\"wv\":1,\"WorkflowVersion\":2,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "unknown_profile",
+      "raw": "{\"wv\":1,\"extra\":{},\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "unsupported_batch",
+      "raw": "{\"wv\":1,\"bID\":null,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "escaped_alias",
+      "raw": "{\"wv\":1,\"W\\u0056\":2,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "case_alias_event",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"EVTID\":\"01HF7YAT000000000000000003\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}",
+      "admitted": false,
+      "go_valid": true,
+      "go_error": ""
+    },
+    {
+      "name": "trailing_object",
+      "raw": "{\"wv\":1,\"wID\":\"00000000-0000-0000-0000-000000000001\",\"evtID\":\"01HF7YAT000000000000000002\",\"runID\":\"01HF7YAT000000000000000001\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"appID\":\"00000000-0000-4000-c000-000000000000\",\"key\":\"4wqboayfmub1-1umjt9ush421n\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"pf\":0,\"wsID\":\"00000000-0000-4000-b000-000000000000\"}{}",
+      "admitted": false,
+      "go_valid": false,
+      "go_error": "invalid character '{' after top-level value"
+    }
+  ]
+}

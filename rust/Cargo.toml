@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/native-step-state",
+    "crates/inngest-service",
+    "crates/sdk-transport",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.94.0"
+
+[profile.release]
+panic = "unwind"

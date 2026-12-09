@@ -1,0 +1,208 @@
+# Rust service migration runtime
+
+This crate provides the standalone Rust service foundation, bounded M2
+event intake and authenticated native run-status reads. It is an unreleased migration artifact. It does not consume
+the schedule outbox or execute SDK functions. SQLite migration ownership must
+be sequential; the offline Go/Rust reopen proof does not permit concurrent
+migration owners. M1/M2 do not claim zero-config development parity or
+production ownership transfer.
+
+## Build and tests
+
+From the repository root:
+
+```sh
+cargo test --manifest-path rust/Cargo.toml -p inngest-service
+cargo run --manifest-path rust/Cargo.toml -p inngest-service
+```
+
+## Live authenticated Valkey smoke
+
+Build the service, then run the repeatable Linux smoke against an installed
+Valkey server binary. The script starts Valkey and the service on temporary
+loopback ports with a private temporary SQLite database; it verifies
+readiness, registration/readback across a service restart, event-key-required
+rejection with unchanged DB row counts, and clean shutdown. It removes the
+temporary store and database on exit.
+
+```sh
+cargo +1.94.0 build --manifest-path rust/Cargo.toml --locked -p inngest-service
+python3 rust/scripts/m1_live_smoke.py \
+  --valkey-server /path/to/valkey-server \
+  --service-bin rust/target/debug/inngest-service
+```
+
+The smoke runner does not install or provision Valkey. Valkey remains an
+external infrastructure dependency, explicitly separate from the Rust
+backend runtime.
+
+## Local SQLite + authenticated Valkey
+
+Start Valkey with a password in one terminal:
+
+```sh
+valkey-server --requirepass 'local-only-secret'
+```
+
+Run the service in another terminal:
+
+```sh
+INGEST_LISTEN_ADDR=127.0.0.1:8288 \
+INGEST_SQLITE_PATH="$PWD/.cache/inngest-m1.sqlite" \
+INGEST_SIGNING_KEY='signkey-test-0123456789abcdef' \
+INGEST_VALKEY_PASSWORD='local-only-secret' \
+cargo run --manifest-path rust/Cargo.toml -p inngest-service
+```
+
+`INGEST_SQLITE_PATH`, `INGEST_SIGNING_KEY`, and
+`INGEST_VALKEY_PASSWORD` are required. `INGEST_EVENT_KEYS` is an optional
+comma-separated list for event intake; when empty, authenticated event
+requests return 503 without mutation. Optional settings are
+`INGEST_VALKEY_HOST` (default `127.0.0.1`), `INGEST_VALKEY_PORT` (default
+`6379`), `INGEST_VALKEY_USERNAME`, `INGEST_VALKEY_CONNECT_TIMEOUT_MS` (default
+`2000`), and `INGEST_VALKEY_COMMAND_TIMEOUT_MS` (default `1000`). Missing or
+invalid credentials fail startup before the HTTP listener opens. Plaintext
+Valkey connections are restricted to loopback hosts. The service does not fall
+back to anonymous Valkey or in-memory SQLite.
+
+Check liveness and dependency readiness:
+
+```sh
+curl --fail http://127.0.0.1:8288/health
+curl --fail http://127.0.0.1:8288/ready
+```
+
+`/health` reports process liveness. `/ready` reports 503 unless SQLite responds
+within its bounded probe deadline and authenticated Valkey PING succeeds. A
+concurrent Valkey probe fails fast.
+
+## Registration and explicit M1 limit
+
+`POST /fn/register` accepts the existing SDK registration field names and
+function descriptor shape. It requires the same `Authorization: Bearer ...`
+signing-key header used by the Go dev API. For example:
+
+```sh
+curl --fail-with-body -X POST http://127.0.0.1:8288/fn/register \
+  -H 'Authorization: Bearer signkey-test-0123456789abcdef' \
+  -H 'Content-Type: application/json' \
+  --data '{"v":"1","url":"http://127.0.0.1:3000/api/inngest","deployType":"ping","sdk":"js:v3.0.0","framework":"express","appName":"example-app","functions":[{"id":"hello-world","name":"Hello World","triggers":[{"event":"demo/hello"}],"steps":{"step-one":{"id":"step-one","name":"step one","runtime":{"url":"http://127.0.0.1:3000/api/inngest"}}}}],"headers":{"env":"dev","platform":"local"},"idempotencyKey":"","capabilities":{}}'
+```
+
+The response uses the existing `sync.Reply` field names. Use its `app_id` to
+read the durable descriptor:
+
+```sh
+curl --fail \
+  -H 'Authorization: Bearer signkey-test-0123456789abcdef' \
+  http://127.0.0.1:8288/v1/apps/<app_id>/functions
+```
+
+Restart the binary with the same `INGEST_SQLITE_PATH` and repeat readback to
+verify persistence. Registration maps the supported single-step SDK request
+into the repository's `inngest.Function` config shape in `functions.config`.
+Unsupported execution options are rejected before persistence; SDK idempotency
+and retry conversion are covered by the Go readback checker. M1 does not claim
+the full Go registration validation/checksum path, Connect semaphore injection,
+or supported SDK version policy. Readback returns the stored canonical function
+config with `executable: false`.
+
+### Registration normalization scope
+
+M1 normalizes both app and step URLs with Go-compatible scheme casing,
+explicit default-port removal, loopback aliases with an explicit port, empty
+paths, path escaping, fragments, and query sorting/encoding. Repeated query
+values retain their order; `probe` and `deployId` are removed. As in Go,
+semicolon-containing and malformed percent-escaped query pairs are discarded
+while valid pairs survive. Path dot segments and encoded slashes retain Go's
+bytes rather than passing through a browser URL parser. These bytes feed the
+stored step URI and deterministic function ID.
+
+The admitted URL profile is an absolute HTTP, HTTPS, WS or WSS URL with a
+nonempty DNS-style host (ASCII letters/digits, `.`, `-`, `_`, `~`, or raw
+non-ASCII host bytes) and an optional numeric port, including an empty port.
+Go's hostname casing is preserved; Unicode hosts use percent escaping rather
+than IDNA conversion. Userinfo, bracketed IPv6/zone authorities, percent-escaped
+input hosts, and other ASCII host punctuation reject before SQLite mutation.
+Those authority classes remain deferred to M4 parity.
+
+Omitted or empty function IDs derive Go-compatible slugs from ASCII names,
+including quote removal and the English `&` → `and` and `@` → `at`
+substitutions. Names whose slugs would be empty reject. Unicode names require
+an explicit string ID; Unicode slug transliteration remains deferred to M4.
+Canonical SDK field spelling is required; case-insensitive aliases are rejected
+because the parsed JSON object cannot preserve Go's input-order precedence.
+Function IDs must be strings, retries must be integers, and one to ten literal
+event triggers are admitted. Idempotency admits only the exact expression
+`event.data.id` (or omission/null); empty strings, other expressions and other
+JSON types reject. Full CEL validation, duplicate-key/input-order behavior,
+full Go JSON decoding and checksum parity remain deferred to M4.
+
+The registration fixtures in `rust/scripts/registration_compat/` are generated
+by the actual Go SDK parser, function validator and deterministic ID owner.
+They exercise persistence through Axum and SQLite; Rust tests do not generate
+the expected normalized URLs, slugs or IDs.
+
+`POST /e/{event_key}` implements bounded M2 intake. It requires an exact
+configured event key and Go-shaped JSON event, then persists the event,
+matching exact-trigger run/status rows, function-scoped run-dedupe keys, and
+versioned scheduling source facts in one transaction. The source pins the
+admitted app/function/step configuration and normalized event. Outbox work is
+eligible immediately even for a future event; its eventual queue score keeps
+the scheduled time. A valid seed supplies a stable
+internal ULID but does not suppress event processing or create a payload
+conflict receipt; accepted retries are stored and matched again. Function runs
+are deduplicated for 24 hours by caller event ID, or by the normalized internal
+ULID when the caller omits an ID. Unsupported wildcard/expression
+triggers, WebSocket step URIs, Connect apps, sessions, unsupported execution
+features, oversized bodies, and missing event-key configuration reject before
+durable event/run writes. The M2 queue consumer and SDK execution remain held
+until their implementation and integrated fault tests are independently accepted.
+
+The event body limit is 64 KiB. Timestamps admit January 1, 1980 through
+January 1, 2100 inclusive; absent or zero timestamps use receipt time. Field
+aliases follow the bounded Go event profile, while distinct aliases and exact
+duplicate keys in the event or direct metadata object return 400 before writes.
+Arbitrary nested data/user maps retain their existing duplicate-key behavior.
+
+The inactive `schedule_dispatch::prepare_next` library claims with Valkey TIME,
+persists an immutable prepared witness under SQL ownership and checks its source
+binding before exposing it. It sends no schedule effect and starts no worker.
+Native schema version 3 stores witnesses, fenced claims, uncertainty and
+permanent recovery blocks. Native version 4 adds immutable operation intents,
+controlled replacement and retained source/run associations for ownership
+recovery. These library components do not activate a worker. The integrated
+ownership sender, continuation and runtime fault gates remain open. Prior
+experimental version-4 layouts are refused; no in-place upgrade is provided.
+
+## Native run status
+
+`GET /native/v1/runs/{run_id}` requires the same signing-key Bearer header.
+Use the canonical uppercase ULID returned by intake. The native development
+response contains `run_id`, `function_id`, `event_internal_id`, `status`,
+`schedule_outcome`, `blocked_reason`, `updated_at` and
+`finalization_reconciled`. Blocked is an infrastructure reason alongside the
+last honest status; it does not invent a failed function result.
+
+Malformed IDs return 400, missing runs 404 and authentication failure 401.
+Unavailable or inconsistent dependent state returns a redacted 503. Reads use
+a bounded read-only SQLite snapshot and make no SDK or Valkey request.
+Finalization reconciliation is true only after its persisted T4 marker; the
+current binary does not yet execute the terminal workflow. This endpoint does
+not establish Go history or trace-backed v2 API parity.
+
+## Migration and lifecycle
+
+Startup reuses byte-identical Rust-owned copies of SQLite migrations
+`000001`–`000005` and the existing `goose_db_version` table. M2 also creates a
+separate `native_schema_version` ledger for additive Rust-owned tables; it does
+not advance shared Goose history. Fresh shared ledgers contain the applied
+version-0 sentinel and versions 1–5. Existing ledgers missing that sentinel or
+containing incompatible same-version schema are refused for explicit offline
+adoption rather than silently rewritten. Migration refusal occurs before changing the
+existing journal mode; WAL is enabled only after migration succeeds. The binary
+build embeds verified repository Lua compatibility inputs and launches no Go
+runtime. Transitional Go fixture/readback tools are still present and must be
+removed at the final zero-Go gate. SIGINT/SIGTERM is handled during dependency
+startup and serving. Serving drain and owned-resource cleanup share a deadline
+that starts on shutdown; it does not limit healthy process uptime.

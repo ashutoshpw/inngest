@@ -1,0 +1,282 @@
+// Minimal TypeScript SDK app served over node:http at /api/inngest.
+// Server selection comes from env: INNGEST_BASE_URL, INNGEST_SIGNING_KEY,
+// INNGEST_EVENT_KEY, INNGEST_DEV=0 (cloud mode, so requests are signed).
+import { createServer } from "node:http";
+import { Inngest, NonRetriableError } from "inngest";
+import { serve } from "inngest/node";
+
+const inngest = new Inngest({ id: "ts-sdk-e2e" });
+
+const multiStep = inngest.createFunction(
+  { id: "multi-step", triggers: [{ event: "e2e/multi" }] },
+  async ({ event, step }) => {
+    const first = await step.run("first", () => ({ doubled: event.data.n * 2 }));
+    const second = await step.run("second", () => ({ total: first.doubled + 1 }));
+    return { first, second, done: true };
+  },
+);
+
+const retryThenOk = inngest.createFunction(
+  { id: "retry-then-ok", retries: 1, triggers: [{ event: "e2e/retry" }] },
+  async ({ step, attempt }) => {
+    const out = await step.run("flaky", () => {
+      if (attempt === 0) throw new Error("fail on attempt 0");
+      return { attempt };
+    });
+    return { out };
+  },
+);
+
+const caught = inngest.createFunction(
+  { id: "caught-step-error", retries: 0, triggers: [{ event: "e2e/caught" }] },
+  async ({ step }) => {
+    try {
+      await step.run("boom", () => {
+        throw new NonRetriableError("boom");
+      });
+    } catch (err) {
+      return { caught: true, message: String(err.message) };
+    }
+    return { caught: false };
+  },
+);
+
+// step.sleep suspends the run: Sleep opcode -> null step result and an edge
+// enqueued at the wake time. The HTTP wrapper below stamps the moment the
+// response carrying the Sleep opcode is sent and the arrival of the next SDK
+// call, so the function can report how long the service held the run asleep.
+let sleepReturnedAt;
+let wokeCallAt;
+const sleeper = inngest.createFunction(
+  { id: "sleeper", triggers: [{ event: "e2e/sleep" }] },
+  async ({ step }) => {
+    const a = await step.run("a", () => ({ ran: true }));
+    await step.sleep("nap", "1s");
+    const wokeAfterMs = wokeCallAt - sleepReturnedAt;
+    const b = await step.run("b", () => ({ ran: true }));
+    return { a, b, wokeAfterMs };
+  },
+);
+
+// step.waitForEvent: WaitForEvent opcode -> pause matched against later events
+// by name and the `if` expression (event = this run's trigger, async = the
+// incoming event). The step result is the matched event, or null on timeout.
+const waiter = inngest.createFunction(
+  { id: "waiter", triggers: [{ event: "e2e/wait" }] },
+  async ({ step }) => {
+    const a = await step.run("a", () => ({ ran: true }));
+    const got = await step.waitForEvent("wait", {
+      event: "e2e/continue",
+      timeout: "30s",
+      if: "event.data.id == async.data.id",
+    });
+    return { a, got: got && { name: got.name, data: got.data } };
+  },
+);
+
+const waiterTimeout = inngest.createFunction(
+  { id: "waiter-timeout", triggers: [{ event: "e2e/wait-timeout" }] },
+  async ({ step }) => {
+    const got = await step.waitForEvent("wait", {
+      event: "e2e/never",
+      timeout: "2s",
+      match: "data.id",
+    });
+    return { timedOut: got === null };
+  },
+);
+
+// Promise.all: StepPlanned opcodes, one SDK call per planned step (stepId) and
+// one discovery after the last. `runs` counts callback executions: each once.
+const runs = {};
+const counted = (id, value) => () => {
+  runs[id] = (runs[id] ?? 0) + 1;
+  return value;
+};
+const parallel = inngest.createFunction(
+  { id: "parallel", triggers: [{ event: "e2e/parallel" }] },
+  async ({ step }) => {
+    const [a, b, c] = await Promise.all([
+      step.run("pa", counted("pa", 1)),
+      step.run("pb", counted("pb", 2)),
+      step.run("pc", counted("pc", 3)),
+    ]);
+    const sum = await step.run("sum", counted("sum", a + b + c));
+    const [d, e] = await Promise.all([
+      step.run("pd", counted("pd", sum + 1)),
+      step.run("pe", counted("pe", sum + 2)),
+    ]);
+    return { sum, d, e, runs };
+  },
+);
+
+const parallelSleep = inngest.createFunction(
+  { id: "parallel-sleep", triggers: [{ event: "e2e/parallel-sleep" }] },
+  async ({ step }) => {
+    const [a] = await Promise.all([
+      step.run("a", () => Date.now()),
+      step.sleep("nap", "2s"),
+    ]);
+    const b = await step.run("b", () => Date.now());
+    return { waitedMs: b - a };
+  },
+);
+
+const parallelError = inngest.createFunction(
+  { id: "parallel-error", retries: 0, triggers: [{ event: "e2e/parallel-error" }] },
+  async ({ step }) => {
+    try {
+      await Promise.all([
+        step.run("ok", () => "fine"),
+        step.run("boom", () => {
+          throw new NonRetriableError("boom");
+        }),
+      ]);
+    } catch (err) {
+      return { caught: true, message: String(err.message) };
+    }
+    return { caught: false };
+  },
+);
+
+// Two runs are triggered at once. Each step holds for 2s and reports when it
+// ran, so the driver can check the runs' SDK calls overlapped (Go: queue
+// items of different runs execute on concurrent workers).
+const slow = inngest.createFunction(
+  { id: "slow", triggers: [{ event: "e2e/slow" }] },
+  async ({ step }) =>
+    step.run("hold", async () => {
+      const start = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      return { start, end: Date.now() };
+    }),
+);
+
+// Promise.all of three 2s steps of one run: each planned step is its own
+// queue item, leased and executed concurrently (Go: per-item queue leases), so
+// the batch takes ~1x the hold, not 3x.
+const hold = () => async () => {
+  const start = Date.now();
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  return { start, end: Date.now() };
+};
+const parallelSlow = inngest.createFunction(
+  { id: "parallel-slow", triggers: [{ event: "e2e/parallel-slow" }] },
+  async ({ step }) => ({
+    steps: await Promise.all([
+      step.run("s1", hold()),
+      step.run("s2", hold()),
+      step.run("s3", hold()),
+    ]),
+  }),
+);
+
+// step.invoke: InvokeFunction opcode -> pause on inngest/function.finished
+// keyed by the correlation ID, and inngest/function.invoked runs the target
+// function. The step resolves with the invoked run's result, throws its error,
+// or throws InngestInvokeTimeoutError at the timeout.
+const invokedChild = inngest.createFunction(
+  { id: "invoked-child", triggers: [{ event: "e2e/invoked-child" }] },
+  async ({ event }) => ({ doubled: event.data.n * 2, invoked: event.name }),
+);
+const invoker = inngest.createFunction(
+  { id: "invoker", triggers: [{ event: "e2e/invoke" }] },
+  async ({ event, step }) => {
+    const res = await step.invoke("call-child", {
+      function: invokedChild,
+      data: { n: event.data.n },
+      timeout: "30s",
+    });
+    return { res };
+  },
+);
+
+const failingChild = inngest.createFunction(
+  { id: "failing-child", retries: 0, triggers: [{ event: "e2e/failing-child" }] },
+  async () => {
+    throw new NonRetriableError("child boom");
+  },
+);
+const invokerCatch = inngest.createFunction(
+  { id: "invoker-catch", retries: 0, triggers: [{ event: "e2e/invoke-catch" }] },
+  async ({ step }) => {
+    try {
+      await step.invoke("call-failing", { function: failingChild, data: {}, timeout: "30s" });
+    } catch (err) {
+      return { caught: true, name: err.name, message: String(err.message) };
+    }
+    return { caught: false };
+  },
+);
+
+const sleepyChild = inngest.createFunction(
+  { id: "sleepy-child", triggers: [{ event: "e2e/sleepy-child" }] },
+  async ({ step }) => {
+    await step.sleep("long", "20s");
+    return { late: true };
+  },
+);
+const invokerTimeout = inngest.createFunction(
+  { id: "invoker-timeout", retries: 0, triggers: [{ event: "e2e/invoke-timeout" }] },
+  async ({ step }) => {
+    try {
+      await step.invoke("call-sleepy", { function: sleepyChild, data: {}, timeout: "2s" });
+    } catch (err) {
+      return { timedOut: true, name: err.name, message: String(err.message) };
+    }
+    return { timedOut: false };
+  },
+);
+
+// cancelOn: one cancel pause per entry is stored when the run is scheduled
+// (Go createCancellationPauses); an e2e/cancel event whose id matches the
+// trigger's cancels the run during its sleep, so the SDK is not called again.
+const cancellable = inngest.createFunction(
+  {
+    id: "cancellable",
+    triggers: [{ event: "e2e/cancellable" }],
+    cancelOn: [{ event: "e2e/cancel", if: "async.data.id == event.data.id", timeout: "1h" }],
+  },
+  async ({ event, step }) => {
+    const a = await step.run("a", () => ({ ran: true }));
+    await step.sleep("nap", event.data.sleep);
+    return { a, late: true };
+  },
+);
+
+export const functions = [
+  multiStep,
+  retryThenOk,
+  caught,
+  sleeper,
+  waiter,
+  waiterTimeout,
+  parallel,
+  parallelSleep,
+  parallelError,
+  slow,
+  parallelSlow,
+  invokedChild,
+  invoker,
+  failingChild,
+  invokerCatch,
+  sleepyChild,
+  invokerTimeout,
+  cancellable,
+];
+const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
+
+const port = Number(process.env.PORT);
+createServer((req, res) => {
+  if (req.url.startsWith("/api/inngest")) {
+    if (sleepReturnedAt && !wokeCallAt) wokeCallAt = Date.now();
+    const end = res.end.bind(res);
+    res.end = (chunk, ...rest) => {
+      if (chunk && String(chunk).includes('"op":"Sleep"')) sleepReturnedAt = Date.now();
+      return end(chunk, ...rest);
+    };
+    return handler(req, res);
+  }
+  res.statusCode = 404;
+  res.end();
+}).listen(port, "127.0.0.1", () => console.log(`listening ${port}`));

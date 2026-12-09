@@ -1,0 +1,914 @@
+//! `step.waitForEvent` pauses. Go: handleGeneratorWaitForEvent writes a
+//! state.Pause and a KindPause timeout queue item; event intake
+//! (executor.HandlePauses) evaluates the pause expression against the incoming
+//! event and Resume consumes the pause, saving the event as the step output
+//! and enqueueing the next edge; the timeout item resumes with null.
+//!
+//! Differences: pauses live in SQLite (`native_pauses`) and are matched and
+//! consumed in the intake transaction. There is no separate timeout item: the
+//! successor edge is enqueued when the opcode is handled with the step saved as
+//! `{"data":null}` (the timeout result) and its queue score held at the
+//! timeout. A match rewrites the step output and makes that edge due now; the
+//! timeout is the edge firing while the pause is still pending. Exactly one
+//! queue item exists, and the pause state (pending, consumed, timed_out) is
+//! decided by one conditional UPDATE, so an event and the timeout never both
+//! resume the run.
+//!
+//! A wait inside a parallel batch saves no placeholder: its step is in the
+//! run's pending set and its parked item is the held edge. A match saves the
+//! event, clears the step from pending and, as Go's shouldEnqueueDiscovery,
+//! only wakes the item when nothing else is pending. Resumption runs in the
+//! worker, between queue operations.
+//!
+//! `step.invoke` (Go handleGeneratorInvokeFunction) uses the same pauses with
+//! opcode `InvokeFunction`: event `inngest/function.finished`, expression
+//! `async.data.correlation_id == "<run>.<step>"`. A match resumes with the
+//! finished run's `{"data": result}` or `{"error": error}` (Go
+//! Pause.GetResumeData) and the timeout placeholder is the
+//! InngestInvokeTimeoutError step error (Go handlePauseTimeout).
+//!
+//! Function `cancelOn` (Go createCancellationPauses / HandlePauses with
+//! `pause.Cancel`) writes one cancel pause per `cancel` entry when the run is
+//! scheduled, in the scheduling transaction. A matching event marks it
+//! consumed; the run is then cancelled by the worker from one of its own
+//! queue items (`cancellation_requested`), whose held items the Resumer makes
+//! due (`cancel_wake.lua`). Every pause of a run is removed when it ends.
+use crate::expression::Expression;
+use native_step_state::schedule::ScheduleStoreConfig;
+use redis::aio::MultiplexedConnection;
+use serde_json::Value;
+use sqlx::{Row, SqliteConnection, SqlitePool};
+use std::time::Duration;
+
+const RESUME_SCRIPT: &str = include_str!("pause_resume.lua");
+const CANCEL_WAKE_SCRIPT: &str = include_str!("cancel_wake.lua");
+/// Go consts.CancelTimeout: a cancel pause without `timeout` lasts a year.
+const CANCEL_TIMEOUT_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+/// Go event.FnFinishedName.
+pub(crate) const FUNCTION_FINISHED: &str = "inngest/function.finished";
+/// Valkey step values are read back with a 64 KiB bound.
+const MAX_RESUME_DATA: usize = 65_000;
+/// A matched event whose run state never appears (the run ended first).
+const ABANDON_AFTER_MS: i64 = 60_000;
+/// Redis and the service share a host clock; allow for rounding.
+const CLOCK_SLACK_MS: i64 = 1_000;
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Go state.Pause.Opcode for the pauses this service writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PauseOpcode {
+    WaitForEvent,
+    InvokeFunction,
+}
+
+impl PauseOpcode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitForEvent => "WaitForEvent",
+            Self::InvokeFunction => "InvokeFunction",
+        }
+    }
+
+    /// The step output saved with the held edge, which a match replaces.
+    fn placeholder(opcode: &str) -> &'static str {
+        if opcode == Self::InvokeFunction.as_str() {
+            native_step_state::continuation::INVOKE_TIMEOUT_OUTPUT
+        } else {
+            r#"{"data":null}"#
+        }
+    }
+}
+
+pub(crate) struct NewPause<'a> {
+    pub run_id: &'a str,
+    pub step_id: &'a str,
+    pub function_id: &'a str,
+    pub account_id: &'a str,
+    pub event_name: &'a str,
+    pub expression: Option<&'a str>,
+    /// The run's trigger event JSON, the expression's `event` variable.
+    pub trigger_event: &'a str,
+    pub expires_at_ms: i64,
+    pub opcode: PauseOpcode,
+}
+
+/// Writes the pause and returns its expiry. Idempotent per (run, step): when
+/// the opcode is delivered again the existing pause, state and expiry win (Go
+/// ignores ErrPauseAlreadyExists).
+pub(crate) async fn create(pool: &SqlitePool, pause: &NewPause<'_>) -> Result<i64, sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    Ok(insert(&mut connection, pause).await?.1)
+}
+
+/// Inserts the pause unless (run, step) already has one; returns whether this
+/// call wrote it, and the stored expiry.
+pub(crate) async fn insert(
+    connection: &mut SqliteConnection,
+    pause: &NewPause<'_>,
+) -> Result<(bool, i64), sqlx::Error> {
+    if let Some(expression) = pause.expression
+        && let Err(error) = Expression::parse(expression)
+    {
+        eprintln!(
+            "inngest-service: run {} step {}: {error}; this wait can only time out",
+            pause.run_id, pause.step_id
+        );
+    }
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO native_pauses
+         (run_id, step_id, function_id, account_id, event_name, expression, trigger_event,
+          created_at_ms, expires_at_ms, state, opcode)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+    )
+    .bind(pause.run_id)
+    .bind(pause.step_id)
+    .bind(pause.function_id)
+    .bind(pause.account_id)
+    .bind(pause.event_name)
+    .bind(pause.expression)
+    .bind(pause.trigger_event)
+    .bind(now_ms())
+    .bind(pause.expires_at_ms)
+    .bind(pause.opcode.as_str())
+    .execute(&mut *connection)
+    .await?
+    .rows_affected()
+        == 1;
+    let expires_at_ms = sqlx::query_scalar(
+        "SELECT expires_at_ms FROM native_pauses WHERE run_id = ? AND step_id = ?",
+    )
+    .bind(pause.run_id)
+    .bind(pause.step_id)
+    .fetch_one(&mut *connection)
+    .await?;
+    Ok((inserted, expires_at_ms))
+}
+
+/// Whether the run's pause for `step_id` is a step.invoke.
+pub(crate) async fn is_invoke(
+    pool: &SqlitePool,
+    run_id: &str,
+    step_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let opcode: Option<String> =
+        sqlx::query_scalar("SELECT opcode FROM native_pauses WHERE run_id = ? AND step_id = ?")
+            .bind(run_id)
+            .bind(step_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(opcode.as_deref() == Some(PauseOpcode::InvokeFunction.as_str()))
+}
+
+/// Go state.Pause.GetResumeData: the step data a matched event resumes with.
+/// A waitForEvent resumes with the event; an invoke resumed by
+/// function.finished unwraps it to `{"error": error}` when the invoked run
+/// failed, else `{"data": result}`. With neither field (the run returned
+/// nothing) the event itself is the data, as in Go.
+fn resume_data(opcode: &str, incoming: &Value) -> Value {
+    if opcode == PauseOpcode::InvokeFunction.as_str()
+        && incoming.get("name").and_then(Value::as_str) == Some(FUNCTION_FINISHED)
+        && let Some(data) = incoming.get("data").and_then(Value::as_object)
+    {
+        if let Some(error) = data.get("error") {
+            return serde_json::json!({ "error": error });
+        }
+        if let Some(result) = data.get("result") {
+            return serde_json::json!({ "data": result });
+        }
+    }
+    incoming.clone()
+}
+
+/// Go: executor.HandlePauses for one accepted event. Consumes every pending,
+/// unexpired pause for the event name whose expression is true, in the
+/// caller's transaction. An expression that cannot be parsed or evaluated does
+/// not match (Go logs and skips it). `incoming` is the event as Go's
+/// `Event.Map()`; it is also the step output saved for the SDK.
+///
+/// A cancel pause (Go `pause.Cancel`) is consumed without resume data; the
+/// worker then cancels its run. As in Go handlePause, an event whose internal
+/// ULID does not sort after the run ID (received before the run) never
+/// cancels it.
+pub(crate) async fn match_event(
+    connection: &mut SqliteConnection,
+    incoming: &Value,
+    event_internal_id: &str,
+    now_ms: i64,
+) -> Result<usize, sqlx::Error> {
+    let Some(name) = incoming.get("name").and_then(Value::as_str) else {
+        return Ok(0);
+    };
+    let rows = sqlx::query(
+        "SELECT run_id, step_id, expression, trigger_event, opcode, cancel FROM native_pauses
+         WHERE event_name = ? AND state = 'pending' AND expires_at_ms > ?
+         ORDER BY created_at_ms",
+    )
+    .bind(name)
+    .bind(now_ms)
+    .fetch_all(&mut *connection)
+    .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut consumed = 0;
+    for row in rows {
+        let run_id: String = row.try_get("run_id")?;
+        let step_id: String = row.try_get("step_id")?;
+        let expression: Option<String> = row.try_get("expression")?;
+        let trigger_event: String = row.try_get("trigger_event")?;
+        let opcode: String = row.try_get("opcode")?;
+        let cancel: bool = row.try_get("cancel")?;
+        // Crockford ULID strings sort like their bytes.
+        if cancel && event_internal_id <= run_id.as_str() {
+            continue;
+        }
+        if let Some(expression) = expression {
+            let trigger = serde_json::from_str::<Value>(&trigger_event).unwrap_or(Value::Null);
+            let outcome = Expression::parse(&expression)
+                .and_then(|parsed| parsed.matches(&trigger, incoming));
+            match outcome {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!("inngest-service: run {run_id} step {step_id}: {error}");
+                    continue;
+                }
+            }
+        }
+        if cancel {
+            let cancelled = sqlx::query(
+                "UPDATE native_pauses SET state = 'consumed'
+                 WHERE run_id = ? AND step_id = ? AND state = 'pending'",
+            )
+            .bind(&run_id)
+            .bind(&step_id)
+            .execute(&mut *connection)
+            .await?
+            .rows_affected() as usize;
+            if cancelled > 0 {
+                eprintln!("inngest-service: run {run_id} cancellation requested by {name}");
+            }
+            consumed += cancelled;
+            continue;
+        }
+        let resume_data = resume_data(&opcode, incoming).to_string();
+        if resume_data.len() > MAX_RESUME_DATA {
+            eprintln!(
+                "inngest-service: run {run_id} step {step_id}: matched event is {} bytes, over the {MAX_RESUME_DATA} byte step limit; not resuming",
+                resume_data.len()
+            );
+            continue;
+        }
+        consumed += sqlx::query(
+            "UPDATE native_pauses SET state = 'consumed', resume_data = ?
+             WHERE run_id = ? AND step_id = ? AND state = 'pending'",
+        )
+        .bind(&resume_data)
+        .bind(&run_id)
+        .bind(&step_id)
+        .execute(&mut *connection)
+        .await?
+        .rows_affected() as usize;
+    }
+    Ok(consumed)
+}
+
+/// What a function's `cancel` configuration needs at schedule time.
+pub(crate) struct NewCancellations<'a> {
+    pub run_id: &'a str,
+    pub function_id: &'a str,
+    pub account_id: &'a str,
+    /// The registered function's `cancel` entries.
+    pub cancel: &'a [Value],
+    /// The run's trigger event as Go's `Event.Map()`, the expressions'
+    /// `event` variable.
+    pub trigger_event: &'a Value,
+}
+
+/// Go executor.createCancellationPauses, in the caller's scheduling
+/// transaction: one cancel pause per `cancel` entry, on its event, expiring
+/// at `timeout` (strtimeout.ParseTimeout) or after consts.CancelTimeout.
+///
+/// Go interpolates `event.*` into the expression (expressions.Interpolate)
+/// and skips the pause when the result is the literal `false`. Here the
+/// trigger event is stored with the pause and the expression is evaluated
+/// against it on each match, as for waitForEvent; an expression that does
+/// not read `async` is evaluated now and a false one creates no pause.
+pub(crate) async fn create_cancellations(
+    connection: &mut SqliteConnection,
+    cancellations: &NewCancellations<'_>,
+    now_ms: i64,
+) -> Result<(), sqlx::Error> {
+    let entries = cancellations.cancel;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let trigger_event = cancellations.trigger_event.to_string();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(event_name) = entry.get("event").and_then(Value::as_str) else {
+            continue;
+        };
+        let expression = entry.get("if").and_then(Value::as_str);
+        let expires_at_ms = match entry.get("timeout").and_then(Value::as_str) {
+            // Registration admits only parseable timeouts.
+            Some(timeout) => sdk_transport::wait_for_event::parse_timeout_ms(timeout, now_ms)
+                .unwrap_or(now_ms.saturating_add(CANCEL_TIMEOUT_MS)),
+            None => now_ms.saturating_add(CANCEL_TIMEOUT_MS),
+        };
+        if let Some(expression) = expression {
+            match Expression::parse(expression) {
+                Ok(parsed) => {
+                    if parsed.constant(cancellations.trigger_event) == Some(false) {
+                        continue;
+                    }
+                }
+                Err(error) => eprintln!(
+                    "inngest-service: run {} cancellation {index}: {error}; it can never match",
+                    cancellations.run_id
+                ),
+            }
+        }
+        sqlx::query(
+            "INSERT OR IGNORE INTO native_pauses
+             (run_id, step_id, function_id, account_id, event_name, expression, trigger_event,
+              created_at_ms, expires_at_ms, state, cancel)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1)",
+        )
+        .bind(cancellations.run_id)
+        .bind(format!("cancel:{index}"))
+        .bind(cancellations.function_id)
+        .bind(cancellations.account_id)
+        .bind(event_name)
+        .bind(expression)
+        .bind(&trigger_event)
+        .bind(now_ms)
+        .bind(expires_at_ms)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Whether a matching event has cancelled the run (Go: the run's metadata
+/// is marked cancelled; checked before and after each SDK call here).
+pub(crate) async fn cancellation_requested(
+    pool: &SqlitePool,
+    run_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM native_pauses
+         WHERE run_id = ? AND cancel = 1 AND state = 'consumed')",
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Removes the pauses of a run that has ended, in its finalization
+/// transaction: its cancel pauses, or every pause when it was `cancelled`.
+/// Settled wait/invoke rows of a finished run stay as before.
+pub(crate) async fn remove_run(
+    connection: &mut SqliteConnection,
+    run_id: &str,
+    cancelled: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM native_pauses WHERE run_id = ? AND (cancel = 1 OR ?)")
+        .bind(run_id)
+        .bind(cancelled)
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
+
+struct Consumed {
+    run_id: String,
+    step_id: String,
+    function_id: String,
+    account_id: String,
+    resume_data: String,
+    created_at_ms: i64,
+    opcode: String,
+}
+
+/// Decides timeouts and moves consumed pauses into run state in Valkey. Owned
+/// by the worker, which keeps one connection.
+pub(crate) struct Resumer {
+    pool: SqlitePool,
+    config: ScheduleStoreConfig,
+    connection: Option<MultiplexedConnection>,
+}
+
+impl Resumer {
+    pub(crate) fn new(pool: SqlitePool, config: ScheduleStoreConfig) -> Self {
+        Self {
+            pool,
+            config,
+            connection: None,
+        }
+    }
+
+    /// Called by the worker before each claim, so a held item that is about to
+    /// become due has a decided pause: still pending ones whose timeout has
+    /// come are timed out (Go: ResumePauseTimeout; the step result is `null`),
+    /// then consumed ones are applied while no item of theirs is leased.
+    pub(crate) async fn settle_due(&mut self) -> Result<(), String> {
+        let due = now_ms() + CLOCK_SLACK_MS;
+        let any: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_pauses
+             WHERE state = 'pending' AND expires_at_ms <= ?)",
+        )
+        .bind(due)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| format!("read due pauses: {error}"))?;
+        if any {
+            // An expired cancel pause simply ends (Go: the pause expires and
+            // is deleted; nothing resumes).
+            sqlx::query(
+                "DELETE FROM native_pauses
+                 WHERE cancel = 1 AND state = 'pending' AND expires_at_ms <= ?",
+            )
+            .bind(due)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| format!("expire cancel pauses: {error}"))?;
+            sqlx::query(
+                "UPDATE native_pauses SET state = 'timed_out', applied = 1
+                 WHERE cancel = 0 AND state = 'pending' AND expires_at_ms <= ?",
+            )
+            .bind(due)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| format!("time out pauses: {error}"))?;
+        }
+        self.wake_cancelled().await?;
+        self.resume_consumed().await
+    }
+
+    /// Makes the held items of cancelled runs due, so the worker claims one
+    /// and finalizes the run as cancelled. Repeated until the run ends (its
+    /// pauses are then removed): an item enqueued by a step that was in
+    /// flight when the cancellation matched is woken the same way.
+    async fn wake_cancelled(&mut self) -> Result<(), String> {
+        let runs: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT run_id, function_id, account_id FROM native_pauses
+             WHERE cancel = 1 AND state = 'consumed'
+             GROUP BY run_id ORDER BY min(created_at_ms) LIMIT 64",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| format!("read cancelled runs: {error}"))?;
+        for (run, function, account) in runs {
+            let connection = self.connection().await?;
+            let result = redis::Script::new(CANCEL_WAKE_SCRIPT)
+                .key("{queue}:queue:item")
+                .key(format!("{{queue}}:queue:sorted:{function}"))
+                .key(format!("{{queue}}:idx:run:{run}"))
+                .key(format!("{{queue}}:queue:status:{function}:in-progress"))
+                .key("{queue}:partition:sorted")
+                .key(format!("{{queue}}:accounts:{account}:partition:sorted"))
+                .key("{queue}:accounts:sorted")
+                .key(format!("{{queue}}:queue:status:{function}:start"))
+                .arg(&function)
+                .arg(&account)
+                .invoke_async::<i64>(connection)
+                .await;
+            match result {
+                Ok(0) => {}
+                Ok(woken) => {
+                    eprintln!("inngest-service: run {run} cancelled; {woken} held item(s) due now")
+                }
+                Err(error) => {
+                    self.connection = None;
+                    return Err(format!("wake cancelled run {run}: {error}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn connection(&mut self) -> Result<&mut MultiplexedConnection, String> {
+        if self.connection.is_none() {
+            self.connection = Some(connect(&self.config).await?);
+        }
+        Ok(self.connection.as_mut().expect("connected above"))
+    }
+
+    /// Applies matched events that are not yet in run state, waking the held
+    /// edge so the run continues now rather than at the timeout. Go: Resume.
+    async fn resume_consumed(&mut self) -> Result<(), String> {
+        for pause in self.consumed().await? {
+            self.apply(&pause).await?;
+        }
+        Ok(())
+    }
+
+    async fn consumed(&self) -> Result<Vec<Consumed>, String> {
+        let rows = sqlx::query(
+            "SELECT run_id, step_id, function_id, account_id, resume_data, created_at_ms, opcode
+             FROM native_pauses
+             WHERE cancel = 0 AND state = 'consumed' AND applied = 0
+             ORDER BY created_at_ms LIMIT 64",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| format!("read consumed pauses: {error}"))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(Consumed {
+                    run_id: row.try_get("run_id")?,
+                    step_id: row.try_get("step_id")?,
+                    function_id: row.try_get("function_id")?,
+                    account_id: row.try_get("account_id")?,
+                    resume_data: row.try_get("resume_data")?,
+                    created_at_ms: row.try_get("created_at_ms")?,
+                    opcode: row.try_get("opcode")?,
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(|error| format!("decode consumed pause: {error}"))
+    }
+
+    async fn apply(&mut self, pause: &Consumed) -> Result<(), String> {
+        let Consumed {
+            run_id,
+            step_id,
+            function_id,
+            account_id,
+            resume_data,
+            created_at_ms,
+            opcode,
+        } = pause;
+        let reply = self
+            .run_script(
+                run_id,
+                step_id,
+                function_id,
+                account_id,
+                resume_data,
+                PauseOpcode::placeholder(opcode),
+            )
+            .await?;
+        let applied = match reply.as_str() {
+            "WOKEN" | "NOT_WOKEN" => 1,
+            // The step is saved with the held edge; absent only until the
+            // continuation lands, or for good when the run ended first.
+            "NO_STEP" if now_ms() - created_at_ms > ABANDON_AFTER_MS => 2,
+            "NO_STEP" | "LEASED" => return Ok(()),
+            other => {
+                eprintln!("inngest-service: run {run_id} step {step_id}: pause resume {other}");
+                2
+            }
+        };
+        sqlx::query(
+            "UPDATE native_pauses SET applied = ? WHERE run_id = ? AND step_id = ? AND applied = 0",
+        )
+        .bind(applied)
+        .bind(run_id)
+        .bind(step_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| format!("mark pause applied: {error}"))?;
+        if reply == "WOKEN" {
+            eprintln!("inngest-service: run {run_id} step {step_id} resumed by event");
+        }
+        Ok(())
+    }
+
+    async fn run_script(
+        &mut self,
+        run: &str,
+        step: &str,
+        function: &str,
+        account: &str,
+        data: &str,
+        placeholder: &str,
+    ) -> Result<String, String> {
+        let connection = self.connection().await?;
+        let result = redis::Script::new(RESUME_SCRIPT)
+            .key(format!("{{estate:{run}}}:actions:{function}:{run}"))
+            .key(format!("{{estate:{run}}}:metadata:{run}"))
+            .key("{queue}:queue:item")
+            .key(format!("{{queue}}:queue:sorted:{function}"))
+            .key(format!("{{queue}}:idx:run:{run}"))
+            .key(format!("{{queue}}:queue:status:{function}:in-progress"))
+            .key("{queue}:partition:sorted")
+            .key(format!("{{queue}}:accounts:{account}:partition:sorted"))
+            .key("{queue}:accounts:sorted")
+            .key(format!("{{estate:{run}}}:pending:{function}:{run}"))
+            .key(format!("{{estate:{run}}}:stack:{run}"))
+            .arg(step)
+            .arg(data)
+            .arg(function)
+            .arg(account)
+            .arg(placeholder)
+            .invoke_async::<String>(connection)
+            .await;
+        match result {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                // Reconnect on the next attempt.
+                self.connection = None;
+                Err(format!("resume pause of run {run}: {error}"))
+            }
+        }
+    }
+}
+
+async fn connect(config: &ScheduleStoreConfig) -> Result<MultiplexedConnection, String> {
+    use redis::IntoConnectionInfo;
+    let mut auth = redis::RedisConnectionInfo::default()
+        .set_password(&config.password)
+        .set_protocol(redis::ProtocolVersion::RESP2)
+        .set_skip_set_lib_name();
+    if let Some(username) = &config.username {
+        auth = auth.set_username(username);
+    }
+    let info = (config.address.ip().to_string(), config.address.port())
+        .into_connection_info()
+        .map_err(|error| format!("pause valkey address: {error}"))?
+        .set_redis_settings(auth);
+    let client = redis::Client::open(info).map_err(|error| format!("pause valkey: {error}"))?;
+    let settings = redis::AsyncConnectionConfig::new()
+        .set_response_timeout(Some(Duration::from_secs(2)))
+        .set_connection_timeout(Some(Duration::from_secs(2)));
+    client
+        .get_multiplexed_async_connection_with_config(&settings)
+        .await
+        .map_err(|error| format!("pause valkey connect: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An event ULID that sorts after every test run ID.
+    const EVENT: &str = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ";
+
+    async fn pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../native_migrations/000007_pauses.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../native_migrations/000008_invoke_pauses.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Migration 9's pause part; the rest rewrites terminal triggers.
+        let cancellations = include_str!("../native_migrations/000009_cancellations.sql")
+            .split("DROP TRIGGER")
+            .next()
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(cancellations))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool
+    }
+
+    fn pause<'a>(run: &'a str, expression: Option<&'a str>, expires: i64) -> NewPause<'a> {
+        NewPause {
+            run_id: run,
+            step_id: "wait",
+            function_id: "fn",
+            account_id: "acct",
+            event_name: "e2e/continue",
+            expression,
+            trigger_event: r#"{"name":"e2e/start","data":{"id":"u1"}}"#,
+            expires_at_ms: expires,
+            opcode: PauseOpcode::WaitForEvent,
+        }
+    }
+
+    async fn state(pool: &SqlitePool, run: &str) -> (String, Option<String>) {
+        sqlx::query_as("SELECT state, resume_data FROM native_pauses WHERE run_id = ?")
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn event_consumes_only_matching_pending_pauses() {
+        let pool = pool().await;
+        let later = now_ms() + 60_000;
+        create(
+            &pool,
+            &pause("r-match", Some("event.data.id == async.data.id"), later),
+        )
+        .await
+        .unwrap();
+        create(
+            &pool,
+            &pause("r-other", Some("event.data.id == async.data.id"), later),
+        )
+        .await
+        .unwrap();
+        create(&pool, &pause("r-open", None, later)).await.unwrap();
+        create(
+            &pool,
+            &pause("r-unsupported", Some("size(async.data.id) > 0"), later),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE native_pauses SET trigger_event = ? WHERE run_id = 'r-other'")
+            .bind(r#"{"data":{"id":"u9"}}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let wrong_name = json!({"name":"e2e/other","data":{"id":"u1"}});
+        let event = json!({"name":"e2e/continue","data":{"id":"u1"},"id":"x"});
+        let mut connection = pool.acquire().await.unwrap();
+        assert_eq!(
+            match_event(&mut connection, &wrong_name, EVENT, now_ms())
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            match_event(&mut connection, &event, EVENT, now_ms())
+                .await
+                .unwrap(),
+            2
+        );
+        // A consumed pause is not matched again.
+        assert_eq!(
+            match_event(&mut connection, &event, EVENT, now_ms())
+                .await
+                .unwrap(),
+            0
+        );
+        drop(connection);
+        let (matched, data) = state(&pool, "r-match").await;
+        assert_eq!(matched, "consumed");
+        assert_eq!(
+            serde_json::from_str::<Value>(&data.unwrap()).unwrap(),
+            event
+        );
+        assert_eq!(state(&pool, "r-open").await.0, "consumed");
+        assert_eq!(state(&pool, "r-other").await.0, "pending");
+        assert_eq!(state(&pool, "r-unsupported").await.0, "pending");
+    }
+
+    #[tokio::test]
+    async fn expired_or_timed_out_pauses_do_not_match() {
+        let pool = pool().await;
+        create(&pool, &pause("r-expired", None, now_ms() - 1))
+            .await
+            .unwrap();
+        create(&pool, &pause("r-timed-out", None, now_ms() + 60_000))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_pauses SET state = 'timed_out' WHERE run_id = 'r-timed-out'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let event = json!({"name":"e2e/continue","data":{}});
+        let mut connection = pool.acquire().await.unwrap();
+        assert_eq!(
+            match_event(&mut connection, &event, EVENT, now_ms())
+                .await
+                .unwrap(),
+            0
+        );
+        drop(connection);
+        assert_eq!(state(&pool, "r-expired").await.0, "pending");
+        assert_eq!(state(&pool, "r-timed-out").await.0, "timed_out");
+    }
+
+    async fn cancel(pool: &SqlitePool, run: &str, cancel: Value, trigger: Value) {
+        let mut connection = pool.acquire().await.unwrap();
+        create_cancellations(
+            &mut connection,
+            &NewCancellations {
+                run_id: run,
+                function_id: "fn",
+                account_id: "acct",
+                cancel: cancel.as_array().unwrap(),
+                trigger_event: &trigger,
+            },
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_pauses_follow_create_cancellation_pauses() {
+        // Go createCancellationPauses: one pause per entry, default timeout a
+        // year, `timeout` parsed from now, and none when the expression only
+        // reads the trigger event and is false.
+        let pool = pool().await;
+        let trigger = json!({"name":"app/start","data":{"id":"u1"}});
+        cancel(
+            &pool,
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            json!([
+                {"event":"app/cancel","if":"event.data.id == async.data.id"},
+                {"event":"app/stop","timeout":"1h"},
+                {"event":"app/never","if":"event.data.id == 'other'"},
+            ]),
+            trigger,
+        )
+        .await;
+        let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+            "SELECT step_id, event_name, expires_at_ms - created_at_ms, cancel
+             FROM native_pauses ORDER BY step_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("cancel:0".into(), "app/cancel".into(), CANCEL_TIMEOUT_MS, 1),
+                ("cancel:1".into(), "app/stop".into(), 3_600_000, 1),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn matching_event_requests_cancellation_of_older_runs_only() {
+        let pool = pool().await;
+        let trigger = json!({"name":"app/start","data":{"id":"u1"}});
+        let entry = json!([{"event":"app/cancel","if":"event.data.id == async.data.id"}]);
+        let (older, newer) = ("01AAAAAAAAAAAAAAAAAAAAAAAA", "01CCCCCCCCCCCCCCCCCCCCCCCC");
+        cancel(&pool, older, entry.clone(), trigger.clone()).await;
+        cancel(&pool, newer, entry, trigger).await;
+        let event_between = "01BBBBBBBBBBBBBBBBBBBBBBBB";
+        let mut connection = pool.acquire().await.unwrap();
+        let other = json!({"name":"app/cancel","data":{"id":"u2"}});
+        assert_eq!(
+            match_event(&mut connection, &other, EVENT, now_ms())
+                .await
+                .unwrap(),
+            0
+        );
+        let matching = json!({"name":"app/cancel","data":{"id":"u1"}});
+        // Go handlePause: an event received before the run never cancels it.
+        assert_eq!(
+            match_event(&mut connection, &matching, event_between, now_ms())
+                .await
+                .unwrap(),
+            1
+        );
+        drop(connection);
+        assert!(cancellation_requested(&pool, older).await.unwrap());
+        assert!(!cancellation_requested(&pool, newer).await.unwrap());
+        // The run's end removes its pauses.
+        let mut connection = pool.acquire().await.unwrap();
+        remove_run(&mut connection, older, false).await.unwrap();
+        drop(connection);
+        assert!(!cancellation_requested(&pool, older).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn expired_cancel_pauses_are_removed() {
+        let pool = pool().await;
+        cancel(
+            &pool,
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            json!([{"event":"app/cancel"}]),
+            json!({"name":"app/start","data":{}}),
+        )
+        .await;
+        sqlx::query("UPDATE native_pauses SET expires_at_ms = ?")
+            .bind(now_ms() - 1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let config = ScheduleStoreConfig {
+            address: "127.0.0.1:1".parse().unwrap(),
+            username: None,
+            password: String::new(),
+        };
+        let mut resumer = Resumer::new(pool.clone(), config);
+        resumer.settle_due().await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_pauses")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn create_is_idempotent_and_keeps_the_first_expiry() {
+        let pool = pool().await;
+        let first = create(&pool, &pause("r", None, 1_000_000)).await.unwrap();
+        let second = create(&pool, &pause("r", None, 2_000_000)).await.unwrap();
+        assert_eq!((first, second), (1_000_000, 1_000_000));
+    }
+}

@@ -1,0 +1,294 @@
+[
+  {
+    "after": {
+      "{queue}:accounts:00000000-0000-4000-a000-000000000000:partition:sorted": {
+        "expire_at_ms": -1,
+        "type": "zset",
+        "value": [
+          "00000000-0000-0000-0000-000000000001",
+          "1700000000"
+        ]
+      },
+      "{queue}:accounts:00000000-0000-4000-a000-000000000000:shadows:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:accounts:shadows:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:accounts:sorted": {
+        "expire_at_ms": -1,
+        "type": "zset",
+        "value": [
+          "00000000-0000-4000-a000-000000000000",
+          "1700000000"
+        ]
+      },
+      "{queue}:backlog:sorted:fn:00000000-0000-0000-0000-000000000001": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:backlogs": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:concurrency:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:idx:run:01HF7YAT000000000000000001": {
+        "expire_at_ms": -1,
+        "type": "zset",
+        "value": [
+          "oracle-item",
+          "1700000000000"
+        ]
+      },
+      "{queue}:partition:item": {
+        "expire_at_ms": -1,
+        "type": "hash",
+        "value": {
+          "00000000-0000-0000-0000-000000000001": "{\"id\":\"00000000-0000-0000-0000-000000000001\",\"forceAtMS\":0}"
+        }
+      },
+      "{queue}:partition:sorted": {
+        "expire_at_ms": -1,
+        "type": "zset",
+        "value": [
+          "00000000-0000-0000-0000-000000000001",
+          "1700000000"
+        ]
+      },
+      "{queue}:queue:item": {
+        "expire_at_ms": -1,
+        "type": "hash",
+        "value": {
+          "oracle-item": "{\"id\":\"oracle-item\",\"at\":1700000000000,\"wt\":1700000000000,\"wfID\":\"00000000-0000-0000-0000-000000000001\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"genID\":5,\"data\":{\"groupID\":\"11111111-1111-4111-8111-111111111111\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"kind\":\"edge\",\"identifier\":{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0},\"atts\":1,\"maxAtts\":4,\"payload\":{\"edge\":{\"incoming\":\"step\",\"outgoing\":\"first\"}},\"pf\":0},\"eat\":1700000000000}"
+        }
+      },
+      "{queue}:queue:item:peek:oracle-item": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:queue:seen:oracle-item": {
+        "expire_at_ms": 2000000000000,
+        "type": "string",
+        "value": "seen"
+      },
+      "{queue}:queue:sorted:00000000-0000-0000-0000-000000000001": {
+        "expire_at_ms": -1,
+        "type": "zset",
+        "value": [
+          "oracle-item",
+          "1700000000000"
+        ]
+      },
+      "{queue}:queue:status:00000000-0000-0000-0000-000000000001:in-progress": {
+        "expire_at_ms": -1,
+        "type": "zset",
+        "value": [
+          "oracle-item",
+          "1700000000000"
+        ]
+      },
+      "{queue}:scavenger:00000000-0000-0000-0000-000000000001:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:shadow:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:shadow:sorted:00000000-0000-0000-0000-000000000001": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:shadows": {
+        "expire_at_ms": -2,
+        "type": "none"
+      }
+    },
+    "args": [
+      "oracle-item",
+      "{\"id\":\"oracle-item\",\"at\":1700000000000,\"wt\":1700000000000,\"wfID\":\"00000000-0000-0000-0000-000000000001\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"genID\":5,\"data\":{\"groupID\":\"11111111-1111-4111-8111-111111111111\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"kind\":\"edge\",\"identifier\":{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0},\"atts\":1,\"maxAtts\":4,\"payload\":{\"edge\":{\"incoming\":\"step\",\"outgoing\":\"first\"}},\"pf\":0},\"eat\":1700000000000}",
+      "1700000000000",
+      "00000000-0000-4000-a000-000000000000",
+      "00000000-0000-0000-0000-000000000001",
+      "{\"id\":\"00000000-0000-0000-0000-000000000001\",\"wid\":\"00000000-0000-0000-0000-000000000001\",\"aID\":\"00000000-0000-4000-a000-000000000000\",\"last\":0,\"forceAtMS\":0}",
+      "1700000000000",
+      "0",
+      "{\"id\":\"00000000-0000-0000-0000-000000000001\",\"fv\":1,\"fid\":\"00000000-0000-0000-0000-000000000001\",\"eid\":\"00000000-0000-4000-b000-000000000000\",\"aid\":\"00000000-0000-4000-a000-000000000000\"}",
+      "fn:00000000-0000-0000-0000-000000000001",
+      "{\"id\":\"fn:00000000-0000-0000-0000-000000000001\",\"sid\":\"00000000-0000-0000-0000-000000000001\",\"fv\":1}"
+    ],
+    "before": {
+      "{queue}:accounts:00000000-0000-4000-a000-000000000000:partition:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:accounts:00000000-0000-4000-a000-000000000000:shadows:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:accounts:shadows:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:accounts:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:backlog:sorted:fn:00000000-0000-0000-0000-000000000001": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:backlogs": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:concurrency:sorted": {
+        "expire_at_ms": -1,
+        "type": "zset",
+        "value": [
+          "00000000-0000-0000-0000-000000000001",
+          "1700000010000"
+        ]
+      },
+      "{queue}:idx:run:01HF7YAT000000000000000001": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:partition:item": {
+        "expire_at_ms": -1,
+        "type": "hash",
+        "value": {
+          "00000000-0000-0000-0000-000000000001": "{\"id\":\"00000000-0000-0000-0000-000000000001\",\"forceAtMS\":0}"
+        }
+      },
+      "{queue}:partition:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:queue:item": {
+        "expire_at_ms": -1,
+        "type": "hash",
+        "value": {
+          "oracle-item": "{\"id\":\"oracle-item\",\"pt\":1699999999900,\"at\":1699999999000,\"wt\":1699999999000,\"wfID\":\"00000000-0000-0000-0000-000000000001\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"leaseID\":\"01HF7YAT000000000000000009\",\"genID\":4,\"data\":{\"groupID\":\"11111111-1111-4111-8111-111111111111\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"kind\":\"edge\",\"identifier\":{\"runID\":\"01HF7YAT000000000000000001\",\"wID\":\"00000000-0000-0000-0000-000000000001\",\"wv\":1,\"evtID\":\"01HF7YAT000000000000000002\",\"eventIDs\":[\"01HF7YAT000000000000000002\"],\"aID\":\"00000000-0000-4000-a000-000000000000\",\"wsID\":\"00000000-0000-4000-b000-000000000000\",\"appID\":\"00000000-0000-4000-c000-000000000000\",\"pf\":0},\"atts\":1,\"maxAtts\":4,\"payload\":{\"edge\":{\"incoming\":\"step\",\"outgoing\":\"first\"}},\"pf\":0},\"rf\":\"prior\",\"rat\":1699999998000,\"eat\":1699999998000}"
+        }
+      },
+      "{queue}:queue:item:peek:oracle-item": {
+        "expire_at_ms": -1,
+        "type": "string",
+        "value": "123"
+      },
+      "{queue}:queue:seen:oracle-item": {
+        "expire_at_ms": 2000000000000,
+        "type": "string",
+        "value": "seen"
+      },
+      "{queue}:queue:sorted:00000000-0000-0000-0000-000000000001": {
+        "expire_at_ms": -1,
+        "type": "zset",
+        "value": [
+          "oracle-item",
+          "1700000000000"
+        ]
+      },
+      "{queue}:queue:status:00000000-0000-0000-0000-000000000001:in-progress": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:scavenger:00000000-0000-0000-0000-000000000001:sorted": {
+        "expire_at_ms": -1,
+        "type": "zset",
+        "value": [
+          "oracle-item",
+          "1700000010000"
+        ]
+      },
+      "{queue}:shadow:sorted": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:shadow:sorted:00000000-0000-0000-0000-000000000001": {
+        "expire_at_ms": -2,
+        "type": "none"
+      },
+      "{queue}:shadows": {
+        "expire_at_ms": -2,
+        "type": "none"
+      }
+    },
+    "expanded_script": "--[[\n\nRe-enqueus a queue item within its queue, removing any lease.\n\nOutput:\n  0: Successfully re-enqueued item\n  1: Queue item not found\n  2: Successfully re-queued to backlog -- TODO: this should be a temporary status\n]]\n\nlocal queueKey                = KEYS[1] -- queue:item - hash: { $itemID: $item }\nlocal keyPartitionMap         = KEYS[2] -- partition:item - hash: { $workflowID: $partition }\nlocal keyScavengerEntrypoint  = KEYS[3]\n\nlocal keyGlobalPointer        = KEYS[4] -- partition:sorted - zset\nlocal keyGlobalAccountPointer = KEYS[5] -- accounts:sorted - zset\nlocal keyAccountPartitions    = KEYS[6] -- accounts:$accountID:partition:sorted\n\nlocal keyReadyQueue           = KEYS[7] -- queue:sorted:$workflowID - zset\n\nlocal keyBacklogSet                      = KEYS[8]          -- backlog:sorted:\u003cbacklogID\u003e - zset\nlocal keyBacklogMeta                     = KEYS[9]          -- backlogs - hash\nlocal keyGlobalShadowPartitionSet        = KEYS[10]          -- shadow:sorted\nlocal keyShadowPartitionSet              = KEYS[11]          -- shadow:sorted:\u003cfnID|queueName\u003e - zset\nlocal keyShadowPartitionMeta             = KEYS[12]          -- shadows\nlocal keyGlobalAccountShadowPartitionSet = KEYS[13]\nlocal keyAccountShadowPartitionSet       = KEYS[14]\n\nlocal keyPartitionScavengerIndex  = KEYS[15]\n\nlocal keyEarliestPeekTime     = KEYS[16]\n\nlocal keyItemIndexA           = KEYS[17]          -- custom item index 1\nlocal keyItemIndexB           = KEYS[18]          -- custom item index 2\n\nlocal queueID             = ARGV[1]           -- id\nlocal queueItem           = ARGV[2]\nlocal queueScore          = tonumber(ARGV[3]) -- vesting time, in ms\nlocal accountID           = ARGV[4]\nlocal partitionID         = ARGV[5]\nlocal partitionItem       = ARGV[6]\n\nlocal nowMS               = tonumber(ARGV[7]) -- now in ms\n\n-- Key queues v2\nlocal requeueToBacklog\t\t\t\t= tonumber(ARGV[8])\nlocal shadowPartitionItem     = ARGV[9]\nlocal backlogID               = ARGV[10]\nlocal backlogItem             = ARGV[11]\n\n-- gets a decoded queue item\nlocal function get_queue_item(queueKey, queueID)\n\tlocal fetched = redis.call(\"HGET\", queueKey, queueID)\n\tif fetched ~= false then\n\t\treturn cjson.decode(fetched)\n\tend\n\treturn nil\nend\n\n-- gets a decoded partition item\nlocal function get_partition_item(partitionKey, id)\n\tlocal fetched = redis.call(\"HGET\", partitionKey, id)\n\tif fetched ~= false then\n\t\treturn cjson.decode(fetched)\n\tend\n\treturn nil\nend\n\nlocal function get_shadow_partition_item(keyShadowPartitionMetaHash, id)\n\tlocal fetched = redis.call(\"HGET\", keyShadowPartitionMetaHash, id)\n\tif fetched ~= false then\n\t\treturn cjson.decode(fetched)\n\tend\n\treturn nil\nend\n\n-- This function updates a function's place in the pointer queue to the given\n-- score.  This score should almost always be the value from `get_fn_partition_score`.\n-- It's a separate function as \u003e 1 pointer queue may be updated at a time.\nlocal function update_pointer_score_to(fnID, pointerQueueKey, updateTo)\n    -- Only update if set.\n    if updateTo \u003e 0 then\n        redis.call(\"ZADD\", pointerQueueKey, updateTo, fnID)\n    end\nend\n\n-- get_converted_earliest_pointer_score returns a high-precision queue's earliest job as a score for pointer queues.\n-- Note: This operation converts high-precision item scores to lower-precision pointer scores. DO NOT USE FOR FUNCTION QUEUES.\n-- This returns 0 if there are no scores available.\nlocal function get_converted_earliest_pointer_score(keyQueueSet)\n    local earliestScore = redis.call(\"ZRANGE\", keyQueueSet, \"-inf\", \"+inf\", \"BYSCORE\", \"LIMIT\", 0, 1, \"WITHSCORES\")\n    if earliestScore == nil or earliestScore == false or earliestScore[2] == nil then\n        return 0\n    end\n    -- queues are ordered by ms precision, whereas pointers are second precision.\n    -- earliest is a table containing {item, score}\n    return math.floor(tonumber(earliestScore[2]) / 1000)\nend\n\n\n-- get_earliest_pointer_score returns a pointer queue's earlies score. This is usually a timestamp in second precision.\n-- Note: NEVER use this for high-precision scores found in function queues. This may only be used for other pointer queues.\n-- This returns 0 if there are no scores available.\nlocal function get_earliest_pointer_score(keyPointerQueueSet)\n    local earliestScore = redis.call(\"ZRANGE\", keyPointerQueueSet, \"-inf\", \"+inf\", \"BYSCORE\", \"LIMIT\", 0, 1, \"WITHSCORES\")\n    if earliestScore == nil or earliestScore == false or earliestScore[2] == nil then\n        return 0\n    end\n    -- queues are ordered by ms precision, whereas pointers are second precision.\n    -- earliest is a table containing {item, score}\n    return tonumber(earliestScore[2])\nend\n\n-- get_earliest_score returns the earliest score in a given set.\nlocal function get_earliest_score(keyQueueSet)\n    local earliestScore = redis.call(\"ZRANGE\", keyQueueSet, \"-inf\", \"+inf\", \"BYSCORE\", \"LIMIT\", 0, 1, \"WITHSCORES\")\n    if earliestScore == nil or earliestScore == false or earliestScore[2] == nil then\n        return 0\n    end\n    -- earliest is a table containing {item, score}\n    return tonumber(earliestScore[2])\nend\n\nlocal function ends_with(str, ending)\n   return ending == \"\" or str:sub(-#ending) == ending\nend\n\n-- used to ensure that keys don't terminate in a specific string, but still exist.\nlocal function exists_without_ending(str, ending)\n   return str ~= \"\" and str ~= nil and ends_with(str, ending) == false\nend\n\nlocal function account_is_set(keyAccountPartitions)\n  return exists_without_ending(keyAccountPartitions, \"accounts:00000000-0000-0000-0000-000000000000:partition:sorted\") == true\nend\n\n\n-- This function updates account queues\n-- Requires: update_pointer_score.lua, ends_with.lua\nlocal function update_account_queues(keyGlobalAccountPointer, keyAccountPartitions, partitionID, accountId, score)\n  -- we might be leasing an \"old\" partition which doesn't store the account\n  if account_is_set(keyAccountPartitions) == true then\n    update_pointer_score_to(partitionID, keyAccountPartitions, score)\n\n    -- Upsert global accounts to _earliest_ score\n    local earliestPartitionScoreInAccount = get_earliest_pointer_score(keyAccountPartitions)\n    update_pointer_score_to(accountId, keyGlobalAccountPointer, earliestPartitionScoreInAccount)\n  end\nend\n\n-- This function updates account shadow partition queues\n-- Requires: update_pointer_score.lua, ends_with.lua\nlocal function update_account_shadow_queues(keyGlobalAccountShadowPartitionSet, keyAccountShadowPartitionSet, partitionID, accountID, score)\n  -- we might be leasing a system partition which doesn't store the account\n  if exists_without_ending(keyAccountShadowPartitionSet, \":-\") == true then\n    update_pointer_score_to(partitionID, keyAccountShadowPartitionSet, score)\n\n    -- Upsert global accounts to _earliest_ score\n    local earliestPartitionScoreInAccount = get_earliest_score(keyAccountShadowPartitionSet)\n    update_pointer_score_to(accountID, keyGlobalAccountShadowPartitionSet, earliestPartitionScoreInAccount)\n  end\nend\n\n-- gets a decoded partition item\nlocal function enqueue_get_partition_item(partitionKey, id)\n\tlocal fetched = redis.call(\"HGET\", partitionKey, id)\n\tif fetched ~= false then\n\t\treturn cjson.decode(fetched)\n\tend\n\treturn nil\nend\n\nlocal function enqueue_to_partition(keyPartitionSet, partitionID, partitionItem, keyPartitionMap, keyGlobalPointer, keyGlobalAccountPointer, keyAccountPartitions, queueScore, queueID, partitionTime, nowMS, accountID)\n\tif partitionID == \"\" then\n\t\t-- This is a blank partition, so don't even bother.  This allows us to pre-allocate\n\t\t-- 3 partitions per item, even if an item only needs a single partition.\n\t\treturn\n\tend\n\n\t-- Push the queue item's ID to the given partition set.\n\tredis.call(\"ZADD\", keyPartitionSet, queueScore, queueID)\n\n\t-- NOTE: For backwards compatibility, if a function has no concurrency or throttling keys its\n\t--       partition set is \"{q:v1}:queue:sorted:$workflowID\", and the member stored in the global\n\t--       set of functions is *just* the workflow ID.\n\t--\n\t--       For new key-based queues, we actually store the entire redis key here.  Much better.\n\t--\n\t--       Because of this discrepancy, we have to pass in a \"partitionID\" to this function so\n\t--       that we can properly do backcompat in the global queue of queues.\n\tredis.call(\"HSETNX\", keyPartitionMap, partitionID, partitionItem) -- store the partition\n\n\t-- Potentially update the global queue of queues (global partitions).\n\tlocal currentScore = redis.call(\"ZSCORE\", keyGlobalPointer, partitionID)\n\tif currentScore == false or tonumber(currentScore) \u003e partitionTime then\n\t\t-- In this case, we're enqueueing something earlier than we previously had in\n\t\t-- the current queue/partition.  To this effect, we need to:\n\t\t--   1. Update the queue of queues.\n\t\t--   2. Track some metadata in the current queue/partition item, because of things.\n\n\t\t-- Get the partition item, so that we can keep the last lease score.\n\t\tlocal existing = enqueue_get_partition_item(keyPartitionMap, partitionID)\n\t\t-- NOTE: There's a concept of \"forcing\" a partition not to be evaluated until a\n\t\t--       specific time.  We want to do this to reduce contention.  It makes sense.\n\t\t--       Trust me.\n\t\t--\n\t\t--       Because of this, we don't want to continually update the global order if\n\t\t--       we've forced a partition to have a delay.\n\t\t--\n\t\t--       Here, we do those checks.\n\n\t\tif nowMS == nil or nowMS == false or existing == false or existing == nil or existing.forceAtMS == nil or nowMS \u003e tonumber(existing.forceAtMS) then\n\t\t\t-- If the current time is before the force stuff, don't bother.  Here, we\n\t\t\t-- are guaranteed that we've already passed the force delay.\n\t\t\t--\n\t\t\t-- This is the case when there's no force delay or we've waited enough time.\n\t\t\t-- So, update the global index such that this partition is found, plz. Tyvm!!\n\t\t\tupdate_pointer_score_to(partitionID, keyGlobalPointer, partitionTime)\n\t\t\tupdate_account_queues(keyGlobalAccountPointer, keyAccountPartitions, partitionID, accountID, partitionTime)\n\t\tend\n\tend\nend\n\nlocal function enqueue_to_backlog(keyBacklogSet, backlogID, backlogItem, partitionID, shadowPartitionItem, partitionItem, keyPartitionMap, keyBacklogMeta, keyGlobalShadowPartitionSet, keyShadowPartitionMeta, keyShadowPartitionSet, keyGlobalAccountShadowPartitionSet, keyAccountShadowPartitionSet, queueScore, queueID, partitionTime, nowMS, accountID)\n\t-- Push the queue item's ID to the given backlog set\n\tredis.call(\"ZADD\", keyBacklogSet, queueScore, queueID)\n\n\t-- Store partition if not exists\n\tredis.call(\"HSETNX\", keyPartitionMap, partitionID, partitionItem)\n\n\t-- Store backlog if not exists\n\tredis.call(\"HSETNX\", keyBacklogMeta, backlogID, backlogItem)\n\n\t-- Store shadow partition if not exists\n  if redis.call(\"HSETNX\", keyShadowPartitionMeta, partitionID, shadowPartitionItem) == 0 then\n    local existingPartitionItem = cjson.decode(redis.call(\"HGET\", keyShadowPartitionMeta, partitionID))\n    local latestPartitionItem = cjson.decode(shadowPartitionItem)\n    if existingPartitionItem.fv == false or existingPartitionItem.fv == nil or existingPartitionItem.fv \u003c latestPartitionItem.fv then\n      -- Update to current limits if exists, keep leaseID\n      -- transfer lease and use newest information otherwise\n      latestPartitionItem.leaseID = existingPartitionItem.leaseID\n\n      redis.call(\"HSET\", keyShadowPartitionMeta, partitionID, cjson.encode(latestPartitionItem))\n    end\n  end\n\n\t-- Update the backlog pointer in the shadow partition set if earlier or not exists\n\tlocal currentScore = redis.call(\"ZSCORE\", keyShadowPartitionSet, backlogID)\n\tif currentScore == false or tonumber(currentScore) \u003e queueScore then\n\t\tupdate_pointer_score_to(backlogID, keyShadowPartitionSet, queueScore)\n\tend\n\n\t-- Update the shadow partition pointer in the global shadow partition set if earlier or not exists\n\tlocal currentScore = redis.call(\"ZSCORE\", keyGlobalShadowPartitionSet, partitionID)\n\tif currentScore == false or tonumber(currentScore) \u003e queueScore then\n\t\tupdate_pointer_score_to(partitionID, keyGlobalShadowPartitionSet, queueScore)\n\n    -- Also update account-based shadow partition index\n    update_account_shadow_queues(keyGlobalAccountShadowPartitionSet, keyAccountShadowPartitionSet, partitionID, accountID, queueScore)\n\tend\nend\n\n-- requeue_to_partition is similar to enqueue, but always fetches the minimum score for a partition to\n-- update global pointers instead of using the current queue item's score.\n-- Requires: update_account_queues.lua which requires update_pointer_score.lua, ends_with.lua\nlocal function requeue_to_partition(keyPartitionSet, partitionID, partitionItem, keyPartitionMap, keyGlobalPointer, keyGlobalAccountPointer, keyAccountPartitions, queueScore, queueID, nowMS, accountID)\n\tif partitionID == \"\" then\n\t\t-- This is a blank partition, so don't even bother.  This allows us to pre-allocate\n\t\t-- 3 partitions per item, even if an item only needs a single partition.\n\t\treturn\n\tend\n\n\t-- Push the queue item's ID to the given partition set.\n\tredis.call(\"ZADD\", keyPartitionSet, queueScore, queueID)\n\n\t-- NOTE: For backwards compatibility, if a function has no concurrency or throttling keys its\n\t--       partition set is \"{q:v1}:queue:sorted:$workflowID\", and the member stored in the global\n\t--       set of functions is *just* the workflow ID.\n\t--\n\t--       For new key-based queues, we actually store the entire redis key here.  Much better.\n\t--\n\t--       Because of this discrepancy, we have to pass in a \"partitionID\" to this function so\n\t--       that we can properly do backcompat in the global queue of queues.\n\tredis.call(\"HSETNX\", keyPartitionMap, partitionID, partitionItem) -- store the partition\n\n\t-- Get the minimum score for the queue.\n\tlocal minScores = redis.call(\"ZRANGE\", keyPartitionSet, \"-inf\", \"+inf\", \"BYSCORE\", \"LIMIT\", 0, 1, \"WITHSCORES\")\n\tlocal earliestScore = tonumber(minScores[2])\n\n\t-- Potentially update the queue of queues.\n\tlocal currentScore = redis.call(\"ZSCORE\", keyGlobalPointer, partitionID)\n\tif currentScore == false or tonumber(currentScore) ~= earliestScore then\n\t\t-- In this case, we're enqueueing something earlier than we previously had in\n\t\t-- the current queue/partition.  To this effect, we need to:\n\t\t--   1. Update the queue of queues.\n\t\t--   2. Track some metadata in the current queue/partition item, because of things.\n\n\t\t-- Get the partition item, so that we can keep the last lease score.\n\t\tlocal existing = enqueue_get_partition_item(keyPartitionMap, partitionID)\n\t\t-- NOTE: There's a concept of \"forcing\" a partition not to be evaluated until a\n\t\t--       specific time.  We want to do this to reduce contention.  It makes sense.\n\t\t--       Trust me.\n\t\t--\n\t\t--       Because of this, we don't want to continually update the global order if\n\t\t--       we've forced a partition to have a delay.\n\t\t--\n\t\t--       Here, we do those checks.\n\n\t\tif nowMS == nil or nowMS == false or existing == false or existing == nil or existing.forceAtMS == nil or nowMS \u003e tonumber(existing.forceAtMS) then\n\t\t\t-- If the current time is before the force stuff, don't bother.  Here, we\n\t\t\t-- are guaranteed that we've already passed the force delay.\n\t\t\t--\n\t\t\t-- This is the case when there's no force delay or we've waited enough time.\n\t\t\t-- So, update the global index such that this partition is found, plz. Tyvm!!\n\t\t\tlocal updateTo = earliestScore/1000\n\n\t\t\tupdate_pointer_score_to(partitionID, keyGlobalPointer, updateTo)\n\t\t\tupdate_account_queues(keyGlobalAccountPointer, keyAccountPartitions, partitionID, accountID, updateTo)\n\t\tend\n\tend\nend\n\nlocal function requeue_to_backlog(keyBacklogSet, backlogID, backlogItem, partitionID, shadowPartitionItem, partitionItem, keyPartitionMap, keyBacklogMeta, keyGlobalShadowPartitionSet, keyShadowPartitionMeta, keyShadowPartitionSet, keyGlobalAccountShadowPartitionSet, keyAccountShadowPartitionSet, queueScore, queueID, accountID)\n\tif backlogID == \"\" then\n    -- This is a blank backlog, so don't even bother.  This allows us to pre-allocate\n    -- 3 backlogs per item, even if an item only needs a single backlog.\n    return\n  end\n\n\t-- Push the queue item's ID to the given backlog set\n\tredis.call(\"ZADD\", keyBacklogSet, queueScore, queueID)\n\n\t-- Store partition if not exists\n\tredis.call(\"HSETNX\", keyPartitionMap, partitionID, partitionItem)\n\n\t-- Store backlog if not exists\n\tredis.call(\"HSETNX\", keyBacklogMeta, backlogID, backlogItem)\n\n\t-- Store shadow partition if not exists\n  -- TODO Update current limits if exists, keep leaseID\n\tredis.call(\"HSETNX\", keyShadowPartitionMeta, partitionID, shadowPartitionItem)\n\n  -- Get the minimum score for the queue.\n  local earliestScore = get_earliest_score(keyBacklogSet)\n\n\t-- Update the backlog pointer in the shadow partition set if earlier or not exists\n\tlocal currentScore = redis.call(\"ZSCORE\", keyShadowPartitionSet, backlogID)\n\tif currentScore == false or tonumber(currentScore) \u003e earliestScore then\n\t\tupdate_pointer_score_to(backlogID, keyShadowPartitionSet, earliestScore)\n\tend\n\n\t-- Update the shadow partition pointer in the global shadow partition set if earlier or not exists\n\tlocal currentScore = redis.call(\"ZSCORE\", keyGlobalShadowPartitionSet, partitionID)\n\tif currentScore == false or tonumber(currentScore) \u003e earliestScore then\n\t\tupdate_pointer_score_to(partitionID, keyGlobalShadowPartitionSet, earliestScore)\n\n    -- Also update account-based shadow partition index\n    update_account_shadow_queues(keyGlobalAccountShadowPartitionSet, keyAccountShadowPartitionSet, partitionID, accountID, earliestScore)\n\tend\nend\n\n\nlocal item = get_queue_item(queueKey, queueID)\nif item == nil then\n    return 1\nend\n\n-- Update the queue item with a nil lease, at, atMS, etc.\nredis.call(\"HSET\", queueKey, queueID, queueItem)\nredis.call(\"DEL\", keyEarliestPeekTime)\n\n-- Remove item from ready queue\nredis.call(\"ZREM\", keyReadyQueue, item.id)\n\n-- Remove item from scavenger index\nredis.call(\"ZREM\", keyPartitionScavengerIndex, item.id)\n\n-- Get the earliest item in the new scavenger index.  We may be dequeueing\n-- the only in-progress job and should remove this from the partition concurrency\n-- pointers, if this exists.\n--\n-- This ensures that scavengeres have updated pointer queues without the currently\n-- leased job, if exists.\nlocal scavengerIndexScores = redis.call(\"ZRANGE\", keyPartitionScavengerIndex, \"-inf\", \"+inf\", \"BYSCORE\", \"LIMIT\", 0, 1, \"WITHSCORES\")\nif scavengerIndexScores == false or scavengerIndexScores == nil or #scavengerIndexScores == 0 then\n  redis.call(\"ZREM\", keyScavengerEntrypoint, partitionID)\nelse\n  local earliestLease = tonumber(scavengerIndexScores[2])\n\n  -- Ensure that we update the score with the earliest lease\n  redis.call(\"ZADD\", keyScavengerEntrypoint, earliestLease, partitionID)\nend\n\nif requeueToBacklog == 1 then\n\t--\n\t-- Requeue item to backlog queues again\n\t--\n  requeue_to_backlog(keyBacklogSet, backlogID, backlogItem, partitionID, shadowPartitionItem, partitionItem, keyPartitionMap, keyBacklogMeta, keyGlobalShadowPartitionSet, keyShadowPartitionMeta, keyShadowPartitionSet, keyGlobalAccountShadowPartitionSet, keyAccountShadowPartitionSet, queueScore, queueID, accountID)\nelse\n  --\n  -- Enqueue item to partition queues again\n  --\n  requeue_to_partition(keyReadyQueue, partitionID, partitionItem, keyPartitionMap, keyGlobalPointer, keyGlobalAccountPointer, keyAccountPartitions, queueScore, queueID, nowMS, accountID)\nend\n\n-- Add optional indexes.\nif keyItemIndexA ~= \"\" and keyItemIndexA ~= false and keyItemIndexA ~= nil then\n    redis.call(\"ZADD\", keyItemIndexA, queueScore, queueID)\nend\nif keyItemIndexB ~= \"\" and keyItemIndexB ~= false and keyItemIndexB ~= nil then\n    redis.call(\"ZADD\", keyItemIndexB, queueScore, queueID)\nend\n\nreturn 0\n",
+    "input": {
+      "name": "legacy-edge-omissions",
+      "now_ms": 1700000000000,
+      "requested_due_ms": 1699999999999,
+      "item": {
+        "id": "oracle-item",
+        "pt": 1699999999900,
+        "at": 1699999999000,
+        "wt": 1699999999000,
+        "wfID": "00000000-0000-0000-0000-000000000001",
+        "wsID": "00000000-0000-4000-b000-000000000000",
+        "leaseID": "01HF7YAT000000000000000009",
+        "genID": 4,
+        "data": {
+          "groupID": "11111111-1111-4111-8111-111111111111",
+          "wsID": "00000000-0000-4000-b000-000000000000",
+          "kind": "edge",
+          "identifier": {
+            "runID": "01HF7YAT000000000000000001",
+            "wID": "00000000-0000-0000-0000-000000000001",
+            "wv": 1,
+            "evtID": "01HF7YAT000000000000000002",
+            "eventIDs": [
+              "01HF7YAT000000000000000002"
+            ],
+            "aID": "00000000-0000-4000-a000-000000000000",
+            "wsID": "00000000-0000-4000-b000-000000000000",
+            "appID": "00000000-0000-4000-c000-000000000000",
+            "pf": 0
+          },
+          "atts": 1,
+          "maxAtts": 4,
+          "payload": {
+            "edge": {
+              "incoming": "step",
+              "outgoing": "first"
+            }
+          },
+          "pf": 0
+        },
+        "rf": "prior",
+        "rat": 1699999998000,
+        "eat": 1699999998000
+      },
+      "force_at_ms": 0,
+      "alternate_head": false,
+      "backlog": false
+    },
+    "keys": [
+      "{queue}:queue:item",
+      "{queue}:partition:item",
+      "{queue}:concurrency:sorted",
+      "{queue}:partition:sorted",
+      "{queue}:accounts:sorted",
+      "{queue}:accounts:00000000-0000-4000-a000-000000000000:partition:sorted",
+      "{queue}:queue:sorted:00000000-0000-0000-0000-000000000001",
+      "{queue}:backlog:sorted:fn:00000000-0000-0000-0000-000000000001",
+      "{queue}:backlogs",
+      "{queue}:shadow:sorted",
+      "{queue}:shadow:sorted:00000000-0000-0000-0000-000000000001",
+      "{queue}:shadows",
+      "{queue}:accounts:shadows:sorted",
+      "{queue}:accounts:00000000-0000-4000-a000-000000000000:shadows:sorted",
+      "{queue}:scavenger:00000000-0000-0000-0000-000000000001:sorted",
+      "{queue}:queue:item:peek:oracle-item",
+      "{queue}:idx:run:01HF7YAT000000000000000001",
+      "{queue}:queue:status:00000000-0000-0000-0000-000000000001:in-progress"
+    ],
+    "script_sha1": "be545a0d7299c67955f55354df9c82dafd33c5a8"
+  }
+]

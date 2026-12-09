@@ -1,0 +1,856 @@
+use crate::pause::Resumer;
+use crate::{
+    Config, SHUTDOWN_DRAIN_TIMEOUT, ServiceSession, initialize_resources,
+    schedule_dispatch::effect_dispatch::{
+        DispatchError, DispatchResult, EffectDispatcher as Dispatcher, ObservedOwner,
+        OperationDispatchResult, OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome,
+        SdkExecutionConfig,
+    },
+};
+use native_step_state::{
+    retry::{RetryFacts, RetryReason},
+    schedule::ScheduleStoreConfig,
+};
+use sdk_transport::{
+    sdk_http::AddressPolicy,
+    sdk_response::{SdkDisposition, StepErrorAction},
+};
+use sqlx::SqlitePool;
+use std::{
+    future::{Future, IntoFuture},
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+};
+
+const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const SCAVENGE_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Stop {
+    until: OnceLock<Instant>,
+    notify: Notify,
+}
+
+/// One monotonic, process-local stop latch. Construction starts no work.
+#[derive(Clone, Default)]
+pub struct ShutdownContext(Arc<Stop>);
+
+impl ShutdownContext {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin_stop(&self) -> Instant {
+        let mut first_stop = false;
+        let until = *self.0.until.get_or_init(|| {
+            first_stop = true;
+            Instant::now() + SHUTDOWN_DRAIN_TIMEOUT
+        });
+        self.0.notify.notify_waiters();
+        // Publish the latch and wake waiters before diagnostic I/O can block.
+        if first_stop {
+            eprintln!("inngest-service: shutdown started (30s budget)");
+        }
+        until
+    }
+
+    pub fn until(&self) -> Option<Instant> {
+        self.0.until.get().copied()
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.0.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.until().is_none() {
+            notified.await;
+        }
+    }
+}
+
+impl ServiceSession {
+    pub fn new(shutdown: ShutdownContext) -> Self {
+        Self {
+            shutdown,
+            db: None,
+            valkey: None,
+            state: None,
+            server: None,
+            schedule: None,
+            dispatcher: None,
+            worker: None,
+            retry_backoff_divisor: 1,
+            queue_workers: crate::DEFAULT_QUEUE_WORKERS,
+            incomplete: false,
+        }
+    }
+
+    pub async fn initialize<F>(&mut self, config: &Config, shutdown: F) -> Result<bool, String>
+    where
+        F: Future<Output = Result<(), String>>,
+    {
+        let result = tokio::select! {
+            biased;
+            result = shutdown => { self.shutdown.begin_stop(); return result.map(|()| false); }
+            result = initialize_resources(config, &mut self.valkey, &mut self.db) => result,
+        };
+        match result {
+            Ok(state) => {
+                self.schedule = schedule_store_config(config)
+                    .map(|store| Arc::new(SharedDispatcher::new(state.db.clone(), store)));
+                self.state = Some(state);
+                Ok(true)
+            }
+            Err(error) => {
+                self.shutdown.begin_stop();
+                Err(error)
+            }
+        }
+    }
+
+    /// Spawns the outbox dispatch loop. Go: executor.Service.Run runs the
+    /// scheduling loop beside the API. Call after `initialize`, before `serve`.
+    pub fn start_dispatcher(&mut self) {
+        if let (Some(shared), None) = (&self.schedule, &self.dispatcher) {
+            self.dispatcher = Some(tokio::spawn(dispatch_loop(
+                shared.clone(),
+                self.shutdown.clone(),
+            )));
+        }
+    }
+
+    /// Shortens the default retry backoff table by `divisor`; for tests only.
+    /// Go has no such knob (backoff.DefaultBackoff is fixed), so the default 1
+    /// keeps Go's schedule. A Retry-After header is never scaled.
+    pub fn set_retry_backoff_divisor(&mut self, divisor: u32) {
+        self.retry_backoff_divisor = divisor.max(1);
+    }
+
+    /// How many queue items may execute at once. Go: queue WithNumWorkers
+    /// (default 100). Call before `start_worker`.
+    pub fn set_queue_workers(&mut self, workers: usize) {
+        self.queue_workers = workers.max(1);
+    }
+
+    /// Spawns the queue worker: claim, call the SDK, finalize. Go: the executor
+    /// queue consumer (queue.Run -> executor.Execute). Call after `initialize`.
+    pub fn start_worker(
+        &mut self,
+        config: &Config,
+        address_policy: AddressPolicy,
+    ) -> Result<(), String> {
+        let (Some(shared), None) = (&self.schedule, &self.worker) else {
+            return Ok(());
+        };
+        // Go signs SDK requests with the key minus its "signkey-<env>-" prefix.
+        let sdk = SdkExecutionConfig::new(
+            crate::auth::normalize_key(&config.signing_key).as_bytes(),
+            address_policy,
+        )
+        .map_err(|error| error.to_string())?;
+        self.worker = Some(tokio::spawn(worker_loop(
+            shared.clone(),
+            Arc::new(sdk),
+            self.retry_backoff_divisor,
+            self.queue_workers,
+            self.shutdown.clone(),
+        )));
+        Ok(())
+    }
+
+    pub async fn serve<F>(&mut self, listener: TcpListener, shutdown: F) -> io::Result<()>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        let context = self.shutdown.clone();
+        let state = self.state.as_ref().expect("initialize before serving");
+        // Own the actual server before first poll; timeouts borrow this same frame.
+        self.server = Some(Box::pin(
+            axum::serve(listener, state.router())
+                .with_graceful_shutdown(async move {
+                    context.cancelled().await;
+                })
+                .into_future(),
+        ));
+        let result = tokio::select! {
+            result = self.server.as_mut().expect("stored server").as_mut() => Some(result),
+            _ = shutdown => None,
+        };
+        self.shutdown.begin_stop();
+        if let Some(result) = result {
+            self.server = None;
+            result
+        } else {
+            self.drain_before_cutoff().await
+        }
+    }
+
+    async fn drain_before_cutoff(&mut self) -> io::Result<()> {
+        let until = self.shutdown.begin_stop();
+        if Instant::now() >= until {
+            self.cutoff();
+            return Err(incomplete());
+        }
+        if let Some(server) = &mut self.server {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(until), server.as_mut())
+                .await
+            {
+                Ok(result) => {
+                    self.server = None;
+                    // A ready inner future can win timeout_at even after expiry.
+                    if Instant::now() >= until {
+                        self.cutoff();
+                        return Err(incomplete());
+                    }
+                    result?;
+                }
+                Err(_) => {
+                    self.cutoff();
+                    return Err(incomplete());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn close_admission(&self) {
+        if let Some(probe) = &self.valkey {
+            probe.close();
+        }
+        if let Some(db) = &self.db {
+            // Call SQLx's synchronous close NOW, before an async wrapper can be unpolled.
+            // The retained pool below drives its idempotent async completion.
+            drop(db.close());
+        }
+    }
+
+    fn cutoff(&mut self) {
+        self.incomplete = true;
+        self.close_admission();
+    }
+
+    /// A panicked server frame cannot be polled again. Hidden tasks are unconfirmed.
+    pub fn record_panic(&mut self) {
+        self.shutdown.begin_stop();
+        self.cutoff();
+        self.server = None;
+    }
+
+    pub async fn close(&mut self) -> Result<(), String> {
+        let until = self.shutdown.begin_stop();
+        let drain = self.drain_before_cutoff().await;
+        // Stop the background loops before the pool closes under them.
+        for task in [self.worker.take(), self.dispatcher.take()] {
+            if let Some(mut task) = task
+                && tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+                self.incomplete = true;
+            }
+        }
+        self.close_admission();
+        // Retain and drive the SAME server and pool even when the budget is spent.
+        // This creates no detached cleanup and gives no hidden-task join guarantee.
+        let (result, timed_out) = {
+            let server = &mut self.server;
+            let db = &self.db;
+            let finish = async {
+                tokio::join!(finish_server(server), async {
+                    if let Some(db) = db {
+                        db.close().await;
+                    }
+                })
+                .0
+            };
+            tokio::pin!(finish);
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut finish).await
+            {
+                Ok(result) => (result, false),
+                Err(_) => {
+                    self.incomplete = true;
+                    (finish.await, true)
+                }
+            }
+        };
+        if timed_out {
+            self.incomplete = true;
+        }
+        self.state = None;
+        self.db = None;
+        self.valkey = None;
+        if Instant::now() >= until {
+            self.incomplete = true;
+        }
+        drain.map_err(|error| error.to_string())?;
+        result.map_err(|error| error.to_string())?;
+        if self.incomplete {
+            Err(incomplete().to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The dispatcher accepts only a loopback address; Config already enforces it.
+fn schedule_store_config(config: &Config) -> Option<ScheduleStoreConfig> {
+    let ip = if config.valkey.host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        config.valkey.host.parse().ok()?
+    };
+    Some(ScheduleStoreConfig {
+        address: SocketAddr::new(ip, config.valkey.port),
+        username: config.valkey.username.clone(),
+        password: config.valkey.password.clone(),
+    })
+}
+
+/// One coordinator shared by the dispatch loop, the claimer and every item
+/// task: the dispatcher documents that independent coordinators must not share
+/// SQL/Valkey. A connection or store failure closes it, so the loop that sees
+/// the failure asks for a rebuild.
+pub(crate) struct SharedDispatcher {
+    pool: SqlitePool,
+    config: ScheduleStoreConfig,
+    slot: tokio::sync::Mutex<(u64, Option<Dispatcher>)>,
+}
+
+impl SharedDispatcher {
+    fn new(pool: SqlitePool, config: ScheduleStoreConfig) -> Self {
+        Self {
+            pool,
+            config,
+            slot: tokio::sync::Mutex::new((0, None)),
+        }
+    }
+
+    async fn get(&self) -> Result<(u64, Dispatcher), DispatchError> {
+        let mut slot = self.slot.lock().await;
+        if slot.1.is_none() {
+            slot.0 += 1;
+            slot.1 = Some(Dispatcher::connect(self.pool.clone(), &self.config).await?);
+        }
+        Ok((slot.0, slot.1.clone().expect("connected above")))
+    }
+
+    /// Retires the coordinator unless another loop already replaced it. Item
+    /// tasks still holding it fail their next unit; their leases expire and
+    /// are scavenged.
+    async fn reset(&self, generation: u64) {
+        let mut slot = self.slot.lock().await;
+        if slot.0 == generation
+            && let Some(old) = slot.1.take()
+        {
+            old.retire().await;
+        }
+    }
+}
+
+/// Rebuild only for a closed coordinator or a broken connection; a busy mutex
+/// or one item's refusal is not a reason to abort every other item.
+fn needs_rebuild(dispatcher: &Dispatcher, error: &DispatchError) -> bool {
+    dispatcher.is_closed() || matches!(error, DispatchError::Native | DispatchError::Store)
+}
+
+/// Moves accepted outbox rows into Valkey state/queue until shutdown. Errors are
+/// logged and retried; cancellation drops the in-flight future.
+async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext) {
+    let work = async {
+        loop {
+            let generation = match shared.get().await {
+                Ok((generation, dispatcher)) => match dispatch_once(&dispatcher).await {
+                    Ok(()) => None,
+                    Err(error) => {
+                        eprintln!("inngest-service: effect dispatch: {error}");
+                        needs_rebuild(&dispatcher, &error).then_some(generation)
+                    }
+                },
+                Err(error) => {
+                    eprintln!("inngest-service: effect dispatch: connect: {error}");
+                    None
+                }
+            };
+            if let Some(generation) = generation {
+                // Reconnect rather than reuse a possibly broken connection.
+                shared.reset(generation).await;
+            }
+            tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {}
+        _ = work => {}
+    }
+}
+
+async fn dispatch_once(dispatcher: &Dispatcher) -> Result<(), DispatchError> {
+    // Drain until idle; Proven/LostClaim may leave more rows behind.
+    while matches!(
+        dispatcher.dispatch_next().await?,
+        DispatchResult::Proven { .. } | DispatchResult::LostClaim
+    ) {}
+    dispatcher.reconcile().await?;
+    Ok(())
+}
+
+/// Claims queue items and runs up to `workers` of them at once until
+/// shutdown. Go: queueProcessor.Run starts numWorkers workers; leaseItem
+/// takes worker capacity (sem.TryAcquire) before leasing, and each worker runs
+/// ProcessItem, extending the lease while the item executes. Here one claimer
+/// owns claiming, scavenging and pause settling, and each claimed item runs in
+/// its own task. The SDK call and lease renewal hold no shared lock; SQL and
+/// Valkey units stay serialized by the coordinator's mutex. Every queue item
+/// has its own native lease, so the steps of one parallel batch execute at
+/// the same time. An item's error is logged and does not stop the others; its
+/// lease expires and is scavenged. Cancellation aborts in-flight items the
+/// same way.
+async fn worker_loop(
+    shared: Arc<SharedDispatcher>,
+    sdk: Arc<SdkExecutionConfig>,
+    backoff_divisor: u32,
+    workers: usize,
+    shutdown: ShutdownContext,
+) {
+    let mut pauses = Resumer::new(shared.pool.clone(), shared.config.clone());
+    let capacity = Arc::new(Semaphore::new(workers));
+    let mut items = JoinSet::new();
+    let work = async {
+        let mut last_scavenge = Instant::now();
+        loop {
+            while let Some(joined) = items.try_join_next() {
+                log_item_exit(joined);
+            }
+            // Go leaseItem: no worker capacity, no lease.
+            let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                if let Some(joined) = items.join_next().await {
+                    log_item_exit(joined);
+                }
+                continue;
+            };
+            let claimed = match shared.get().await {
+                Ok((generation, dispatcher)) => {
+                    match claim_once(&dispatcher, &mut last_scavenge, &mut pauses).await {
+                        Ok(owner) => owner.map(|owner| (dispatcher, owner)),
+                        Err(error) => {
+                            eprintln!("inngest-service: queue worker: {error}");
+                            if needs_rebuild(&dispatcher, &error) {
+                                shared.reset(generation).await;
+                            }
+                            None
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("inngest-service: queue worker: connect: {error}");
+                    None
+                }
+            };
+            if let Some((dispatcher, owner)) = claimed {
+                items.spawn(process_item(
+                    dispatcher,
+                    owner,
+                    sdk.clone(),
+                    backoff_divisor,
+                    permit,
+                ));
+                continue;
+            }
+            drop(permit);
+            // Idle: poll again, or as soon as an item finishes, since it may
+            // have enqueued its run's next item.
+            tokio::select! {
+                _ = tokio::time::sleep(WORKER_POLL_INTERVAL) => {}
+                Some(joined) = items.join_next() => log_item_exit(joined),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {}
+        _ = work => {}
+    }
+    // Drop in-flight items before the pool closes under them.
+    items.shutdown().await;
+}
+
+fn log_item_exit(joined: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = joined
+        && error.is_panic()
+    {
+        eprintln!("inngest-service: queue worker: item task panicked: {error}");
+    }
+}
+
+/// Scavenges when due, settles pauses and claims one ready item. Pause
+/// settling and the claim share one hold of the coordinator's mutex: the
+/// Resumer (owned by the claimer alone) then never runs while a queue
+/// operation of any run is prepared or in flight, and a held item that is
+/// about to become due has a decided pause before it can be claimed.
+async fn claim_once(
+    dispatcher: &Dispatcher,
+    last_scavenge: &mut Instant,
+    pauses: &mut Resumer,
+) -> Result<Option<ObservedOwner>, DispatchError> {
+    // Reclaim expired leases (Go: queue scavenger) so crashed work is retried.
+    if last_scavenge.elapsed() >= SCAVENGE_INTERVAL {
+        *last_scavenge = Instant::now();
+        dispatcher.scavenge_next().await?;
+    }
+    let exclusive = dispatcher.exclusive().await?;
+    // Go: Resume and ResumePauseTimeout (step.waitForEvent). A failure must
+    // stop here: claiming a held item whose matched event was not applied
+    // would replay the wait as timed out. The Resumer reconnects on its own.
+    if let Err(error) = pauses.settle_due().await {
+        eprintln!("inngest-service: queue worker: pause resume: {error}");
+        return Ok(None);
+    }
+    match exclusive.claim_next().await? {
+        OperationDispatchResult::Confirmed {
+            owner: Some(owner), ..
+        } => Ok(Some(owner)),
+        // A journaled operation whose effect is not known yet holds every
+        // claim back. Once its deadline has passed unchanged it is replaced:
+        // an expired claim is carried, an expired owner is scavenged. Go: an
+        // item whose lease expired is simply re-leased by the scavenger.
+        OperationDispatchResult::Waiting => {
+            dispatcher.recover_operation().await?;
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Go: worker -> ProcessItem for one claimed item. Holds one unit of worker
+/// capacity until the item is handed off, failed or abandoned.
+async fn process_item(
+    dispatcher: Dispatcher,
+    owner: ObservedOwner,
+    sdk: Arc<SdkExecutionConfig>,
+    backoff_divisor: u32,
+    _capacity: OwnedSemaphorePermit,
+) {
+    let run_id = owner.run_id().to_owned();
+    let result = async {
+        // execute_owned_sdk renews the lease while the call is in flight.
+        let outcome = dispatcher
+            .execute_owned_sdk_outcome(&owner, &sdk)
+            .await
+            .map_err(|error| format!("run {run_id}: {error}"))?;
+        handle_outcome(&dispatcher, &run_id, outcome, backoff_divisor).await
+    }
+    .await;
+    // Go worker: "error processing queue item"; the other workers carry on.
+    if let Err(error) = result {
+        eprintln!("inngest-service: queue worker: {error}");
+    }
+}
+
+/// Go: executor.Execute -> handleGeneratorResponse. StepRun saves the output
+/// and enqueues the next edge; a final result finalizes the run; retryable
+/// errors requeue the item (queue process.go) until attempts are exhausted.
+async fn handle_outcome(
+    dispatcher: &Dispatcher,
+    run_id: &str,
+    outcome: OwnedSdkOutcome,
+    backoff_divisor: u32,
+) -> Result<(), String> {
+    let finalize = |what: &'static str, result: Result<_, OwnedSdkError>| {
+        result
+            .map(|result| eprintln!("inngest-service: run {run_id} {what}: {result:?}"))
+            .map_err(|error| format!("finalize run {run_id}: {error}"))
+    };
+    let retry = |authority, facts| async move {
+        dispatcher
+            .retry_owned_sdk(authority, facts)
+            .await
+            .map(|result| eprintln!("inngest-service: run {run_id} retry queued: {result:?}"))
+            .map_err(|error| format!("retry run {run_id}: {error}"))
+    };
+    match outcome {
+        // Go: HandlePauses -> executor.Cancel for a matching cancelOn event.
+        OwnedSdkOutcome::Cancelled(authority) => {
+            eprintln!("inngest-service: run {run_id} cancelling");
+            finalize("cancelled", dispatcher.cancel_owned_sdk(authority).await)
+        }
+        // Go: Execute on a due sleep item / ResumePauseTimeout inside a
+        // parallel batch: save null; discovery only once nothing is pending.
+        OwnedSdkOutcome::Held(held) => {
+            eprintln!("inngest-service: run {run_id} step {} woke", held.step_id);
+            dispatcher
+                .continue_held_step(held)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("continue run {run_id}: {error}"))
+        }
+        OwnedSdkOutcome::Response(proposal) => match &proposal.response().disposition {
+            SdkDisposition::RunComplete(_) => {
+                finalize("finalized", dispatcher.complete_owned_sdk(*proposal).await)
+            }
+            SdkDisposition::StepRun(opcode) => {
+                eprintln!("inngest-service: run {run_id} step {} saved", opcode.id);
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
+            // Go: handleGeneratorSleep enqueues the post-sleep edge at now+duration;
+            // the queue does not hand it out before then.
+            SdkDisposition::Sleep(opcode) => {
+                eprintln!("inngest-service: run {run_id} step {} sleeping", opcode.id);
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
+            // Go: handleGeneratorWaitForEvent writes the pause and the timeout
+            // item; the run resumes on a matching event or at the timeout.
+            SdkDisposition::WaitForEvent(opcode) => {
+                eprintln!(
+                    "inngest-service: run {run_id} step {} waiting for event",
+                    opcode.id
+                );
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
+            // Go: handleGeneratorInvokeFunction writes the pause and publishes
+            // the invocation event; the run resumes when the invoked run
+            // finishes (function.finished) or fails the step at the timeout.
+            SdkDisposition::InvokeFunction(opcode) => {
+                eprintln!(
+                    "inngest-service: run {run_id} step {} invoking a function",
+                    opcode.id
+                );
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
+            // Go: HandleGeneratorResponse with several opcodes (Promise.all):
+            // pending steps are saved and one item enqueued per step.
+            SdkDisposition::Parallel(ops) => {
+                let count = ops.len();
+                // Go ShouldCoalesceParallelism: older SDKs expect one
+                // discovery per finished step, which is not implemented.
+                if count > 1 && proposal.response().source.request_version < 2 {
+                    let (_, authority) = (*proposal).into_authority();
+                    let message = "parallel steps require SDK request version 2".to_owned();
+                    eprintln!("inngest-service: run {run_id}: {message}");
+                    return finalize(
+                        "failed",
+                        dispatcher.fail_owned_sdk(authority, message).await,
+                    );
+                }
+                eprintln!("inngest-service: run {run_id} planned {count} parallel steps");
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
+            // Go: handleStepFailed saves {"error": ...} as the step output and
+            // enqueues an edge-error item; the SDK is called again and user
+            // code may catch the error.
+            SdkDisposition::StepFailed(opcode) => {
+                eprintln!(
+                    "inngest-service: run {run_id} step {} failed; replaying error",
+                    opcode.id
+                );
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
+            // Go: handleGeneratorStepError retries the step while attempts
+            // remain (queue requeue with attempt+1).
+            SdkDisposition::StepError(opcode) => {
+                let (attempt, max) = (proposal.attempt(), proposal.max_attempts());
+                let source = &proposal.response().source;
+                let rv = source.request_version;
+                let at = retry_at(
+                    source.retry_after.as_deref(),
+                    now_ms(),
+                    attempt,
+                    backoff_divisor,
+                );
+                let retrying =
+                    opcode.step_error_action(attempt, max) == Some(StepErrorAction::RetryCurrent);
+                match at.filter(|_| retrying) {
+                    Some(requested_at_ms) => {
+                        let (_, authority) = (*proposal).into_authority();
+                        retry(
+                            authority,
+                            RetryFacts {
+                                reason: RetryReason::StepError,
+                                requested_at_ms,
+                                negotiated_request_version: Some(rv),
+                            },
+                        )
+                        .await
+                    }
+                    // Go: handleStepError converts the final attempt (or a noRetry
+                    // error) to StepFailed -> save error, enqueue edge-error.
+                    None => dispatcher
+                        .continue_owned_sdk(*proposal)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| format!("continue run {run_id}: {error}")),
+                }
+            }
+        },
+        OwnedSdkOutcome::Failure(failed) => {
+            let OwnedSdkFailure {
+                failure,
+                authority,
+                attempt,
+                max_attempts,
+            } = failed;
+            // Go: queue.ShouldRetry -> (attempt+1) < max for retryable errors.
+            let at = (failure.retryable() && attempt.saturating_add(1) < max_attempts)
+                .then(|| {
+                    retry_at(
+                        failure.source.retry_after.as_deref(),
+                        now_ms(),
+                        attempt,
+                        backoff_divisor,
+                    )
+                })
+                .flatten();
+            if let Some(requested_at_ms) = at {
+                return retry(
+                    authority,
+                    RetryFacts {
+                        reason: RetryReason::Request,
+                        requested_at_ms,
+                        negotiated_request_version: None,
+                    },
+                )
+                .await;
+            }
+            // Non-retriable (x-inngest-no-retry), exhausted attempts or an
+            // unsupported opcode: finalize as failed instead of redelivering.
+            // Go stores the SDK's own error (resp.StandardError()); the
+            // message is kept only where Go has no driver response.
+            let message = format!(
+                "SDK response not supported or not retriable: {:?}",
+                failure.error
+            );
+            eprintln!("inngest-service: run {run_id}: {message}");
+            finalize(
+                "failed",
+                dispatcher
+                    .fail_owned_sdk_response(authority, &failure, message)
+                    .await,
+            )
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Next run time for a retried item. Go: queue process.go uses
+/// backoff.DefaultBackoff(attempt) (TableBackoff: 15s..2h plus 0-30s jitter)
+/// unless the error carries Retry-After (RetryAtError). `divisor` only shrinks
+/// the table path for tests.
+fn retry_at(retry_after: Option<&str>, now: i64, attempt: u32, divisor: u32) -> Option<i64> {
+    let mut jitter = [0u8; 4];
+    getrandom::fill(&mut jitter).ok()?;
+    let jitter = u32::from_le_bytes(jitter) % 30_000;
+    retry_at_with_jitter(retry_after, now, attempt, divisor, jitter)
+}
+
+fn retry_at_with_jitter(
+    retry_after: Option<&str>,
+    now: i64,
+    attempt: u32,
+    divisor: u32,
+    jitter: u32,
+) -> Option<i64> {
+    let at = sdk_transport::retry::retry_at_ms(retry_after, now, attempt, jitter)?;
+    let honoured =
+        retry_after.is_some_and(|v| sdk_transport::retry::parse_retry_after_ms(v, now).is_some());
+    Some(if honoured || divisor <= 1 {
+        at
+    } else {
+        now + (at - now) / i64::from(divisor)
+    })
+}
+
+fn incomplete() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "ShutdownIncomplete: original shutdown deadline exceeded or work unconfirmed",
+    )
+}
+
+async fn finish_server(server: &mut Option<crate::ServerFuture>) -> io::Result<()> {
+    let result = match server.as_mut() {
+        Some(server) => server.as_mut().await,
+        None => Ok(()),
+    };
+    // Retire immediately on Ready, so cancellation while pool close is pending
+    // cannot cause a completed server frame to be polled again.
+    *server = None;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_at_with_jitter;
+
+    #[test]
+    fn backoff_matches_go_table_backoff() {
+        // pkg/backoff.BackoffTable, indexed by the 0-based attempt, capped at
+        // the last entry; jitter 0..30s is added.
+        let now = 1_800_000_000_000;
+        let table_s = [15, 30, 60, 120, 300, 600, 1200, 2400, 3600, 7200];
+        for (attempt, secs) in table_s.iter().enumerate() {
+            assert_eq!(
+                retry_at_with_jitter(None, now, attempt as u32, 1, 0),
+                Some(now + secs * 1000)
+            );
+        }
+        assert_eq!(
+            retry_at_with_jitter(None, now, 50, 1, 29_999),
+            Some(now + 7_200_000 + 29_999)
+        );
+        // Jitter outside Go's rand.Int31n(30_000) range is rejected.
+        assert_eq!(retry_at_with_jitter(None, now, 0, 1, 30_000), None);
+    }
+
+    #[test]
+    fn retry_after_replaces_backoff_and_is_not_scaled() {
+        let now = 1_800_000_000_500;
+        // Numeric delay is relative to the whole-second clock.
+        assert_eq!(
+            retry_at_with_jitter(Some("120"), now, 0, 1000, 7),
+            Some(1_800_000_000_000 + 120_000)
+        );
+        // Invalid value falls back to backoff; the divisor scales only that.
+        assert_eq!(
+            retry_at_with_jitter(Some("soon"), now, 0, 1000, 0),
+            Some(now + 15)
+        );
+    }
+}

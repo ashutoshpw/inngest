@@ -1,0 +1,29 @@
+{
+  "original_inputs_sha256": "5ea29ce1854a8013f6cba4dad60dd0d5136a9a81b0315f9ad729b7b03ba516f6",
+  "answers_sha256": "b76b1f7e7c863e83d4e9ffb4f37ec191f15a0b23b5fd7378ca660c84122c24d9",
+  "raw_sha256": "42c60e48fba6af581b4d0dbe51b60602ca79b36e23dd030e5439f48292becf29",
+  "typed_sha256": "000a143fd6ce719bdd5d57f15a5aa55c819da352de02c00d81a46b9205f98d7b",
+  "literal_rows": 43,
+  "local_quote_variants": 9,
+  "vectors": {
+    "nested-standard": {
+      "actual_answer_index": 14,
+      "actual_answer_id": "cause-nested",
+      "error_encoding": "GoStandardError",
+      "full_sha256": "2d1086db3969ff94e9b56dd81873bfb6ebf2cbcbfb19866861da62d926d4c293",
+      "scope": "Composed DATA wrapper; not actual executor publication",
+      "wrapper_source": "terminal-v1/raw-array.json",
+      "receiver_pointer": "/14/receiver_projection/cqrs_data_json/utf8"
+    },
+    "typed-user": {
+      "actual_answer_index": 41,
+      "actual_answer_id": "typed-user-nil-err",
+      "error_encoding": "GoUserError",
+      "full_sha256": "bc03a65b14ce2ff83339ceaa474cadec0d3eff235e9e7f8913a1c118e13442e9",
+      "scope": "Composed DATA wrapper; not actual executor publication",
+      "wrapper_source": "terminal-v1/raw-array.json",
+      "receiver_pointer": "/41/receiver_projection/cqrs_data_json/utf8"
+    }
+  },
+  "selector_source": "inputs + full answers literal fields; field_tokens retains token spans; no Rust/Go executable used"
+}

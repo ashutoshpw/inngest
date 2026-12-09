@@ -1,0 +1,45 @@
+{
+  "donor_head": "5a451ff9362f252be22461d00ad57c9d98775501",
+  "preservation_manifest": "/home/ashutosh/.cache/rust-runtime-reuse-root01-20261028/preservation.json",
+  "sources": [
+    {
+      "source": "/home/ashutosh/.worktrees/inngest/t3-rust-m1-foundation/rust/crates/inngest-service/src/sdk_request.rs",
+      "sha256": "e2acbb71c93628c8766c754758978983db9bbf0439593e5efef518a5c7fb9f17",
+      "destination": "src/sdk_request.rs"
+    },
+    {
+      "source": "/home/ashutosh/.worktrees/inngest/t3-rust-m1-foundation/rust/crates/inngest-service/src/sdk_http.rs",
+      "sha256": "6e4fd70eee4c3eee3e6b7fe8c288f7acc1de94b271640ce24c85e5254b3e2617",
+      "destination": "src/sdk_http.rs"
+    },
+    {
+      "source": "/home/ashutosh/.worktrees/inngest/t3-rust-m1-foundation/rust/crates/inngest-service/src/retry.rs",
+      "sha256": "c9355c541c7727d30e4879c1d58e1f14cb126ebece5afa74fed052ecae9008a9",
+      "destination": "src/retry.rs"
+    }
+  ],
+  "fixture_root": "../../../pkg/execution/driver/testdata/sdk-request-v1",
+  "fixture_policy": "Uses current checkout immutable fixtures directly; no donor fixture copies or FFI packages.",
+  "current_checkout_contracts": {
+    "pkg/execution/driver/driver.go": "336067a0bcd17675a31b2abf9493bf46af4a889d5e1d49001de1d24ae6a4e56d",
+    "pkg/execution/driver/request.go": "502e856fc1eb641b31f44bf2fbaa3eee0beee22c4b5a77d56ee4ce5004d90f32",
+    "pkg/execution/driver/httpdriver/util.go": "243be738ac0340c437a31dda3d867e883e37cce87e945ca7e6114ba08d0cd049",
+    "pkg/execution/driver/httpdriver/parse.go": "67e3195cdaf24b625b6a9ca1a1883604d8a510ccc122d06f39f146c78d97bba0",
+    "pkg/execution/exechttp/security.go": "0d8d6f7456c6ec1c4f7af3f61a64574cd82aea13cad249b8370a70fbe78d63e4",
+    "pkg/execution/queue/item.go": "9ffa2106037c290a4f4793d29a62cd688122693cdaa1b2c69c5fcc1ebd20a5c2",
+    "pkg/backoff/backoff.go": "3911c5f8323c7f23fbbc133f03a59a50805fa12be9712e79b0c77700a39ce36a",
+    "pkg/dateutil/dateutil.go": "950625992065571449e6159277e587e907d352e67c7aaaed0f3ff62b26955ef5",
+    "pkg/consts/consts.go": "316dc14d6e614a023cfdd7788f1b9e7e5c123fe60eb7b293caf1b5486507fcdf",
+    "pkg/sdk/function.go": "78bb74607cb09c74953e2ab31ceb5dc2a7f5d85d93eeafa6647bc9dd20c5c046",
+    "pkg/headers/headers.go": "7b45d0a0448d570de82106cadb08dd418bb637ac5540b9b937962694b209e438",
+    "pkg/execution/driver/testdata/sdk-request-v1/cases.json": "8278eb1e314c1d272daa88c60dd10f269e2bc86fd46990753522b3038697fdbc",
+    "pkg/execution/driver/testdata/sdk-request-v1/empty.wire.json": "c2223797b675cb283d86f08ef406d22934c1d2378d78d64a0d90cfb4e1fe96c5",
+    "pkg/execution/driver/testdata/sdk-request-v1/replay.wire.json": "aeb7f7e1500e6a3d495aedf4d27e0c16b39af11f468945ec91cfcabb310a5958",
+    "pkg/execution/driver/testdata/sdk-request-v1/state_inline.wire.json": "70d4c5a19b355c0f2d35c43c96fdf7e765693183d715bf3a31e15ff45b33d35f",
+    "pkg/execution/driver/httpdriver/httpdriver_test.go": "eeeb056bd1b756b2b377ece346163fcb5e51561e9fa1924895039bf0bc96be25",
+    "pkg/execution/driver/testdata/sdk-request-v1/README.md": "d339ce507a7f9e0ba4a7dfa2eb4458b5690faf42081d90b6896845ceb20dc104",
+    "pkg/execution/driver/httpdriver/testdata/compatibility/generator-parser-v1.json": "408cc8c5baa7d0c8fbb3bf5bd68c9da09dd3cb23fe1b2fab7458cd0080a481af",
+    "pkg/execution/executor/testdata/compatibility/opcode-plan-v1.json": "5604fe159354c4cd4354567e7141533aca7e3daff9caaab9601ab68f60a8a11a"
+  },
+  "current_checkout_head": "000a5b344d7cba6ffbcbf2bb55596e5f14e7a2e8"
+}

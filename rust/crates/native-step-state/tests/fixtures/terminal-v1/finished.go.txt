@@ -1,0 +1,43 @@
+package main
+import ("github.com/fatih/structs"; "github.com/inngest/inngest/pkg/event"; "github.com/inngest/inngest/pkg/execution"; "github.com/oklog/ulid/v2")
+type functionFinishedData struct {
+	FunctionID          string         `json:"function_id"`
+	RunID               ulid.ULID      `json:"run_id"`
+	Event               map[string]any `json:"event"`
+	Events              []event.Event  `json:"events"`
+	Error               any            `json:"error,omitempty"`
+	Result              any            `json:"result,omitempty"`
+	InvokeCorrelationID *string        `json:"correlation_id,omitempty"`
+}
+
+func (f *functionFinishedData) setResponse(resp execution.FinalizeResponse) {
+	switch resp.Type {
+
+	case execution.FinalizeResponseRunComplete:
+		// NOTE: This should never be wrapped with a `{"data":T}` field because
+		// run complete is always raw data.
+		f.Result = resp.RunComplete.Data
+
+	case execution.FinalizeResponseAPI:
+		f.Result = resp.APIResponse
+
+	case execution.FinalizeResponseDriver:
+		r := resp.DriverResponse
+		if r.Err != nil {
+			f.Error = r.StandardError()
+		}
+		if r.UserError != nil {
+			f.Error = r.UserError
+		}
+		if r.Output != nil {
+			f.Result = r.Output
+		}
+	}
+}
+
+func (f functionFinishedData) Map() map[string]any {
+	s := structs.New(f)
+	s.TagName = "json"
+	return s.Map()
+}
+

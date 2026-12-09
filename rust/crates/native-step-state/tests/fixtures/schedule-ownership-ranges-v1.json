@@ -1,0 +1,88 @@
+{
+  "provenance": "Literal B operation-result schema boundaries; fixtures, not receipts emitted by B. generation 1..i32::MAX, started_at_ms 0 or inclusive 1980..2100. Bound owner expiry is independently limited to 0..2100 by B validstate; active controls retain matching literal ULID time.",
+  "cases": [
+    {
+      "pointer": "/result/generation",
+      "value": 0,
+      "admitted": false
+    },
+    {
+      "pointer": "/result/generation",
+      "value": 1,
+      "admitted": true
+    },
+    {
+      "pointer": "/result/generation",
+      "value": 2147483647,
+      "admitted": true
+    },
+    {
+      "pointer": "/result/generation",
+      "value": 2147483648,
+      "admitted": false
+    },
+    {
+      "pointer": "/result/generation",
+      "value": 9007199254740991,
+      "admitted": false
+    },
+    {
+      "pointer": "/result/started_at_ms",
+      "value": -1,
+      "admitted": false
+    },
+    {
+      "pointer": "/result/started_at_ms",
+      "value": 0,
+      "admitted": true
+    },
+    {
+      "pointer": "/result/started_at_ms",
+      "value": 1,
+      "admitted": false
+    },
+    {
+      "pointer": "/result/started_at_ms",
+      "value": 315532799999,
+      "admitted": false
+    },
+    {
+      "pointer": "/result/started_at_ms",
+      "value": 315532800000,
+      "admitted": true
+    },
+    {
+      "pointer": "/result/started_at_ms",
+      "value": 4102444800000,
+      "admitted": true
+    },
+    {
+      "pointer": "/result/started_at_ms",
+      "value": 4102444800001,
+      "admitted": false
+    },
+    {
+      "pointer": "/result/started_at_ms",
+      "value": 9007199254740991,
+      "admitted": false
+    },
+    {
+      "pointer": "/result/state/exp",
+      "value": 1,
+      "lease": "00000000010000000000000000",
+      "admitted": true
+    },
+    {
+      "pointer": "/result/state/exp",
+      "value": 4102444800000,
+      "lease": "03QCPC7P000000000000000000",
+      "admitted": true
+    },
+    {
+      "pointer": "/result/state/exp",
+      "value": 4102444800001,
+      "lease": "03QCPC7P010000000000000000",
+      "admitted": false
+    }
+  ]
+}

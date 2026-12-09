@@ -1,0 +1,50 @@
+package main
+import (
+ "encoding/json"
+ "os"
+ "fmt"
+ "github.com/inngest/inngest/pkg/event"
+ "github.com/inngest/inngest/pkg/cqrs"
+ "github.com/inngest/inngest/pkg/execution"
+ "github.com/inngest/inngest/pkg/execution/state"
+ "github.com/inngest/inngest/pkg/execution/driver/httpdriver"
+ "github.com/oklog/ulid/v2"
+)
+type Input struct {Name,Event,Representation,Raw,Status string; ErrorJSON *string `json:"error_json"`}
+type Projection struct {ExternalID string `json:"external_id"`; InternalID string `json:"internal_id"`; PublicationJSON string `json:"publication_json"`; DeliveryEventJSON string `json:"delivery_event_json"`; SQLDataJSON string `json:"sql_data_json"`; SQLUserJSON string `json:"sql_user_json"`}
+type Output struct {Input Input `json:"input"`; Finish string `json:"finish_output"`; Events []Projection `json:"generated_events"`; Blocked string `json:"blocked"`; EmbeddedEvent string `json:"embedded_event"`; ReflectionEvents string `json:"reflection_events"`; MetadataIdentifier string `json:"metadata_identifier"`; InternalIdentifier string `json:"internal_identifier"`; CompletedStepCount int64 `json:"completed_step_count"`; FinishStatus string `json:"finish_status"`; FinishedAt string `json:"finished_at"`}
+func marshal(v any) string {b,e:=json.Marshal(v);if e!=nil {panic(e)};return string(b)}
+func main(){
+ b,e:=os.ReadFile(os.Args[1]);if e!=nil {panic(e)};var inputs []Input;if e=json.Unmarshal(b,&inputs);e!=nil {panic(e)};out:=[]Output{}
+ for _,in:=range inputs {
+  ev,e:=event.NewEvent([]byte(in.Event));if e!=nil {panic(e)}
+  // Actual public SDK parser preserves RawMessage and converts object numbers.
+  var result any
+  switch in.Representation {case "Absent","Empty":result=nil;case "Text":result=in.Raw;default:result=httpdriver.ParseResponse([]byte(in.Raw))}
+  response:=state.DriverResponse{Output:result}
+  if in.Status=="Failed" {msg:="Error: <bad>"; response.Err=&msg}
+  finishRow:=finishFor(in,response)
+  finish:=finishRow.Output.String
+  f:=functionFinishedData{FunctionID:"test/function",RunID:ulid.MustParse("01HF7YAT000000000000000001"),Events:[]event.Event{*ev},Event:ev.Map()}
+  f.setResponse(execution.FinalizeResponse{Type:execution.FinalizeResponseDriver,DriverResponse:response})
+  data:=f.Map(); if errval,ok:=data["error"];ok {canonical:=marshal(errval);in.ErrorJSON=&canonical}else{in.ErrorJSON=nil}; embedded:=marshal(data["event"]); reflected:=marshal(data["events"])
+  data["_inngest"]=map[string]any{"status":in.Status}
+  row:=Output{Input:in,Finish:finish,Events:[]Projection{},EmbeddedEvent:embedded,ReflectionEvents:reflected,MetadataIdentifier:identifier("01HF7YAT000000000000000001","01HF7YAT000000000000000002","external"),InternalIdentifier:identifier("01HF7YATZ8000000000000001D","01HF7YATZ8000000000000001B","01HF7YATZ8000000000000001A"),CompletedStepCount:finishRow.CompletedStepCount.Int64,FinishStatus:finishRow.Status.String,FinishedAt:finishRow.CreatedAt.Time.UTC().Format("2006-01-02T15:04:05.000Z")}
+  if ev.Name!=event.FnFinishedName && ev.Name!=event.FnFailedName {
+   names:=[]string{event.FnFinishedName};if in.Status=="Failed"{names=append(names,event.FnFailedName)}
+   for index,name:=range names {
+    external:="01HF7YATZ8000000000000001A";internal:="01HF7YATZ8000000000000001B"
+    if index==1 {external=f.RunID.String();internal="01HF7YATZ8000000000000001C"}
+    generated:=event.Event{ID:external,Name:name,Data:data,Timestamp:1700000001000,Meta:ev.Meta}
+    // Public constructor with pinned ID executes publisher's BaseTrackedEvent path without RNG.
+    publication:=marshal(event.NewBaseTrackedEventWithID(generated,ulid.MustParse(internal)))
+    received,err:=event.NewBaseTrackedEventFromString(publication)
+    if err!=nil {row.Blocked=err.Error();row.Events=[]Projection{};break}
+    converted:=cqrs.ConvertFromEvent(received.GetInternalID(),received.GetEvent())
+    row.Events=append(row.Events,Projection{external,internal,publication,marshal(received.GetEvent()),marshal(converted.EventData),marshal(converted.EventUser)})
+   }
+  }
+  out=append(out,row)
+ }
+ enc:=json.NewEncoder(os.Stdout);enc.SetIndent("","  ");if e=enc.Encode(out);e!=nil {fmt.Fprintln(os.Stderr,e);os.Exit(1)}
+}

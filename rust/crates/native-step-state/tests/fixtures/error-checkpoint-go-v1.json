@@ -1,0 +1,1131 @@
+{
+  "boundary": "actual public GeneratorOpcode.Output -> public redis_state v2 RunService.SaveStep -> production saveResponse.lua",
+  "format": "go-error-checkpoint-v1",
+  "rows": [
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "30",
+          "oracle_marker": "untouched",
+          "state_size": "274",
+          "step_count": "2"
+        },
+        "pending": [
+          "other-step"
+        ],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+        "13"
+      ],
+      "before": {
+        "actions": {
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "59",
+          "step_count": "1"
+        },
+        "pending": [
+          "error-step",
+          "other-step"
+        ],
+        "stack": [
+          "prior-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "none",
+      "has_pending": true,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 13,
+      "name": "new-error",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"error-step\",\"error\":{\"name\":\"Type<Error>\",\"message\":\"fail & β\\u2028\",\"stack\":\"one\\ntwo\",\"noRetry\":true,\"data\": { \"n\":1e+09,\"s\":\"<>&\",\"nested\":[null,true] },\"cause\": { \"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"<cause>\"}] }}}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "13"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          1
+        ],
+        "raw_client_result_resp_b64": "KjENCjoxDQo=",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+      "scenario": "pending-progress",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "30",
+          "oracle_marker": "untouched",
+          "state_size": "274",
+          "step_count": "2"
+        },
+        "pending": [
+          "other-step"
+        ],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+        "91"
+      ],
+      "before": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "30",
+          "oracle_marker": "untouched",
+          "state_size": "274",
+          "step_count": "2"
+        },
+        "pending": [
+          "other-step"
+        ],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "idempotent",
+      "has_pending": true,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 91,
+      "name": "identical-pending",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"error-step\",\"error\":{\"name\":\"Type<Error>\",\"message\":\"fail & β\\u2028\",\"stack\":\"one\\ntwo\",\"noRetry\":true,\"data\": { \"n\":1e+09,\"s\":\"<>&\",\"nested\":[null,true] },\"cause\": { \"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"<cause>\"}] }}}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "91"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          -2,
+          1
+        ],
+        "raw_client_result_resp_b64": "KjINCjotMg0KOjENCg==",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "idempotent response",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+      "scenario": "pending-progress",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "30",
+          "oracle_marker": "untouched",
+          "state_size": "274",
+          "step_count": "2"
+        },
+        "pending": [
+          "other-step"
+        ],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"different error\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+        "91"
+      ],
+      "before": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "30",
+          "oracle_marker": "untouched",
+          "state_size": "274",
+          "step_count": "2"
+        },
+        "pending": [
+          "other-step"
+        ],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "duplicate",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 91,
+      "name": "different-pending",
+      "opcode_json": "",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"different error\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "91"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          -1
+        ],
+        "raw_client_result_resp_b64": "KjENCjotMQ0K",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "duplicate response",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"different error\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+      "scenario": "pending-progress",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "other-step": "{\"error\":null}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "37",
+          "oracle_marker": "untouched",
+          "state_size": "277",
+          "step_count": "3"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step",
+          "other-step"
+        ]
+      },
+      "args": [
+        "other-step",
+        "{\"error\":null}",
+        "7"
+      ],
+      "before": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "30",
+          "oracle_marker": "untouched",
+          "state_size": "274",
+          "step_count": "2"
+        },
+        "pending": [
+          "other-step"
+        ],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "none",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 7,
+      "name": "progress-other",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"other-step\"}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "other-step",
+          "{\"error\":null}",
+          "7"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          0
+        ],
+        "raw_client_result_resp_b64": "KjENCjowDQo=",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "",
+      "save_invoked": true,
+      "saved_output": "{\"error\":null}",
+      "scenario": "pending-progress",
+      "step_id": "other-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "other-step": "{\"error\":null}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "37",
+          "oracle_marker": "untouched",
+          "state_size": "277",
+          "step_count": "3"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step",
+          "other-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+        "91"
+      ],
+      "before": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "other-step": "{\"error\":null}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "37",
+          "oracle_marker": "untouched",
+          "state_size": "277",
+          "step_count": "3"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step",
+          "other-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "idempotent",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 91,
+      "name": "identical-after-progress",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"error-step\",\"error\":{\"name\":\"Type<Error>\",\"message\":\"fail & β\\u2028\",\"stack\":\"one\\ntwo\",\"noRetry\":true,\"data\": { \"n\":1e+09,\"s\":\"<>&\",\"nested\":[null,true] },\"cause\": { \"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"<cause>\"}] }}}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "91"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          -2,
+          0
+        ],
+        "raw_client_result_resp_b64": "KjINCjotMg0KOjANCg==",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "idempotent response",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+      "scenario": "pending-progress",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "other-step": "{\"error\":null}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "37",
+          "oracle_marker": "untouched",
+          "state_size": "277",
+          "step_count": "3"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step",
+          "other-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"different error\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+        "91"
+      ],
+      "before": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"fail \\u0026 β\\u2028\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "other-step": "{\"error\":null}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }",
+          "other-step": "[ \"β\", 2 ]"
+        },
+        "metadata": {
+          "metadata_size": "37",
+          "oracle_marker": "untouched",
+          "state_size": "277",
+          "step_count": "3"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step",
+          "other-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "duplicate",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 91,
+      "name": "different-after-progress",
+      "opcode_json": "",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"different error\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+          "91"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          -1
+        ],
+        "raw_client_result_resp_b64": "KjENCjotMQ0K",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "duplicate response",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Type\\u003cError\\u003e\",\"message\":\"different error\",\"stack\":\"one\\ntwo\",\"data\":{\"n\":1e+09,\"s\":\"\\u003c\\u003e\\u0026\",\"nested\":[null,true]},\"noRetry\":true,\"cause\":{\"name\":\"Inner\",\"cause\":[1,false,{\"token\":\"\\u003ccause\\u003e\"}]}}}",
+      "scenario": "pending-progress",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":null}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "30",
+          "step_count": "2"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":null}",
+        "0"
+      ],
+      "before": {
+        "actions": {
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "48",
+          "step_count": "1"
+        },
+        "pending": [
+          "error-step"
+        ],
+        "stack": [
+          "prior-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "none",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 0,
+      "name": "new-error",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"error-step\"}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":null}",
+          "0"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          0
+        ],
+        "raw_client_result_resp_b64": "KjENCjowDQo=",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "",
+      "save_invoked": true,
+      "saved_output": "{\"error\":null}",
+      "scenario": "absent-stepfailed-error",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Error\",\"message\":\"short\"}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "60",
+          "step_count": "2"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Error\",\"message\":\"short\"}}",
+        "-9"
+      ],
+      "before": {
+        "actions": {
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "48",
+          "step_count": "1"
+        },
+        "pending": [
+          "error-step"
+        ],
+        "stack": [
+          "prior-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "none",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": -9,
+      "name": "new-error",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"error-step\",\"error\":{\"name\":\"Error\",\"message\":\"short\"}}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Error\",\"message\":\"short\"}}",
+          "-9"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          0
+        ],
+        "raw_client_result_resp_b64": "KjENCjowDQo=",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Error\",\"message\":\"short\"}}",
+      "scenario": "minimal-error-omit-empty-fields",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Error\",\"message\":\"null tokens\",\"data\":null,\"cause\":null}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "22",
+          "oracle_marker": "untouched",
+          "state_size": "91",
+          "step_count": "2"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Error\",\"message\":\"null tokens\",\"data\":null,\"cause\":null}}",
+        "5"
+      ],
+      "before": {
+        "actions": {
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "48",
+          "step_count": "1"
+        },
+        "pending": [
+          "error-step"
+        ],
+        "stack": [
+          "prior-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "none",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 5,
+      "name": "new-error",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"error-step\",\"error\":{\"name\":\"Error\",\"message\":\"null tokens\",\"data\":null,\"cause\":null}}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Error\",\"message\":\"null tokens\",\"data\":null,\"cause\":null}}",
+          "5"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          0
+        ],
+        "raw_client_result_resp_b64": "KjENCjowDQo=",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Error\",\"message\":\"null tokens\",\"data\":null,\"cause\":null}}",
+      "scenario": "raw-null-data-cause",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Error\",\"message\":\"string token\",\"data\":\"\\u003craw\\u003e\",\"cause\":\"root \\u0026 leaf\"}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "20",
+          "oracle_marker": "untouched",
+          "state_size": "119",
+          "step_count": "2"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Error\",\"message\":\"string token\",\"data\":\"\\u003craw\\u003e\",\"cause\":\"root \\u0026 leaf\"}}",
+        "3"
+      ],
+      "before": {
+        "actions": {
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "48",
+          "step_count": "1"
+        },
+        "pending": [
+          "error-step"
+        ],
+        "stack": [
+          "prior-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "none",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 3,
+      "name": "new-error",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"error-step\",\"error\":{\"name\":\"Error\",\"message\":\"string token\",\"data\":\"<raw>\",\"cause\":\"root & leaf\"}}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Error\",\"message\":\"string token\",\"data\":\"\\u003craw\\u003e\",\"cause\":\"root \\u0026 leaf\"}}",
+          "3"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          0
+        ],
+        "raw_client_result_resp_b64": "KjENCjowDQo=",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Error\",\"message\":\"string token\",\"data\":\"\\u003craw\\u003e\",\"cause\":\"root \\u0026 leaf\"}}",
+      "scenario": "raw-string-cause",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Error\",\"message\":\"number token\",\"data\":[1e-09],\"cause\":1e+09}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "19",
+          "oracle_marker": "untouched",
+          "state_size": "96",
+          "step_count": "2"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Error\",\"message\":\"number token\",\"data\":[1e-09],\"cause\":1e+09}}",
+        "2"
+      ],
+      "before": {
+        "actions": {
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "48",
+          "step_count": "1"
+        },
+        "pending": [
+          "error-step"
+        ],
+        "stack": [
+          "prior-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "none",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 2,
+      "name": "new-error",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"error-step\",\"error\":{\"name\":\"Error\",\"message\":\"number token\",\"data\":[1e-09],\"cause\":1e+09}}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Error\",\"message\":\"number token\",\"data\":[1e-09],\"cause\":1e+09}}",
+          "2"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          0
+        ],
+        "raw_client_result_resp_b64": "KjENCjowDQo=",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Error\",\"message\":\"number token\",\"data\":[1e-09],\"cause\":1e+09}}",
+      "scenario": "raw-number-cause",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "error-step": "{\"error\":{\"name\":\"Error\",\"message\":\"bool token\",\"cause\":false}}",
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "18",
+          "oracle_marker": "untouched",
+          "state_size": "79",
+          "step_count": "2"
+        },
+        "pending": [],
+        "stack": [
+          "prior-step",
+          "error-step"
+        ]
+      },
+      "args": [
+        "error-step",
+        "{\"error\":{\"name\":\"Error\",\"message\":\"bool token\",\"cause\":false}}",
+        "1"
+      ],
+      "before": {
+        "actions": {
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "48",
+          "step_count": "1"
+        },
+        "pending": [
+          "error-step"
+        ],
+        "stack": [
+          "prior-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "none",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 1,
+      "name": "new-error",
+      "opcode_json": "{\"op\":\"StepFailed\",\"id\":\"error-step\",\"error\":{\"name\":\"Error\",\"message\":\"bool token\",\"cause\":false}}",
+      "output_error": "",
+      "resp": {
+        "args": [
+          "error-step",
+          "{\"error\":{\"name\":\"Error\",\"message\":\"bool token\",\"cause\":false}}",
+          "1"
+        ],
+        "keys": [
+          "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+          "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+        ],
+        "raw_client_result": [
+          0
+        ],
+        "raw_client_result_resp_b64": "KjENCjowDQo=",
+        "script_sha1": "2c371556f31bb03e150253bbd588a9a34255061a"
+      },
+      "save_error": "",
+      "save_invoked": true,
+      "saved_output": "{\"error\":{\"name\":\"Error\",\"message\":\"bool token\",\"cause\":false}}",
+      "scenario": "raw-bool-cause",
+      "step_id": "error-step"
+    },
+    {
+      "after": {
+        "actions": {
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "48",
+          "step_count": "1"
+        },
+        "pending": [
+          "error-step"
+        ],
+        "stack": [
+          "prior-step"
+        ]
+      },
+      "args": null,
+      "before": {
+        "actions": {
+          "prior-step": "{\"data\":\"prior\"}"
+        },
+        "inputs": {
+          "error-step": "{ \"args\": [\"<pending>\", 1e+09] }"
+        },
+        "metadata": {
+          "metadata_size": "17",
+          "oracle_marker": "untouched",
+          "state_size": "48",
+          "step_count": "1"
+        },
+        "pending": [
+          "error-step"
+        ],
+        "stack": [
+          "prior-step"
+        ]
+      },
+      "decode_error": "",
+      "error_class": "",
+      "has_pending": false,
+      "keys": [
+        "{estate:01J00000000000000000000001}:actions:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:metadata:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:stack:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:inputs:11111111-1111-4111-8111-111111111111:01J00000000000000000000001",
+        "{estate:01J00000000000000000000001}:pending:11111111-1111-4111-8111-111111111111:01J00000000000000000000001"
+      ],
+      "metadata_delta": 4,
+      "name": "new-error",
+      "opcode_json": "",
+      "output_error": "json: error calling MarshalJSON for type json.RawMessage: unexpected end of JSON input",
+      "save_error": "",
+      "save_invoked": false,
+      "saved_output": "",
+      "scenario": "invalid-raw-cause-refused",
+      "step_id": "error-step"
+    }
+  ],
+  "script": {
+    "includes": [],
+    "sha1": "2c371556f31bb03e150253bbd588a9a34255061a",
+    "sha256": "402c8d9e0a6de6de2d6117c0b69f5a6e4823410c05437dc46c30a7aa0d3b9409",
+    "source": "source/pkg/execution/state/redis_state/lua/saveResponse.lua"
+  }
+}

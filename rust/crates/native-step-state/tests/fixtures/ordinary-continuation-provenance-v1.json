@@ -1,0 +1,86 @@
+{
+  "debt": "M7 transitional Go oracle generation; no production/default-test Go process",
+  "go_owners": {
+    "pkg/execution/executor/executor.go": {
+      "bytes": 233415,
+      "sha256": "f9a53b9fee1eda4534b6e3814b0f9f7c0126e4b402c732db16a4ec7d09338e88"
+    },
+    "pkg/execution/executor/force_step_plan.go": {
+      "bytes": 718,
+      "sha256": "7f75f072de1559b351b0a7b669c0f94f71648cb62790249d74541a5a79f9cb51"
+    },
+    "pkg/execution/queue/backlog.go": {
+      "bytes": 16106,
+      "sha256": "5f162b541c4775cd052d052d27b4ec6cc9ea4d9e754046fb195ec9dcb52e3046"
+    },
+    "pkg/execution/queue/item.go": {
+      "bytes": 28561,
+      "sha256": "9ffa2106037c290a4f4793d29a62cd688122693cdaa1b2c69c5fcc1ebd20a5c2"
+    },
+    "pkg/execution/state/opcode.go": {
+      "bytes": 20281,
+      "sha256": "e1fcdc98c5091f13942ab2d175c747e52fbc846dfab71ceadd6a2f8c74e6da68"
+    },
+    "pkg/execution/state/redis_state/key_generator.go": {
+      "bytes": 27813,
+      "sha256": "0c7322a6eefacdc868534f7a04c4d87ad5b782335518769f7638f25f507a0f69"
+    },
+    "pkg/execution/state/redis_state/lua/includes/ends_with.lua": {
+      "bytes": 305,
+      "sha256": "2be156ca0bb896383eec4df7be4e4a46ee1783ae3cbf99dfc8582782c9a382f9"
+    },
+    "pkg/execution/state/redis_state/lua/includes/enqueue_to_partition.lua": {
+      "bytes": 10530,
+      "sha256": "f26c662ab34c2a344a0a3b8c524fb7149e83fbe30b9fe304780de02712d3aa69"
+    },
+    "pkg/execution/state/redis_state/lua/includes/get_partition_item.lua": {
+      "bytes": 437,
+      "sha256": "437a7906e2524c8709ce92fefbc3eb6b7a96d9459f37b39c9023434f217f51e1"
+    },
+    "pkg/execution/state/redis_state/lua/includes/update_account_queues.lua": {
+      "bytes": 1589,
+      "sha256": "ec910780e6e67cc89bc12529bb9c8c63ca6c4ff247a3b04398ae790ed6411515"
+    },
+    "pkg/execution/state/redis_state/lua/includes/update_backlog_pointer.lua": {
+      "bytes": 2101,
+      "sha256": "ff83100b08cd1234627429f067ca5e153cd6fbfe56c0f9a2e0a0ff8ff7da77b2"
+    },
+    "pkg/execution/state/redis_state/lua/includes/update_pointer_score.lua": {
+      "bytes": 2424,
+      "sha256": "6f51187afcd9f2327fda3f04450281865ef1f8da376723ef635d4444030feb7b"
+    },
+    "pkg/execution/state/redis_state/lua/queue/dequeue.lua": {
+      "bytes": 5536,
+      "sha256": "6d94b3cd0e1c9a1496674ab6d22091e04f4583c8e806593ae5f0589f0f2f059b"
+    },
+    "pkg/execution/state/redis_state/lua/queue/enqueue.lua": {
+      "bytes": 6182,
+      "sha256": "4a0576efc4302310714fbafc40e43949e364c10ecc452be9b9efdfc2ddaeb261"
+    },
+    "pkg/execution/state/redis_state/lua/saveResponse.lua": {
+      "bytes": 1611,
+      "sha256": "402c8d9e0a6de6de2d6117c0b69f5a6e4823410c05437dc46c30a7aa0d3b9409"
+    },
+    "pkg/execution/state/redis_state/lua/updateMetadata.lua": {
+      "bytes": 788,
+      "sha256": "bf80ef2e0695ff555519ec9515de10693629074ab1074451c924394c02229fa4"
+    },
+    "pkg/execution/state/redis_state/redis_state.go": {
+      "bytes": 53861,
+      "sha256": "f454fde87ff3b6654091fa0af375df95df1261e9deef30547566dbd68ecc0e8f"
+    },
+    "pkg/execution/state/redis_state/v2_adapter.go": {
+      "bytes": 27084,
+      "sha256": "63e60589eeaa88491e6e1618bf5e21dcb09d554a0fcee32226abf274a93148ec"
+    },
+    "pkg/execution/state/v2/state_metadata.go": {
+      "bytes": 15704,
+      "sha256": "c8fdf6ce451e456397b809c0a00b4c049d30edb5f9991ee800d8fb6cf58aee10"
+    }
+  },
+  "go_toolchain": "1.26.4",
+  "oracle_generator": "ordinary-continuation-go-v1.go",
+  "oracle_sha256": "97424708af4d1ebc48c66458a620cf7fc70112765cbaf57929d89314ed6253e3",
+  "profile": "inactive ordinary-success native StepRun continuation",
+  "repository_head": "000a5b344d7cba6ffbcbf2bb55596e5f14e7a2e8"
+}

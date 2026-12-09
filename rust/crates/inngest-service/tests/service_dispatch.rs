@@ -1,0 +1,2362 @@
+//! The running service drains accepted outbox rows into Valkey, runs stepless
+//! functions through the worker, and stops with both.
+use axum::{Router, http::HeaderMap, routing::post};
+use inngest_service::{Config, ServiceSession, ShutdownContext, ValkeyConfig};
+use native_step_state::schedule::ScheduleSourceV1;
+use sdk_transport::sdk_http::AddressPolicy;
+use serde_json::json;
+use sqlx::sqlite::SqlitePoolOptions;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+mod support;
+use support::Store;
+
+async fn http_post(addr: std::net::SocketAddr, path: &str, body: serde_json::Value) -> String {
+    let body = body.to_string();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer signkey-test-service\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    response
+}
+
+#[tokio::test]
+async fn service_dispatches_accepted_event_and_stops_on_shutdown() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = dir.path().join("state.sqlite");
+    let config = Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        sqlite_path: sqlite.clone(),
+        signing_key: "signkey-test-service".into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+        },
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let context = ShutdownContext::new();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut session = ServiceSession::new(context.clone());
+    assert!(
+        session
+            .initialize(&config, std::future::pending())
+            .await
+            .unwrap()
+    );
+    session.start_dispatcher();
+    let service = tokio::spawn(async move {
+        session
+            .serve(listener, async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        session.close().await
+    });
+
+    let url = format!("http://{addr}/serve");
+    http_post(
+        addr,
+        "/fn/register",
+        json!({"v":"1", "url":url, "deployType":"ping", "sdk":"js:v3.0.0", "framework":"test", "appName":"svc",
+            "functions":[{"id":"svc-function", "name":"Svc Function", "triggers":[{"event":"svc/event"}],
+                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":url}}}}],
+            "headers":{}, "capabilities":{}}),
+    )
+    .await;
+    http_post(
+        addr,
+        "/e/event-key",
+        json!({"id":"evt-1", "name":"svc/event", "data":{}}),
+    )
+    .await;
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite.display()))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let outcome: Option<String> =
+            sqlx::query_scalar("SELECT outcome FROM native_outbox ORDER BY id LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if outcome.as_deref() == Some("applied") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "outbox row was never dispatched"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The schedule script created the run state and queue keys.
+    let mut conn = store.connection().await;
+    let keys: i64 = redis::cmd("DBSIZE").query_async(&mut conn).await.unwrap();
+    assert!(keys > 0);
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), service)
+        .await
+        .expect("shutdown must stop the dispatch loop")
+        .unwrap()
+        .unwrap();
+}
+
+async fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, serde_json::Value) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer signkey-test-service\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    let status = response.lines().next().unwrap().to_owned();
+    let body = response.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (status, serde_json::from_str(body).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn stepless_run_completes_through_worker() {
+    // Stub SDK on loopback: final function result, counting signed calls.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move |headers: HeaderMap| {
+            let counter = counter.clone();
+            async move {
+                assert!(headers.contains_key("x-inngest-signature"));
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    [
+                        ("x-inngest-sdk", "js:v3.0.0"),
+                        ("x-inngest-req-version", "1"),
+                    ],
+                    r#"{"hello":"world"}"#,
+                )
+            }
+        }),
+    );
+    let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sdk_addr = sdk_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
+
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = dir.path().join("state.sqlite");
+    let config = Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        sqlite_path: sqlite.clone(),
+        signing_key: "signkey-test-service".into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+        },
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut session = ServiceSession::new(ShutdownContext::new());
+    assert!(
+        session
+            .initialize(&config, std::future::pending())
+            .await
+            .unwrap()
+    );
+    session.start_dispatcher();
+    session
+        .start_worker(&config, AddressPolicy::AllowLoopback)
+        .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let service = tokio::spawn(async move {
+        session
+            .serve(listener, async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        session.close().await
+    });
+
+    let url = format!("http://{sdk_addr}/serve");
+    http_post(
+        addr,
+        "/fn/register",
+        json!({"v":"1", "url":url, "deployType":"ping", "sdk":"js:v3.0.0", "framework":"test", "appName":"svc",
+            "functions":[{"id":"svc-function", "name":"Svc Function", "triggers":[{"event":"svc/event"}],
+                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":url}}}}],
+            "headers":{}, "capabilities":{}}),
+    )
+    .await;
+    http_post(
+        addr,
+        "/e/event-key",
+        json!({"id":"evt-1", "name":"svc/event", "data":{}}),
+    )
+    .await;
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite.display()))
+        .await
+        .unwrap();
+    let payload: String = sqlx::query_scalar("SELECT payload FROM native_outbox LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let run_id = ScheduleSourceV1::from_bytes(payload.as_bytes())
+        .unwrap()
+        .identity
+        .run_id;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = http_get(addr, &format!("/native/v1/runs/{run_id}")).await;
+        if status.contains("200") && body["status"] == "completed" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run never completed: {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let output: String = sqlx::query_scalar("SELECT output FROM function_finishes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+        json!({"hello":"world"})
+    );
+    // Let any further poll ticks pass; the run must not be executed twice.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), service)
+        .await
+        .expect("shutdown must stop the worker")
+        .unwrap()
+        .unwrap();
+}
+
+/// A running service wired to a stub SDK; `run_id` is the single scheduled run.
+struct Harness {
+    addr: std::net::SocketAddr,
+    pool: sqlx::SqlitePool,
+    run_id: String,
+    stop: tokio::sync::oneshot::Sender<()>,
+    service: tokio::task::JoinHandle<Result<(), String>>,
+    _store: Store,
+    _dir: tempfile::TempDir,
+}
+
+impl Harness {
+    async fn start(stub: Router) -> Self {
+        Self::start_with(stub, None, 1).await
+    }
+
+    /// `retries` is the registered function retry count; `backoff_divisor`
+    /// shrinks the default retry backoff table so tests need not wait 15s.
+    async fn start_with(stub: Router, retries: Option<i64>, backoff_divisor: u32) -> Self {
+        Self::start_full(
+            stub,
+            retries,
+            backoff_divisor,
+            inngest_service::DEFAULT_QUEUE_WORKERS,
+        )
+        .await
+    }
+
+    /// `workers` bounds how many queue items execute at once.
+    async fn start_full(
+        stub: Router,
+        retries: Option<i64>,
+        backoff_divisor: u32,
+        workers: usize,
+    ) -> Self {
+        Self::start_app(stub, retries, backoff_divisor, workers, |_| vec![]).await
+    }
+
+    /// Registers `extra(sdk_addr)` in the same app after the triggered
+    /// "svc-function".
+    async fn start_app(
+        stub: Router,
+        retries: Option<i64>,
+        backoff_divisor: u32,
+        workers: usize,
+        extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
+    ) -> Self {
+        Self::start_custom(
+            stub,
+            retries,
+            backoff_divisor,
+            workers,
+            json!({}),
+            json!({}),
+            extra,
+        )
+        .await
+    }
+
+    /// `options` are merged into the "svc-function" registration and
+    /// `trigger_data` is the data of the event that triggers it.
+    async fn start_custom(
+        stub: Router,
+        retries: Option<i64>,
+        backoff_divisor: u32,
+        workers: usize,
+        options: serde_json::Value,
+        trigger_data: serde_json::Value,
+        extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
+    ) -> Self {
+        let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sdk_addr = sdk_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
+        let store = Store::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite = dir.path().join("state.sqlite");
+        let config = Config {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            sqlite_path: sqlite.clone(),
+            signing_key: "signkey-test-service".into(),
+            event_keys: vec!["event-key".into()],
+            valkey: ValkeyConfig {
+                host: "127.0.0.1".into(),
+                port: store.config.address.port(),
+                username: None,
+                password: store.config.password.clone(),
+                connect_timeout: Duration::from_millis(500),
+                command_timeout: Duration::from_millis(500),
+            },
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut session = ServiceSession::new(ShutdownContext::new());
+        assert!(
+            session
+                .initialize(&config, std::future::pending())
+                .await
+                .unwrap()
+        );
+        session.start_dispatcher();
+        session.set_retry_backoff_divisor(backoff_divisor);
+        session.set_queue_workers(workers);
+        session
+            .start_worker(&config, AddressPolicy::AllowLoopback)
+            .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let service = tokio::spawn(async move {
+            session
+                .serve(listener, async move {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+            session.close().await
+        });
+        let mut function = json!({"id":"svc-function", "name":"Svc Function", "triggers":[{"event":"svc/event"}],
+            "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk_addr}/serve")}}}});
+        if let Some(retries) = retries {
+            function["retries"] = json!(retries);
+        }
+        for (key, value) in options.as_object().unwrap() {
+            function[key] = value.clone();
+        }
+        let mut functions = vec![function];
+        functions.extend(extra(sdk_addr));
+        let url = format!("http://{sdk_addr}/serve");
+        http_post(
+            addr,
+            "/fn/register",
+            json!({"v":"1", "url":url, "deployType":"ping", "sdk":"js:v3.0.0", "framework":"test", "appName":"svc",
+                "functions":functions,
+                "headers":{}, "capabilities":{}}),
+        )
+        .await;
+        http_post(
+            addr,
+            "/e/event-key",
+            json!({"id":"evt-1", "name":"svc/event", "data":trigger_data}),
+        )
+        .await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}", sqlite.display()))
+            .await
+            .unwrap();
+        let payload: String = sqlx::query_scalar("SELECT payload FROM native_outbox LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let run_id = ScheduleSourceV1::from_bytes(payload.as_bytes())
+            .unwrap()
+            .identity
+            .run_id;
+        Self {
+            addr,
+            pool,
+            run_id,
+            stop,
+            service,
+            _store: store,
+            _dir: dir,
+        }
+    }
+
+    /// Waits for the native run status to reach `want`; returns the full body.
+    async fn wait_status(&self, want: &str) -> serde_json::Value {
+        self.wait_run_status(&self.run_id, want).await
+    }
+
+    async fn wait_run_status(&self, run_id: &str, want: &str) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, body) = http_get(self.addr, &format!("/native/v1/runs/{run_id}")).await;
+            if status.contains("200") && body["status"] == want {
+                return body;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "run never reached {want}: {status} {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn finish_output(&self) -> serde_json::Value {
+        let output: String = sqlx::query_scalar("SELECT output FROM function_finishes")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        serde_json::from_str(&output).unwrap_or(serde_json::Value::String(output))
+    }
+
+    async fn finish_status(&self) -> String {
+        sqlx::query_scalar("SELECT status FROM function_finishes")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn valkey(&self) -> redis::aio::MultiplexedConnection {
+        let config = &self._store.config;
+        redis::Client::open(format!("redis://:{}@{}/", config.password, config.address))
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap()
+    }
+
+    async fn shutdown(self) {
+        self.stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), self.service)
+            .await
+            .expect("shutdown must stop the worker")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+const SDK_HEADERS: [(&str, &str); 2] = [
+    ("x-inngest-sdk", "js:v3.0.0"),
+    ("x-inngest-req-version", "1"),
+];
+
+#[tokio::test]
+async fn step_run_output_is_replayed_then_run_completes() {
+    // Go: handleGeneratorStep saves the step output; the next execution gets
+    // it in the request's steps map.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let replay_steps = Arc::new(std::sync::Mutex::new(None));
+    let (counter, seen) = (calls.clone(), replay_steps.clone());
+    let stub = Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let (counter, seen) = (counter.clone(), seen.clone());
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        SDK_HEADERS,
+                        r#"[{"op":"StepRun","id":"a","name":"a","data":{"x":1}}]"#,
+                    );
+                }
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                *seen.lock().unwrap() = Some(request["steps"].clone());
+                (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"sum":1}"#)
+            }
+        }),
+    );
+    let harness = Harness::start(stub).await;
+    let body = harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"sum":1}));
+    assert_eq!(body["output"], json!({"sum":1}), "{body}");
+    assert!(body.get("error").is_none(), "{body}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let steps = replay_steps.lock().unwrap().clone().unwrap();
+    assert_eq!(steps["a"], json!({"data":{"x":1}}), "{steps}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_retriable_sdk_failure_fails_the_run_once() {
+    // Go: x-inngest-no-retry stops retries and the run finalizes as failed.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    [
+                        ("x-inngest-sdk", "js:v3.0.0"),
+                        ("x-inngest-req-version", "1"),
+                        ("x-inngest-no-retry", "true"),
+                    ],
+                    r#"{"name":"Error","message":"boom"}"#,
+                )
+            }
+        }),
+    );
+    let harness = Harness::start(stub).await;
+    let body = harness.wait_status("failed").await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    // Go DriverResponse.StandardError(): the SDK's name and message; `error`
+    // is resp.Err, which x-inngest-no-retry sets to "NonRetriableError".
+    assert_eq!(
+        body["error"],
+        json!({"error":"NonRetriableError","name":"Error","message":"boom"}),
+        "{body}"
+    );
+    assert!(body.get("output").is_none(), "{body}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsupported_opcode_fails_the_run_without_redelivery() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::PARTIAL_CONTENT,
+                    SDK_HEADERS,
+                    r#"[{"op":"WaitForSignal","id":"signal","name":"signal","opts":{"signal":"s","timeout":"1m"}}]"#,
+                )
+            }
+        }),
+    );
+    let harness = Harness::start(stub).await;
+    harness.wait_status("failed").await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+/// Answers the first call with `first` (a step error opcode) and later calls
+/// with `second`, recording each request body.
+fn error_replay_stub(
+    bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    first: &'static str,
+    second: (
+        axum::http::StatusCode,
+        Vec<(&'static str, &'static str)>,
+        &'static str,
+    ),
+) -> Router {
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let (bodies, second) = (bodies.clone(), second.clone());
+            async move {
+                let index = {
+                    let mut bodies = bodies.lock().unwrap();
+                    bodies.push(serde_json::from_slice(&body).unwrap());
+                    bodies.len() - 1
+                };
+                let (status, headers, text) = if index == 0 {
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        sdk_headers(),
+                        first,
+                    )
+                } else {
+                    second
+                };
+                let mut response = (status, text).into_response();
+                for (name, value) in headers {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    )
+}
+
+const STEP_ERROR_A: &str =
+    r#"[{"op":"StepError","id":"a","name":"a","error":{"name":"Error","message":"bad"}}]"#;
+
+#[tokio::test]
+async fn exhausted_step_error_is_replayed_to_sdk_then_run_completes() {
+    // Go: handleStepError (final attempt) -> handleStepFailed saves
+    // {"error":{...}} as the step output and enqueues an edge-error item at
+    // attempt 0; the SDK is called again with the error in steps.
+    let bodies = Default::default();
+    let stub = error_replay_stub(
+        Arc::clone(&bodies),
+        STEP_ERROR_A,
+        (
+            axum::http::StatusCode::OK,
+            sdk_headers(),
+            r#"{"caught":true}"#,
+        ),
+    );
+    let harness = Harness::start_with(stub, Some(0), 1000).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_status().await, "Completed");
+    assert_eq!(harness.finish_output().await, json!({"caught":true}));
+    {
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "no retry before the error replay");
+        assert_eq!(
+            bodies[1]["steps"]["a"],
+            json!({"error":{"name":"Error","message":"bad"}})
+        );
+        assert_eq!(bodies[1]["ctx"]["attempt"], 0);
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn function_error_after_step_error_replay_fails_the_run() {
+    // User code rethrows the step error: a non-retriable function error ends
+    // the run Failed through the ordinary SDK failure path.
+    let bodies = Default::default();
+    let stub = error_replay_stub(
+        Arc::clone(&bodies),
+        STEP_ERROR_A,
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            vec![
+                ("x-inngest-sdk", "js:v3.0.0"),
+                ("x-inngest-req-version", "1"),
+                ("x-inngest-no-retry", "true"),
+            ],
+            r#"{"name":"Error","message":"bad"}"#,
+        ),
+    );
+    let harness = Harness::start_with(stub, Some(0), 1000).await;
+    harness.wait_status("failed").await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    {
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1]["steps"]["a"]["error"].is_object());
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn step_failed_opcode_is_replayed_to_sdk_then_run_completes() {
+    // Go: OpcodeStepFailed -> handleStepFailed saves the error and enqueues an
+    // edge-error item; it does not fail the run. noRetry is kept in the saved
+    // error (Go UserError).
+    let bodies = Default::default();
+    let stub = error_replay_stub(
+        Arc::clone(&bodies),
+        r#"[{"op":"StepFailed","id":"a","name":"a","error":{"name":"Error","message":"bad","noRetry":true}}]"#,
+        (
+            axum::http::StatusCode::OK,
+            sdk_headers(),
+            r#"{"caught":true}"#,
+        ),
+    );
+    let harness = Harness::start(stub).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"caught":true}));
+    {
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            bodies[1]["steps"]["a"],
+            json!({"error":{"name":"Error","message":"bad","noRetry":true}})
+        );
+    }
+    harness.shutdown().await;
+}
+
+/// The opcode the TS SDK sends for `step.sleep("nap", "1s")`: the hashed step
+/// id, the duration as the name and no opts.
+const SLEEP_NAP: &str = r#"[{"id":"1bf3a0f1c5e2e7d4a9c85d1b6a3e9d2f7c4b8a0e","op":"Sleep","name":"1s","displayName":"nap","userland":{"id":"nap"}}]"#;
+
+#[tokio::test]
+async fn sleep_opcode_delays_the_next_sdk_call_until_the_wake_time() {
+    // Go: handleGeneratorSleep enqueues the post-sleep edge at now+duration;
+    // the SDK then sees the sleep step as completed (null data).
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let record = calls.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let record = record.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let index = {
+                    let mut record = record.lock().unwrap();
+                    record.push((now, serde_json::from_slice(&body).unwrap()));
+                    record.len() - 1
+                };
+                let (status, text) = if index == 0 {
+                    (axum::http::StatusCode::PARTIAL_CONTENT, SLEEP_NAP)
+                } else {
+                    (axum::http::StatusCode::OK, r#"{"woke":true}"#)
+                };
+                let mut response = (status, text).into_response();
+                for (name, value) in sdk_headers() {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    );
+    let harness = Harness::start(stub).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"woke":true}));
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "the sleep must not redeliver the run");
+    assert!(
+        calls[1].0 - calls[0].0 >= 1000,
+        "second call after {}ms, before the 1s wake time",
+        calls[1].0 - calls[0].0
+    );
+    let sleep_id = "1bf3a0f1c5e2e7d4a9c85d1b6a3e9d2f7c4b8a0e";
+    assert_eq!(calls[1].1["steps"][sleep_id], json!({"data":null}));
+    assert_eq!(calls[1].1["ctx"]["stack"]["stack"], json!([sleep_id]));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_sleep_duration_is_a_retryable_request_failure() {
+    // Go: SleepDuration errors fail the request, which the queue retries.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |n| {
+        if n == 0 {
+            (
+                axum::http::StatusCode::PARTIAL_CONTENT,
+                sdk_headers(),
+                r#"[{"op":"Sleep","id":"nap","name":"2 minutes"}]"#,
+            )
+        } else {
+            (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 1000).await;
+    harness.wait_status("completed").await;
+    let attempts: Vec<i64> = seen.lock().unwrap().iter().map(|c| c.1).collect();
+    assert_eq!(attempts, [0, 1]);
+    harness.shutdown().await;
+}
+
+/// Records each SDK call's wall-clock ms and `ctx.attempt`, then answers with
+/// `respond(call_index)`.
+type Seen = Arc<std::sync::Mutex<Vec<(u128, i64)>>>;
+fn recording_stub<R>(seen: Seen, respond: R) -> Router
+where
+    R: Fn(
+            usize,
+        ) -> (
+            axum::http::StatusCode,
+            Vec<(&'static str, &'static str)>,
+            &'static str,
+        ) + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let (seen, respond) = (seen.clone(), respond.clone());
+            async move {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let index = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push((now, request["ctx"]["attempt"].as_i64().unwrap()));
+                    seen.len() - 1
+                };
+                let (status, headers, body) = respond(index);
+                let mut response = (status, body).into_response();
+                for (name, value) in headers {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    )
+}
+
+fn sdk_headers() -> Vec<(&'static str, &'static str)> {
+    SDK_HEADERS.to_vec()
+}
+
+#[tokio::test]
+async fn retryable_failure_is_requeued_with_next_attempt() {
+    // Go: queue process requeues a retryable error with attempt+1.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |n| {
+        if n == 0 {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                sdk_headers(),
+                r#"{"name":"Error","message":"boom"}"#,
+            )
+        } else {
+            (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 1000).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"ok":true}));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let attempts: Vec<i64> = seen.lock().unwrap().iter().map(|c| c.1).collect();
+    assert_eq!(attempts, [0, 1]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn retries_are_exhausted_then_run_fails() {
+    // retries=1 means two attempts in total; then the run is Failed.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |_| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            sdk_headers(),
+            r#"{"name":"Error","message":"boom"}"#,
+        )
+    });
+    let harness = Harness::start_with(stub, Some(1), 1000).await;
+    let body = harness.wait_status("failed").await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    // The last attempt's error; Go resp.Err is "invalid status code: 500".
+    assert_eq!(
+        body["error"],
+        json!({"error":"invalid status code: 500","name":"Error","message":"boom"}),
+        "{body}"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let attempts: Vec<i64> = seen.lock().unwrap().iter().map(|c| c.1).collect();
+    assert_eq!(attempts, [0, 1]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn step_error_opcode_is_retried_with_next_attempt() {
+    // Go: handleGeneratorStepError retries the step while attempts remain.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |n| {
+        if n == 0 {
+            (
+                axum::http::StatusCode::PARTIAL_CONTENT,
+                sdk_headers(),
+                r#"[{"op":"StepError","id":"a","name":"a","error":{"name":"Error","message":"bad"}}]"#,
+            )
+        } else {
+            (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 1000).await;
+    harness.wait_status("completed").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let attempts: Vec<i64> = seen.lock().unwrap().iter().map(|c| c.1).collect();
+    assert_eq!(attempts, [0, 1]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_after_header_delays_the_next_attempt() {
+    // Go: RetryAtError makes the queue honour Retry-After over the backoff.
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |n| {
+        if n == 0 {
+            let mut headers = sdk_headers();
+            headers.push(("retry-after", "2"));
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                headers,
+                r#"{"name":"Error","message":"later"}"#,
+            )
+        } else {
+            (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 1000).await;
+    harness.wait_status("completed").await;
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    // Retry-After counts from the whole second of the failure response, so the
+    // retry is never earlier than that second plus the requested delay.
+    let earliest = calls[0].0 / 1000 * 1000 + 2000;
+    assert!(
+        calls[1].0 >= earliest,
+        "retried at {} before Retry-After {earliest}",
+        calls[1].0
+    );
+    harness.shutdown().await;
+}
+
+/// The opcode the TS SDK sends for `step.waitForEvent("wait", {event: "svc/continue",
+/// timeout, if})`: the event as the name, `{timeout, if}` as opts.
+fn wait_opcode(timeout: &str) -> String {
+    format!(
+        r#"[{{"id":"wait","op":"WaitForEvent","name":"svc/continue","opts":{{"timeout":"{timeout}","if":"event.name == 'svc/event' && async.data.ok == true"}},"userland":{{"id":"wait"}}}}]"#
+    )
+}
+
+/// First call: `opcode`; later calls: the function result `{"done":true}`.
+fn wait_stub(
+    bodies: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>>,
+    opcode: String,
+) -> Router {
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let (bodies, opcode) = (bodies.clone(), opcode.clone());
+            async move {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let index = {
+                    let mut bodies = bodies.lock().unwrap();
+                    bodies.push((now, serde_json::from_slice(&body).unwrap()));
+                    bodies.len() - 1
+                };
+                let (status, text) = if index == 0 {
+                    (axum::http::StatusCode::PARTIAL_CONTENT, opcode)
+                } else {
+                    (axum::http::StatusCode::OK, r#"{"done":true}"#.to_owned())
+                };
+                let mut response = (status, text).into_response();
+                for (name, value) in sdk_headers() {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    )
+}
+
+impl Harness {
+    /// Waits until the run's pause row exists (the opcode was handled).
+    async fn wait_pause(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM native_pauses")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pause never created"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn pause_state(&self) -> String {
+        sqlx::query_scalar("SELECT state FROM native_pauses")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn send(&self, name: &str, data: serde_json::Value) {
+        http_post(
+            self.addr,
+            "/e/event-key",
+            json!({"name": name, "data": data}),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn matching_event_resumes_the_run_with_the_event_as_step_output() {
+    // Go: HandlePauses -> Resume saves the event as the step output and enqueues
+    // the next edge now; the pause timeout later finds the pause consumed.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("3s"))).await;
+    harness.wait_pause().await;
+    let sent_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    harness
+        .send("svc/continue", json!({"ok": true, "n": 5}))
+        .await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"done":true}));
+    assert_eq!(harness.pause_state().await, "consumed");
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let wait = &calls[1].1["steps"]["wait"];
+        assert_eq!(wait["name"], "svc/continue", "{wait}");
+        assert_eq!(wait["data"], json!({"ok": true, "n": 5}), "{wait}");
+        assert!(wait["id"].is_string() && wait["ts"].is_number(), "{wait}");
+        assert_eq!(calls[1].1["ctx"]["stack"]["stack"], json!(["wait"]));
+        assert!(
+            calls[1].0 - sent_at < 2_500,
+            "resumed {}ms after the event, not before the 3s timeout",
+            calls[1].0 - sent_at
+        );
+    }
+    // The timeout must be a no-op once the event resumed the run.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn timeout_resumes_the_run_with_null_step_output() {
+    // Go: the KindPause timeout item resumes with null data.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("2s"))).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.pause_state().await, "timed_out");
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].1["steps"]["wait"], json!({"data":null}));
+        assert!(
+            calls[1].0 - calls[0].0 >= 2_000,
+            "second call after {}ms, before the 2s timeout",
+            calls[1].0 - calls[0].0
+        );
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_matching_events_do_not_resume_the_run() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("4s"))).await;
+    harness.wait_pause().await;
+    // Different event name, then the right name with the expression false or
+    // not evaluable (missing field).
+    harness.send("svc/other", json!({"ok": true})).await;
+    harness.send("svc/continue", json!({"ok": false})).await;
+    harness.send("svc/continue", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(calls.lock().unwrap().len(), 1, "run resumed early");
+    assert_eq!(harness.pause_state().await, "pending");
+    // It then resumes at the timeout with null.
+    harness.wait_status("completed").await;
+    assert_eq!(
+        calls.lock().unwrap()[1].1["steps"]["wait"],
+        json!({"data":null})
+    );
+    assert_eq!(harness.pause_state().await, "timed_out");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn event_after_the_timeout_does_not_resume_again() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("1s"))).await;
+    harness.wait_status("completed").await;
+    harness.send("svc/continue", json!({"ok": true})).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "late event resumed the run again"
+    );
+    assert_eq!(harness.pause_state().await, "timed_out");
+    assert_eq!(harness.finish_output().await, json!({"done":true}));
+    harness.shutdown().await;
+}
+
+// Parallel steps (`Promise.all`). Go: HandleGeneratorResponse saves the pending
+// step IDs and enqueues one item per planned step; the SDK is asked for each by
+// `stepId`, and discovery runs once, when nothing is pending.
+
+/// (`stepId` query value, request body) of every SDK call. "step" is discovery.
+type Calls = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+/// Status, `x-inngest-no-retry`, body.
+type StubReply = (u16, bool, String);
+
+/// The first discovery returns `plan`; later ones finish the run. A planned
+/// step call is answered by `step(step_id, n)`, `n` counting planned calls.
+fn parallel_stub<F>(calls: Calls, plan: &'static str, step: F) -> Router
+where
+    F: Fn(&str, usize) -> StubReply + Clone + Send + Sync + 'static,
+{
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(
+            move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                  body: axum::body::Bytes| {
+                let (calls, step) = (calls.clone(), step.clone());
+                async move {
+                    let step_id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
+                        .unwrap();
+                    let (discoveries, planned) = {
+                        let mut calls = calls.lock().unwrap();
+                        let discoveries = calls.iter().filter(|c| c.0 == "step").count();
+                        let planned = calls.len() - discoveries;
+                        calls.push((step_id.clone(), serde_json::from_slice(&body).unwrap()));
+                        (discoveries, planned)
+                    };
+                    let (status, no_retry, text) = if step_id != "step" {
+                        step(&step_id, planned)
+                    } else if discoveries == 0 {
+                        (206, false, plan.to_owned())
+                    } else {
+                        (200, false, r#"{"done":true}"#.to_owned())
+                    };
+                    let status = axum::http::StatusCode::from_u16(status).unwrap();
+                    let mut response = (status, text).into_response();
+                    let headers = response.headers_mut();
+                    headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                    headers.insert("x-inngest-req-version", "2".parse().unwrap());
+                    if no_retry {
+                        headers.insert("x-inngest-no-retry", "true".parse().unwrap());
+                    }
+                    response
+                }
+            },
+        ),
+    )
+}
+
+fn step_ran(id: &str) -> StubReply {
+    (
+        206,
+        false,
+        format!(r#"[{{"op":"StepRun","id":"{id}","name":"{id}","data":"{id}-out"}}]"#),
+    )
+}
+
+fn request_failed(no_retry: bool) -> StubReply {
+    (500, no_retry, r#"{"error":"boom"}"#.to_owned())
+}
+
+const PLAN_AB: &str =
+    r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"StepPlanned","id":"b","name":"b"}]"#;
+
+fn step_ids(calls: &[(String, serde_json::Value)]) -> Vec<&str> {
+    calls.iter().map(|c| c.0.as_str()).collect()
+}
+
+/// The run is done and no further SDK call (a second discovery) follows.
+async fn assert_completed_once(harness: &Harness, calls: &Calls, expected: usize) {
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"done":true}));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), expected, "{:?}", step_ids(&calls));
+}
+
+#[tokio::test]
+async fn parallel_steps_completing_out_of_order_discover_once() {
+    let calls: Calls = Default::default();
+    // The first planned call fails retryably, so the other step finishes first
+    // and only the failed item is run again.
+    let stub = parallel_stub(calls.clone(), PLAN_AB, |id, n| {
+        if n == 0 {
+            request_failed(false)
+        } else {
+            step_ran(id)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 10).await;
+    assert_completed_once(&harness, &calls, 5).await;
+    {
+        let calls = calls.lock().unwrap();
+        let ids = step_ids(&calls);
+        let (first, second) = (ids[1], ids[2]);
+        assert_ne!(first, second);
+        assert_eq!(ids, ["step", first, second, first, "step"]);
+        assert_eq!(calls[1].1["ctx"]["disable_immediate_execution"], true);
+        assert_eq!(calls[1].1["ctx"]["attempt"], 0);
+        assert_eq!(calls[2].1["ctx"]["attempt"], 0);
+        assert_eq!(calls[3].1["ctx"]["attempt"], 1);
+        assert_eq!(
+            calls[3].1["steps"][second],
+            json!({"data": format!("{second}-out")})
+        );
+        let last = &calls[4].1;
+        assert_eq!(last["ctx"]["disable_immediate_execution"], false);
+        assert_eq!(last["steps"]["a"], json!({"data":"a-out"}));
+        assert_eq!(last["steps"]["b"], json!({"data":"b-out"}));
+        assert_eq!(last["ctx"]["stack"]["stack"], json!([second, first]));
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn erroring_parallel_step_waits_for_its_siblings_before_discovery() {
+    let calls: Calls = Default::default();
+    // Go handleStepError: the saved error has the same pending-steps gate.
+    let stub = parallel_stub(calls.clone(), PLAN_AB, |id, n| {
+        if n == 0 {
+            (
+                206,
+                true,
+                format!(
+                    r#"[{{"op":"StepError","id":"{id}","name":"{id}","error":{{"name":"Error","message":"bad"}}}}]"#
+                ),
+            )
+        } else {
+            step_ran(id)
+        }
+    });
+    let harness = Harness::start(stub).await;
+    assert_completed_once(&harness, &calls, 4).await;
+    {
+        let calls = calls.lock().unwrap();
+        let ids = step_ids(&calls);
+        assert_eq!((ids[0], ids[3]), ("step", "step"));
+        assert_eq!(calls[3].1["steps"][ids[1]]["error"]["message"], "bad");
+        assert_eq!(
+            calls[3].1["steps"][ids[2]],
+            json!({"data": format!("{}-out", ids[2])})
+        );
+    }
+    harness.shutdown().await;
+}
+
+const PLAN_STEP_AND_SLEEP: &str = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"Sleep","id":"nap","name":"2s","opts":{"duration":"2s"}}]"#;
+
+#[tokio::test]
+async fn parallel_sleep_finishing_last_triggers_the_discovery() {
+    let calls: Calls = Default::default();
+    let stub = parallel_stub(calls.clone(), PLAN_STEP_AND_SLEEP, |id, _| step_ran(id));
+    let started = std::time::Instant::now();
+    let harness = Harness::start(stub).await;
+    assert_completed_once(&harness, &calls, 3).await;
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(step_ids(&calls), ["step", "a", "step"]);
+        assert_eq!(calls[2].1["steps"]["a"], json!({"data":"a-out"}));
+        assert_eq!(calls[2].1["steps"]["nap"], json!({"data":null}));
+        assert_eq!(calls[2].1["ctx"]["stack"]["stack"], json!(["a", "nap"]));
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_sleep_waking_first_does_not_trigger_discovery() {
+    let calls: Calls = Default::default();
+    // The step's retry (15s default backoff / 4) lands after the 2s sleep.
+    let stub = parallel_stub(calls.clone(), PLAN_STEP_AND_SLEEP, |id, n| {
+        if n == 0 {
+            request_failed(false)
+        } else {
+            step_ran(id)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 4).await;
+    assert_completed_once(&harness, &calls, 4).await;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(step_ids(&calls), ["step", "a", "a", "step"]);
+        assert_eq!(calls[2].1["steps"]["nap"], json!({"data":null}));
+        assert_eq!(calls[3].1["ctx"]["stack"]["stack"], json!(["nap", "a"]));
+    }
+    harness.shutdown().await;
+}
+
+fn plan_step_and_wait(timeout: &str) -> &'static str {
+    format!(
+        r#"[{{"op":"StepPlanned","id":"a","name":"a"}},{{"id":"wait","op":"WaitForEvent","name":"svc/continue","opts":{{"timeout":"{timeout}"}}}}]"#
+    )
+    .leak()
+}
+
+#[tokio::test]
+async fn parallel_wait_matched_while_a_step_is_outstanding_discovers_once() {
+    let calls: Calls = Default::default();
+    // Step "a" fails once, so the event arrives while it is still pending.
+    let stub = parallel_stub(calls.clone(), plan_step_and_wait("30s"), |id, n| {
+        if n == 0 {
+            request_failed(false)
+        } else {
+            step_ran(id)
+        }
+    });
+    let harness = Harness::start_with(stub, None, 5).await;
+    harness.wait_pause().await;
+    harness.send("svc/continue", json!({"n": 5})).await;
+    assert_completed_once(&harness, &calls, 4).await;
+    assert_eq!(harness.pause_state().await, "consumed");
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(step_ids(&calls), ["step", "a", "a", "step"]);
+        assert_eq!(calls[3].1["steps"]["wait"]["data"], json!({"n": 5}));
+        assert_eq!(calls[3].1["steps"]["a"], json!({"data":"a-out"}));
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_wait_matched_last_wakes_the_discovery() {
+    let calls: Calls = Default::default();
+    let stub = parallel_stub(calls.clone(), plan_step_and_wait("30s"), |id, _| {
+        step_ran(id)
+    });
+    let harness = Harness::start(stub).await;
+    harness.wait_pause().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(calls.lock().unwrap().len(), 2, "discovery before the event");
+    harness.send("svc/continue", json!({"n": 7})).await;
+    assert_completed_once(&harness, &calls, 3).await;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(step_ids(&calls), ["step", "a", "step"]);
+        assert_eq!(calls[2].1["steps"]["wait"]["data"], json!({"n": 7}));
+        assert_eq!(calls[2].1["ctx"]["disable_immediate_execution"], false);
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_wait_timeout_resumes_with_null() {
+    let calls: Calls = Default::default();
+    let stub = parallel_stub(calls.clone(), plan_step_and_wait("2s"), |id, _| {
+        step_ran(id)
+    });
+    let harness = Harness::start(stub).await;
+    assert_completed_once(&harness, &calls, 3).await;
+    assert_eq!(harness.pause_state().await, "timed_out");
+    assert_eq!(
+        calls.lock().unwrap()[2].1["steps"]["wait"],
+        json!({"data":null})
+    );
+    harness.shutdown().await;
+}
+
+/// Peak number of SDK calls in flight at once.
+#[derive(Default)]
+struct Overlap {
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+/// Each call waits (up to `hold`) for a second call to be in flight at the
+/// same time, then answers with `reply(step_id, discoveries_before)`. Calls
+/// that can run concurrently meet quickly; serialized calls never do.
+fn overlap_stub<F>(calls: Calls, overlap: Arc<Overlap>, hold: Duration, reply: F) -> Router
+where
+    F: Fn(&str, usize) -> StubReply + Clone + Send + Sync + 'static,
+{
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(
+            move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                  body: axum::body::Bytes| {
+                let (calls, overlap, reply) = (calls.clone(), overlap.clone(), reply.clone());
+                async move {
+                    let step_id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
+                        .unwrap();
+                    let discoveries = {
+                        let mut calls = calls.lock().unwrap();
+                        let discoveries = calls.iter().filter(|c| c.0 == "step").count();
+                        calls.push((step_id.clone(), serde_json::from_slice(&body).unwrap()));
+                        discoveries
+                    };
+                    let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    overlap.peak.fetch_max(now, Ordering::SeqCst);
+                    let end = tokio::time::Instant::now() + hold;
+                    while overlap.peak.load(Ordering::SeqCst) < 2
+                        && tokio::time::Instant::now() < end
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    overlap.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let (status, _, text) = reply(&step_id, discoveries);
+                    let status = axum::http::StatusCode::from_u16(status).unwrap();
+                    let mut response = (status, text).into_response();
+                    let headers = response.headers_mut();
+                    headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                    headers.insert("x-inngest-req-version", "2".parse().unwrap());
+                    response
+                }
+            },
+        ),
+    )
+}
+
+#[tokio::test]
+async fn sdk_calls_of_different_runs_run_concurrently() {
+    // Go: queueProcessor runs numWorkers workers; items of different runs are
+    // executed at the same time. Each call holds until the other arrives, so
+    // a sequential worker would answer the first only after `hold` passed.
+    let calls: Calls = Default::default();
+    let overlap = Arc::new(Overlap::default());
+    let stub = overlap_stub(
+        calls.clone(),
+        overlap.clone(),
+        Duration::from_secs(5),
+        |_, _| (200, false, r#"{"done":true}"#.to_owned()),
+    );
+    let harness = Harness::start_full(stub, None, 1, 4).await;
+    harness.send("svc/event", json!({"second": true})).await;
+    let started = tokio::time::Instant::now();
+    let runs: Vec<String> = sqlx::query_scalar("SELECT payload FROM native_outbox ORDER BY rowid")
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|payload: String| {
+            ScheduleSourceV1::from_bytes(payload.as_bytes())
+                .unwrap()
+                .identity
+                .run_id
+        })
+        .collect();
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        harness.wait_run_status(run, "completed").await;
+    }
+    assert_eq!(
+        overlap.peak.load(Ordering::SeqCst),
+        2,
+        "the two runs' SDK calls never overlapped"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    harness.shutdown().await;
+}
+
+/// Planned (non-discovery) calls wait at a barrier until `need` of them are
+/// in flight, then answer with `reply(step_id, discoveries_before)`. A call
+/// that is still alone after `hold` gives up and records the timeout, so a
+/// serialized worker fails the test instead of hanging it. Steps named in
+/// `late` then wait `late_by` more before answering.
+struct Barrier {
+    need: usize,
+    late: &'static [&'static str],
+    late_by: Duration,
+    arrived: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    timed_out: std::sync::atomic::AtomicBool,
+}
+
+impl Barrier {
+    fn new(need: usize) -> Arc<Self> {
+        Self::with_late(need, &[], Duration::ZERO)
+    }
+
+    fn with_late(need: usize, late: &'static [&'static str], late_by: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            need,
+            late,
+            late_by,
+            arrived: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            timed_out: Default::default(),
+        })
+    }
+}
+
+fn barrier_stub<F>(calls: Calls, barrier: Arc<Barrier>, hold: Duration, reply: F) -> Router
+where
+    F: Fn(&str, usize) -> StubReply + Clone + Send + Sync + 'static,
+{
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(
+            move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                  body: axum::body::Bytes| {
+                let (calls, barrier, reply) = (calls.clone(), barrier.clone(), reply.clone());
+                async move {
+                    let step_id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
+                        .unwrap();
+                    let discoveries = {
+                        let mut calls = calls.lock().unwrap();
+                        let discoveries = calls.iter().filter(|c| c.0 == "step").count();
+                        calls.push((step_id.clone(), serde_json::from_slice(&body).unwrap()));
+                        discoveries
+                    };
+                    if step_id != "step" {
+                        let now = barrier.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        barrier.peak.fetch_max(now, Ordering::SeqCst);
+                        barrier.arrived.fetch_add(1, Ordering::SeqCst);
+                        let end = tokio::time::Instant::now() + hold;
+                        while barrier.arrived.load(Ordering::SeqCst) < barrier.need {
+                            if tokio::time::Instant::now() >= end {
+                                barrier.timed_out.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        if barrier.late.contains(&step_id.as_str()) {
+                            tokio::time::sleep(barrier.late_by).await;
+                        }
+                        barrier.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let (status, no_retry, text) = reply(&step_id, discoveries);
+                    let status = axum::http::StatusCode::from_u16(status).unwrap();
+                    let mut response = (status, text).into_response();
+                    let headers = response.headers_mut();
+                    headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                    headers.insert("x-inngest-req-version", "2".parse().unwrap());
+                    if no_retry {
+                        headers.insert("x-inngest-no-retry", "true".parse().unwrap());
+                    }
+                    response
+                }
+            },
+        ),
+    )
+}
+
+const PLAN_ABC: &str = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"StepPlanned","id":"b","name":"b"},{"op":"StepPlanned","id":"c","name":"c"}]"#;
+
+#[tokio::test]
+async fn planned_steps_of_one_run_execute_concurrently() {
+    // Go: each queue item is leased on its own, so the three items of one
+    // Promise.all call their SDK at the same time. Every planned call waits
+    // until all three have arrived; one worker at a time could never meet.
+    let calls: Calls = Default::default();
+    let barrier = Barrier::new(3);
+    let stub = barrier_stub(
+        calls.clone(),
+        barrier.clone(),
+        Duration::from_secs(10),
+        |id, discoveries| match (id, discoveries) {
+            ("step", 0) => (206, false, PLAN_ABC.to_owned()),
+            ("step", _) => (200, false, r#"{"done":true}"#.to_owned()),
+            (id, _) => step_ran(id),
+        },
+    );
+    let harness = Harness::start_full(stub, None, 1, 4).await;
+    assert_completed_once(&harness, &calls, 5).await;
+    assert!(
+        !barrier.timed_out.load(Ordering::SeqCst),
+        "a planned step ran alone"
+    );
+    assert_eq!(barrier.peak.load(Ordering::SeqCst), 3);
+    {
+        let calls = calls.lock().unwrap();
+        let mut planned = step_ids(&calls)[1..4].to_vec();
+        planned.sort_unstable();
+        assert_eq!(planned, ["a", "b", "c"]);
+        let last = &calls[4].1;
+        for id in ["a", "b", "c"] {
+            assert_eq!(last["steps"][id], json!({"data": format!("{id}-out")}));
+        }
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn simultaneous_completion_of_the_last_two_steps_discovers_once() {
+    // Go SaveStep computes hasPendingSteps atomically with the save, so when
+    // both remaining steps finish at the same instant exactly one of them
+    // enqueues the discovery. Both calls are released together.
+    let calls: Calls = Default::default();
+    let barrier = Barrier::new(2);
+    let stub = barrier_stub(
+        calls.clone(),
+        barrier.clone(),
+        Duration::from_secs(10),
+        |id, discoveries| match (id, discoveries) {
+            ("step", 0) => (206, false, PLAN_AB.to_owned()),
+            ("step", _) => (200, false, r#"{"done":true}"#.to_owned()),
+            (id, _) => step_ran(id),
+        },
+    );
+    let harness = Harness::start_full(stub, None, 1, 4).await;
+    assert_completed_once(&harness, &calls, 4).await;
+    assert!(!barrier.timed_out.load(Ordering::SeqCst));
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            step_ids(&calls).iter().filter(|id| **id == "step").count(),
+            2
+        );
+        let last = &calls[3].1;
+        assert_eq!(last["steps"]["a"], json!({"data":"a-out"}));
+        assert_eq!(last["steps"]["b"], json!({"data":"b-out"}));
+        assert_eq!(last["ctx"]["stack"]["stack"].as_array().unwrap().len(), 2);
+    }
+    let mut connection = harness.valkey().await;
+    let items: usize = redis::cmd("HLEN")
+        .arg("{queue}:queue:item")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(items, 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn failing_sibling_fails_the_run_once_and_late_siblings_do_nothing() {
+    // Go: a non-retriable failure of one step finalizes the run while its
+    // siblings are still executing; their late responses find the run ended
+    // and change nothing (finalization is idempotent).
+    let calls: Calls = Default::default();
+    // "b" and "c" answer two seconds after "a" has failed the run.
+    let barrier = Barrier::with_late(3, &["b", "c"], Duration::from_secs(2));
+    let stub = barrier_stub(
+        calls.clone(),
+        barrier.clone(),
+        Duration::from_secs(10),
+        |id, discoveries| match (id, discoveries) {
+            ("step", 0) => (206, false, PLAN_ABC.to_owned()),
+            ("step", _) => (200, false, r#"{"done":true}"#.to_owned()),
+            ("a", _) => request_failed(true),
+            (id, _) => step_ran(id),
+        },
+    );
+    let harness = Harness::start_full(stub, None, 1, 4).await;
+    harness.wait_status("failed").await;
+    assert!(!barrier.timed_out.load(Ordering::SeqCst));
+    // The siblings' responses arrive after the failure; give them time to
+    // be handled before checking that nothing changed.
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    let finishes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_finishes")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(finishes, 1);
+    {
+        let calls = calls.lock().unwrap();
+        // The discovery and the three steps; no discovery after the failure.
+        assert_eq!(calls.len(), 4, "{:?}", step_ids(&calls));
+    }
+    let mut connection = harness.valkey().await;
+    let items: usize = redis::cmd("HLEN")
+        .arg("{queue}:queue:item")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(items, 0);
+    // The service keeps executing other runs.
+    harness.send("svc/event", json!({"second": true})).await;
+    let second: String =
+        sqlx::query_scalar("SELECT payload FROM native_outbox ORDER BY rowid DESC LIMIT 1")
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+    let second = ScheduleSourceV1::from_bytes(second.as_bytes())
+        .unwrap()
+        .identity
+        .run_id;
+    harness.wait_run_status(&second, "completed").await;
+    harness.shutdown().await;
+}
+
+// step.invoke. Go: handleGeneratorInvokeFunction writes a pause on
+// inngest/function.finished keyed by the correlation ID and publishes
+// inngest/function.invoked, which runs the target function (found by ID or
+// slug); finalizeEvents emits function.finished with the correlation ID and
+// the result or error, which resumes the invoking step (Pause.GetResumeData).
+// The timeout fails the step with InngestInvokeTimeoutError.
+
+/// Every SDK call: (path and stepId, wall-clock ms, request body).
+type InvokeCalls = Arc<std::sync::Mutex<Vec<(String, u128, serde_json::Value)>>>;
+type Reply = Arc<dyn Fn(&str, usize) -> StubReply + Send + Sync>;
+
+/// "/serve" is the invoking function, "/child" the invoked one. Each is
+/// answered by its closure with (stepId, index of the call to that path).
+fn invoke_stub(calls: InvokeCalls, parent: Reply, child: Reply) -> Router {
+    use axum::response::IntoResponse;
+    let route = |path: &'static str, reply: Reply, calls: InvokeCalls| {
+        post(
+            move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                  body: axum::body::Bytes| {
+                let (calls, reply) = (calls.clone(), reply.clone());
+                async move {
+                    let step_id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
+                        .unwrap_or_default();
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis();
+                    let index = {
+                        let mut calls = calls.lock().unwrap();
+                        let index = calls.iter().filter(|c| c.0.starts_with(path)).count();
+                        calls.push((
+                            format!("{path}:{step_id}"),
+                            now,
+                            serde_json::from_slice(&body).unwrap(),
+                        ));
+                        index
+                    };
+                    let (status, no_retry, text) = reply(&step_id, index);
+                    let mut response =
+                        (axum::http::StatusCode::from_u16(status).unwrap(), text).into_response();
+                    let headers = response.headers_mut();
+                    headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                    headers.insert("x-inngest-req-version", "2".parse().unwrap());
+                    if no_retry {
+                        headers.insert("x-inngest-no-retry", "true".parse().unwrap());
+                    }
+                    response
+                }
+            },
+        )
+    };
+    Router::new()
+        .route("/serve", route("/serve", parent, calls.clone()))
+        .route("/child", route("/child", child, calls))
+}
+
+/// The opcode the TS SDK sends for `step.invoke("inv", {function, data, timeout})`.
+fn invoke_opcode(function_id: &str, timeout: &str) -> String {
+    format!(
+        r#"[{{"id":"inv","op":"InvokeFunction","displayName":"inv","opts":{{"payload":{{"data":{{"n":2}}}},"function_id":"{function_id}","timeout":"{timeout}"}},"userland":{{"id":"inv"}}}}]"#
+    )
+}
+
+/// The invoking function answers `first` once, then finishes with its
+/// replayed `inv` step: `{"got": steps.inv}`.
+fn invoker(first: String) -> Reply {
+    Arc::new(move |_, n| {
+        if n == 0 {
+            (206, false, first.clone())
+        } else {
+            (200, false, r#"{"done":true}"#.to_owned())
+        }
+    })
+}
+
+impl Harness {
+    /// Registers the invokable "svc-child" (served at /child) next to the
+    /// invoking "svc-function".
+    async fn start_invoke(stub: Router, child_retries: i64) -> Self {
+        Self::start_app(stub, None, 1, 4, move |sdk| {
+            vec![json!({"id":"svc-child", "name":"Svc Child", "retries": child_retries,
+                "triggers":[{"event":"svc/child"}],
+                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk}/child")}}}})]
+        })
+        .await
+    }
+
+    /// The ID of the run of "svc-child" the invoke scheduled.
+    async fn child_run(&self) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let payloads: Vec<String> = sqlx::query_scalar(
+                "SELECT payload FROM native_outbox WHERE kind = 'schedule_run' ORDER BY id",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .unwrap();
+            if let Some(source) = payloads
+                .iter()
+                .map(|p| ScheduleSourceV1::from_bytes(p.as_bytes()).unwrap())
+                .find(|source| source.function.slug == "svc-child")
+            {
+                return source.identity.run_id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "invoked run never scheduled"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn path_calls(calls: &InvokeCalls, prefix: &str) -> Vec<(u128, serde_json::Value)> {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.0.starts_with(prefix))
+        .map(|c| (c.1, c.2.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn invoke_resumes_the_step_with_the_invoked_run_result() {
+    let calls: InvokeCalls = Default::default();
+    let child: Reply = Arc::new(|_, _| (200, false, r#"{"child":4}"#.to_owned()));
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-child", "30s")),
+        child,
+    );
+    let harness = Harness::start_invoke(stub, 0).await;
+    let body = harness.wait_status("completed").await;
+    assert_eq!(body["output"], json!({"done":true}), "{body}");
+    let child_run = harness.child_run().await;
+    harness.wait_run_status(&child_run, "completed").await;
+    assert_eq!(harness.pause_state().await, "consumed");
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    assert_eq!(parent[1].1["steps"]["inv"], json!({"data":{"child":4}}));
+    assert!(
+        parent[1].0 - parent[0].0 < 15_000,
+        "resumed by the timeout, not the finished run"
+    );
+    // The invoked run's event: payload data plus the `_inngest` metadata.
+    let child = path_calls(&calls, "/child");
+    assert_eq!(child.len(), 1);
+    let event = &child[0].1["event"];
+    let correlation = format!("{}.inv", harness.run_id);
+    assert_eq!(event["name"], "inngest/function.invoked", "{event}");
+    assert_eq!(event["data"]["n"], json!(2), "{event}");
+    let meta = &event["data"]["_inngest"];
+    assert_eq!(meta["fn_id"], "svc-child", "{meta}");
+    assert_eq!(meta["correlation_id"], json!(correlation), "{meta}");
+    assert_eq!(meta["name"], "inv", "{meta}");
+    // function.finished carries the correlation ID and the result.
+    let finished: String = sqlx::query_scalar(
+        "SELECT event_data FROM events WHERE event_name = 'inngest/function.finished'",
+    )
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    let finished: serde_json::Value = serde_json::from_str(&finished).unwrap();
+    assert_eq!(finished["correlation_id"], json!(correlation), "{finished}");
+    assert_eq!(finished["result"], json!({"child":4}), "{finished}");
+    assert_eq!(finished["run_id"], json!(child_run), "{finished}");
+    harness.shutdown().await;
+}
+
+/// What the TS SDK 4.x sends when the function throws
+/// `new NonRetriableError("child boom")`: 400, x-inngest-no-retry: true and
+/// the serialized error (InngestCommHandler "function-rejected").
+const TS_FUNCTION_ERROR: &str = r#"{"name":"NonRetriableError","message":"child boom","stack":"NonRetriableError: child boom\n    at fn (app.mjs:197:11)","__serialized":true}"#;
+
+#[tokio::test]
+async fn failed_invoked_run_resumes_the_step_with_its_error() {
+    // The SDK rethrows the step error from step.invoke; user code may catch it
+    // (here the second call finishes the run). The error is the one the
+    // child's SDK reported (Go: DriverResponse.StandardError()).
+    let calls: InvokeCalls = Default::default();
+    let child: Reply = Arc::new(|_, _| (400, true, TS_FUNCTION_ERROR.to_owned()));
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-child", "30s")),
+        child,
+    );
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    let child_run = harness.child_run().await;
+    let expected = json!({
+        "error": "NonRetriableError",
+        "name": "NonRetriableError",
+        "message": "child boom",
+        "stack": "NonRetriableError: child boom\n    at fn (app.mjs:197:11)",
+    });
+    let child_status = harness.wait_run_status(&child_run, "failed").await;
+    assert_eq!(child_status["error"], expected, "{child_status}");
+    assert_eq!(harness.pause_state().await, "consumed");
+    // Go finalizeEvents/functionFinishedData.setResponse: `error` is the
+    // StandardError and `result` the parsed response body.
+    for name in ["inngest/function.finished", "inngest/function.failed"] {
+        let data: String = sqlx::query_scalar("SELECT event_data FROM events WHERE event_name = ?")
+            .bind(name)
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(data["error"], expected, "{name}: {data}");
+        assert_eq!(
+            data["result"],
+            serde_json::from_str::<serde_json::Value>(TS_FUNCTION_ERROR).unwrap(),
+            "{name}: {data}"
+        );
+    }
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    let step = &parent[1].1["steps"]["inv"];
+    assert!(step.get("data").is_none(), "{step}");
+    assert_eq!(step["error"], expected, "{step}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn invoke_timeout_fails_the_step_with_a_timeout_error() {
+    let calls: InvokeCalls = Default::default();
+    // The invoked run sleeps far longer than the invoke timeout.
+    let child: Reply = Arc::new(|_, n| {
+        if n == 0 {
+            (
+                206,
+                false,
+                r#"[{"op":"Sleep","id":"nap","name":"1m","opts":{"duration":"1m"}}]"#.to_owned(),
+            )
+        } else {
+            (200, false, r#"{"late":true}"#.to_owned())
+        }
+    });
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-child", "2s")),
+        child,
+    );
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.pause_state().await, "timed_out");
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    assert!(
+        parent[1].0 - parent[0].0 >= 2_000,
+        "resumed after {}ms, before the 2s timeout",
+        parent[1].0 - parent[0].0
+    );
+    assert_eq!(
+        parent[1].1["steps"]["inv"],
+        json!({"error":{
+            "error":"InngestInvokeTimeoutError: Timed out waiting for invoked function to complete",
+            "name":"InngestInvokeTimeoutError",
+            "message":"Timed out waiting for invoked function to complete"}})
+    );
+    // The invoked run is still running; it was not cancelled.
+    let (_, body) = http_get(
+        harness.addr,
+        &format!("/native/v1/runs/{}", harness.child_run().await),
+    )
+    .await;
+    assert_ne!(body["status"], "completed", "{body}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn invoking_an_unknown_function_resumes_the_step_with_an_error() {
+    // Go runner: FindInvokedFunction fails, InvokeFailHandler emits
+    // function.finished with the error and the correlation ID.
+    let calls: InvokeCalls = Default::default();
+    let child: Reply = Arc::new(|_, _| (200, false, "{}".to_owned()));
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-missing", "30s")),
+        child,
+    );
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    assert_eq!(
+        parent[1].1["steps"]["inv"],
+        json!({"error":{"name":"Error","message":"could not find function with ID: svc-missing"}})
+    );
+    assert!(parent[1].0 - parent[0].0 < 15_000);
+    assert!(path_calls(&calls, "/child").is_empty());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_invoke_resumes_and_discovers_once() {
+    // Promise.all([step.run("a"), step.invoke("inv")]): the invoke is parked
+    // like a parallel waitForEvent; discovery runs once both are done.
+    let calls: InvokeCalls = Default::default();
+    let plan = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"id":"inv","op":"InvokeFunction","displayName":"inv","opts":{"payload":{"data":{"n":2}},"function_id":"svc-child","timeout":"30s"}}]"#;
+    let parent: Reply = Arc::new(move |step, n| match step {
+        "a" => step_ran("a"),
+        _ if n == 0 => (206, false, plan.to_owned()),
+        _ => (200, false, r#"{"done":true}"#.to_owned()),
+    });
+    let child: Reply = Arc::new(|_, _| (200, false, r#"{"child":4}"#.to_owned()));
+    let stub = invoke_stub(calls.clone(), parent, child);
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let parent = path_calls(&calls, "/serve");
+    let ids: Vec<&str> = parent
+        .iter()
+        .map(|c| c.1["ctx"]["stack"]["current"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(parent.len(), 3, "{ids:?}");
+    let last = &parent[2].1["steps"];
+    assert_eq!(last["a"], json!({"data":"a-out"}), "{last}");
+    assert_eq!(last["inv"], json!({"data":{"child":4}}), "{last}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_invoke_timeout_resumes_with_the_timeout_error() {
+    let calls: InvokeCalls = Default::default();
+    let plan = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"id":"inv","op":"InvokeFunction","displayName":"inv","opts":{"payload":{"data":{}},"function_id":"svc-child","timeout":"2s"}}]"#;
+    let parent: Reply = Arc::new(move |step, n| match step {
+        "a" => step_ran("a"),
+        _ if n == 0 => (206, false, plan.to_owned()),
+        _ => (200, false, r#"{"done":true}"#.to_owned()),
+    });
+    let child: Reply = Arc::new(|_, _| {
+        (
+            206,
+            false,
+            r#"[{"op":"Sleep","id":"nap","name":"1m","opts":{"duration":"1m"}}]"#.to_owned(),
+        )
+    });
+    let stub = invoke_stub(calls.clone(), parent, child);
+    let harness = Harness::start_invoke(stub, 0).await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.pause_state().await, "timed_out");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 3);
+    assert_eq!(
+        parent[2].1["steps"]["inv"]["error"]["name"],
+        "InngestInvokeTimeoutError"
+    );
+    harness.shutdown().await;
+}
+
+// Function cancellation (`cancelOn`). Go: Schedule -> createCancellationPauses
+// writes one cancel pause per `cancel` entry; HandlePauses -> executor.Cancel
+// finalizes the run Cancelled when a matching event arrives: no further SDK
+// calls, its queue items and pauses removed, function.finished and
+// function.cancelled emitted.
+
+/// `step.sleep("nap", "30s")`, far longer than any test waits.
+const SLEEP_30S: &str = r#"[{"id":"nap","op":"Sleep","name":"30s","displayName":"nap"}]"#;
+
+/// The TS SDK's `cancelOn: [{event: "svc/cancel", match: "data.id"}]`.
+fn cancel_on_matching_id() -> serde_json::Value {
+    json!({"cancel":[{"event":"svc/cancel","if":"event.data.id == async.data.id"}]})
+}
+
+impl Harness {
+    async fn start_cancel(stub: Router) -> Self {
+        Self::start_custom(
+            stub,
+            None,
+            1,
+            4,
+            cancel_on_matching_id(),
+            json!({"id":"u1"}),
+            |_| vec![],
+        )
+        .await
+    }
+
+    async fn run_pauses(&self, run_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM native_pauses WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Scores of the run's queue items.
+    async fn run_items(&self, run_id: &str) -> Vec<(String, f64)> {
+        redis::cmd("ZRANGE")
+            .arg(format!("{{queue}}:idx:run:{run_id}"))
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES")
+            .query_async(&mut self.valkey().await)
+            .await
+            .unwrap()
+    }
+
+    /// Waits until the run's next item is held at least 5s in the future
+    /// (the 30s sleep was handled).
+    async fn wait_held(&self, run_id: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as f64;
+            if self
+                .run_items(run_id)
+                .await
+                .iter()
+                .any(|(_, score)| *score > now + 5_000.0)
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sleep never held the run"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// (external event id, data) of every stored event named `name`.
+    async fn events_named(&self, name: &str) -> Vec<(String, serde_json::Value)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT event_id, event_data FROM events WHERE event_name = ?")
+                .bind(name)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap();
+        rows.into_iter()
+            .map(|(id, data)| (id, serde_json::from_str(&data).unwrap()))
+            .collect()
+    }
+
+    /// Go finalizeEvents for a cancelled run: one function.finished and one
+    /// function.cancelled (ID = run ID), status Cancelled, no result/error.
+    async fn assert_cancelled_once(&self, run_id: &str) {
+        let finished: Vec<_> = self
+            .events_named("inngest/function.finished")
+            .await
+            .into_iter()
+            .filter(|(_, data)| data["run_id"] == run_id)
+            .collect();
+        let cancelled: Vec<_> = self
+            .events_named("inngest/function.cancelled")
+            .await
+            .into_iter()
+            .filter(|(_, data)| data["run_id"] == run_id)
+            .collect();
+        assert_eq!((finished.len(), cancelled.len()), (1, 1));
+        assert_eq!(cancelled[0].0, run_id);
+        for (_, data) in finished.iter().chain(&cancelled) {
+            assert_eq!(data["_inngest"], json!({"status":"Cancelled"}), "{data}");
+            assert!(
+                data.get("result").is_none() && data.get("error").is_none(),
+                "{data}"
+            );
+        }
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM function_finishes WHERE output = '{}'")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Cancelled");
+    }
+}
+
+#[tokio::test]
+async fn matching_event_cancels_a_sleeping_run() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_cancel(wait_stub(calls.clone(), SLEEP_30S.into())).await;
+    let run = harness.run_id.clone();
+    harness.wait_held(&run).await;
+    assert_eq!(harness.run_pauses(&run).await, 1, "one cancel pause");
+    // A cancellation for another ID leaves the run alone.
+    harness.send("svc/cancel", json!({"id":"u2"})).await;
+    harness.send("svc/cancel", json!({"id":"u1"})).await;
+    let body = harness.wait_status("cancelled").await;
+    assert!(
+        body.get("output").is_none() && body.get("error").is_none(),
+        "{body}"
+    );
+    assert!(
+        body["finalization_reconciled"].as_bool().is_some(),
+        "{body}"
+    );
+    harness.assert_cancelled_once(&run).await;
+    // Its held item and pauses are gone; the SDK is never called again.
+    assert_eq!(harness.run_pauses(&run).await, 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(harness.run_items(&run).await, vec![]);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancellation_discards_the_result_of_an_in_flight_step() {
+    // The SDK call is held until the cancel event is accepted; its StepRun
+    // result must neither be saved nor continue the run.
+    use axum::response::IntoResponse;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (seen, release) = (calls.clone(), gate.clone());
+    let stub = Router::new().route(
+        "/serve",
+        post(move || {
+            let (seen, release) = (seen.clone(), release.clone());
+            async move {
+                let (status, body) = if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _permit = release.acquire().await.unwrap();
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        r#"[{"op":"StepRun","id":"a","name":"a","data":{"x":1}}]"#,
+                    )
+                } else {
+                    (axum::http::StatusCode::OK, r#"{"done":true}"#)
+                };
+                let mut response = (status, body).into_response();
+                for (name, value) in sdk_headers() {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    );
+    let harness = Harness::start_cancel(stub).await;
+    let run = harness.run_id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while calls.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "SDK never called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    harness.send("svc/cancel", json!({"id":"u1"})).await;
+    gate.add_permits(1);
+    harness.wait_status("cancelled").await;
+    harness.assert_cancelled_once(&run).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the run continued");
+    assert_eq!(harness.run_items(&run).await, vec![]);
+    assert_eq!(harness.run_pauses(&run).await, 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_matching_cancellation_lets_the_run_finish_and_its_pause_is_removed() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let sleep_2s = r#"[{"id":"nap","op":"Sleep","name":"2s","displayName":"nap"}]"#;
+    let harness = Harness::start_cancel(wait_stub(calls.clone(), sleep_2s.into())).await;
+    let run = harness.run_id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while calls.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "SDK never called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The `if` (event.data.id == async.data.id) is false for this event.
+    harness.send("svc/cancel", json!({"id":"u2"})).await;
+    let body = harness.wait_status("completed").await;
+    assert_eq!(body["output"], json!({"done":true}), "{body}");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    // The finished run's cancel pause is gone; a later match is a no-op.
+    assert_eq!(harness.run_pauses(&run).await, 0);
+    harness.send("svc/cancel", json!({"id":"u1"})).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        harness.wait_status("completed").await["status"],
+        "completed"
+    );
+    assert!(
+        harness
+            .events_named("inngest/function.cancelled")
+            .await
+            .is_empty()
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_invoked_run_resumes_the_invoking_step() {
+    // Go Cancel -> finalizeEvents sends the child's function.finished with its
+    // correlation ID and status Cancelled but neither `result` nor `error`;
+    // Pause.GetResumeData then resumes the invoke with the event itself.
+    let calls: InvokeCalls = Default::default();
+    let child: Reply = Arc::new(|_, n| {
+        if n == 0 {
+            (206, false, SLEEP_30S.to_owned())
+        } else {
+            (200, false, r#"{"child":1}"#.to_owned())
+        }
+    });
+    let stub = invoke_stub(
+        calls.clone(),
+        invoker(invoke_opcode("svc-child", "60s")),
+        child,
+    );
+    let harness = Harness::start_app(stub, None, 1, 4, move |sdk| {
+        vec![json!({"id":"svc-child", "name":"Svc Child", "retries": 0,
+            "triggers":[{"event":"svc/child"}],
+            "cancel":[{"event":"svc/cancel-child"}],
+            "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk}/child")}}}})]
+    })
+    .await;
+    let child_run = harness.child_run().await;
+    harness.wait_held(&child_run).await;
+    harness.send("svc/cancel-child", json!({})).await;
+    harness.wait_run_status(&child_run, "cancelled").await;
+    let body = harness.wait_status("completed").await;
+    assert_eq!(body["output"], json!({"done":true}), "{body}");
+    assert_eq!(path_calls(&calls, "/child").len(), 1);
+    let parent = path_calls(&calls, "/serve");
+    assert_eq!(parent.len(), 2);
+    let step = &parent[1].1["steps"]["inv"];
+    assert_eq!(step["name"], "inngest/function.finished", "{step}");
+    assert_eq!(step["data"]["run_id"], json!(child_run), "{step}");
+    assert_eq!(
+        step["data"]["correlation_id"],
+        json!(format!("{}.inv", harness.run_id)),
+        "{step}"
+    );
+    assert_eq!(
+        step["data"]["_inngest"],
+        json!({"status":"Cancelled"}),
+        "{step}"
+    );
+    assert!(step.get("error").is_none(), "{step}");
+    assert!(
+        parent[1].0 - parent[0].0 < 20_000,
+        "resumed by the invoke timeout, not the cancellation"
+    );
+    assert_eq!(harness.run_pauses(&child_run).await, 0);
+    harness.shutdown().await;
+}
