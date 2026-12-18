@@ -122,6 +122,16 @@ def runs_overlapped(outputs: list[object]) -> bool:
     return len(outputs) == 2 and max(starts) < min(ends)
 
 
+def runs_serialized(outputs: list[object]) -> bool:
+    """concurrency: 1: the second step began only after the first one ended."""
+    try:
+        spans = sorted((o["start"], o["end"]) for o in outputs)
+    except (KeyError, TypeError):
+        return False
+    print(f"[concurrency-limit] steps ran {spans[0]} and {spans[1]}")
+    return len(spans) == 2 and spans[1][0] >= spans[0][1]
+
+
 def steps_overlapped(output: object) -> bool:
     """The three 2s steps of one Promise.all ran at once: ~1x the hold, not 3x."""
     try:
@@ -332,29 +342,33 @@ def main() -> int:
             except Exception as e:  # noqa: BLE001
                 results[name] = f"FAIL {e}"
 
+        def two_runs(name: str, event: str, ok) -> None:
+            """Two events at once; both runs complete and `ok(outputs)` holds."""
+            try:
+                before = set(run_ids())
+                for i in range(2):
+                    status, raw = http("POST", f"{svc}/e/{EVENT_KEY}", {"name": event, "data": {"i": i}},
+                                       key=None)
+                    if status != 200:
+                        raise RuntimeError(f"event POST {status} {raw[:200]!r}")
+                rids = wait_for(lambda: (set(run_ids()) - before) if len(set(run_ids()) - before) == 2 else None,
+                                "two run creations", 15)
+                finals = []
+                for rid in sorted(rids):
+                    def done(rid=rid):
+                        s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                        j = json.loads(body)
+                        return j if s == 200 and j["status"] in ("completed", "failed") else None
+                    finals.append(wait_for(done, f"{name} terminal", 30))
+                good = all(f["status"] == "completed" for f in finals) and ok([f.get("output") for f in finals])
+                results[name] = ("PASS" if good else "FAIL") + f" runs={sorted(rids)}"
+            except Exception as e:  # noqa: BLE001
+                results[name] = f"FAIL {e}"
+
         # Two runs at once: their SDK calls must overlap, not run back to back.
-        try:
-            before = set(run_ids())
-            for i in range(2):
-                status, raw = http("POST", f"{svc}/e/{EVENT_KEY}", {"name": "e2e/slow", "data": {"i": i}},
-                                   key=None)
-                if status != 200:
-                    raise RuntimeError(f"event POST {status} {raw[:200]!r}")
-            rids = wait_for(lambda: (set(run_ids()) - before) if len(set(run_ids()) - before) == 2 else None,
-                            "two run creations", 15)
-            finals = []
-            for rid in sorted(rids):
-                def done(rid=rid):
-                    s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
-                    j = json.loads(body)
-                    return j if s == 200 and j["status"] in ("completed", "failed") else None
-                finals.append(wait_for(done, "concurrent-runs terminal", 30))
-            good = all(f["status"] == "completed" for f in finals) and \
-                runs_overlapped([f.get("output") for f in finals])
-            results["concurrent-runs"] = ("PASS" if good else "FAIL (runs did not overlap)") + \
-                f" runs={sorted(rids)}"
-        except Exception as e:  # noqa: BLE001
-            results["concurrent-runs"] = f"FAIL {e}"
+        two_runs("concurrent-runs", "e2e/slow", runs_overlapped)
+        # Function concurrency 1: the same two events must run back to back.
+        two_runs("concurrency-limit", "e2e/limited", runs_serialized)
 
         db.close()
         print()

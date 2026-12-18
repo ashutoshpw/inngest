@@ -423,11 +423,24 @@ impl State {
             return Ok(OperationDispatchResult::Waiting);
         }
         self.reserve_send()?;
-        let candidates = self.queue.scan(mode).await.map_err(|_| {
+        // Go leases an item only when its function's constraints have capacity;
+        // a claim scan asks the gate, an expired-lease scan takes everything.
+        let candidate = match mode {
+            ScanMode::Ready => {
+                let mut gate = crate::flow::FlowGate::new(self.pool.clone());
+                self.queue.scan_gated(mode, &mut gate).await
+            }
+            ScanMode::Expired => self
+                .queue
+                .scan(mode)
+                .await
+                .map(|found| found.into_iter().next()),
+        }
+        .map_err(|_| {
             self.policy.close();
             DispatchError::Native
         })?;
-        let Some(candidate) = candidates.into_iter().next() else {
+        let Some(candidate) = candidate else {
             return Ok(OperationDispatchResult::Idle);
         };
         // Go queue kinds the executor consumes: start, edge, and edge-error

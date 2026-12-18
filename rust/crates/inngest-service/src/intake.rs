@@ -638,7 +638,15 @@ pub(crate) fn select_function_schedule(
     app_id: String,
     function: &Map<String, Value>,
 ) -> Result<FunctionSchedule, IntakeError> {
-    const SUPPORTED_FUNCTION_FIELDS: [&str; 6] = ["id", "fv", "name", "slug", "triggers", "cancel"];
+    const SUPPORTED_FUNCTION_FIELDS: [&str; 7] = [
+        "id",
+        "fv",
+        "name",
+        "slug",
+        "triggers",
+        "cancel",
+        "concurrency",
+    ];
     if function
         .keys()
         .any(|field| field != "steps" && !SUPPORTED_FUNCTION_FIELDS.contains(&field.as_str()))

@@ -152,6 +152,19 @@ const slow = inngest.createFunction(
     }),
 );
 
+// concurrency: 1 limits the function to one executing queue item at a time
+// (Go: partition concurrency checked when the queue leases an item), so two
+// runs triggered together execute their 1.5s steps one after the other.
+const limited = inngest.createFunction(
+  { id: "limited", concurrency: 1, triggers: [{ event: "e2e/limited" }] },
+  async ({ step }) =>
+    step.run("hold", async () => {
+      const start = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      return { start, end: Date.now() };
+    }),
+);
+
 // Promise.all of three 2s steps of one run: each planned step is its own
 // queue item, leased and executed concurrently (Go: per-item queue leases), so
 // the batch takes ~1x the hold, not 3x.
@@ -255,6 +268,7 @@ export const functions = [
   parallelSleep,
   parallelError,
   slow,
+  limited,
   parallelSlow,
   invokedChild,
   invoker,

@@ -15,7 +15,7 @@ use crate::{RunIdentity, enqueue::ulid_time, schedule::*};
 use redis::FromRedisValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 const LUA: &str = concat!(
     include_str!("lua/owner_lineage.lua"),
@@ -50,11 +50,48 @@ const FIELDS: [&str; 15] = [
 ];
 const MAX: u64 = (1 << 53) - 1;
 pub const SCAN_BATCH: usize = 32;
+/// Most due items one gated scan examines before giving up until the next poll.
+const MAX_GATED_INSPECTED: usize = 256;
+const MAX_LEASED_FUNCTIONS: usize = 1024;
+const MAX_LEASED_ITEMS: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub enum ScanMode {
     Ready,
     Expired,
+}
+
+/// A leased queue item (Go: a member of a partition's in-progress index).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeasedItem {
+    pub item_id: String,
+    pub function_id: String,
+    pub run_id: String,
+}
+
+/// Decides whether a due item may be leased now. `admits` runs once per due
+/// item in queue order and may record that it let the item through (a throttle
+/// consumes capacity), so the first admitted item must be the one claimed.
+pub trait ClaimGate: Send {
+    /// A gated scan pages through due items and stops at the first admitted.
+    const GATED: bool = true;
+    fn admits(
+        &mut self,
+        queue: &mut QueueClient,
+        candidate: &QueueCandidate,
+    ) -> impl Future<Output = Result<bool, ScheduleError>> + Send;
+}
+
+struct OpenGate;
+impl ClaimGate for OpenGate {
+    const GATED: bool = false;
+    async fn admits(
+        &mut self,
+        _: &mut QueueClient,
+        _: &QueueCandidate,
+    ) -> Result<bool, ScheduleError> {
+        Ok(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +119,12 @@ pub struct QueueCandidate {
     pub(crate) scan_time_ms: i64,
 }
 impl QueueCandidate {
+    pub fn function_id(&self) -> &str {
+        &self.identity.function_id
+    }
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
     pub fn item_id(&self) -> &str {
         &self.item_id
     }
@@ -848,12 +891,73 @@ impl QueueClient {
     /// Bounded pointer discovery followed by at most 32 item snapshots in total.
     /// Foreign/no-record items remain untouched, including expired leases.
     pub async fn scan(&mut self, mode: ScanMode) -> Result<Vec<QueueCandidate>, ScheduleError> {
-        self.scan_phase(mode, "scheduled").await
+        self.scan_phase(mode, "scheduled", &mut OpenGate).await
     }
-    async fn scan_phase(
+    /// Like `scan`, but returns only the first due item the gate admits. Go
+    /// leases an item only when its function, key and throttle constraints
+    /// have capacity (queue `Lease` -> constraint checks); an item that does
+    /// not stays queued and a later scan asks again. Pages through the due
+    /// items of a function instead of stopping at the first `SCAN_BATCH`, so a
+    /// blocked function cannot hide its admitted items or other functions.
+    pub async fn scan_gated<G: ClaimGate>(
+        &mut self,
+        mode: ScanMode,
+        gate: &mut G,
+    ) -> Result<Option<QueueCandidate>, ScheduleError> {
+        Ok(self.scan_phase(mode, "scheduled", gate).await?.pop())
+    }
+    /// Every item that currently holds a lease, with its function and run.
+    /// Go: the in-progress (concurrency) index of each partition.
+    pub async fn leased_items(&mut self) -> Result<Vec<LeasedItem>, ScheduleError> {
+        let functions: Vec<String> = self
+            .read(
+                redis::cmd("ZRANGE")
+                    .arg("{queue}:concurrency:sorted")
+                    .arg(0)
+                    .arg(MAX_LEASED_FUNCTIONS as i64 - 1),
+            )
+            .await?;
+        let mut leased = Vec::new();
+        for function in functions {
+            if !canonical_uuid(&function) {
+                continue;
+            }
+            let items: Vec<String> = self
+                .read(
+                    redis::cmd("ZRANGE")
+                        .arg(format!("{{queue}}:scavenger:{function}:sorted"))
+                        .arg(0)
+                        .arg(MAX_LEASED_ITEMS as i64 - 1),
+                )
+                .await?;
+            for item in items {
+                let raw: Option<String> = self
+                    .read(redis::cmd("HGET").arg("{queue}:queue:item").arg(&item))
+                    .await?;
+                let run = raw
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|value| {
+                        value
+                            .pointer("/data/identifier/runID")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+                if let Some(run_id) = run {
+                    leased.push(LeasedItem {
+                        item_id: item,
+                        function_id: function.clone(),
+                        run_id,
+                    });
+                }
+            }
+        }
+        Ok(leased)
+    }
+    async fn scan_phase<G: ClaimGate>(
         &mut self,
         mode: ScanMode,
         phase: &str,
+        gate: &mut G,
     ) -> Result<Vec<QueueCandidate>, ScheduleError> {
         let now = self.server_time_ms().await?;
         let pointer = match mode {
@@ -885,78 +989,100 @@ impl QueueClient {
                 ScanMode::Ready => format!("{{queue}}:queue:sorted:{function}"),
                 ScanMode::Expired => format!("{{queue}}:scavenger:{function}:sorted"),
             };
-            let items: Vec<String> = self
-                .read(
-                    redis::cmd("ZRANGEBYSCORE")
-                        .arg(index)
-                        .arg("-inf")
-                        .arg(now)
-                        .arg("LIMIT")
-                        .arg(0)
-                        .arg(SCAN_BATCH - inspected),
-                )
-                .await?;
-            for item_id in items {
-                inspected += 1;
-                let length: usize = self
+            let mut offset = 0;
+            loop {
+                let page = if G::GATED {
+                    SCAN_BATCH
+                } else {
+                    SCAN_BATCH - inspected
+                };
+                let items: Vec<String> = self
                     .read(
-                        redis::cmd("HSTRLEN")
-                            .arg("{queue}:queue:item")
-                            .arg(&item_id),
+                        redis::cmd("ZRANGEBYSCORE")
+                            .arg(&index)
+                            .arg("-inf")
+                            .arg(now)
+                            .arg("LIMIT")
+                            .arg(offset)
+                            .arg(page),
                     )
                     .await?;
-                if length > 262144 {
-                    return Err(ScheduleError::InvalidWitness);
-                }
-                let raw: Option<String> = self
-                    .read(redis::cmd("HGET").arg("{queue}:queue:item").arg(&item_id))
-                    .await?;
-                if let Some(raw) = raw {
-                    if raw.len() > 262144 {
-                        return Err(ScheduleError::InvalidWitness);
-                    }
-                    // First decode identifies the explicit native key; a subsequent
-                    // mutation rechecks identity, native tuple and exact source CAS.
-                    let value: Value =
-                        serde_json::from_str(&raw).map_err(|_| ScheduleError::InvalidWitness)?;
-                    let Some(run) = value
-                        .pointer("/data/identifier/runID")
-                        .and_then(Value::as_str)
-                        .filter(|s| ulid_time(s).is_some())
-                    else {
-                        continue;
-                    };
-                    let record: Vec<Option<String>> = self
+                let fetched = items.len();
+                for item_id in items {
+                    inspected += 1;
+                    let length: usize = self
                         .read(
-                            redis::cmd("HMGET")
-                                .arg(format!("{{estate:{run}}}:native:run:{run}"))
-                                .arg(&FIELDS),
+                            redis::cmd("HSTRLEN")
+                                .arg("{queue}:queue:item")
+                                .arg(&item_id),
                         )
                         .await?;
-                    if record[0].is_none() {
-                        continue;
+                    if length > 262144 {
+                        return Err(ScheduleError::InvalidWitness);
                     }
-                    // An item other than `cur` keeps its own lease (see
-                    // item_state in operation_snapshot.lua).
-                    let slot: Option<String> = if record[9].as_deref() == Some(item_id.as_str()) {
-                        None
-                    } else {
-                        self.read(
-                            redis::cmd("HGET")
-                                .arg(format!("{{estate:{run}}}:native:run:{run}"))
-                                .arg(format!("o:{item_id}")),
-                        )
-                        .await?
-                    };
-                    if let Some(candidate) =
-                        decode_candidate(&item_id, &function, raw, &record, slot, now)?
-                        && candidate.state.phase == phase
-                    {
-                        candidates.push(candidate);
+                    let raw: Option<String> = self
+                        .read(redis::cmd("HGET").arg("{queue}:queue:item").arg(&item_id))
+                        .await?;
+                    if let Some(raw) = raw {
+                        if raw.len() > 262144 {
+                            return Err(ScheduleError::InvalidWitness);
+                        }
+                        // First decode identifies the explicit native key; a subsequent
+                        // mutation rechecks identity, native tuple and exact source CAS.
+                        let value: Value = serde_json::from_str(&raw)
+                            .map_err(|_| ScheduleError::InvalidWitness)?;
+                        let Some(run) = value
+                            .pointer("/data/identifier/runID")
+                            .and_then(Value::as_str)
+                            .filter(|s| ulid_time(s).is_some())
+                        else {
+                            continue;
+                        };
+                        let record: Vec<Option<String>> = self
+                            .read(
+                                redis::cmd("HMGET")
+                                    .arg(format!("{{estate:{run}}}:native:run:{run}"))
+                                    .arg(&FIELDS),
+                            )
+                            .await?;
+                        if record[0].is_none() {
+                            continue;
+                        }
+                        // An item other than `cur` keeps its own lease (see
+                        // item_state in operation_snapshot.lua).
+                        let slot: Option<String> = if record[9].as_deref() == Some(item_id.as_str())
+                        {
+                            None
+                        } else {
+                            self.read(
+                                redis::cmd("HGET")
+                                    .arg(format!("{{estate:{run}}}:native:run:{run}"))
+                                    .arg(format!("o:{item_id}")),
+                            )
+                            .await?
+                        };
+                        if let Some(candidate) =
+                            decode_candidate(&item_id, &function, raw, &record, slot, now)?
+                            && candidate.state.phase == phase
+                        {
+                            if !G::GATED {
+                                candidates.push(candidate);
+                            } else if gate.admits(self, &candidate).await? {
+                                candidates.push(candidate);
+                                return Ok(candidates);
+                            }
+                        }
                     }
                 }
+                offset += fetched;
+                if !G::GATED || fetched < page || inspected >= MAX_GATED_INSPECTED {
+                    break;
+                }
             }
-            if inspected >= SCAN_BATCH {
+            if inspected >= SCAN_BATCH && !G::GATED {
+                break;
+            }
+            if inspected >= MAX_GATED_INSPECTED {
                 break;
             }
         }
@@ -1999,7 +2125,7 @@ impl QueueClient {
         mode: ScanMode,
     ) -> Result<Vec<FinalizingCandidate>, ScheduleError> {
         let mut found = Vec::new();
-        for c in self.scan_phase(mode, "finalizing").await? {
+        for c in self.scan_phase(mode, "finalizing", &mut OpenGate).await? {
             let k = keys(&c).remove(0);
             let fields: Vec<String> = self
                 .read(

@@ -88,6 +88,13 @@ impl Expression {
 }
 
 impl Expression {
+    /// The expression's value over the trigger event alone, as Go
+    /// `expressions.Evaluate(ctx, expr, {"event": evt})` computes flow-control
+    /// keys (concurrency, rate limit, throttle) and the priority factor.
+    pub(crate) fn value(&self, event: &Value) -> Result<Value, ExpressionError> {
+        eval(&self.0, event, &Value::Null)
+    }
+
     /// The result when the expression reads only the run's trigger event:
     /// Go's expressions.Interpolate then reduces it to a literal, and
     /// createCancellationPauses skips a cancel pause whose expression is

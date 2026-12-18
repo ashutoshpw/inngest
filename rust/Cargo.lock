@@ -935,6 +935,7 @@ dependencies = [
  "tower",
  "url",
  "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]

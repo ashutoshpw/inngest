@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod expression;
+mod flow;
 mod intake;
 pub mod internal_child;
 mod internal_source;
@@ -258,6 +259,8 @@ struct ParsedFunction {
     idempotency: Option<String>,
     /// Go inngest.Function.Cancel (`cancelOn`), canonical `[{event, if?, timeout?}]`.
     cancel: Option<Value>,
+    /// Go inngest.Function.Concurrency, canonical `[{limit, scope, key?, hash?}]`.
+    concurrency: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -404,7 +407,6 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
         for field in [
             "priority",
             "timeouts",
-            "concurrency",
             "debounce",
             "checkpoint",
             "batchEvents",
@@ -492,6 +494,9 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
         };
         let triggers = parse_event_triggers(function.get("triggers"))?;
         let cancel = parse_cancellations(function.get("cancel"))?;
+        let concurrency = flow::parse_concurrency(function.get("concurrency"), |fields| {
+            reject_aliases(fields, &["limit", "key", "scope"])
+        })?;
         functions.push(ParsedFunction {
             slug: slug.to_owned(),
             name: name.to_owned(),
@@ -504,6 +509,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             },
             idempotency,
             cancel,
+            concurrency,
         });
     }
 
@@ -844,6 +850,9 @@ fn canonical_function(function: &ParsedFunction, id: &str, version: i64) -> Stri
     config.insert("triggers".to_owned(), function.triggers.clone());
     if let Some(cancel) = &function.cancel {
         config.insert("cancel".to_owned(), cancel.clone());
+    }
+    if let Some(concurrency) = &function.concurrency {
+        config.insert("concurrency".to_owned(), concurrency.clone());
     }
     if let Some(key) = &function.idempotency {
         config.insert(

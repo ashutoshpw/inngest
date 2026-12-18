@@ -2360,3 +2360,158 @@ async fn cancelled_invoked_run_resumes_the_invoking_step() {
     assert_eq!(harness.run_pauses(&child_run).await, 0);
     harness.shutdown().await;
 }
+
+/// SDK calls in flight, in total and per `event.data.user`, and when each
+/// call began (milliseconds since the stub started).
+#[derive(Default)]
+struct Flight {
+    total: AtomicUsize,
+    peak_total: AtomicUsize,
+    per_user: std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
+    begun: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
+}
+
+/// Holds every call for `hold`, then finishes the function. Records overlap.
+fn flight_stub(flight: Arc<Flight>, hold: Duration) -> Router {
+    Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let flight = flight.clone();
+            async move {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let user = request["event"]["data"]["user"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                flight
+                    .begun
+                    .lock()
+                    .unwrap()
+                    .push((user.clone(), std::time::Instant::now()));
+                let total = flight.total.fetch_add(1, Ordering::SeqCst) + 1;
+                flight.peak_total.fetch_max(total, Ordering::SeqCst);
+                {
+                    let mut users = flight.per_user.lock().unwrap();
+                    let entry = users.entry(user.clone()).or_default();
+                    entry.0 += 1;
+                    entry.1 = entry.1.max(entry.0);
+                }
+                tokio::time::sleep(hold).await;
+                flight.total.fetch_sub(1, Ordering::SeqCst);
+                flight.per_user.lock().unwrap().get_mut(&user).unwrap().0 -= 1;
+                (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"done":true}"#)
+            }
+        }),
+    )
+}
+
+/// Run IDs of every scheduled run, oldest first.
+async fn scheduled_runs(harness: &Harness) -> Vec<String> {
+    sqlx::query_scalar("SELECT payload FROM native_outbox ORDER BY rowid")
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|payload: String| {
+            ScheduleSourceV1::from_bytes(payload.as_bytes())
+                .unwrap()
+                .identity
+                .run_id
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn function_concurrency_limit_serializes_runs_of_the_function() {
+    // Go: a function concurrency limit of 1 leases one queue item of the
+    // function at a time; the next item waits in the queue until the lease is
+    // released, then runs.
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(700));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        4,
+        json!({"concurrency": 1}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({})).await;
+    harness.send("svc/event", json!({})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 3);
+    for run in &runs {
+        harness.wait_run_status(run, "completed").await;
+    }
+    assert_eq!(
+        flight.peak_total.load(Ordering::SeqCst),
+        1,
+        "a limit of 1 must never run two items at once"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn function_concurrency_limit_of_two_runs_two_at_a_time() {
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(700));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        8,
+        json!({"concurrency": {"limit": 2}}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    for _ in 0..3 {
+        harness.send("svc/event", json!({})).await;
+    }
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 4);
+    for run in &runs {
+        harness.wait_run_status(run, "completed").await;
+    }
+    assert_eq!(flight.peak_total.load(Ordering::SeqCst), 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn keyed_concurrency_limits_each_key_value_separately() {
+    // Go: a custom concurrency key limits in-progress items per evaluated key.
+    // Runs for the same user are serialized; runs for other users overlap.
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(700));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        8,
+        json!({"concurrency": {"limit": 1, "key": "event.data.user"}}),
+        json!({"user": "a"}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({"user": "a"})).await;
+    harness.send("svc/event", json!({"user": "b"})).await;
+    harness.send("svc/event", json!({"user": "b"})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 4);
+    for run in &runs {
+        harness.wait_run_status(run, "completed").await;
+    }
+    let peaks: Vec<usize> = {
+        let users = flight.per_user.lock().unwrap();
+        vec![users["a"].1, users["b"].1]
+    };
+    assert_eq!(peaks, [1, 1], "same key must not overlap");
+    assert_eq!(
+        flight.peak_total.load(Ordering::SeqCst),
+        2,
+        "different keys run at once"
+    );
+    harness.shutdown().await;
+}
