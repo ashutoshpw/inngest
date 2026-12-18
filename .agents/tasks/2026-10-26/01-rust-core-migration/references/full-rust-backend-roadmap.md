@@ -76,8 +76,8 @@ Go: `pkg/execution/runner` (cron), `pkg/execution/state` signals,
 `executor` finalize/lifecycle, defers (`docs/defer.md`).
 
 - Done: `function.finished`/`function.cancelled`, `cancelOn`, `waitForEvent`,
-  `step.invoke`, `step.sleep`.
-- Not started: cron triggers, signals (`step.waitForSignal` and the signal API),
+  `step.invoke`, `step.sleep`, cron triggers (`inngest-service/src/cron.rs`).
+- Not started: signals (`step.waitForSignal` and the signal API),
   `onFailure` handler functions and `inngest/function.failed` triggers, defers,
   `step.sendEvent` verification, lifecycle events beyond finished/cancelled.
 

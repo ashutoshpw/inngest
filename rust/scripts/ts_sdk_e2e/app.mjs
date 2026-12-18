@@ -299,6 +299,14 @@ const cancellable = inngest.createFunction(
   },
 );
 
+// cron trigger: the service publishes inngest/scheduled.timer for each tick
+// (Go executor.handleCron) and the run's event carries the cron expression.
+const scheduled = inngest.createFunction(
+  { id: "scheduled", triggers: [{ cron: "TZ=UTC * * * * *" }] },
+  async ({ event, step }) =>
+    step.run("tick", () => ({ name: event.name, cron: event.data.cron, scheduledAt: event.data.scheduledAt })),
+);
+
 export const functions = [
   multiStep,
   retryThenOk,
@@ -323,6 +331,7 @@ export const functions = [
   sleepyChild,
   invokerTimeout,
   cancellable,
+  scheduled,
 ];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 

@@ -31,6 +31,8 @@ use tokio::{
 
 const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const CRON_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const CRON_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const SCAVENGE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -87,6 +89,7 @@ impl ServiceSession {
             schedule: None,
             dispatcher: None,
             worker: None,
+            cron: None,
             retry_backoff_divisor: 1,
             queue_workers: crate::DEFAULT_QUEUE_WORKERS,
             incomplete: false,
@@ -122,6 +125,19 @@ impl ServiceSession {
         if let (Some(shared), None) = (&self.schedule, &self.dispatcher) {
             self.dispatcher = Some(tokio::spawn(dispatch_loop(
                 shared.clone(),
+                self.shutdown.clone(),
+            )));
+        }
+    }
+
+    /// Spawns the cron scheduler: fires each cron trigger's ticks as they fall
+    /// due. Go: the "cron" queue items handled by the executor service, plus
+    /// the runner's InitializeCrons and the cron health check. Call after
+    /// `initialize`.
+    pub fn start_cron_scheduler(&mut self) {
+        if let (Some(state), None) = (&self.state, &self.cron) {
+            self.cron = Some(tokio::spawn(cron_loop(
+                state.db.clone(),
                 self.shutdown.clone(),
             )));
         }
@@ -248,7 +264,7 @@ impl ServiceSession {
         let until = self.shutdown.begin_stop();
         let drain = self.drain_before_cutoff().await;
         // Stop the background loops before the pool closes under them.
-        for task in [self.worker.take(), self.dispatcher.take()] {
+        for task in [self.worker.take(), self.dispatcher.take(), self.cron.take()] {
             if let Some(mut task) = task
                 && tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut task)
                     .await
@@ -385,6 +401,34 @@ async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext)
                 shared.reset(generation).await;
             }
             tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {}
+        _ = work => {}
+    }
+}
+
+/// Fires due cron ticks until shutdown, re-syncing the schedules with the
+/// registered functions at start and then every `CRON_HEALTH_CHECK_INTERVAL`
+/// (Go: InitializeCrons, then the periodic cron health check that re-syncs a
+/// schedule whose queue item is missing). Errors are logged and retried.
+async fn cron_loop(db: SqlitePool, shutdown: ShutdownContext) {
+    let work = async {
+        let mut last_sync: Option<Instant> = None;
+        loop {
+            let now = now_ms();
+            if last_sync.is_none_or(|at| at.elapsed() >= CRON_HEALTH_CHECK_INTERVAL) {
+                match crate::cron::sync_all(&db, now).await {
+                    Ok(()) => last_sync = Some(Instant::now()),
+                    Err(error) => eprintln!("inngest-service: cron sync: {error}"),
+                }
+            }
+            if let Err(error) = crate::cron::fire_due(&db, now).await {
+                eprintln!("inngest-service: cron: {error}");
+            }
+            tokio::time::sleep(CRON_POLL_INTERVAL).await;
         }
     };
     tokio::select! {

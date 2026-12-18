@@ -148,6 +148,7 @@ pub async fn accept(
         &event,
         now_ms,
         idempotency_now_ms,
+        None,
     )
     .await?;
 
@@ -224,6 +225,7 @@ async fn schedule_runs(
     event: &EventInput,
     now_ms: i64,
     idempotency_now_ms: i64,
+    cron: Option<&str>,
 ) -> Result<(), IntakeError> {
     let internal_id_text = ulid_string(internal_id);
     // An outbox becomes eligible at receipt time. The immutable source keeps
@@ -332,14 +334,15 @@ async fn schedule_runs(
         .map_err(|_| error(500, "could not encode schedule source"))?;
         sqlx::query(
             "INSERT INTO function_runs
-             (run_id, function_id, function_version, trigger_type, event_id, workspace_id)
-             VALUES (?, ?, ?, 'event', ?, ?)",
+             (run_id, function_id, function_version, trigger_type, event_id, workspace_id, cron)
+             VALUES (?, ?, ?, 'event', ?, ?, ?)",
         )
         .bind(run_id.as_slice())
         .bind(&schedule.function_id)
         .bind(schedule.function_version)
         .bind(internal_id.as_slice())
         .bind(WORKSPACE_ID)
+        .bind(cron)
         .execute(&mut *transaction)
         .await
         .map_err(|_| error(500, "could not persist scheduled run"))?;
@@ -382,6 +385,43 @@ async fn schedule_runs(
     }
 
     Ok(())
+}
+
+/// Go `handleCron`: publish the `inngest/scheduled.timer` event of one tick
+/// and schedule a run of the function it fires for. The event ID is the tick's
+/// RFC 3339 time (Go's idempotency key), so the function-scoped event-ID
+/// dedupe key admits each tick of a function once. The run starts at `fireAt`.
+pub(crate) async fn schedule_cron(
+    transaction: &mut SqliteConnection,
+    schedule: FunctionSchedule,
+    tick: &crate::cron::Tick<'_>,
+    now_ms: i64,
+) -> Result<(), IntakeError> {
+    prune_expired_function_event_keys(transaction, now_ms).await?;
+    let internal_id = random_ulid(now_ms)?;
+    let event = EventInput {
+        external_id: crate::cron::rfc3339(tick.scheduled_ms),
+        name: crate::cron::EVENT_NAME.to_owned(),
+        data: serde_json::json!({
+            "cron": tick.expression,
+            "scheduledAt": crate::cron::rfc3339(tick.scheduled_ms),
+            "fireAt": crate::cron::rfc3339(tick.fire_at_ms),
+        }),
+        user: Value::Object(Map::new()),
+        version: None,
+        timestamp_ms: tick.fire_at_ms,
+    };
+    record_event(transaction, &internal_id, &event, now_ms).await?;
+    schedule_runs(
+        transaction,
+        vec![schedule],
+        &internal_id,
+        &event,
+        now_ms,
+        now_ms,
+        Some(tick.expression),
+    )
+    .await
 }
 
 /// What step.invoke publishes (Go handleGeneratorInvokeFunction ->
@@ -473,6 +513,7 @@ pub(crate) async fn publish_invoke(
                 &event,
                 now_ms,
                 now_ms,
+                None,
             )
             .await
             {

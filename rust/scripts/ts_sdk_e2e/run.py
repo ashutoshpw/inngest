@@ -243,7 +243,10 @@ def main() -> int:
         db = sqlite3.connect(f"file:{tmp / 'e2e.sqlite'}?mode=ro", uri=True, timeout=2)
 
         def run_ids() -> dict[str, str]:
-            return {ulid(r[0]): r[1] for r in db.execute("SELECT run_id, status FROM native_run_status")}
+            # Cron runs fire on their own schedule; the cases below own the rest.
+            return {ulid(r[0]): r[1] for r in db.execute(
+                "SELECT run_id, status FROM native_run_status"
+                " WHERE run_id NOT IN (SELECT run_id FROM function_runs WHERE cron IS NOT NULL)")}
 
         def release_waiter(rid: str) -> None:
             """A non-matching event must not resume the run; the matching one does."""
@@ -429,6 +432,35 @@ def main() -> int:
             results["priority"] = f"FAIL {e}"
         # Throttle 1 per 3s: both events start a run, 3s apart.
         two_runs("throttle", "e2e/throttled", starts_throttled)
+
+        # Cron trigger "* * * * *": registration starts the schedule and the
+        # service fires the next minute's tick (inngest/scheduled.timer) exactly once.
+        try:
+            def cron_run():
+                rows = db.execute(
+                    "SELECT run_id FROM function_runs WHERE cron = 'TZ=UTC * * * * *' ORDER BY run_id").fetchall()
+                return [ulid(r[0]) for r in rows] or None
+            rids = wait_for(cron_run, "a cron tick", 100)
+            rid = rids[0]
+
+            def cron_done():
+                s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                j = json.loads(body)
+                return j if s == 200 and j["status"] in ("completed", "failed") else None
+            final = wait_for(cron_done, "cron run terminal", 30)
+            out = final.get("output") or {}
+            events = db.execute(
+                "SELECT event_id FROM events WHERE event_name = 'inngest/scheduled.timer' ORDER BY event_ts").fetchall()
+            print(f"[cron] run {rid} output {json.dumps(out)}; timer events {events}")
+            # One event per tick: every stored event ID (the tick time) is distinct.
+            good = (final["status"] == "completed"
+                    and out.get("name") == "inngest/scheduled.timer"
+                    and out.get("cron") == "TZ=UTC * * * * *"
+                    and out.get("scheduledAt") == events[0][0]
+                    and len({e[0] for e in events}) == len(events))
+            results["cron"] = ("PASS" if good else f"FAIL {out}") + f" run={rid}"
+        except Exception as e:  # noqa: BLE001
+            results["cron"] = f"FAIL {e}"
 
         db.close()
         print()

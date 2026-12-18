@@ -28,6 +28,9 @@ const MAX_EVENT_MS: i64 = 4_102_444_800_000;
 /// `_inngest` metadata (event.NewInvocationEvent); public intake refuses
 /// `inngest/` names and strips `_inngest`, so only the executor creates it.
 pub const INVOKE_EVENT_NAME: &str = "inngest/function.invoked";
+/// Go consts.FnCronName: the event a cron tick publishes (executor.handleCron).
+/// Like the invoke event, only the service creates it.
+pub const CRON_EVENT_NAME: &str = "inngest/scheduled.timer";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -333,7 +336,8 @@ impl ScheduleSourceV1 {
             || self.event.id.is_empty()
             || self.event.name.is_empty()
             || (self.event.name.to_ascii_lowercase().starts_with("inngest/")
-                && self.event.name != INVOKE_EVENT_NAME)
+                && self.event.name != INVOKE_EVENT_NAME
+                && self.event.name != CRON_EVENT_NAME)
             || !self.event.data.is_object()
             || !self.event.user.is_object()
             || (self.event.data.get("_inngest").is_some() && self.event.name != INVOKE_EVENT_NAME)

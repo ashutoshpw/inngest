@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod cron;
 mod expression;
 mod flow;
 pub mod gcra;
@@ -117,6 +118,7 @@ pub struct ServiceSession {
     schedule: Option<Arc<lifecycle::SharedDispatcher>>,
     dispatcher: Option<tokio::task::JoinHandle<()>>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    cron: Option<tokio::task::JoinHandle<()>>,
     retry_backoff_divisor: u32,
     queue_workers: usize,
     incomplete: bool,
@@ -587,20 +589,33 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
     })
 }
 
+/// Go `MultipleTriggers.Validate`: up to 10 triggers, each a literal event
+/// name or a cron schedule (`{cron, jitter?}`), none repeated.
 fn parse_event_triggers(value: Option<&Value>) -> Result<Value, &'static str> {
     let triggers = value
         .and_then(Value::as_array)
         .filter(|triggers| !triggers.is_empty())
-        .ok_or("M1 requires one or more literal event triggers")?;
+        .ok_or("M1 requires one or more event or cron triggers")?;
     if triggers.len() > 10 {
         return Err("a function may have at most 10 triggers");
     }
     let mut names = HashSet::with_capacity(triggers.len());
+    let mut crons = HashSet::new();
     for trigger in triggers {
-        let trigger = trigger
-            .as_object()
-            .filter(|trigger| trigger.len() == 1 && trigger.contains_key("event"))
-            .ok_or("M1 supports literal event triggers only")?;
+        let trigger = trigger.as_object().ok_or("a trigger must be an object")?;
+        if trigger.contains_key("cron") {
+            if trigger.contains_key("event") {
+                return Err("a trigger cannot have both an event and a cron trigger");
+            }
+            let cron = cron::validate_trigger(trigger)?;
+            if !crons.insert(cron.expression) {
+                return Err("duplicate cron expression");
+            }
+            continue;
+        }
+        if trigger.len() != 1 || !trigger.contains_key("event") {
+            return Err("M1 supports literal event and cron triggers only");
+        }
         let event = trigger
             .get("event")
             .and_then(Value::as_str)
@@ -853,6 +868,12 @@ async fn persist_registration(
         .await?;
     }
 
+    // Go: registration syncs the cron schedules of the functions it changed.
+    cron::sync(
+        &mut transaction,
+        intake::now_millis().ok_or_else(|| sqlx::Error::Protocol("system clock".into()))?,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(SyncReply {
         ok: true,
@@ -1530,6 +1551,90 @@ mod tests {
                 "{label}: functions must not change"
             );
         }
+        state.close().await;
+    }
+
+    #[tokio::test]
+    async fn cron_triggers_register_and_start_a_schedule_with_go_validation() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state(&valkey, &directory).await;
+        let router = state.router();
+        let register = |triggers: Value| {
+            let router = router.clone();
+            async move {
+                let mut request: Value = serde_json::from_str(&registration_body()).unwrap();
+                request["functions"][0]["triggers"] = triggers;
+                router
+                    .oneshot(authenticated_request(
+                        "POST",
+                        "/fn/register",
+                        Some(&request.to_string()),
+                    ))
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+
+        // Go CronTrigger.Validate, MultipleTriggers.Validate.
+        for rejected in [
+            json!([{"cron": "not a cron"}]),
+            json!([{"cron": "* * * * * *"}]),
+            json!([{"cron": "@hourly"}]),
+            json!([{"cron": "TZ=Nowhere/Land * * * * *"}]),
+            json!([{"cron": "* * * * *", "jitter": "100ms"}]),
+            json!([{"cron": "* * * * *", "jitter": "10m"}]),
+            json!([{"cron": "* * * * *"}, {"cron": "* * * * *", "jitter": "5s"}]),
+            json!([{"cron": "* * * * *", "event": "a/b"}]),
+            json!([{"cron": "x".repeat(256)}]),
+            json!([{"cron": 5}]),
+        ] {
+            assert_eq!(
+                register(rejected.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{rejected}"
+            );
+        }
+        let schedules: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_cron_schedules")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(schedules, 0);
+
+        assert_eq!(
+            register(json!([
+                {"event": "test/event"},
+                {"cron": "TZ=Europe/Paris 0 9 * * 1-5", "jitter": "30s"},
+                {"cron": "*/5 * * * *"},
+            ]))
+            .await,
+            StatusCode::OK
+        );
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT expression, function_version FROM native_cron_schedules ORDER BY expression",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("*/5 * * * *".to_owned(), 1),
+                ("TZ=Europe/Paris 0 9 * * 1-5".to_owned(), 1)
+            ]
+        );
+
+        // Re-registering without the cron triggers drops their schedules.
+        assert_eq!(
+            register(json!([{"event": "test/event"}])).await,
+            StatusCode::OK
+        );
+        let schedules: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_cron_schedules")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(schedules, 0);
         state.close().await;
     }
 

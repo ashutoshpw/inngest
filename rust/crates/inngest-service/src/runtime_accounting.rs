@@ -2047,6 +2047,7 @@ expected_owner:None,owner_expiry_ms:None,predecessor_lineage:json!({
                         | "native_send_claims"
                         | "native_pauses"
                         | "native_gcra"
+                        | "native_cron_schedules"
                 )
             {
                 continue;
@@ -2907,7 +2908,7 @@ let archived=StoredOperation::new(e).unwrap();
 
             assert_eq!(
                 after.iter().map(|r| r.0).collect::<Vec<_>>(),
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
             );
 
             for (name, sql) in ddl {

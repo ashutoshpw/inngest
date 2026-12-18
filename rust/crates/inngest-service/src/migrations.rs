@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 10] = [
+const NATIVE_MIGRATIONS: [Migration; 11] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -70,6 +70,10 @@ const NATIVE_MIGRATIONS: [Migration; 10] = [
     Migration {
         version: 10,
         source: include_str!("../native_migrations/000010_gcra.sql"),
+    },
+    Migration {
+        version: 11,
+        source: include_str!("../native_migrations/000011_cron.sql"),
     },
 ];
 
@@ -607,7 +611,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(native_before, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(native_before, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
         let schemas_before: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name",
@@ -744,7 +748,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         let existing: (String, String, String) = sqlx::query_as(
             "SELECT dedupe_key, kind, payload FROM native_outbox WHERE dedupe_key = 'existing'",
         )
@@ -1058,7 +1062,7 @@ mod tests {
                 "native_operation_intents",
             ),
             (
-                "INSERT INTO native_schema_version (version) VALUES (11)",
+                "INSERT INTO native_schema_version (version) VALUES (12)",
                 "newer than this binary",
             ),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
@@ -1254,7 +1258,7 @@ mod tests {
         assert_eq!(&native_after[..3], native_before);
         assert_eq!(
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM native_operation_intents")

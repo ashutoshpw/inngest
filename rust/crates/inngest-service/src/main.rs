@@ -83,6 +83,7 @@ async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(
         return Ok(());
     }
     session.start_dispatcher();
+    session.start_cron_scheduler();
     // Go dev server allows private/loopback SDK URLs; set INGEST_SDK_PUBLIC_ONLY=1 to refuse them.
     let policy = if std::env::var_os("INGEST_SDK_PUBLIC_ONLY").is_some() {
         AddressPolicy::PublicOnly

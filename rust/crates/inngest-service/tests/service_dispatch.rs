@@ -2789,3 +2789,150 @@ async fn throttle_burst_admits_extra_starts_at_once() {
     assert_eq!(flight.begun.lock().unwrap().len(), 3);
     harness.shutdown().await;
 }
+
+/// Cron triggers. Go: handleCron publishes `inngest/scheduled.timer` for the
+/// tick and schedules one run of the function; the SDK receives that event.
+#[tokio::test]
+async fn due_cron_tick_runs_the_function_once_with_the_timer_event() {
+    let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+    let seen = bodies.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let seen = seen.clone();
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&body).unwrap());
+                (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"done":true}"#)
+            }
+        }),
+    );
+    let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sdk_addr = sdk_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
+
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = dir.path().join("state.sqlite");
+    let config = Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        sqlite_path: sqlite.clone(),
+        signing_key: "signkey-test-service".into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+        },
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut session = ServiceSession::new(ShutdownContext::new());
+    assert!(
+        session
+            .initialize(&config, std::future::pending())
+            .await
+            .unwrap()
+    );
+    session.start_dispatcher();
+    session.start_cron_scheduler();
+    session
+        .start_worker(&config, AddressPolicy::AllowLoopback)
+        .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let service = tokio::spawn(async move {
+        session
+            .serve(listener, async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        session.close().await
+    });
+
+    let url = format!("http://{sdk_addr}/serve");
+    http_post(
+        addr,
+        "/fn/register",
+        json!({"v":"1", "url":url, "deployType":"ping", "sdk":"js:v3.0.0", "framework":"test", "appName":"svc",
+            "functions":[{"id":"svc-function", "name":"Svc Function", "retries": 0,
+                "triggers":[{"cron":"TZ=UTC 0 3 * * *"}],
+                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":url}}}}],
+            "headers":{}, "capabilities":{}}),
+    )
+    .await;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite.display()))
+        .await
+        .unwrap();
+    // Registration scheduled the first tick (03:00 UTC); nothing runs before it.
+    let (next_at,): (i64,) = sqlx::query_as("SELECT next_at_ms FROM native_cron_schedules")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(next_at > now_ms && next_at - now_ms <= 24 * 3_600_000);
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(bodies.lock().unwrap().is_empty());
+
+    // The tick falls due (the schedule is moved a minute into the past).
+    let tick = (now_ms / 1_000 - 60) * 1_000;
+    sqlx::query("UPDATE native_cron_schedules SET next_at_ms = ?")
+        .bind(tick)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let finished: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_finishes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if finished == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cron run never completed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Further polls must neither fire the tick again nor run it twice.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    let event = &bodies[0]["event"];
+    assert_eq!(event["name"], "inngest/scheduled.timer");
+    assert_eq!(event["data"]["cron"], "TZ=UTC 0 3 * * *");
+    assert_eq!(event["data"]["scheduledAt"], event["data"]["fireAt"]);
+    assert_eq!(event["ts"].as_i64().unwrap(), tick);
+    let stored: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM events WHERE event_name = 'inngest/scheduled.timer'),
+                (SELECT COUNT(*) FROM function_runs WHERE cron = 'TZ=UTC 0 3 * * *')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (1, 1));
+    // The cycle continues at the next 03:00 UTC.
+    let (after,): (i64,) = sqlx::query_as("SELECT next_at_ms FROM native_cron_schedules")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after, next_at);
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), service)
+        .await
+        .expect("shutdown must stop the cron scheduler")
+        .unwrap()
+        .unwrap();
+}
