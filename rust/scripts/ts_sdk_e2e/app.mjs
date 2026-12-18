@@ -310,6 +310,21 @@ const finishTimeout = inngest.createFunction(
   },
 );
 
+// event batching: the run starts when 3 events were collected or 2s after the
+// first one, with every collected event (Go batch.BatchManager).
+const batched = inngest.createFunction(
+  {
+    id: "batched",
+    triggers: [{ event: "e2e/batch" }],
+    batchEvents: { maxSize: 3, timeout: "2s" },
+  },
+  async ({ event, events }) => ({
+    first: event.data.n,
+    count: events.length,
+    ns: events.map((e) => e.data.n),
+  }),
+);
+
 // debounce: the run starts once the event stream for its key has been quiet
 // for the period, with the last event (Go debounce.Debounce).
 const debounced = inngest.createFunction(
@@ -419,6 +434,7 @@ export const functions = [
   invokerTimeout,
   cancellable,
   finishTimeout,
+  batched,
   debounced,
   singletonSkip,
   failing,

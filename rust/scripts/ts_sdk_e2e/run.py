@@ -445,6 +445,34 @@ def main() -> int:
         dropped_duplicates("idempotency", "e2e/idempotent")
         # Singleton (skip) keyed by user: u1,u1,u1,u2 -> one run per user.
         dropped_duplicates("singleton", "e2e/singleton")
+        # Event batching (maxSize 3, timeout 2s): three events fill a batch and
+        # start one run with all of them; two more start a run when the timeout
+        # passes.
+        try:
+            before = set(run_ids())
+            for n in (1, 2, 3):
+                send("e2e/batch", {"n": n})
+            def batch_done(known):
+                new = set(run_ids()) - before - known
+                if not new:
+                    return None
+                rid = sorted(new)[0]
+                s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                j = json.loads(body)
+                return (rid, j) if s == 200 and j["status"] in ("completed", "failed") else None
+            first_id, full = wait_for(lambda: batch_done(set()), "full batch run", 30)
+            for n in (4, 5):
+                send("e2e/batch", {"n": n})
+            second_id, partial = wait_for(lambda: batch_done({first_id}), "timed out batch run", 30)
+            print(f"[batch] outputs {full['output']} {partial['output']}")
+            good = (
+                full["status"] == "completed" and partial["status"] == "completed"
+                and full["output"] == {"first": 1, "count": 3, "ns": [1, 2, 3]}
+                and partial["output"] == {"first": 4, "count": 2, "ns": [4, 5]}
+            )
+            results["batch"] = ("PASS" if good else f"FAIL {full['output']} {partial['output']}") + f" runs={[first_id, second_id]}"
+        except Exception as e:  # noqa: BLE001
+            results["batch"] = f"FAIL {e}"
         # Debounce 1s keyed by user: u1 x3 then u2 -> one run per user, each
         # with the last event of its key.
         try:

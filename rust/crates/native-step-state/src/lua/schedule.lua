@@ -168,7 +168,18 @@ end
 -- Decode and fully validate BEFORE mutation (including existing partition JSON).
 if not str(w.events,262144) then return preflight() end
 local events=decode(w.events)
-if not events or #events~=1 or type(events[1])~='table' or events[1].id~=event.id or events[1].name~=event.name then return preflight() end
+-- A batched run (source.batch) stores its first event and then the batch's others.
+local batch=s.v==1 and s.batch or nil
+local extra=0
+if batch~=nil then
+  if type(batch)~='table' or type(batch.events)~='table' then return preflight() end
+  extra=#batch.events
+end
+if not events or #events~=1+extra or type(events[1])~='table' or events[1].id~=event.id or events[1].name~=event.name then return preflight() end
+for i=1,extra do
+  local other=batch.events[i].event
+  if type(other)~='table' or type(events[i+1])~='table' or events[i+1].id~=other.id or events[i+1].name~=other.name then return preflight() end
+end
 local m=w.metadata
 local names={'id','status','debugger','runType','version','rv','ctx','die','sid','sat','schat','hasAI','state_size','event_size','step_count','metadata_size'}
 if type(m)~='table' then return preflight() end

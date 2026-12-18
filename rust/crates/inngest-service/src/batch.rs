@@ -1,0 +1,526 @@
+//! Event batching. Go: `inngest.EventBatchConfig` (`key`, `maxSize`,
+//! `timeout`, `if`), `pkg/execution/batch` (`Append`, `StartExecution`,
+//! `RetrieveItems`) and `executor.AppendAndScheduleBatch` /
+//! `RetrieveAndScheduleBatch`, which schedule one run of the batch's events.
+//!
+//! An event of a batching function is appended to the open batch of its key.
+//! The first event of a batch starts its timeout; the batch runs when it holds
+//! `maxSize` events or the timeout passes, whichever comes first. An event that
+//! does not satisfy `if` (or whose key cannot be evaluated) is not batched and
+//! runs on its own.
+use crate::expression::Expression;
+use serde_json::{Map, Value, json};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
+
+/// Go `consts.MinBatchTimeout`-style check of `EventBatchConfig.IsValid`.
+const MIN_TIMEOUT_NS: i128 = 1_000_000_000;
+/// A batch is started instead of growing past this many event bytes, so the
+/// run's schedule source stays inside the admission limits (Go: the batch
+/// `sizeLimit`, which also starts the batch).
+const MAX_BATCH_EVENT_BYTES: i64 = 96 * 1024;
+const MAX_FIRES_PER_PASS: usize = 64;
+
+/// Go `time.ParseDuration`, which unlike the SDK duration parser has no day or
+/// week units.
+fn go_duration_ns(text: &str) -> Option<i128> {
+    if text.contains(['d', 'w']) {
+        return None;
+    }
+    sdk_transport::sleep::parse_duration_ns(text)
+}
+
+/// Registration: Go `EventBatchConfig.IsValid`. Returns the canonical
+/// `{key?, maxSize, timeout, if?}`.
+pub(crate) fn parse(
+    value: Option<&Value>,
+    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
+) -> Result<Option<Value>, &'static str> {
+    let fields = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(fields)) => fields,
+        Some(_) => return Err("batchEvents must be an object"),
+    };
+    reject_aliases(fields)?;
+    let mut canonical = Map::new();
+    let max_size = match fields.get("maxSize") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|float| float.fract() == 0.0)
+                    .map(|float| float as i64)
+            })
+            .ok_or("batch maxSize must be an integer")?,
+        Some(_) => return Err("batch maxSize must be an integer"),
+    };
+    if max_size < 2 {
+        return Err("batch size cannot be smaller than 2");
+    }
+    if max_size >= crate::batch::MAX_SIZE {
+        return Err("batch size is too large");
+    }
+    let timeout = match fields.get("timeout") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(timeout)) => timeout,
+        Some(_) => return Err("batch timeout must be a string"),
+    };
+    match go_duration_ns(timeout) {
+        None => return Err("invalid batch timeout string"),
+        Some(nanoseconds) if nanoseconds < MIN_TIMEOUT_NS => {
+            return Err("batch timeout should be more than 1s");
+        }
+        Some(_) => {}
+    }
+    for (name, message) in [
+        ("key", "batch key expression is invalid"),
+        ("if", "conditional batch expression is invalid"),
+    ] {
+        match fields.get(name) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(expression)) => {
+                Expression::parse(expression).map_err(|_| message)?;
+                canonical.insert(name.to_owned(), json!(expression));
+            }
+            Some(_) => return Err(message),
+        }
+    }
+    canonical.insert("maxSize".to_owned(), json!(max_size));
+    canonical.insert("timeout".to_owned(), json!(timeout));
+    Ok(Some(Value::Object(canonical)))
+}
+
+/// The most events a batch may hold; Go's limit is deployment configuration.
+pub(crate) const MAX_SIZE: i64 = native_step_state::schedule::MAX_BATCH_EVENTS as i64;
+
+/// A registered function's batching.
+#[derive(Clone)]
+pub(crate) struct Batch {
+    key: Option<Expression>,
+    max_size: i64,
+    timeout_ms: i64,
+    condition: Option<Expression>,
+}
+
+impl Batch {
+    pub(crate) fn from_config(value: &Value) -> Option<Self> {
+        let expression = |name: &str| match value.get(name).and_then(Value::as_str) {
+            None => Ok(None),
+            Some(text) => Expression::parse(text).map(Some).map_err(|_| ()),
+        };
+        Some(Self {
+            key: expression("key").ok()?,
+            max_size: value.get("maxSize")?.as_i64()?,
+            timeout_ms: i64::try_from(go_duration_ns(value.get("timeout")?.as_str()?)? / 1_000_000)
+                .ok()?,
+            condition: expression("if").ok()?,
+        })
+    }
+
+    /// Go runner.handleEvent: with an `if`, only an event for which it is true
+    /// is batched; an evaluation error runs the event on its own.
+    fn eligible(&self, event: &Value) -> bool {
+        match &self.condition {
+            None => true,
+            Some(condition) => condition
+                .value(event)
+                .is_ok_and(|value| value == Value::Bool(true)),
+        }
+    }
+
+    /// Go `batchKey`: `default`, or the key expression's value as text.
+    fn key(&self, event: &Value) -> Result<String, ()> {
+        let Some(key) = &self.key else {
+            return Ok("default".to_owned());
+        };
+        let value = key.value(event).map_err(|_| ())?;
+        Ok(crate::flow::display_value(&value))
+    }
+}
+
+/// An event of a batch.
+pub(crate) struct Item {
+    pub(crate) internal_id: [u8; 16],
+    /// Go `Event.Map()`.
+    pub(crate) event: Value,
+}
+
+/// A batch that started.
+pub(crate) struct Started {
+    pub(crate) id: String,
+    pub(crate) items: Vec<Item>,
+}
+
+pub(crate) enum Appended {
+    /// Not eligible for batching: the event runs on its own.
+    Unbatched,
+    /// The event joined an open batch (or was already in it).
+    Held,
+    /// The batch that was open started (it is full, or the event did not fit).
+    Started(Started),
+}
+
+/// Go `AppendAndScheduleBatch` for one event of `function_id`, in the caller's
+/// transaction.
+pub(crate) async fn append(
+    connection: &mut SqliteConnection,
+    function_id: &str,
+    batch: &Batch,
+    event: &Value,
+    internal_id: &[u8; 16],
+    now_ms: i64,
+) -> Result<Appended, sqlx::Error> {
+    if !batch.eligible(event) {
+        return Ok(Appended::Unbatched);
+    }
+    let Ok(key) = batch.key(event) else {
+        eprintln!("inngest-service: function {function_id}: error evaluating batch key expression");
+        return Ok(Appended::Unbatched);
+    };
+    let event_text = event.to_string();
+    let event_id = event.get("id").and_then(Value::as_str).unwrap_or_default();
+    let open: Option<(String, i64)> = sqlx::query_as(
+        "SELECT batch_id, event_bytes FROM native_batches WHERE function_id = ? AND batch_key = ?",
+    )
+    .bind(function_id)
+    .bind(&key)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let size = i64::try_from(event_text.len()).unwrap_or(i64::MAX);
+    let mut started = None;
+    let mut target = None;
+    if let Some((batch_id, bytes)) = open {
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM native_batch_items WHERE batch_id = ? AND event_id = ?",
+        )
+        .bind(&batch_id)
+        .bind(event_id)
+        .fetch_optional(&mut *connection)
+        .await?;
+        // Go BatchItemExists.
+        if exists.is_some() {
+            return Ok(Appended::Held);
+        }
+        if bytes.saturating_add(size) > MAX_BATCH_EVENT_BYTES {
+            started = Some(take(connection, &batch_id).await?);
+        } else {
+            target = Some(batch_id);
+        }
+    }
+    let batch_id = match target {
+        Some(batch_id) => batch_id,
+        None => {
+            // The first event of a batch schedules its timeout job.
+            let batch_id = crate::intake::ulid_string(
+                &crate::intake::random_ulid(now_ms)
+                    .map_err(|_| sqlx::Error::Protocol("could not create a batch ID".into()))?,
+            );
+            sqlx::query(
+                "INSERT INTO native_batches (batch_id, function_id, batch_key, fire_at_ms, event_bytes)
+                 VALUES (?, ?, ?, ?, 0)",
+            )
+            .bind(&batch_id)
+            .bind(function_id)
+            .bind(&key)
+            .bind(now_ms.saturating_add(batch.timeout_ms))
+            .execute(&mut *connection)
+            .await?;
+            batch_id
+        }
+    };
+    sqlx::query(
+        "INSERT INTO native_batch_items (batch_id, seq, event_id, event_internal_id, event)
+         VALUES (?, (SELECT COUNT(*) FROM native_batch_items WHERE batch_id = ?), ?, ?, ?)",
+    )
+    .bind(&batch_id)
+    .bind(&batch_id)
+    .bind(event_id)
+    .bind(internal_id.as_slice())
+    .bind(&event_text)
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query("UPDATE native_batches SET event_bytes = event_bytes + ? WHERE batch_id = ?")
+        .bind(size)
+        .bind(&batch_id)
+        .execute(&mut *connection)
+        .await?;
+    if started.is_none() {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM native_batch_items WHERE batch_id = ?")
+                .bind(&batch_id)
+                .fetch_one(&mut *connection)
+                .await?;
+        // Go BatchFull.
+        if count >= batch.max_size {
+            started = Some(take(connection, &batch_id).await?);
+        }
+    }
+    Ok(started.map_or(Appended::Held, Appended::Started))
+}
+
+/// Go `StartExecution` + `RetrieveItems` + `DeleteKeys`: removes the batch and
+/// returns its events in append order.
+async fn take(connection: &mut SqliteConnection, batch_id: &str) -> Result<Started, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT event_internal_id, event FROM native_batch_items WHERE batch_id = ? ORDER BY seq",
+    )
+    .bind(batch_id)
+    .fetch_all(&mut *connection)
+    .await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let internal_id: Vec<u8> = row.try_get("event_internal_id")?;
+        let event: String = row.try_get("event")?;
+        items.push(Item {
+            internal_id: internal_id
+                .try_into()
+                .map_err(|_| sqlx::Error::Protocol("invalid batch event ID".into()))?,
+            event: serde_json::from_str(&event)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+        });
+    }
+    sqlx::query("DELETE FROM native_batch_items WHERE batch_id = ?")
+        .bind(batch_id)
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("DELETE FROM native_batches WHERE batch_id = ?")
+        .bind(batch_id)
+        .execute(&mut *connection)
+        .await?;
+    Ok(Started {
+        id: batch_id.to_owned(),
+        items,
+    })
+}
+
+/// Go the batch timeout jobs: runs the function of every batch whose timeout
+/// has passed at `now_ms`. Returns how many ran.
+pub(crate) async fn fire_due(db: &SqlitePool, now_ms: i64) -> Result<usize, String> {
+    let due: Vec<String> = sqlx::query_scalar(
+        "SELECT batch_id FROM native_batches WHERE fire_at_ms <= ? ORDER BY fire_at_ms LIMIT ?",
+    )
+    .bind(now_ms)
+    .bind(MAX_FIRES_PER_PASS as i64)
+    .fetch_all(db)
+    .await
+    .map_err(|error| format!("could not read due batches: {error}"))?;
+    let mut fired = 0;
+    for batch_id in due {
+        if fire_one(db, &batch_id, now_ms).await? {
+            fired += 1;
+        }
+    }
+    Ok(fired)
+}
+
+async fn fire_one(db: &SqlitePool, batch_id: &str, now_ms: i64) -> Result<bool, String> {
+    let sql = |error: sqlx::Error| format!("batch {batch_id}: {error}");
+    let mut connection = db.acquire().await.map_err(sql)?;
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(sql)?;
+    let function_id: Option<String> = sqlx::query_scalar(
+        "SELECT function_id FROM native_batches WHERE batch_id = ? AND fire_at_ms <= ?",
+    )
+    .bind(batch_id)
+    .bind(now_ms)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(sql)?;
+    // The batch started when it filled up.
+    let Some(function_id) = function_id else {
+        transaction.rollback().await.map_err(sql)?;
+        return Ok(false);
+    };
+    let started = take(&mut transaction, batch_id).await.map_err(sql)?;
+    let fired =
+        crate::intake::schedule_started_batch(&mut transaction, &function_id, started, now_ms)
+            .await?;
+    transaction.commit().await.map_err(sql)?;
+    Ok(fired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    fn no_aliases(_: &Map<String, Value>) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    #[test]
+    fn registration_follows_go_event_batch_config() {
+        assert_eq!(parse(None, no_aliases), Ok(None));
+        let accepted = json!({"key": "event.data.user", "maxSize": 10, "timeout": "5s", "if": "event.data.n > 1"});
+        assert_eq!(
+            parse(Some(&accepted), no_aliases),
+            Ok(Some(accepted.clone()))
+        );
+        assert_eq!(
+            parse(Some(&json!({"maxSize": 2.0, "timeout": "1s"})), no_aliases),
+            Ok(Some(json!({"maxSize": 2, "timeout": "1s"})))
+        );
+        let rejected = |value: Value| parse(Some(&value), no_aliases).unwrap_err();
+        rejected(json!({}));
+        rejected(json!({"maxSize": 1, "timeout": "5s"}));
+        rejected(json!({"maxSize": 2.5, "timeout": "5s"}));
+        rejected(json!({"maxSize": "2", "timeout": "5s"}));
+        rejected(json!({"maxSize": 5}));
+        rejected(json!({"maxSize": 5, "timeout": "soon"}));
+        rejected(json!({"maxSize": 5, "timeout": "999ms"}));
+        // Go's time.ParseDuration has no day unit.
+        rejected(json!({"maxSize": 5, "timeout": "1d"}));
+        rejected(json!({"maxSize": 5, "timeout": 5}));
+        rejected(json!({"maxSize": 5, "timeout": "5s", "key": 1}));
+        rejected(json!({"maxSize": 5, "timeout": "5s", "key": "event.data."}));
+        rejected(json!({"maxSize": 5, "timeout": "5s", "if": ""}));
+        rejected(json!({"maxSize": 100_000, "timeout": "5s"}));
+        rejected(json!("5s"));
+    }
+
+    async fn pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(include_str!(
+            "../native_migrations/000016_batches.sql"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    fn event(id: &str, user: &str) -> Value {
+        json!({"name": "a/b", "data": {"user": user}, "user": {}, "id": id, "ts": 1})
+    }
+
+    async fn append_event(
+        pool: &SqlitePool,
+        config: &Batch,
+        now: i64,
+        id: &str,
+        user: &str,
+    ) -> Appended {
+        let mut connection = pool.acquire().await.unwrap();
+        append(
+            &mut connection,
+            "fn",
+            config,
+            &event(id, user),
+            &[id.len() as u8; 16],
+            now,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn started(appended: Appended) -> Started {
+        match appended {
+            Appended::Started(started) => started,
+            Appended::Held => panic!("held"),
+            Appended::Unbatched => panic!("unbatched"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_starts_when_it_is_full_with_its_events_in_order() {
+        let pool = pool().await;
+        let config = Batch::from_config(&json!({"maxSize": 3, "timeout": "10s"})).unwrap();
+        assert!(matches!(
+            append_event(&pool, &config, 1_000, "e1", "u").await,
+            Appended::Held
+        ));
+        assert!(matches!(
+            append_event(&pool, &config, 1_100, "e2", "u").await,
+            Appended::Held
+        ));
+        // The same event ID again is not appended twice (Go BatchItemExists).
+        assert!(matches!(
+            append_event(&pool, &config, 1_150, "e2", "u").await,
+            Appended::Held
+        ));
+        let full = started(append_event(&pool, &config, 1_200, "e3", "u").await);
+        let ids: Vec<&str> = full
+            .items
+            .iter()
+            .map(|i| i.event["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["e1", "e2", "e3"]);
+        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_batches")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(open, 0);
+        // The next event starts a new batch with its own timeout.
+        assert!(matches!(
+            append_event(&pool, &config, 5_000, "e4", "u").await,
+            Appended::Held
+        ));
+        let fire_at: i64 = sqlx::query_scalar("SELECT fire_at_ms FROM native_batches")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(fire_at, 15_000);
+    }
+
+    #[tokio::test]
+    async fn keys_batch_separately_and_the_condition_skips_batching() {
+        let pool = pool().await;
+        let config = Batch::from_config(&json!({
+            "maxSize": 2, "timeout": "10s", "key": "event.data.user", "if": "event.data.user != 'skip'"
+        }))
+        .unwrap();
+        assert!(matches!(
+            append_event(&pool, &config, 1, "e1", "u1").await,
+            Appended::Held
+        ));
+        assert!(matches!(
+            append_event(&pool, &config, 2, "e2", "u2").await,
+            Appended::Held
+        ));
+        assert!(matches!(
+            append_event(&pool, &config, 3, "e3", "skip").await,
+            Appended::Unbatched
+        ));
+        let full = started(append_event(&pool, &config, 4, "e4", "u1").await);
+        let ids: Vec<&str> = full
+            .items
+            .iter()
+            .map(|i| i.event["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["e1", "e4"]);
+        // A key that cannot be evaluated runs the event on its own.
+        let broken =
+            Batch::from_config(&json!({"maxSize": 2, "timeout": "10s", "key": "event.data.nope"}))
+                .unwrap();
+        assert!(matches!(
+            append_event(&pool, &broken, 5, "e5", "u").await,
+            Appended::Unbatched
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_would_outgrow_the_size_limit_starts_without_the_new_event() {
+        let pool = pool().await;
+        let config = Batch::from_config(&json!({"maxSize": 50, "timeout": "10s"})).unwrap();
+        let big = "x".repeat(60 * 1024);
+        assert!(matches!(
+            append_event(&pool, &config, 1, "e1", &big).await,
+            Appended::Held
+        ));
+        let first = started(append_event(&pool, &config, 2, "e2", &big).await);
+        assert_eq!(first.items.len(), 1);
+        // The event that did not fit opened the next batch.
+        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_batch_items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(open, 1);
+    }
+}

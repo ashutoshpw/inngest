@@ -751,6 +751,7 @@ impl EffectDispatcher {
                                 request_id: Some(&request_id),
                                 generation_id: Some(snapshot.generation),
                                 event_json: &snapshot.events[0],
+                                later_events_json: &snapshot.events[1..],
                             },
                         },
                         budget,
@@ -1327,7 +1328,8 @@ fn snapshot_from_redis(
     }
     let events: Vec<Box<serde_json::value::RawValue>> =
         serde_json::from_slice(&events_raw).map_err(|_| invariant())?;
-    if events.len() != 1 {
+    // A batched run has one event per batch event; they were bound above.
+    if events.is_empty() {
         return Err(invariant());
     }
     let rv = canonical_i64(metadata.get("rv").ok_or_else(invariant)?)?;

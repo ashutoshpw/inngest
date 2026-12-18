@@ -38,6 +38,7 @@ fn initial(event_json: &[u8]) -> InitialRequest<'_> {
         request_id: None,
         generation_id: None,
         event_json,
+        later_events_json: &[],
     }
 }
 
@@ -1664,4 +1665,28 @@ fn assert_public_data_bound(mut dto: SdkFailureDiagnosticsV2) {
         dto.write_json(&mut [0; 1]),
         Err(d::SdkDiagnosticsWriteError::UnsupportedDtoSize)
     );
+}
+
+#[test]
+fn a_batched_initial_request_carries_every_event_with_the_first_as_event() {
+    let later = vec![
+        br#"{"id":"b","name":"fixture/batch","data":{"n":2},"ts":2}"#.to_vec(),
+        br#"{"id":"c","name":"fixture/batch","data":{"n":3},"ts":3}"#.to_vec(),
+    ];
+    let request = InitialRequest {
+        later_events_json: &later,
+        ..initial(br#"{"id":"a","name":"fixture/batch","data":{"n":1},"ts":1}"#)
+    };
+    let body = sdk_transport::sdk_request::initial_request_body(request).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["event"]["id"], "a");
+    let ids: Vec<&str> = body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["a", "b", "c"]);
+    // Go sends numbers as float64: the data of every event is normalized alike.
+    assert_eq!(body["events"][2]["data"]["n"], 3.0);
 }

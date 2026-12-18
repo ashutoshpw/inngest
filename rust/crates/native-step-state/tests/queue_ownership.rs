@@ -906,6 +906,23 @@ fn native_scan_skips_foreign_ready_and_expired_work_without_mutation_and_is_boun
 }
 
 #[test]
+fn a_ready_scan_pages_past_more_than_one_batch_of_empty_partitions() {
+    let store = Store::new();
+    rt().block_on(async {
+        seed(&store).await;
+        let mut c = store.connection();
+        // 40 due partitions with no items sort ahead of the real one and used
+        // to fill the single partition page, hiding it.
+        for i in 0..40 {
+            let stale = format!("00000000-0000-4000-8000-0000000000{i:02}");
+            let _: usize = c.zadd(key("global"), &stale, 1).unwrap();
+        }
+        let mut client = QueueClient::connect(&store.config).await.unwrap();
+        assert_eq!(client.scan(ScanMode::Ready).await.unwrap().len(), 1);
+    });
+}
+
+#[test]
 fn schedule_replay_requires_real_lineage_and_fresh_mutation_requires_matching_effects() {
     for corruption in ["digest", "state", "missing", "item_effects"] {
         let store = Store::new();

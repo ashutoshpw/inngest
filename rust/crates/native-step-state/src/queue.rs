@@ -968,121 +968,131 @@ impl QueueClient {
             ScanMode::Ready => now as f64 / 1000.0,
             ScanMode::Expired => now as f64,
         };
-        let partitions: Vec<String> = self
-            .read(
-                redis::cmd("ZRANGEBYSCORE")
-                    .arg(pointer)
-                    .arg("-inf")
-                    .arg(until)
-                    .arg("LIMIT")
-                    .arg(0)
-                    .arg(SCAN_BATCH),
-            )
-            .await?;
         let mut candidates = Vec::new();
         let mut inspected = 0;
-        for function in partitions {
-            if !canonical_uuid(&function) {
-                continue;
-            }
-            let index = match mode {
-                ScanMode::Ready => format!("{{queue}}:queue:sorted:{function}"),
-                ScanMode::Expired => format!("{{queue}}:scavenger:{function}:sorted"),
-            };
-            let mut offset = 0;
-            loop {
-                let page = if G::GATED {
-                    SCAN_BATCH
-                } else {
-                    SCAN_BATCH - inspected
+        // Page through the due partitions: ones with nothing admissible keep an
+        // old score, and must not hide the partitions behind them.
+        let mut partition_offset = 0;
+        'partitions: loop {
+            let partitions: Vec<String> = self
+                .read(
+                    redis::cmd("ZRANGEBYSCORE")
+                        .arg(pointer)
+                        .arg("-inf")
+                        .arg(until)
+                        .arg("LIMIT")
+                        .arg(partition_offset)
+                        .arg(SCAN_BATCH),
+                )
+                .await?;
+            let page_partitions = partitions.len();
+            for function in partitions {
+                if !canonical_uuid(&function) {
+                    continue;
+                }
+                let index = match mode {
+                    ScanMode::Ready => format!("{{queue}}:queue:sorted:{function}"),
+                    ScanMode::Expired => format!("{{queue}}:scavenger:{function}:sorted"),
                 };
-                let items: Vec<String> = self
-                    .read(
-                        redis::cmd("ZRANGEBYSCORE")
-                            .arg(&index)
-                            .arg("-inf")
-                            .arg(now)
-                            .arg("LIMIT")
-                            .arg(offset)
-                            .arg(page),
-                    )
-                    .await?;
-                let fetched = items.len();
-                for item_id in items {
-                    inspected += 1;
-                    let length: usize = self
+                let mut offset = 0;
+                loop {
+                    let page = if G::GATED {
+                        SCAN_BATCH
+                    } else {
+                        SCAN_BATCH - inspected
+                    };
+                    let items: Vec<String> = self
                         .read(
-                            redis::cmd("HSTRLEN")
-                                .arg("{queue}:queue:item")
-                                .arg(&item_id),
+                            redis::cmd("ZRANGEBYSCORE")
+                                .arg(&index)
+                                .arg("-inf")
+                                .arg(now)
+                                .arg("LIMIT")
+                                .arg(offset)
+                                .arg(page),
                         )
                         .await?;
-                    if length > 262144 {
-                        return Err(ScheduleError::InvalidWitness);
-                    }
-                    let raw: Option<String> = self
-                        .read(redis::cmd("HGET").arg("{queue}:queue:item").arg(&item_id))
-                        .await?;
-                    if let Some(raw) = raw {
-                        if raw.len() > 262144 {
-                            return Err(ScheduleError::InvalidWitness);
-                        }
-                        // First decode identifies the explicit native key; a subsequent
-                        // mutation rechecks identity, native tuple and exact source CAS.
-                        let value: Value = serde_json::from_str(&raw)
-                            .map_err(|_| ScheduleError::InvalidWitness)?;
-                        let Some(run) = value
-                            .pointer("/data/identifier/runID")
-                            .and_then(Value::as_str)
-                            .filter(|s| ulid_time(s).is_some())
-                        else {
-                            continue;
-                        };
-                        let record: Vec<Option<String>> = self
+                    let fetched = items.len();
+                    for item_id in items {
+                        inspected += 1;
+                        let length: usize = self
                             .read(
-                                redis::cmd("HMGET")
-                                    .arg(format!("{{estate:{run}}}:native:run:{run}"))
-                                    .arg(&FIELDS),
+                                redis::cmd("HSTRLEN")
+                                    .arg("{queue}:queue:item")
+                                    .arg(&item_id),
                             )
                             .await?;
-                        if record[0].is_none() {
-                            continue;
+                        if length > 262144 {
+                            return Err(ScheduleError::InvalidWitness);
                         }
-                        // An item other than `cur` keeps its own lease (see
-                        // item_state in operation_snapshot.lua).
-                        let slot: Option<String> = if record[9].as_deref() == Some(item_id.as_str())
-                        {
-                            None
-                        } else {
-                            self.read(
-                                redis::cmd("HGET")
-                                    .arg(format!("{{estate:{run}}}:native:run:{run}"))
-                                    .arg(format!("o:{item_id}")),
-                            )
-                            .await?
-                        };
-                        if let Some(candidate) =
-                            decode_candidate(&item_id, &function, raw, &record, slot, now)?
-                            && candidate.state.phase == phase
-                        {
-                            if !G::GATED {
-                                candidates.push(candidate);
-                            } else if gate.admits(self, &candidate).await? {
-                                candidates.push(candidate);
-                                return Ok(candidates);
+                        let raw: Option<String> = self
+                            .read(redis::cmd("HGET").arg("{queue}:queue:item").arg(&item_id))
+                            .await?;
+                        if let Some(raw) = raw {
+                            if raw.len() > 262144 {
+                                return Err(ScheduleError::InvalidWitness);
+                            }
+                            // First decode identifies the explicit native key; a subsequent
+                            // mutation rechecks identity, native tuple and exact source CAS.
+                            let value: Value = serde_json::from_str(&raw)
+                                .map_err(|_| ScheduleError::InvalidWitness)?;
+                            let Some(run) = value
+                                .pointer("/data/identifier/runID")
+                                .and_then(Value::as_str)
+                                .filter(|s| ulid_time(s).is_some())
+                            else {
+                                continue;
+                            };
+                            let record: Vec<Option<String>> = self
+                                .read(
+                                    redis::cmd("HMGET")
+                                        .arg(format!("{{estate:{run}}}:native:run:{run}"))
+                                        .arg(&FIELDS),
+                                )
+                                .await?;
+                            if record[0].is_none() {
+                                continue;
+                            }
+                            // An item other than `cur` keeps its own lease (see
+                            // item_state in operation_snapshot.lua).
+                            let slot: Option<String> =
+                                if record[9].as_deref() == Some(item_id.as_str()) {
+                                    None
+                                } else {
+                                    self.read(
+                                        redis::cmd("HGET")
+                                            .arg(format!("{{estate:{run}}}:native:run:{run}"))
+                                            .arg(format!("o:{item_id}")),
+                                    )
+                                    .await?
+                                };
+                            if let Some(candidate) =
+                                decode_candidate(&item_id, &function, raw, &record, slot, now)?
+                                && candidate.state.phase == phase
+                            {
+                                if !G::GATED {
+                                    candidates.push(candidate);
+                                } else if gate.admits(self, &candidate).await? {
+                                    candidates.push(candidate);
+                                    return Ok(candidates);
+                                }
                             }
                         }
                     }
+                    offset += fetched;
+                    if !G::GATED || fetched < page || inspected >= MAX_GATED_INSPECTED {
+                        break;
+                    }
                 }
-                offset += fetched;
-                if !G::GATED || fetched < page || inspected >= MAX_GATED_INSPECTED {
-                    break;
+                if inspected >= SCAN_BATCH && !G::GATED {
+                    break 'partitions;
+                }
+                if inspected >= MAX_GATED_INSPECTED {
+                    break 'partitions;
                 }
             }
-            if inspected >= SCAN_BATCH && !G::GATED {
-                break;
-            }
-            if inspected >= MAX_GATED_INSPECTED {
+            partition_offset += page_partitions;
+            if page_partitions < SCAN_BATCH || partition_offset >= MAX_LEASED_FUNCTIONS {
                 break;
             }
         }

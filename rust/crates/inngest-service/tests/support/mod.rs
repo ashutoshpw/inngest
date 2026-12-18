@@ -212,6 +212,7 @@ pub fn source(now: i64) -> ScheduleSourceV1 {
         },
         received_at_ms: now,
         scheduled_at_ms: now,
+        batch: None,
     }
 }
 pub fn ulid(s: &str) -> [u8; 16] {

@@ -1882,6 +1882,7 @@ mod tests {
             },
             received_at_ms: NOW,
             scheduled_at_ms: NOW,
+            batch: None,
         };
 
         let payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
@@ -2052,6 +2053,8 @@ expected_owner:None,owner_expiry_ms:None,predecessor_lineage:json!({
                         | "native_singletons"
                         | "native_debounces"
                         | "native_debounce_pointers"
+                        | "native_batches"
+                        | "native_batch_items"
                 )
             {
                 continue;
@@ -2912,7 +2915,7 @@ let archived=StoredOperation::new(e).unwrap();
 
             assert_eq!(
                 after.iter().map(|r| r.0).collect::<Vec<_>>(),
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
             );
 
             for (name, sql) in ddl {

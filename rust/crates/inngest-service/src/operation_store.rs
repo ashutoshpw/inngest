@@ -1263,6 +1263,7 @@ mod tests {
             },
             received_at_ms: NOW,
             scheduled_at_ms: NOW,
+            batch: None,
         };
         let payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
         let prepared = native_step_state::schedule::prepare(&source, NOW).unwrap();

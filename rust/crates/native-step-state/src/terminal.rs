@@ -161,7 +161,7 @@ impl TerminalBinding {
         }
         let v: Value = serde_json::from_str(&facts.source_payload)
             .map_err(|_| TerminalError::InvalidSource)?;
-        let (identity, internal, function, event, scheduled_at_ms) =
+        let (identity, internal, function, event, scheduled_at_ms, batch_id) =
             match v.get("v").and_then(Value::as_u64) {
                 Some(1) => {
                     let s = ScheduleSourceV1::from_bytes(facts.source_payload.as_bytes())
@@ -181,6 +181,7 @@ impl TerminalBinding {
                         s.function,
                         e,
                         s.scheduled_at_ms,
+                        s.batch.map(|batch| batch.id),
                     )
                 }
                 Some(2) => {
@@ -195,6 +196,7 @@ impl TerminalBinding {
                         s.function,
                         e,
                         s.scheduled_at_ms,
+                        None,
                     )
                 }
                 _ => return Err(TerminalError::InvalidSource),
@@ -217,7 +219,8 @@ impl TerminalBinding {
                 != format!(
                     "{}-{}",
                     crate::enqueue::hash_id(&identity.function_id),
-                    crate::enqueue::hash_id(&event.id)
+                    // A batched run's key is its batch's.
+                    crate::enqueue::hash_id(batch_id.as_deref().unwrap_or(&event.id))
                 )
         {
             return Err(TerminalError::InvalidIdentity);
@@ -562,6 +565,7 @@ impl InternalSourceV2 {
             },
             received_at_ms: self.received_at_ms,
             scheduled_at_ms: self.scheduled_at_ms,
+            batch: None,
         }
         .to_bytes()
         .map_err(|_| TerminalError::InvalidSource)?;

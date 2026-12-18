@@ -433,6 +433,10 @@ async fn cron_loop(db: SqlitePool, shutdown: ShutdownContext) {
             if let Err(error) = crate::debounce::fire_due(&db, now).await {
                 eprintln!("inngest-service: debounce: {error}");
             }
+            // Go's batch timeout jobs.
+            if let Err(error) = crate::batch::fire_due(&db, now).await {
+                eprintln!("inngest-service: batch: {error}");
+            }
             tokio::time::sleep(CRON_POLL_INTERVAL).await;
         }
     };

@@ -3761,3 +3761,148 @@ async fn debounce_timeout_stops_events_from_postponing_the_run_forever() {
     harness.wait_run_status(&runs[0], "completed").await;
     harness.shutdown().await;
 }
+
+/// An SDK stub that records the `event` and `events` of each request.
+fn batch_recording_stub(bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>) -> Router {
+    Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let bodies = bodies.clone();
+            async move {
+                bodies
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&body).unwrap());
+                (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"done":true}"#)
+            }
+        }),
+    )
+}
+
+fn users(request: &serde_json::Value) -> Vec<String> {
+    request["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["data"]["user"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_full_batch_runs_the_function_once_with_all_its_events() {
+    // Go AppendAndScheduleBatch: the event that fills the batch starts it; the
+    // SDK gets every event, and `event` is the first.
+    let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+    let harness = Harness::start_custom(
+        batch_recording_stub(bodies.clone()),
+        None,
+        1,
+        4,
+        json!({"batchEvents": {"maxSize": 3, "timeout": "60s"}}),
+        serde_json::Value::Null,
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({"user": "u1"})).await;
+    harness.send("svc/event", json!({"user": "u2"})).await;
+    assert!(
+        scheduled_runs(&harness).await.is_empty(),
+        "the batch is not full"
+    );
+    harness.send("svc/event", json!({"user": "u3"})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 1);
+    harness.wait_run_status(&runs[0], "completed").await;
+    {
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(users(&bodies[0]), ["u1", "u2", "u3"]);
+        assert_eq!(bodies[0]["event"]["data"]["user"], "u1");
+    }
+    let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_batches")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
+    let events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_name = 'svc/event'")
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 3);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_batch_runs_with_the_events_it_has_when_its_timeout_passes() {
+    let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+    let harness = Harness::start_custom(
+        batch_recording_stub(bodies.clone()),
+        None,
+        1,
+        4,
+        json!({"batchEvents": {"maxSize": 10, "timeout": "2s"}}),
+        serde_json::Value::Null,
+        |_| vec![],
+    )
+    .await;
+    let started = std::time::Instant::now();
+    harness.send("svc/event", json!({"user": "u1"})).await;
+    harness.send("svc/event", json!({"user": "u2"})).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(scheduled_runs(&harness).await.is_empty());
+    let runs = wait_runs(&harness, 1).await;
+    // The timeout counts from the first event.
+    assert!(started.elapsed() >= Duration::from_millis(1_900));
+    harness.wait_run_status(&runs[0], "completed").await;
+    assert_eq!(users(&bodies.lock().unwrap()[0]), ["u1", "u2"]);
+    // A later event starts a new batch, which a single event can also fill.
+    harness.send("svc/event", json!({"user": "u3"})).await;
+    let runs = wait_runs(&harness, 2).await;
+    harness.wait_run_status(&runs[1], "completed").await;
+    assert_eq!(users(&bodies.lock().unwrap()[1]), ["u3"]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_key_and_condition_choose_which_events_batch_together() {
+    let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+    let harness = Harness::start_custom(
+        batch_recording_stub(bodies.clone()),
+        None,
+        1,
+        4,
+        json!({"batchEvents": {
+            "maxSize": 2, "timeout": "60s", "key": "event.data.user", "if": "event.data.batch == true"
+        }}),
+        serde_json::Value::Null,
+        |_| vec![],
+    )
+    .await;
+    harness
+        .send("svc/event", json!({"user": "u1", "batch": true}))
+        .await;
+    harness
+        .send("svc/event", json!({"user": "u2", "batch": true}))
+        .await;
+    // Not eligible for batching: runs at once, on its own.
+    harness
+        .send("svc/event", json!({"user": "solo", "batch": false}))
+        .await;
+    let runs = wait_runs(&harness, 1).await;
+    harness.wait_run_status(&runs[0], "completed").await;
+    assert_eq!(users(&bodies.lock().unwrap()[0]), ["solo"]);
+    // The second u1 event fills the u1 batch; u2 is still waiting.
+    harness
+        .send("svc/event", json!({"user": "u1", "batch": true}))
+        .await;
+    let runs = wait_runs(&harness, 2).await;
+    harness.wait_run_status(&runs[1], "completed").await;
+    assert_eq!(users(&bodies.lock().unwrap()[1]), ["u1", "u1"]);
+    let open: Vec<String> = sqlx::query_scalar("SELECT batch_key FROM native_batches")
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(open, ["u2"]);
+    harness.shutdown().await;
+}

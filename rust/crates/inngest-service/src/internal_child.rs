@@ -91,6 +91,7 @@ pub fn prepare_internal_child(
             .ok_or(ChildSkipReason::UnsupportedRepresentation)?
             .get()
             .as_bytes(),
+        later_events_json: &[],
     })
     .map_err(|_| ChildSkipReason::UnsupportedRepresentation)?;
     let payload =

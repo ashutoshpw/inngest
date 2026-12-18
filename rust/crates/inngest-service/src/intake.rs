@@ -78,6 +78,8 @@ pub(crate) struct FunctionSchedule {
     pub(crate) singleton: Option<crate::singleton::Singleton>,
     /// Go inngest.Function.Debounce.
     pub(crate) debounce: Option<crate::debounce::Debounce>,
+    /// Go inngest.Function.EventBatch.
+    pub(crate) batch: Option<crate::batch::Batch>,
 }
 
 impl FunctionSchedule {
@@ -147,14 +149,13 @@ pub async fn accept(
 
     let schedules = matching_functions(&mut transaction, &event.name, &event_map(&event)).await?;
     record_event(&mut transaction, &internal_id, &event, now_ms).await?;
-    schedule_runs(
+    schedule_published(
         &mut transaction,
         schedules,
         &internal_id,
         &event,
         now_ms,
         idempotency_now_ms,
-        RunOrigin::Event,
     )
     .await?;
 
@@ -222,14 +223,33 @@ fn event_map(event: &EventInput) -> Value {
 }
 
 /// What a scheduled run was started by.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum RunOrigin<'a> {
-    /// An event (also a step.invoke's event).
+    /// A published event: eligible for event batching (Go runner.handleEvent).
     Event,
+    /// The event of a step.invoke.
+    Invoke,
     /// A cron tick of this expression.
     Cron(&'a str),
     /// A debounce that fired (Go PreventDebounce and PreventRateLimit).
     Debounced,
+    /// A batch that started (Go RetrieveAndScheduleBatch: PreventRateLimit and
+    /// a `<function>-<batch ID>` idempotency key instead of the event ID's).
+    Batch(&'a BatchRun),
+}
+
+impl RunOrigin<'_> {
+    /// Go PreventRateLimit (and PreventDebounce): the run was already admitted.
+    fn skips_flow_control(&self) -> bool {
+        matches!(self, Self::Debounced | Self::Batch(_))
+    }
+}
+
+/// The events of a batch that started: the first is the run's trigger event
+/// and `rest` are the others, in append order.
+pub(crate) struct BatchRun {
+    pub(crate) id: String,
+    pub(crate) rest: Vec<native_step_state::schedule::ScheduleBatchEvent>,
 }
 
 /// Creates a run, its status and its schedule outbox row for each function,
@@ -256,7 +276,7 @@ async fn schedule_runs(
         // updates its debounce (after the rate limit, which judges every
         // event). The run is scheduled when the debounce fires (`debounced`:
         // Go PreventDebounce and PreventRateLimit).
-        if origin != RunOrigin::Debounced
+        if !origin.skips_flow_control()
             && let Some(debounce) = &schedule.debounce
         {
             if let Some(rate_limit) = &schedule.rate_limit
@@ -286,8 +306,13 @@ async fn schedule_runs(
         }
         // BEGIN IMMEDIATE serializes this insert with other intake processes;
         // the unique key then mirrors Go's function-scoped 24-hour idempotency.
-        let claimed = sqlx::query(
-            "INSERT INTO native_function_event_dedupe
+        // A batch's events were not judged by the event-ID key; the batch is
+        // the unit (its ID is the run's idempotency key).
+        let claimed = if matches!(origin, RunOrigin::Batch(_)) {
+            1
+        } else {
+            sqlx::query(
+                "INSERT INTO native_function_event_dedupe
              (account_id, workspace_id, function_id, event_id, run_id, created_at_ms, expires_at_ms)
              VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (account_id, workspace_id, function_id, event_id) DO UPDATE SET
@@ -295,24 +320,25 @@ async fn schedule_runs(
                created_at_ms = excluded.created_at_ms,
                expires_at_ms = excluded.expires_at_ms
              WHERE native_function_event_dedupe.expires_at_ms < excluded.created_at_ms",
-        )
-        .bind(ACCOUNT_ID)
-        .bind(WORKSPACE_ID)
-        .bind(&schedule.function_id)
-        .bind(function_event_id)
-        .bind(run_id.as_slice())
-        .bind(idempotency_now_ms)
-        .bind(idempotency_now_ms.saturating_add(FUNCTION_EVENT_IDEMPOTENCY_MS))
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| error(500, "could not reserve function event idempotency key"))?
-        .rows_affected();
+            )
+            .bind(ACCOUNT_ID)
+            .bind(WORKSPACE_ID)
+            .bind(&schedule.function_id)
+            .bind(function_event_id)
+            .bind(run_id.as_slice())
+            .bind(idempotency_now_ms)
+            .bind(idempotency_now_ms.saturating_add(FUNCTION_EVENT_IDEMPOTENCY_MS))
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| error(500, "could not reserve function event idempotency key"))?
+            .rows_affected()
+        };
         if claimed == 0 {
             continue;
         }
         // Go executor.schedule: a rate-limited event starts no run. The
         // dedupe row is released so a later send of the event is judged anew.
-        if origin != RunOrigin::Debounced
+        if !origin.skips_flow_control()
             && let Some(rate_limit) = &schedule.rate_limit
             && !crate::flow::rate_limit_admits(
                 &mut *transaction,
@@ -383,7 +409,22 @@ async fn schedule_runs(
                 user: event.user.clone(),
             },
             received_at_ms: now_ms,
-            scheduled_at_ms: event.timestamp_ms.max(now_ms),
+            scheduled_at_ms: match origin {
+                RunOrigin::Batch(run) => run
+                    .rest
+                    .iter()
+                    .map(|extra| extra.event.ts)
+                    .fold(event.timestamp_ms, i64::max)
+                    .max(now_ms),
+                _ => event.timestamp_ms.max(now_ms),
+            },
+            batch: match origin {
+                RunOrigin::Batch(run) => Some(native_step_state::schedule::ScheduleBatch {
+                    id: run.id.clone(),
+                    events: run.rest.clone(),
+                }),
+                _ => None,
+            },
         };
         // This shared source validator pins the runtime's admission boundary.
         // Returning before commit also rolls back the event and dedupe writes.
@@ -521,18 +562,9 @@ pub(crate) async fn schedule_cron(
     .await
 }
 
-/// Go `handleDebounce` -> `Schedule` with `PreventDebounce` and
-/// `PreventRateLimit`: schedules the run of a debounce that fired, with its
-/// last event. The event was recorded when it arrived.
-pub(crate) async fn schedule_debounced(
-    transaction: &mut SqliteConnection,
-    schedule: FunctionSchedule,
-    internal_id: &[u8; 16],
-    event: &Value,
-    now_ms: i64,
-) -> Result<(), IntakeError> {
-    prune_expired_function_event_keys(transaction, now_ms).await?;
-    let event = EventInput {
+/// The `EventInput` of a stored `Event.Map()`.
+fn event_from_map(event: &Value, now_ms: i64) -> EventInput {
+    EventInput {
         external_id: event
             .get("id")
             .and_then(Value::as_str)
@@ -547,7 +579,21 @@ pub(crate) async fn schedule_debounced(
         user: event.get("user").cloned().unwrap_or(Value::Null),
         version: event.get("v").and_then(Value::as_str).map(str::to_owned),
         timestamp_ms: event.get("ts").and_then(Value::as_i64).unwrap_or(now_ms),
-    };
+    }
+}
+
+/// Go `handleDebounce` -> `Schedule` with `PreventDebounce` and
+/// `PreventRateLimit`: schedules the run of a debounce that fired, with its
+/// last event. The event was recorded when it arrived.
+pub(crate) async fn schedule_debounced(
+    transaction: &mut SqliteConnection,
+    schedule: FunctionSchedule,
+    internal_id: &[u8; 16],
+    event: &Value,
+    now_ms: i64,
+) -> Result<(), IntakeError> {
+    prune_expired_function_event_keys(transaction, now_ms).await?;
+    let event = event_from_map(event, now_ms);
     schedule_runs(
         transaction,
         vec![schedule],
@@ -558,6 +604,178 @@ pub(crate) async fn schedule_debounced(
         RunOrigin::Debounced,
     )
     .await
+}
+
+/// Go `runner.handleEvent`: appends the event to the batch of each batching
+/// function it matches and schedules the batches that start; the other
+/// functions run the event as usual.
+async fn schedule_published(
+    transaction: &mut SqliteConnection,
+    schedules: Vec<FunctionSchedule>,
+    internal_id: &[u8; 16],
+    event: &EventInput,
+    now_ms: i64,
+    idempotency_now_ms: i64,
+) -> Result<(), IntakeError> {
+    let mut direct = Vec::with_capacity(schedules.len());
+    let mut started = Vec::new();
+    let map = event_map(event);
+    for schedule in schedules {
+        let Some(batch) = &schedule.batch else {
+            direct.push(schedule);
+            continue;
+        };
+        match crate::batch::append(
+            &mut *transaction,
+            &schedule.function_id,
+            batch,
+            &map,
+            internal_id,
+            now_ms,
+        )
+        .await
+        .map_err(|_| error(500, "could not append the event to its batch"))?
+        {
+            crate::batch::Appended::Unbatched => direct.push(schedule),
+            crate::batch::Appended::Held => {}
+            crate::batch::Appended::Started(batch) => started.push((schedule, batch)),
+        }
+    }
+    schedule_runs(
+        &mut *transaction,
+        direct,
+        internal_id,
+        event,
+        now_ms,
+        idempotency_now_ms,
+        RunOrigin::Event,
+    )
+    .await?;
+    for (schedule, batch) in started {
+        schedule_batch(&mut *transaction, schedule, batch, now_ms).await?;
+    }
+    Ok(())
+}
+
+/// Go `RetrieveAndScheduleBatch`: one run of the function with the events of a
+/// batch that started; the first event is the run's trigger event.
+async fn schedule_batch(
+    transaction: &mut SqliteConnection,
+    schedule: FunctionSchedule,
+    started: crate::batch::Started,
+    now_ms: i64,
+) -> Result<(), IntakeError> {
+    let mut items = started.items.into_iter();
+    let Some(first) = items.next() else {
+        return Ok(());
+    };
+    let rest = items
+        .map(|item| {
+            let event = event_from_map(&item.event, now_ms);
+            native_step_state::schedule::ScheduleBatchEvent {
+                internal_event_id: ulid_string(&item.internal_id),
+                event: ScheduleEvent {
+                    id: event.external_id,
+                    name: event.name,
+                    data: event.data,
+                    ts: event.timestamp_ms,
+                    v: event.version,
+                    user: event.user,
+                },
+            }
+        })
+        .collect();
+    let run = BatchRun {
+        id: started.id,
+        rest,
+    };
+    let event = event_from_map(&first.event, now_ms);
+    schedule_runs(
+        transaction,
+        vec![schedule],
+        &first.internal_id,
+        &event,
+        now_ms,
+        now_ms,
+        RunOrigin::Batch(&run),
+    )
+    .await
+}
+
+/// A batch whose timeout passed (`batch::fire_due`): runs the function as it
+/// is registered now. False when there is nothing to run.
+pub(crate) async fn schedule_started_batch(
+    transaction: &mut SqliteConnection,
+    function_id: &str,
+    started: crate::batch::Started,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let label = format!("batch {} of {function_id}", started.id);
+    let sql = |error: sqlx::Error| format!("{label}: {error}");
+    let schedule = match current_schedule(&mut *transaction, function_id)
+        .await
+        .map_err(sql)?
+    {
+        None => return Ok(false),
+        Some(Ok(schedule)) => schedule,
+        Some(Err(failed)) => {
+            eprintln!("inngest-service: {label} skipped: {}", failed.message);
+            return Ok(false);
+        }
+    };
+    sqlx::query("SAVEPOINT batch_fire")
+        .execute(&mut *transaction)
+        .await
+        .map_err(sql)?;
+    match schedule_batch(&mut *transaction, schedule, started, now_ms).await {
+        Ok(()) => Ok(true),
+        // Outside the M2 schedule profile: nothing to run.
+        Err(failed) if failed.status == 501 => {
+            eprintln!("inngest-service: {label} skipped: {}", failed.message);
+            sqlx::query("ROLLBACK TO batch_fire")
+                .execute(&mut *transaction)
+                .await
+                .map_err(sql)?;
+            Ok(false)
+        }
+        Err(failed) => Err(format!("{label}: {}", failed.message)),
+    }
+}
+
+/// The registered function `function_id` as it is now, for work that fires
+/// later (debounce, batch). None when it is gone, archived or a Connect
+/// function; the inner error is a registration the M2 profile cannot schedule.
+pub(crate) async fn current_schedule(
+    connection: &mut SqliteConnection,
+    function_id: &str,
+) -> Result<Option<Result<FunctionSchedule, IntakeError>>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT functions.app_id, functions.config, apps.method
+         FROM functions JOIN apps ON apps.id = functions.app_id
+         WHERE functions.id = ? AND functions.archived_at IS NULL AND apps.archived_at IS NULL",
+    )
+    .bind(function_id)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if row.try_get::<String, _>("method")? == "connect" {
+        eprintln!(
+            "inngest-service: function {function_id}: Connect functions are outside the M2 execution profile"
+        );
+        return Ok(None);
+    }
+    let config: Value = serde_json::from_str(&row.try_get::<String, _>("config")?)
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let Some(config) = config.as_object() else {
+        return Ok(None);
+    };
+    Ok(Some(select_function_schedule(
+        function_id.to_owned(),
+        row.try_get("app_id")?,
+        config,
+    )))
 }
 
 /// What step.invoke publishes (Go handleGeneratorInvokeFunction ->
@@ -649,7 +867,7 @@ pub(crate) async fn publish_invoke(
                 &event,
                 now_ms,
                 now_ms,
-                RunOrigin::Event,
+                RunOrigin::Invoke,
             )
             .await
             {
@@ -861,7 +1079,7 @@ pub(crate) fn select_function_schedule(
     app_id: String,
     function: &Map<String, Value>,
 ) -> Result<FunctionSchedule, IntakeError> {
-    const SUPPORTED_FUNCTION_FIELDS: [&str; 13] = [
+    const SUPPORTED_FUNCTION_FIELDS: [&str; 14] = [
         "id",
         "fv",
         "name",
@@ -875,6 +1093,7 @@ pub(crate) fn select_function_schedule(
         "timeouts",
         "singleton",
         "debounce",
+        "batchEvents",
     ];
     if function
         .keys()
@@ -973,7 +1192,15 @@ pub(crate) fn select_function_schedule(
                 .ok_or_else(|| error(500, "invalid registered debounce configuration"))?,
         ),
     };
+    let batch = match function.get("batchEvents") {
+        None | Some(Value::Null) => None,
+        Some(config) => Some(
+            crate::batch::Batch::from_config(config)
+                .ok_or_else(|| error(500, "invalid registered batch configuration"))?,
+        ),
+    };
     Ok(FunctionSchedule {
+        batch,
         debounce,
         singleton,
         timeouts,

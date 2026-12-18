@@ -1469,3 +1469,57 @@ fn residual_lineage_operation_result_obeys_b_literal_ranges() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn a_batch_run_stores_every_event_and_is_keyed_by_its_batch() {
+    let single = witness();
+    let mut value: Value = serde_json::from_slice(&source().to_bytes().unwrap()).unwrap();
+    value["batch"] = json!({
+        "id": "01HF7YAT000000000000000003",
+        "events": [{
+            "internal_event_id": "01HF7YAT000000000000000004",
+            "event": {"id": "second", "name": "test/schedule", "data": {"n": 2}, "ts": 1_700_000_000_000_i64, "user": {}}
+        }]
+    });
+    let parse = |value: &Value| ScheduleSourceV1::from_bytes(&serde_json::to_vec(value).unwrap());
+    let batched = prepare(&parse(&value).unwrap(), 1_700_000_000_100).unwrap();
+
+    let events: Vec<Value> = serde_json::from_str(batched.events()).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["name"], "test/schedule");
+    assert_eq!(events[1]["id"], "second");
+    assert_eq!(events[1]["data"], json!({"n": 2}));
+    // Go ctx.__evtmap maps every event ID to its internal ID.
+    let ctx: Value = serde_json::from_str(&batched.metadata()["ctx"]).unwrap();
+    let evtmap: Value = serde_json::from_str(ctx["__evtmap"].as_str().unwrap()).unwrap();
+    assert_eq!(evtmap["second"], "01HF7YAT000000000000000004");
+    assert_eq!(
+        evtmap["external/<>&\u{2028}-id"],
+        "01HF7YAT000000000000000002"
+    );
+    // The run's idempotency key is `<function>-<batch ID>`, not the event ID's.
+    assert_ne!(batched.queue_item(), single.queue_item());
+
+    // A batch of one event (the timeout fired) is valid.
+    value["batch"]["events"] = json!([]);
+    assert!(parse(&value).is_ok());
+    // Batch events are validated like the first event.
+    for corrupt in [
+        json!({"id": ""}),
+        json!({"name": "inngest/function.finished"}),
+        json!({"data": 1}),
+        json!({"ts": 0}),
+    ] {
+        let mut bad = value.clone();
+        bad["batch"]["events"] = json!([{
+            "internal_event_id": "01HF7YAT000000000000000004",
+            "event": {"id": "second", "name": "test/schedule", "data": {}, "ts": 1_700_000_000_000_i64, "user": {}}
+        }]);
+        for (field, replacement) in corrupt.as_object().unwrap() {
+            bad["batch"]["events"][0]["event"][field] = replacement.clone();
+        }
+        assert!(parse(&bad).is_err(), "{corrupt}");
+    }
+    value["batch"]["id"] = json!("not-a-ulid");
+    assert!(parse(&value).is_err());
+}

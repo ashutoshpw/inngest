@@ -1,4 +1,5 @@
 mod auth;
+mod batch;
 mod config;
 mod cron;
 mod debounce;
@@ -281,6 +282,8 @@ struct ParsedFunction {
     singleton: Option<Value>,
     /// Go inngest.Function.Debounce, canonical `{key?, period, timeout?}`.
     debounce: Option<Value>,
+    /// Go inngest.Function.EventBatch, canonical `{key?, maxSize, timeout, if?}`.
+    batch_events: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -424,7 +427,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
                 "singleton",
             ],
         )?;
-        for field in ["checkpoint", "batchEvents"] {
+        for field in ["checkpoint"] {
             if function.get(field).is_some_and(|value| !value.is_null()) {
                 return Err("M1 does not support function execution options");
             }
@@ -531,6 +534,27 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
         let debounce = debounce::parse(function.get("debounce"), |fields| {
             reject_aliases(fields, &["key", "period", "timeout"])
         })?;
+        let batch_events = batch::parse(function.get("batchEvents"), |fields| {
+            reject_aliases(fields, &["key", "maxSize", "timeout", "if"])
+        })?;
+        // Go Function.Validate: batching excludes these options.
+        if batch_events.is_some() {
+            if cancel.is_some() {
+                return Err("Batching and cancellation are mutually exclusive");
+            }
+            if debounce.is_some() {
+                return Err("Batching and debouncing are mutually exclusive");
+            }
+            if singleton.is_some() {
+                return Err("Batching and singletons are mutually exclusive");
+            }
+            if priority
+                .as_ref()
+                .is_some_and(|priority| priority.get("run").is_some())
+            {
+                return Err("A function cannot specify Priority.Run and Batch together");
+            }
+        }
         functions.push(ParsedFunction {
             slug: slug.to_owned(),
             name: name.to_owned(),
@@ -550,6 +574,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             timeouts,
             singleton,
             debounce,
+            batch_events,
         });
     }
 
@@ -953,6 +978,9 @@ fn canonical_function(function: &ParsedFunction, id: &str, version: i64) -> Stri
     }
     if let Some(debounce) = &function.debounce {
         config.insert("debounce".to_owned(), debounce.clone());
+    }
+    if let Some(batch_events) = &function.batch_events {
+        config.insert("batchEvents".to_owned(), batch_events.clone());
     }
     let mut step = Map::new();
     step.insert("id".to_owned(), json!(function.step.id));
@@ -1829,6 +1857,71 @@ mod tests {
             .unwrap();
         let config: Value = serde_json::from_str(&config).unwrap();
         assert_eq!(config["debounce"], accepted);
+        state.close().await;
+    }
+
+    #[tokio::test]
+    async fn batch_events_register_as_go_event_batch_config() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state(&valkey, &directory).await;
+        let router = state.router();
+        let register = |changes: Value| {
+            let router = router.clone();
+            async move {
+                let mut request: Value = serde_json::from_str(&registration_body()).unwrap();
+                for (field, value) in changes.as_object().unwrap() {
+                    request["functions"][0][field] = value.clone();
+                }
+                router
+                    .oneshot(authenticated_request(
+                        "POST",
+                        "/fn/register",
+                        Some(&request.to_string()),
+                    ))
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let batch = json!({"maxSize": 5, "timeout": "10s"});
+        for rejected in [
+            json!({"batchEvents": {}}),
+            json!({"batchEvents": {"maxSize": 1, "timeout": "10s"}}),
+            json!({"batchEvents": {"maxSize": 5, "timeout": "500ms"}}),
+            json!({"batchEvents": {"maxSize": 5, "timeout": "soon"}}),
+            json!({"batchEvents": {"maxSize": 5, "timeout": "10s", "key": "event.data."}}),
+            json!({"batchEvents": {"MaxSize": 5, "timeout": "10s"}}),
+            json!({"batchEvents": "10s"}),
+            // Batching excludes cancellation, debounce, singleton and priority.run.
+            json!({"batchEvents": batch, "cancel": [{"event": "x/cancel"}]}),
+            json!({"batchEvents": batch, "debounce": {"period": "5s"}}),
+            json!({"batchEvents": batch, "singleton": {}}),
+            json!({"batchEvents": batch, "priority": {"run": "event.data.priority"}}),
+        ] {
+            assert_eq!(
+                register(rejected.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{rejected}"
+            );
+        }
+        let accepted = json!({"key": "event.data.user", "maxSize": 5, "timeout": "10s", "if": "event.data.n > 1"});
+        assert_eq!(
+            register(json!({"batchEvents": accepted})).await,
+            StatusCode::OK
+        );
+        let config: String = sqlx::query_scalar("SELECT config FROM functions")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["batchEvents"], accepted);
+        // Options batching does not exclude stay compatible with it.
+        assert_eq!(
+            register(json!({"batchEvents": batch, "timeouts": {"finish": "1m"}, "retries": 1}))
+                .await,
+            StatusCode::OK
+        );
         state.close().await;
     }
 

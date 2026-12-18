@@ -20,6 +20,8 @@ pub struct InitialRequest<'a> {
     pub request_id: Option<&'a str>,
     pub generation_id: Option<u64>,
     pub event_json: &'a [u8],
+    /// The events after the first of a batched run (`events[1..]`).
+    pub later_events_json: &'a [Vec<u8>],
 }
 
 /// The source values needed to marshal a replay request from the fenced run
@@ -97,7 +99,13 @@ pub fn initial_request_body(input: InitialRequest<'_>) -> Result<Vec<u8>, &'stat
     }
 
     check_source_budget(
-        input.event_json.len(),
+        input
+            .later_events_json
+            .iter()
+            .try_fold(input.event_json.len(), |sum, raw| {
+                sum.checked_add(raw.len())
+            })
+            .ok_or("SDK source exceeds inline limit")?,
         &[
             input.account_id,
             input.function_id,
@@ -113,9 +121,17 @@ pub fn initial_request_body(input: InitialRequest<'_>) -> Result<Vec<u8>, &'stat
         serde_json::from_slice(input.event_json).map_err(|_| "invalid stored event JSON")?;
     normalize_event(&mut event)?;
     convert_numbers_to_go_float64(&mut event)?;
+    let mut events = vec![event.clone()];
+    for raw in input.later_events_json {
+        let mut later: Value =
+            serde_json::from_slice(raw).map_err(|_| "invalid stored event JSON")?;
+        normalize_event(&mut later)?;
+        convert_numbers_to_go_float64(&mut later)?;
+        events.push(later);
+    }
     let body = RequestBody {
-        event: event.clone(),
-        events: vec![event],
+        event,
+        events,
         steps: BTreeMap::new(),
         use_api: false,
         version: START_REQUEST_VERSION,

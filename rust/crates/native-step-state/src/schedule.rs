@@ -20,6 +20,9 @@ pub const SCHEDULE_LUA: &str = concat!(
 );
 pub const MAX_WITNESS_BYTES: usize = 512 * 1024;
 const MAX_MS: i64 = (1_i64 << 53) - 1;
+/// The most events one batched run holds (Go's batch size limit is
+/// configurable; this keeps the source inside the admission limits).
+pub const MAX_BATCH_EVENTS: usize = 1000;
 // pkg/event/event.go Event.Validate: explicit event timestamps, inclusive.
 // Go intake normalizes ts=0 before this bounded source format is constructed.
 const MIN_EVENT_MS: i64 = 315_532_800_000;
@@ -78,6 +81,24 @@ pub struct ScheduleSourceV1 {
     pub event: ScheduleEvent,
     pub received_at_ms: i64,
     pub scheduled_at_ms: i64,
+    /// Set for a run started by an event batch: `internal_event_id` and
+    /// `event` are the batch's first event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<ScheduleBatch>,
+}
+/// Go `execution.ScheduleRequest.BatchID` and the batch's events after the
+/// first (`Events[1:]`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleBatch {
+    pub id: String,
+    pub events: Vec<ScheduleBatchEvent>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleBatchEvent {
+    pub internal_event_id: String,
+    pub event: ScheduleEvent,
 }
 /// Validated DATA view of the original source variant. Neither variant grants
 /// SQL provenance or native execution authority. Serialization retains the exact
@@ -179,6 +200,10 @@ impl ScheduleSource {
             internal_event_id: self.internal_event_id(),
             function: self.function(),
             event: self.event()?,
+            batch: match self {
+                Self::PublicV1(s) => s.batch.as_ref(),
+                Self::InternalV2(_) => None,
+            },
             received_at_ms: self.received_at_ms(),
             scheduled_at_ms: self.scheduled_at_ms(),
         })
@@ -199,6 +224,7 @@ struct SourceView<'a> {
     internal_event_id: &'a str,
     function: &'a ScheduleFunction,
     event: ScheduleEvent,
+    batch: Option<&'a ScheduleBatch>,
     received_at_ms: i64,
     scheduled_at_ms: i64,
 }
@@ -345,6 +371,31 @@ impl ScheduleSourceV1 {
         {
             return Err(ScheduleError::InvalidSource);
         }
+        if let Some(batch) = &self.batch {
+            // The first event of the batch is `self.event`; a batch that timed
+            // out with one event has no others.
+            if enqueue::ulid_time(&batch.id).is_none() || batch.events.len() >= MAX_BATCH_EVENTS {
+                return Err(ScheduleError::InvalidSource);
+            }
+            for extra in &batch.events {
+                let e = &extra.event;
+                if enqueue::ulid_time(&extra.internal_event_id).is_none()
+                    || !bounded_value(&e.data, 0, &mut 32768)
+                    || !bounded_value(&e.user, 0, &mut 32768)
+                    || !(MIN_EVENT_MS..=MAX_EVENT_MS).contains(&e.ts)
+                    || self.scheduled_at_ms < e.ts
+                    || e.id.is_empty()
+                    || e.name.is_empty()
+                    || e.name.to_ascii_lowercase().starts_with("inngest/")
+                    || !e.data.is_object()
+                    || !e.user.is_object()
+                    || e.data.get("_inngest").is_some()
+                    || serde_json::to_vec(e).map_err(invalid)?.len() > 65536
+                {
+                    return Err(ScheduleError::InvalidSource);
+                }
+            }
+        }
         // M4 admission is intentionally narrower than Go event validation.
         // Check the actual Go-escaped bulk and doubly escaped event map before
         // intake commits; a later preparation failure cannot undo that commit.
@@ -380,6 +431,7 @@ impl ScheduleSourceV1 {
             internal_event_id: &self.internal_event_id,
             function: &self.function,
             event: self.event.clone(),
+            batch: self.batch.as_ref(),
             received_at_ms: self.received_at_ms,
             scheduled_at_ms: self.scheduled_at_ms,
         }
@@ -392,6 +444,7 @@ impl ScheduleSourceV1 {
             internal_event_id: &self.internal_event_id,
             function: &self.function,
             event: self.event.clone(),
+            batch: self.batch.as_ref(),
             received_at_ms: self.received_at_ms,
             scheduled_at_ms: self.scheduled_at_ms,
         }
@@ -403,13 +456,22 @@ impl SourceView<'_> {
         format!(
             "{}-{}",
             enqueue::hash_id(&self.identity.function_id),
-            enqueue::hash_id(&self.event.id)
+            // Go: a batch's key is `<function>-<batch ID>`.
+            enqueue::hash_id(self.batch.map_or(self.event.id.as_str(), |b| b.id.as_str()))
         )
     }
     // Same encoder for admission and effects: Go event-map keys are escaped
     // first, then cjson encodes the map string inside ctx (including slashes).
     fn context(&self, run_span: &str, trace: &str) -> Result<String, ScheduleError> {
-        let evtmap = go_json(&serde_json::json!({self.event.id.clone():self.internal_event_id}))?;
+        let mut ids = serde_json::Map::new();
+        ids.insert(self.event.id.clone(), Value::from(self.internal_event_id));
+        for extra in self.batch.iter().flat_map(|b| &b.events) {
+            ids.insert(
+                extra.event.id.clone(),
+                Value::from(extra.internal_event_id.as_str()),
+            );
+        }
+        let evtmap = go_json(&Value::Object(ids))?;
         let cstr = |s: &str| Cj::string(s);
         Ok(Cj::object(vec![
             ("__debounce", Cj::Bool(false)),
@@ -432,7 +494,13 @@ impl SourceView<'_> {
         .encode())
     }
     fn events(&self) -> Result<String, ScheduleError> {
-        let e = &self.event;
+        let mut encoded = vec![Self::event_json(&self.event)?];
+        for extra in self.batch.iter().flat_map(|b| &b.events) {
+            encoded.push(Self::event_json(&extra.event)?);
+        }
+        Ok(format!("[{}]", encoded.join(",")))
+    }
+    fn event_json(e: &ScheduleEvent) -> Result<String, ScheduleError> {
         let mut fields = vec![
             ("id", go_json(&Value::String(e.id.clone()))?),
             ("name", go_json(&Value::String(e.name.clone()))?),
@@ -450,7 +518,7 @@ impl SourceView<'_> {
         }
         fields.sort_by_key(|(k, _)| *k);
         Ok(format!(
-            "[{{{}}}]",
+            "{{{}}}",
             fields
                 .into_iter()
                 .map(|(k, v)| format!("\"{k}\":{v}"))
