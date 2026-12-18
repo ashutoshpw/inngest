@@ -163,6 +163,233 @@ pub(crate) fn parse_concurrency(
     Ok(Some(Value::Array(limits)))
 }
 
+/// Go consts.FunctionIdempotencyPeriod: the longest rate limit period.
+const MAX_RATE_LIMIT_PERIOD_NS: i128 = 24 * 60 * 60 * 1_000_000_000;
+
+fn unsigned(
+    fields: &Map<String, Value>,
+    name: &str,
+    invalid: &'static str,
+) -> Result<u64, &'static str> {
+    match fields.get(name) {
+        None | Some(Value::Null) => Ok(0),
+        Some(value) => value.as_u64().ok_or(invalid),
+    }
+}
+
+fn expression_key(
+    fields: &Map<String, Value>,
+    unsupported: &'static str,
+) -> Result<Option<String>, &'static str> {
+    match fields.get("key") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(key)) => {
+            Expression::parse(key).map_err(|_| unsupported)?;
+            Ok(Some(key.clone()))
+        }
+        Some(_) => Err("key must be a string"),
+    }
+}
+
+/// Registration: Go `inngest.RateLimit` and `RateLimit.IsValid`. A hard limit:
+/// `limit` runs per `period` (at most a day), optionally per evaluated `key`.
+/// Returns the canonical `{limit, period, key?}`.
+pub(crate) fn parse_rate_limit(
+    value: Option<&Value>,
+    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
+) -> Result<Option<Value>, &'static str> {
+    let fields = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(fields)) => fields,
+        Some(_) => return Err("rateLimit must be an object"),
+    };
+    reject_aliases(fields)?;
+    let limit = unsigned(
+        fields,
+        "limit",
+        "rateLimit limit must be a non-negative integer",
+    )?;
+    if limit == 0 {
+        return Err("limit must be greater than 0");
+    }
+    let key = expression_key(fields, "rateLimit key expression is not supported")?;
+    let period = match fields.get("period") {
+        Some(Value::String(period)) if !period.is_empty() => period,
+        _ => return Err("period must be specified"),
+    };
+    let nanoseconds =
+        sdk_transport::sleep::parse_duration_ns(period).ok_or("failed to parse time duration")?;
+    if nanoseconds > MAX_RATE_LIMIT_PERIOD_NS {
+        return Err("period must be less than 24h0m0s");
+    }
+    if nanoseconds <= 0 {
+        return Err("period must be positive");
+    }
+    let mut canonical = Map::new();
+    canonical.insert("limit".to_owned(), json!(limit));
+    canonical.insert("period".to_owned(), json!(period));
+    if let Some(key) = key {
+        canonical.insert("key".to_owned(), json!(key));
+    }
+    Ok(Some(Value::Object(canonical)))
+}
+
+/// Registration: Go `inngest.Throttle` (`UnmarshalJSON`): `limit` function
+/// starts per `period` with `burst` extra, optionally per evaluated `key`. A
+/// limit of zero is one. Returns the canonical `{limit, period, burst, key?}`.
+pub(crate) fn parse_throttle(
+    value: Option<&Value>,
+    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
+) -> Result<Option<Value>, &'static str> {
+    let fields = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(fields)) => fields,
+        Some(_) => return Err("throttle must be an object"),
+    };
+    reject_aliases(fields)?;
+    let limit = unsigned(
+        fields,
+        "limit",
+        "throttle limit must be a non-negative integer",
+    )?
+    .max(1);
+    let burst = unsigned(
+        fields,
+        "burst",
+        "throttle burst must be a non-negative integer",
+    )?;
+    let key = expression_key(fields, "throttle key expression is not supported")?;
+    let period = match fields.get("period") {
+        Some(Value::String(period)) => period,
+        _ => return Err("throttle period must be a duration string"),
+    };
+    let nanoseconds =
+        sdk_transport::sleep::parse_duration_ns(period).ok_or("failed to parse time duration")?;
+    // The minimum granularity is a single second (Go: `Period` in seconds).
+    if nanoseconds < 1_000_000_000 {
+        return Err("throttle period must be at least one second");
+    }
+    let mut canonical = Map::new();
+    canonical.insert("limit".to_owned(), json!(limit));
+    canonical.insert("period".to_owned(), json!(period));
+    canonical.insert("burst".to_owned(), json!(burst));
+    if let Some(key) = key {
+        canonical.insert("key".to_owned(), json!(key));
+    }
+    Ok(Some(Value::Object(canonical)))
+}
+
+/// Go `ratelimit.RateLimit`, evaluated when an event would start a run.
+#[derive(Clone)]
+pub(crate) struct RateLimit {
+    limit: u64,
+    period_ns: i128,
+    key: Option<Expression>,
+}
+
+impl RateLimit {
+    pub(crate) fn from_config(value: &Value) -> Option<Self> {
+        let period = value.get("period")?.as_str()?;
+        Some(Self {
+            limit: value.get("limit")?.as_u64()?,
+            period_ns: sdk_transport::sleep::parse_duration_ns(period)?,
+            key: match value.get("key").and_then(Value::as_str) {
+                None => None,
+                Some(key) => Some(Expression::parse(key).ok()?),
+            },
+        })
+    }
+
+    /// Go `ratelimit.RateLimitKey`: the function ID, or a hash of the key
+    /// expression's value. `None` means the key evaluates to `false`
+    /// (`ErrNotRateLimited`: no limit applies); an `Err` is Go's
+    /// `ErrEvaluatingRateLimitExpression`.
+    fn key(&self, function_id: &str, event: &Value) -> Result<Option<String>, ()> {
+        let Some(expression) = &self.key else {
+            return Ok(Some(function_id.to_owned()));
+        };
+        let value = expression.value(event).map_err(|_| ())?;
+        if value == Value::Bool(false) {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "{function_id}-{}",
+            xxhash36(&display_value(&value))
+        )))
+    }
+}
+
+/// Go executor `schedule`: rate-limits the incoming event for `function`.
+/// Returns whether a run may start. A limited event, or a key that cannot be
+/// evaluated, starts nothing (Go: `ErrFunctionRateLimited` / the evaluation
+/// error; the event itself is still accepted).
+pub(crate) async fn rate_limit_admits(
+    connection: &mut sqlx::SqliteConnection,
+    function_id: &str,
+    rate_limit: &RateLimit,
+    event: &Value,
+    now_ms: i64,
+) -> Result<bool, sqlx::Error> {
+    let key = match rate_limit.key(function_id, event) {
+        Ok(Some(key)) => key,
+        Ok(None) => return Ok(true),
+        Err(()) => return Ok(false),
+    };
+    // Go: `burst := int(c.Limit / 10)`.
+    let params = crate::gcra::Params {
+        period: rate_limit.period_ns as f64,
+        limit: rate_limit.limit as f64,
+        burst: (rate_limit.limit / 10) as f64,
+        unit_per_second: 1e9,
+    };
+    crate::gcra::admit(
+        connection,
+        &format!("ratelimit:{key}"),
+        now_ms as f64 * 1e6,
+        now_ms,
+        params,
+    )
+    .await
+}
+
+/// Go `queue.Throttle` for the start items of a function.
+struct Throttle {
+    limit: u64,
+    burst: u64,
+    period_ms: f64,
+    key: Option<Expression>,
+}
+
+impl Throttle {
+    fn from_config(value: &Value) -> Option<Self> {
+        let period = value.get("period")?.as_str()?;
+        let seconds = sdk_transport::sleep::parse_duration_ns(period)? / 1_000_000_000;
+        Some(Self {
+            limit: value.get("limit")?.as_u64()?.max(1),
+            burst: value.get("burst").and_then(Value::as_u64).unwrap_or(0),
+            // Go: `Period: int(throttle.Period.Seconds())`, then seconds*1000.
+            period_ms: seconds as f64 * 1_000.0,
+            key: match value.get("key").and_then(Value::as_str) {
+                None => None,
+                Some(key) => Some(Expression::parse(key).ok()?),
+            },
+        })
+    }
+
+    /// Go `queue.GetThrottleConfig`: the hashed function ID, plus the hash of
+    /// the evaluated key expression (`"<nil>"` when it does not evaluate).
+    fn key(&self, function_id: &str, event: Option<&Value>) -> String {
+        let mut key = xxhash36(function_id);
+        if let Some(expression) = &self.key {
+            let evaluated = event
+                .and_then(|event| expression.value(event).ok())
+                .map_or_else(|| "<nil>".to_owned(), |value| display_value(&value));
+            key = format!("{key}-{}", xxhash36(&evaluated));
+        }
+        key
+    }
+}
+
 struct Limit {
     limit: i64,
     scope: Scope,
@@ -173,11 +400,15 @@ struct Limit {
 #[derive(Default)]
 struct FlowConfig {
     concurrency: Vec<Limit>,
+    throttle: Option<Throttle>,
 }
 
 impl FlowConfig {
     fn from_function_config(config: &Value) -> Self {
-        let mut flow = Self::default();
+        let mut flow = Self {
+            throttle: config.get("throttle").and_then(Throttle::from_config),
+            ..Self::default()
+        };
         for entry in config
             .get("concurrency")
             .and_then(Value::as_array)
@@ -338,6 +569,67 @@ impl FlowGate {
     }
 }
 
+impl FlowGate {
+    /// Go: a function's start items are leased only when its throttle (GCRA
+    /// over `limit`, `burst` and `period`, per evaluated key) has capacity;
+    /// admitting one consumes it.
+    async fn throttle_admits(
+        &mut self,
+        function_id: &str,
+        run_id: &str,
+    ) -> Result<bool, ScheduleError> {
+        let keyed = match self.config(function_id).await? {
+            Some(FlowConfig {
+                throttle: Some(throttle),
+                ..
+            }) => throttle.key.is_some(),
+            _ => return Ok(true),
+        };
+        let event = if keyed {
+            self.event(run_id).await?.cloned()
+        } else {
+            None
+        };
+        let Some(FlowConfig {
+            throttle: Some(throttle),
+            ..
+        }) = self.config(function_id).await?
+        else {
+            return Ok(true);
+        };
+        let key = format!(
+            "throttle:{function_id}:{}",
+            throttle.key(function_id, event.as_ref())
+        );
+        // Go constraintapi acquire: `maxBurst = limit + burst - 1`.
+        let params = crate::gcra::Params {
+            period: throttle.period_ms,
+            limit: throttle.limit as f64,
+            burst: (throttle.limit + throttle.burst) as f64 - 1.0,
+            unit_per_second: 1e3,
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as i64);
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| ScheduleError::Transport)?;
+        let mut transaction = sqlx::Connection::begin_with(&mut *connection, "BEGIN IMMEDIATE")
+            .await
+            .map_err(|_| ScheduleError::Transport)?;
+        let admitted = crate::gcra::admit(&mut transaction, &key, now_ms as f64, now_ms, params)
+            .await
+            .map_err(|_| ScheduleError::Transport)?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| ScheduleError::Transport)?;
+        Ok(admitted)
+    }
+}
+
 impl ClaimGate for FlowGate {
     async fn admits(
         &mut self,
@@ -347,13 +639,23 @@ impl ClaimGate for FlowGate {
         let buckets = self
             .buckets_of(candidate.function_id(), candidate.run_id())
             .await?;
-        if buckets.is_empty() {
-            return Ok(true);
+        if !buckets.is_empty() {
+            let counts = self.counts(queue).await?;
+            if !buckets
+                .iter()
+                .all(|(bucket, limit)| counts.get(bucket).copied().unwrap_or(0) < *limit)
+            {
+                return Ok(false);
+            }
         }
-        let counts = self.counts(queue).await?;
-        Ok(buckets
-            .iter()
-            .all(|(bucket, limit)| counts.get(bucket).copied().unwrap_or(0) < *limit))
+        // Throttling gates the start of a run, after the constraints that do
+        // not consume capacity.
+        if candidate.kind() == "start" {
+            return self
+                .throttle_admits(candidate.function_id(), candidate.run_id())
+                .await;
+        }
+        Ok(true)
     }
 }
 
@@ -413,6 +715,66 @@ mod tests {
         rejected(json!({"limit": 1, "key": "size(event.data.a)"}));
         rejected(json!({"fn": [{"limit": 1}]}));
         assert_eq!(parse_concurrency(Some(&Value::Null), aliases), Ok(None));
+    }
+
+    #[test]
+    fn rate_limit_registration_follows_go_is_valid() {
+        let ok = parse_rate_limit(
+            Some(&json!({"limit": 3, "period": "1m", "key": "event.data.user"})),
+            aliases,
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            Some(json!({"limit": 3, "period": "1m", "key": "event.data.user"}))
+        );
+        let rejected = |value: Value| parse_rate_limit(Some(&value), aliases).unwrap_err();
+        rejected(json!({}));
+        rejected(json!({"limit": 0, "period": "1m"}));
+        rejected(json!({"limit": -1, "period": "1m"}));
+        rejected(json!({"limit": 1}));
+        rejected(json!({"limit": 1, "period": "soon"}));
+        // More than consts.FunctionIdempotencyPeriod.
+        rejected(json!({"limit": 1, "period": "25h"}));
+        rejected(json!({"limit": 1, "period": "1m", "key": "size(event.data.a)"}));
+        assert!(parse_rate_limit(Some(&json!({"limit": 1, "period": "24h"})), aliases).is_ok());
+    }
+
+    #[test]
+    fn throttle_registration_follows_go_unmarshal() {
+        // A limit of zero is one; the minimum period is one second.
+        assert_eq!(
+            parse_throttle(Some(&json!({"limit": 0, "period": "10s"})), aliases).unwrap(),
+            Some(json!({"limit": 1, "period": "10s", "burst": 0}))
+        );
+        let rejected = |value: Value| parse_throttle(Some(&value), aliases).unwrap_err();
+        rejected(json!({}));
+        rejected(json!({"limit": 1, "period": "500ms"}));
+        rejected(json!({"limit": 1, "period": "x"}));
+        rejected(json!({"limit": 1, "period": "1s", "burst": -1}));
+    }
+
+    #[test]
+    fn rate_limit_key_is_the_function_or_a_hash_of_the_evaluated_key() {
+        let event = json!({"data": {"user": "u1", "skip": false}});
+        let plain = RateLimit::from_config(&json!({"limit": 1, "period": "1m"})).unwrap();
+        assert_eq!(plain.key("fn-1", &event), Ok(Some("fn-1".to_owned())));
+        let keyed =
+            RateLimit::from_config(&json!({"limit": 1, "period": "1m", "key": "event.data.user"}))
+                .unwrap();
+        assert_eq!(
+            keyed.key("fn-1", &event),
+            Ok(Some(format!("fn-1-{}", xxhash36("u1"))))
+        );
+        // `false` means not rate limited; a missing field cannot be evaluated.
+        let skipped =
+            RateLimit::from_config(&json!({"limit": 1, "period": "1m", "key": "event.data.skip"}))
+                .unwrap();
+        assert_eq!(skipped.key("fn-1", &event), Ok(None));
+        let missing =
+            RateLimit::from_config(&json!({"limit": 1, "period": "1m", "key": "event.data.nope"}))
+                .unwrap();
+        assert_eq!(missing.key("fn-1", &event), Err(()));
     }
 
     #[test]

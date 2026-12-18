@@ -2515,3 +2515,168 @@ async fn keyed_concurrency_limits_each_key_value_separately() {
     );
     harness.shutdown().await;
 }
+
+/// Number of rows in `native_outbox`, i.e. runs scheduled so far, after the
+/// accepted events had time to be processed.
+async fn scheduled_run_count(harness: &Harness) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM native_outbox")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rate_limit_drops_events_over_the_limit() {
+    // Go executor.schedule: a rate-limited event is accepted but starts no
+    // run. One run per hour: the second and third events are dropped.
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(10));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        4,
+        json!({"rateLimit": {"limit": 1, "period": "1h"}}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({})).await;
+    harness.send("svc/event", json!({})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 1, "only the first event may start a run");
+    harness.wait_run_status(&runs[0], "completed").await;
+    let events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_name = 'svc/event'")
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 3, "dropped events are still accepted");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn keyed_rate_limit_applies_per_key_value() {
+    // The key is evaluated per event: a second event for the same user is
+    // dropped, an event for another user is not.
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(10));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        4,
+        json!({"rateLimit": {"limit": 1, "period": "1h", "key": "event.data.user"}}),
+        json!({"user": "a"}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({"user": "a"})).await;
+    harness.send("svc/event", json!({"user": "b"})).await;
+    harness.send("svc/event", json!({"user": "b"})).await;
+    assert_eq!(scheduled_run_count(&harness).await, 2);
+    for run in scheduled_runs(&harness).await {
+        harness.wait_run_status(&run, "completed").await;
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn rate_limit_allows_another_run_once_the_period_has_passed() {
+    // 1 run per 2 seconds: the event after the period starts a run again.
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(10));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        4,
+        json!({"rateLimit": {"limit": 1, "period": "2s"}}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({})).await;
+    assert_eq!(scheduled_run_count(&harness).await, 1);
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    harness.send("svc/event", json!({})).await;
+    assert_eq!(scheduled_run_count(&harness).await, 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn throttle_delays_run_starts_instead_of_dropping_them() {
+    // Go: a throttle gates the lease of start items. One start per 2 seconds
+    // per key: same-user runs start 2s apart, another user's run is not held.
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(10));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        4,
+        json!({"throttle": {"limit": 1, "period": "2s", "key": "event.data.user"}}),
+        json!({"user": "a"}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({"user": "a"})).await;
+    harness.send("svc/event", json!({"user": "b"})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 3, "a throttle never drops events");
+    for run in &runs {
+        harness.wait_run_status(run, "completed").await;
+    }
+    let begun = flight.begun.lock().unwrap().clone();
+    assert_eq!(begun.len(), 3);
+    let first_a = begun.iter().find(|(user, _)| user == "a").unwrap().1;
+    let second_a = begun
+        .iter()
+        .filter(|(user, _)| user == "a")
+        .nth(1)
+        .unwrap()
+        .1;
+    let only_b = begun.iter().find(|(user, _)| user == "b").unwrap().1;
+    assert!(
+        second_a.duration_since(first_a) >= Duration::from_millis(1_800),
+        "the second start for the same key waits for the throttle: {:?}",
+        second_a.duration_since(first_a)
+    );
+    assert!(
+        only_b.duration_since(first_a) < Duration::from_millis(1_500),
+        "another key is not throttled: {:?}",
+        only_b.duration_since(first_a)
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn throttle_burst_admits_extra_starts_at_once() {
+    // limit 1 per 10s with burst 2: three starts go through at once.
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(10));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        4,
+        json!({"throttle": {"limit": 1, "period": "10s", "burst": 2}}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({})).await;
+    harness.send("svc/event", json!({})).await;
+    harness.send("svc/event", json!({})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 4);
+    let started = tokio::time::Instant::now();
+    for run in &runs[..3] {
+        harness.wait_run_status(run, "completed").await;
+    }
+    assert!(started.elapsed() < Duration::from_secs(8));
+    // The fourth waits for the throttle.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(flight.begun.lock().unwrap().len(), 3);
+    harness.shutdown().await;
+}

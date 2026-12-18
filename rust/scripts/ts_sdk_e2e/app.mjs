@@ -165,6 +165,24 @@ const limited = inngest.createFunction(
     }),
 );
 
+// rateLimit: a hard limit applied when an event would start a run (Go
+// executor.schedule): events over one run per hour per user are dropped.
+const rateLimited = inngest.createFunction(
+  {
+    id: "rate-limited",
+    rateLimit: { limit: 1, period: "1h", key: "event.data.user" },
+    triggers: [{ event: "e2e/rate-limited" }],
+  },
+  async ({ event, step }) => step.run("once", () => ({ user: event.data.user })),
+);
+
+// throttle: runs are never dropped, their starts are spaced one per 3s (Go
+// queue throttle on start items).
+const throttled = inngest.createFunction(
+  { id: "throttled", throttle: { limit: 1, period: "3s" }, triggers: [{ event: "e2e/throttled" }] },
+  async ({ step }) => step.run("start", () => ({ at: Date.now() })),
+);
+
 // Promise.all of three 2s steps of one run: each planned step is its own
 // queue item, leased and executed concurrently (Go: per-item queue leases), so
 // the batch takes ~1x the hold, not 3x.
@@ -269,6 +287,8 @@ export const functions = [
   parallelError,
   slow,
   limited,
+  rateLimited,
+  throttled,
   parallelSlow,
   invokedChild,
   invoker,

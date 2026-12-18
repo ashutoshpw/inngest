@@ -62,10 +62,11 @@ Status values: not started, partial, done.
 Go: `pkg/execution/queue` (partition/backlog/constraints), `pkg/execution/state`
 throttle/rate-limit/debounce/batch/singleton packages, executor `Schedule`.
 
-- Done: worker concurrency, per-run item leases, idempotency, retries.
-- Not started: function and account concurrency (including custom keys),
-  throttle, rate limit, debounce, event batching, singleton, priority,
-  timeouts (start/finish). Registration currently rejects these options.
+- Done: worker concurrency, per-run item leases, event-ID idempotency, retries,
+  function concurrency (number/object/array, custom keys, claim gate), rate limit
+  (drops events at schedule), throttle (delays starts at claim).
+- Not started: account concurrency, debounce, event batching, singleton, priority,
+  timeouts (start/finish). Registration refuses these options.
 
 ### M2 — Cron, signals, lifecycle (partial)
 

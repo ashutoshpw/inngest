@@ -68,6 +68,8 @@ pub(crate) struct FunctionSchedule {
     pub(crate) retries: i64,
     /// Go inngest.Function.Cancel entries (`cancelOn`).
     pub(crate) cancel: Vec<Value>,
+    /// Go inngest.Function.RateLimit (also the `idempotency` option).
+    pub(crate) rate_limit: Option<crate::flow::RateLimit>,
 }
 
 pub async fn accept(
@@ -247,6 +249,32 @@ async fn schedule_runs(
         .map_err(|_| error(500, "could not reserve function event idempotency key"))?
         .rows_affected();
         if claimed == 0 {
+            continue;
+        }
+        // Go executor.schedule: a rate-limited event starts no run. The
+        // dedupe row is released so a later send of the event is judged anew.
+        if let Some(rate_limit) = &schedule.rate_limit
+            && !crate::flow::rate_limit_admits(
+                &mut *transaction,
+                &schedule.function_id,
+                rate_limit,
+                &event_map(event),
+                now_ms,
+            )
+            .await
+            .map_err(|_| error(500, "could not check the function rate limit"))?
+        {
+            sqlx::query(
+                "DELETE FROM native_function_event_dedupe
+                 WHERE account_id = ? AND workspace_id = ? AND function_id = ? AND event_id = ?",
+            )
+            .bind(ACCOUNT_ID)
+            .bind(WORKSPACE_ID)
+            .bind(&schedule.function_id)
+            .bind(function_event_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| error(500, "could not release function event idempotency key"))?;
             continue;
         }
         let source = ScheduleSourceV1 {
@@ -638,7 +666,7 @@ pub(crate) fn select_function_schedule(
     app_id: String,
     function: &Map<String, Value>,
 ) -> Result<FunctionSchedule, IntakeError> {
-    const SUPPORTED_FUNCTION_FIELDS: [&str; 7] = [
+    const SUPPORTED_FUNCTION_FIELDS: [&str; 9] = [
         "id",
         "fv",
         "name",
@@ -646,6 +674,8 @@ pub(crate) fn select_function_schedule(
         "triggers",
         "cancel",
         "concurrency",
+        "rateLimit",
+        "throttle",
     ];
     if function
         .keys()
@@ -714,7 +744,15 @@ pub(crate) fn select_function_schedule(
         Some(Value::Array(cancel)) => cancel.clone(),
         Some(_) => return Err(error(500, "invalid registered cancellation configuration")),
     };
+    let rate_limit = match function.get("rateLimit") {
+        None | Some(Value::Null) => None,
+        Some(config) => Some(
+            crate::flow::RateLimit::from_config(config)
+                .ok_or_else(|| error(500, "invalid registered rate limit configuration"))?,
+        ),
+    };
     Ok(FunctionSchedule {
+        rate_limit,
         cancel,
         app_id,
         function_id: id,

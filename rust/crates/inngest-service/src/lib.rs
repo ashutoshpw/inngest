@@ -2,6 +2,7 @@ mod auth;
 mod config;
 mod expression;
 mod flow;
+pub mod gcra;
 mod intake;
 pub mod internal_child;
 mod internal_source;
@@ -261,6 +262,10 @@ struct ParsedFunction {
     cancel: Option<Value>,
     /// Go inngest.Function.Concurrency, canonical `[{limit, scope, key?, hash?}]`.
     concurrency: Option<Value>,
+    /// Go inngest.Function.RateLimit, canonical `{limit, period, key?}`.
+    rate_limit: Option<Value>,
+    /// Go inngest.Function.Throttle, canonical `{limit, period, burst, key?}`.
+    throttle: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -410,8 +415,6 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             "debounce",
             "checkpoint",
             "batchEvents",
-            "rateLimit",
-            "throttle",
             "singleton",
         ] {
             if function.get(field).is_some_and(|value| !value.is_null()) {
@@ -497,6 +500,12 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
         let concurrency = flow::parse_concurrency(function.get("concurrency"), |fields| {
             reject_aliases(fields, &["limit", "key", "scope"])
         })?;
+        let rate_limit = flow::parse_rate_limit(function.get("rateLimit"), |fields| {
+            reject_aliases(fields, &["limit", "period", "key"])
+        })?;
+        let throttle = flow::parse_throttle(function.get("throttle"), |fields| {
+            reject_aliases(fields, &["limit", "period", "burst", "key"])
+        })?;
         functions.push(ParsedFunction {
             slug: slug.to_owned(),
             name: name.to_owned(),
@@ -510,6 +519,8 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             idempotency,
             cancel,
             concurrency,
+            rate_limit,
+            throttle,
         });
     }
 
@@ -854,11 +865,17 @@ fn canonical_function(function: &ParsedFunction, id: &str, version: i64) -> Stri
     if let Some(concurrency) = &function.concurrency {
         config.insert("concurrency".to_owned(), concurrency.clone());
     }
+    // Go SDKFunction.Function: `idempotency` replaces the rate limit.
     if let Some(key) = &function.idempotency {
         config.insert(
             "rateLimit".to_owned(),
             json!({ "limit": 1, "period": "24h0m0s", "key": key }),
         );
+    } else if let Some(rate_limit) = &function.rate_limit {
+        config.insert("rateLimit".to_owned(), rate_limit.clone());
+    }
+    if let Some(throttle) = &function.throttle {
+        config.insert("throttle".to_owned(), throttle.clone());
     }
     let mut step = Map::new();
     step.insert("id".to_owned(), json!(function.step.id));

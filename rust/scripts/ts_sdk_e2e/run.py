@@ -132,6 +132,16 @@ def runs_serialized(outputs: list[object]) -> bool:
     return len(spans) == 2 and spans[1][0] >= spans[0][1]
 
 
+def starts_throttled(outputs: list[object]) -> bool:
+    """throttle 1 per 3s: the two step starts are >= ~3s apart (not dropped)."""
+    try:
+        gap = abs(outputs[0]["at"] - outputs[1]["at"])
+    except (KeyError, TypeError, IndexError):
+        return False
+    print(f"[throttle] the two runs' steps started {gap} ms apart")
+    return gap >= 2500
+
+
 def steps_overlapped(output: object) -> bool:
     """The three 2s steps of one Promise.all ran at once: ~1x the hold, not 3x."""
     try:
@@ -369,6 +379,30 @@ def main() -> int:
         two_runs("concurrent-runs", "e2e/slow", runs_overlapped)
         # Function concurrency 1: the same two events must run back to back.
         two_runs("concurrency-limit", "e2e/limited", runs_serialized)
+
+        # Rate limit 1/h per user: three events for u1 and one for u2 start
+        # two runs; the dropped events are accepted but start nothing.
+        try:
+            before = set(run_ids())
+            for user in ("u1", "u1", "u1", "u2"):
+                send("e2e/rate-limited", {"user": user})
+            time.sleep(3)
+            started = set(run_ids()) - before
+            finals = []
+            for rid in sorted(started):
+                def done(rid=rid):
+                    s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                    j = json.loads(body)
+                    return j if s == 200 and j["status"] in ("completed", "failed") else None
+                finals.append(wait_for(done, "rate-limit terminal", 30))
+            users = sorted(f["output"]["user"] for f in finals)
+            print(f"[rate-limit] runs started for users {users}")
+            good = users == ["u1", "u2"] and all(f["status"] == "completed" for f in finals)
+            results["rate-limit"] = ("PASS" if good else f"FAIL users={users}") + f" runs={sorted(started)}"
+        except Exception as e:  # noqa: BLE001
+            results["rate-limit"] = f"FAIL {e}"
+        # Throttle 1 per 3s: both events start a run, 3s apart.
+        two_runs("throttle", "e2e/throttled", starts_throttled)
 
         db.close()
         print()

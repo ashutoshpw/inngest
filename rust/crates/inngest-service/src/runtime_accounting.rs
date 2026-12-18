@@ -2042,7 +2042,10 @@ expected_owner:None,owner_expiry_ms:None,predecessor_lineage:json!({
             if exclude_new
                 && matches!(
                     name.as_str(),
-                    "native_runtime_windows" | "native_send_claims" | "native_pauses"
+                    "native_runtime_windows"
+                        | "native_send_claims"
+                        | "native_pauses"
+                        | "native_gcra"
                 )
             {
                 continue;
@@ -2903,7 +2906,7 @@ let archived=StoredOperation::new(e).unwrap();
 
             assert_eq!(
                 after.iter().map(|r| r.0).collect::<Vec<_>>(),
-                [1, 2, 3, 4, 5, 6, 7, 8, 9]
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
             );
 
             for (name, sql) in ddl {
