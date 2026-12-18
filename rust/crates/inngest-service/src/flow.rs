@@ -177,6 +177,12 @@ fn unsigned(
     }
 }
 
+/// Validates a flow-control key expression at registration, as Go
+/// `expressions.Validate` does.
+pub(crate) fn validate_key(key: &str, unsupported: &'static str) -> Result<(), &'static str> {
+    Expression::parse(key).map(|_| ()).map_err(|_| unsupported)
+}
+
 fn expression_key(
     fields: &Map<String, Value>,
     unsupported: &'static str,

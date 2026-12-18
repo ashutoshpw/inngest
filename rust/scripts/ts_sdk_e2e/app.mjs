@@ -176,6 +176,13 @@ const rateLimited = inngest.createFunction(
   async ({ event, step }) => step.run("once", () => ({ user: event.data.user })),
 );
 
+// idempotency: Go maps it to one run per 24h per evaluated key, so events
+// repeating the key are dropped even though their event IDs differ.
+const idempotent = inngest.createFunction(
+  { id: "idempotent", idempotency: "event.data.user", triggers: [{ event: "e2e/idempotent" }] },
+  async ({ event, step }) => step.run("once", () => ({ user: event.data.user })),
+);
+
 // throttle: runs are never dropped, their starts are spaced one per 3s (Go
 // queue throttle on start items).
 const throttled = inngest.createFunction(
@@ -288,6 +295,7 @@ export const functions = [
   slow,
   limited,
   rateLimited,
+  idempotent,
   throttled,
   parallelSlow,
   invokedChild,

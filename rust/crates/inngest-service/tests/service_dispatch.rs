@@ -2582,6 +2582,34 @@ async fn keyed_rate_limit_applies_per_key_value() {
 }
 
 #[tokio::test]
+async fn idempotency_key_runs_the_function_once_per_key_value() {
+    // Go SDKFunction.Function maps `idempotency` to a rate limit of one run per
+    // 24 hours keyed by the expression: events with the same key value are
+    // dropped even though their event IDs differ.
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(10));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        4,
+        json!({"idempotency": "event.data.order"}),
+        json!({"order": "o1"}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({"order": "o1"})).await;
+    harness.send("svc/event", json!({"order": "o1"})).await;
+    harness.send("svc/event", json!({"order": "o2"})).await;
+    harness.send("svc/event", json!({"order": "o2"})).await;
+    assert_eq!(scheduled_run_count(&harness).await, 2);
+    for run in scheduled_runs(&harness).await {
+        harness.wait_run_status(&run, "completed").await;
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn rate_limit_allows_another_run_once_the_period_has_passed() {
     // 1 run per 2 seconds: the event after the period starts a run again.
     let flight: Arc<Flight> = Default::default();

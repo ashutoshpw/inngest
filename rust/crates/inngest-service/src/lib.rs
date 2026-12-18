@@ -492,8 +492,13 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
 
         let idempotency = match function.get("idempotency") {
             None | Some(Value::Null) => None,
-            Some(Value::String(key)) if key == "event.data.id" => Some(key.to_owned()),
-            Some(_) => return Err("M1 supports only event.data.id idempotency"),
+            // Go SDKFunction.Idempotency is a string whose CEL expression
+            // becomes the rate limit key (RateLimit.IsValid validates it).
+            Some(Value::String(key)) => {
+                flow::validate_key(key, "idempotency expression is not supported")?;
+                Some(key.to_owned())
+            }
+            Some(_) => return Err("idempotency must be a string"),
         };
         let triggers = parse_event_triggers(function.get("triggers"))?;
         let cancel = parse_cancellations(function.get("cancel"))?;

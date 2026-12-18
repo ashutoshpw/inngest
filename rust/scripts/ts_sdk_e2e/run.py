@@ -382,25 +382,30 @@ def main() -> int:
 
         # Rate limit 1/h per user: three events for u1 and one for u2 start
         # two runs; the dropped events are accepted but start nothing.
-        try:
-            before = set(run_ids())
-            for user in ("u1", "u1", "u1", "u2"):
-                send("e2e/rate-limited", {"user": user})
-            time.sleep(3)
-            started = set(run_ids()) - before
-            finals = []
-            for rid in sorted(started):
-                def done(rid=rid):
-                    s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
-                    j = json.loads(body)
-                    return j if s == 200 and j["status"] in ("completed", "failed") else None
-                finals.append(wait_for(done, "rate-limit terminal", 30))
-            users = sorted(f["output"]["user"] for f in finals)
-            print(f"[rate-limit] runs started for users {users}")
-            good = users == ["u1", "u2"] and all(f["status"] == "completed" for f in finals)
-            results["rate-limit"] = ("PASS" if good else f"FAIL users={users}") + f" runs={sorted(started)}"
-        except Exception as e:  # noqa: BLE001
-            results["rate-limit"] = f"FAIL {e}"
+        def dropped_duplicates(name, event_name):
+            # Events with a repeated key value are dropped: u1,u1,u1,u2 -> two runs.
+            try:
+                before = set(run_ids())
+                for user in ("u1", "u1", "u1", "u2"):
+                    send(event_name, {"user": user})
+                time.sleep(3)
+                started = set(run_ids()) - before
+                finals = []
+                for rid in sorted(started):
+                    def done(rid=rid):
+                        s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                        j = json.loads(body)
+                        return j if s == 200 and j["status"] in ("completed", "failed") else None
+                    finals.append(wait_for(done, f"{name} terminal", 30))
+                users = sorted(f["output"]["user"] for f in finals)
+                print(f"[{name}] runs started for users {users}")
+                good = users == ["u1", "u2"] and all(f["status"] == "completed" for f in finals)
+                results[name] = ("PASS" if good else f"FAIL users={users}") + f" runs={sorted(started)}"
+            except Exception as e:  # noqa: BLE001
+                results[name] = f"FAIL {e}"
+
+        dropped_duplicates("rate-limit", "e2e/rate-limited")
+        dropped_duplicates("idempotency", "e2e/idempotent")
         # Throttle 1 per 3s: both events start a run, 3s apart.
         two_runs("throttle", "e2e/throttled", starts_throttled)
 
