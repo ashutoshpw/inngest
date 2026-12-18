@@ -307,6 +307,28 @@ const scheduled = inngest.createFunction(
     step.run("tick", () => ({ name: event.name, cron: event.data.cron, scheduledAt: event.data.scheduledAt })),
 );
 
+// onFailure: the SDK registers a second function triggered by
+// inngest/function.failed with `event.data.function_id == '<fn>'`; the service
+// runs it once when this function fails for good (Go finalizeEvents).
+const failing = inngest.createFunction(
+  {
+    id: "failing",
+    retries: 0,
+    triggers: [{ event: "e2e/failing" }],
+    onFailure: async ({ event, error }) => ({
+      handled: true,
+      failedFunction: event.data.function_id,
+      failedRun: event.data.run_id,
+      originalEvent: event.data.event.name,
+      errorMessage: error.message,
+    }),
+  },
+  async ({ step }) => {
+    await step.run("a", () => ({ ran: true }));
+    throw new NonRetriableError("handler boom");
+  },
+);
+
 export const functions = [
   multiStep,
   retryThenOk,
@@ -331,6 +353,7 @@ export const functions = [
   sleepyChild,
   invokerTimeout,
   cancellable,
+  failing,
   scheduled,
 ];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });

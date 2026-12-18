@@ -433,6 +433,37 @@ def main() -> int:
         # Throttle 1 per 3s: both events start a run, 3s apart.
         two_runs("throttle", "e2e/throttled", starts_throttled)
 
+        # onFailure: the failing function ends Failed and, once, its registered
+        # failure handler runs with the function.failed event.
+        try:
+            before = set(run_ids())
+            send("e2e/failing", {"id": "f-1"})
+            failed_rid = wait_for(lambda: min(set(run_ids()) - before, default=None), "failing run", 15)
+
+            def failed_done():
+                s, body = http("GET", f"{svc}/native/v1/runs/{failed_rid}")
+                j = json.loads(body)
+                return j if s == 200 and j["status"] in ("completed", "failed") else None
+            failed = wait_for(failed_done, "failing run terminal", 30)
+            handler_rids = wait_for(
+                lambda: sorted(set(run_ids()) - before - {failed_rid}) or None, "the onFailure run", 15)
+
+            def handler_done():
+                s, body = http("GET", f"{svc}/native/v1/runs/{handler_rids[0]}")
+                j = json.loads(body)
+                return j if s == 200 and j["status"] in ("completed", "failed") else None
+            handled = wait_for(handler_done, "onFailure run terminal", 30)
+            time.sleep(1)
+            extra = len(set(run_ids()) - before - {failed_rid})
+            out = handled.get("output")
+            print(f"[on-failure] run {failed_rid} {failed['status']}; handler {handled['status']} {json.dumps(out)}; handler runs {extra}")
+            good = (failed["status"] == "failed" and handled["status"] == "completed" and extra == 1
+                    and out == {"handled": True, "failedFunction": "ts-sdk-e2e-failing", "failedRun": failed_rid,
+                                "originalEvent": "e2e/failing", "errorMessage": "handler boom"})
+            results["on-failure"] = ("PASS" if good else f"FAIL {out}") + f" run={failed_rid}"
+        except Exception as e:  # noqa: BLE001
+            results["on-failure"] = f"FAIL {e}"
+
         # Cron trigger "* * * * *": registration starts the schedule and the
         # service fires the next minute's tick (inngest/scheduled.timer) exactly once.
         try:

@@ -2936,3 +2936,96 @@ async fn due_cron_tick_runs_the_function_once_with_the_timer_event() {
         .unwrap()
         .unwrap();
 }
+
+// onFailure. Go finalizeEvents emits `inngest/function.failed` for a failed
+// run and the TS SDK registers the handler as a second function triggered by
+// that event with the expression `event.data.function_id == '<function>'`.
+
+/// "/serve" fails for good with `error`; "/failure" and "/other" record their
+/// request bodies and complete.
+fn failure_stub(calls: InvokeCalls, error: &'static str) -> Router {
+    let fails: Reply = Arc::new(move |_, _| (400, true, error.to_owned()));
+    let handler: Reply = Arc::new(|_, _| (200, false, r#"{"handled":true}"#.to_owned()));
+    invoke_stub(calls, fails, handler)
+}
+
+fn failure_function(
+    sdk: std::net::SocketAddr,
+    id: &str,
+    path: &str,
+    of: &str,
+) -> serde_json::Value {
+    json!({"id": id, "name": id, "retries": 0,
+        "triggers":[{"event":"inngest/function.failed",
+            "expression": format!("event.data.function_id == '{of}'")}],
+        "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk}{path}")}}}})
+}
+
+#[tokio::test]
+async fn failed_run_triggers_its_on_failure_function_once() {
+    let calls: InvokeCalls = Default::default();
+    let stub = failure_stub(calls.clone(), r#"{"name":"Error","message":"boom"}"#);
+    let harness = Harness::start_app(stub, Some(0), 1, 4, |sdk| {
+        vec![
+            // The handler of svc-function, and one of another function.
+            failure_function(sdk, "svc-function-failure", "/child", "svc-function"),
+            failure_function(sdk, "other-failure", "/other", "someone-else"),
+        ]
+    })
+    .await;
+    harness.wait_status("failed").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while path_calls(&calls, "/child").is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "onFailure function never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Exactly one handler run, with Go's function.failed event.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let handled = path_calls(&calls, "/child");
+    assert_eq!(handled.len(), 1, "{handled:?}");
+    let event = &handled[0].1["event"];
+    assert_eq!(event["name"], "inngest/function.failed", "{event}");
+    assert_eq!(event["data"]["function_id"], "svc-function", "{event}");
+    assert_eq!(event["data"]["run_id"], json!(harness.run_id), "{event}");
+    assert_eq!(event["data"]["error"]["message"], "boom", "{event}");
+    assert_eq!(event["data"]["event"]["name"], "svc/event", "{event}");
+    assert_eq!(event["data"]["_inngest"]["status"], "Failed", "{event}");
+    assert!(
+        path_calls(&calls, "/other").is_empty(),
+        "another function's handler ran"
+    );
+    // The handler's own completion emits no further lifecycle events (Go:
+    // "don't recursively trigger internal finish handlers").
+    let finished: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE event_name = 'inngest/function.finished'",
+    )
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    assert_eq!(finished, 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn completed_run_does_not_trigger_its_on_failure_function() {
+    let calls: InvokeCalls = Default::default();
+    let completes: Reply = Arc::new(|_, _| (200, false, r#"{"ok":true}"#.to_owned()));
+    let handler: Reply = Arc::new(|_, _| (200, false, "{}".to_owned()));
+    let stub = invoke_stub(calls.clone(), completes, handler);
+    let harness = Harness::start_app(stub, Some(0), 1, 4, |sdk| {
+        vec![failure_function(
+            sdk,
+            "svc-function-failure",
+            "/child",
+            "svc-function",
+        )]
+    })
+    .await;
+    harness.wait_status("completed").await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(path_calls(&calls, "/child").is_empty());
+    harness.shutdown().await;
+}

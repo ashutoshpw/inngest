@@ -589,8 +589,9 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
     })
 }
 
-/// Go `MultipleTriggers.Validate`: up to 10 triggers, each a literal event
-/// name or a cron schedule (`{cron, jitter?}`), none repeated.
+/// Go `MultipleTriggers.Validate`: up to 10 triggers, each an event name with
+/// an optional filter expression (`{event, expression?}`) or a cron schedule
+/// (`{cron, jitter?}`), none repeated.
 fn parse_event_triggers(value: Option<&Value>) -> Result<Value, &'static str> {
     let triggers = value
         .and_then(Value::as_array)
@@ -613,15 +614,31 @@ fn parse_event_triggers(value: Option<&Value>) -> Result<Value, &'static str> {
             }
             continue;
         }
-        if trigger.len() != 1 || !trigger.contains_key("event") {
-            return Err("M1 supports literal event and cron triggers only");
+        if !trigger.contains_key("event")
+            || trigger
+                .keys()
+                .any(|key| key != "event" && key != "expression")
+        {
+            return Err("M1 supports event (with optional expression) and cron triggers only");
+        }
+        // Go EventTrigger.Validate: the expression must compile.
+        match trigger.get("expression") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(expression)) => {
+                expression::Expression::parse(expression)
+                    .map_err(|_| "trigger expression is invalid or not supported")?;
+            }
+            Some(_) => return Err("trigger expression must be a string"),
         }
         let event = trigger
             .get("event")
             .and_then(Value::as_str)
             .filter(|event| !event.is_empty() && event.len() <= 255 && !event.contains('\0'))
             .ok_or("event trigger name is invalid")?;
-        if !names.insert(event) {
+        // Go hashes the whole trigger: one event may repeat with different
+        // expressions.
+        let expression = trigger.get("expression").and_then(Value::as_str);
+        if !names.insert((event, expression)) {
             return Err("event triggers must be unique");
         }
     }
@@ -1635,6 +1652,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(schedules, 0);
+        state.close().await;
+    }
+
+    #[tokio::test]
+    async fn event_trigger_expressions_register_with_go_validation() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state(&valkey, &directory).await;
+        let router = state.router();
+        let register = |triggers: Value| {
+            let router = router.clone();
+            async move {
+                let mut request: Value = serde_json::from_str(&registration_body()).unwrap();
+                request["functions"][0]["triggers"] = triggers;
+                router
+                    .oneshot(authenticated_request(
+                        "POST",
+                        "/fn/register",
+                        Some(&request.to_string()),
+                    ))
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        // Go EventTrigger.Validate: the expression must compile; unknown
+        // trigger fields and an identical repeated trigger are refused.
+        for rejected in [
+            json!([{"event": "a/b", "expression": "event.data.x =="}]),
+            json!([{"event": "a/b", "expression": 5}]),
+            json!([{"event": "a/b", "unknown": 1}]),
+            json!([
+                {"event": "a/b", "expression": "event.data.x == 1"},
+                {"event": "a/b", "expression": "event.data.x == 1"}
+            ]),
+        ] {
+            assert_eq!(
+                register(rejected.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{rejected}"
+            );
+        }
+        // The same event may repeat with different expressions.
+        let accepted = json!([
+            {"event": "a/b", "expression": "event.data.x == 1"},
+            {"event": "a/b", "expression": "event.data.x == 2"},
+            {"event": "c/d"}
+        ]);
+        assert_eq!(register(accepted.clone()).await, StatusCode::OK);
+        let config: String = sqlx::query_scalar("SELECT config FROM functions")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["triggers"], accepted);
         state.close().await;
     }
 
@@ -3032,7 +3104,7 @@ mod tests {
             .await
             .unwrap();
         let mut config: Value = serde_json::from_str(&config).unwrap();
-        config["triggers"] = json!([{"event": "test/event", "expression": "true"}]);
+        config["triggers"] = json!([{"event": "test/event", "unsupported": true}]);
         sqlx::query("UPDATE functions SET config = ? WHERE id = ?")
             .bind(serde_json::to_string(&config).unwrap())
             .bind(function_id)

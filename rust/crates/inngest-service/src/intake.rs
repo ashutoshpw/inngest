@@ -139,7 +139,7 @@ pub async fn accept(
     // pruning and conflict replacement use a strict comparison.
     prune_expired_function_event_keys(&mut transaction, idempotency_now_ms).await?;
 
-    let schedules = matching_functions(&mut transaction, &event.name).await?;
+    let schedules = matching_functions(&mut transaction, &event.name, &event_map(&event)).await?;
     record_event(&mut transaction, &internal_id, &event, now_ms).await?;
     schedule_runs(
         &mut transaction,
@@ -632,6 +632,7 @@ pub(crate) async fn prune_expired_function_event_keys(
 async fn matching_functions(
     transaction: &mut sqlx::Transaction<'_, Sqlite>,
     event_name: &str,
+    event: &Value,
 ) -> Result<Vec<FunctionSchedule>, IntakeError> {
     let wildcard_matches = wildcard_patterns(event_name);
     let rows = sqlx::query(
@@ -686,13 +687,18 @@ async fn matching_functions(
                     "wildcard event triggers are outside the M2 profile",
                 ));
             }
-            if name == event_name && trigger.len() != 1 {
+            if name == event_name
+                && trigger
+                    .keys()
+                    .any(|key| key != "event" && key != "expression")
+            {
                 return Err(error(
                     501,
-                    "expression event triggers are outside the M2 profile",
+                    "registered trigger configuration is outside the M2 profile",
                 ));
             }
-            matched |= name == event_name;
+            matched |= name == event_name
+                && trigger_expression_passes(trigger.get("expression"), event, &id);
         }
         if !matched {
             continue;
@@ -824,6 +830,28 @@ pub(crate) fn select_function_schedule(
         step_uri: step_uri.to_owned(),
         retries,
     })
+}
+
+/// Go runner.handleEvent: a trigger with an expression schedules the function
+/// only when it evaluates to true over `{"event": event}`; an evaluation error
+/// skips the trigger.
+pub(crate) fn trigger_expression_passes(
+    expression: Option<&Value>,
+    event: &Value,
+    function_id: &str,
+) -> bool {
+    let Some(expression) = expression.and_then(Value::as_str) else {
+        return true;
+    };
+    match crate::expression::Expression::parse(expression)
+        .and_then(|parsed| parsed.matches(event, &Value::Null))
+    {
+        Ok(result) => result,
+        Err(failure) => {
+            eprintln!("inngest-service: function {function_id}: trigger expression: {failure}");
+            false
+        }
+    }
 }
 
 pub(crate) fn wildcard_patterns(event_name: &str) -> Vec<String> {

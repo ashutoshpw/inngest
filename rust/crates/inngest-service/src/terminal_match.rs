@@ -21,6 +21,7 @@ struct Registration {
 fn selected(
     r: &Registration,
     event: &str,
+    event_map: &Value,
 ) -> (
     Option<u32>,
     Vec<u32>,
@@ -49,12 +50,17 @@ fn selected(
         };
         match t.get("event").and_then(Value::as_str) {
             Some(n) if n == event => {
+                if t.keys().any(|key| key != "event" && key != "expression") {
+                    unsupported = true;
+                }
+                // Go runner.handleEvent: a trigger whose expression is not
+                // true over the event is skipped.
+                if !intake::trigger_expression_passes(t.get("expression"), event_map, &r.id) {
+                    continue;
+                }
                 if let Ok(i) = u32::try_from(i) {
                     indices.push(i);
                 } else {
-                    unsupported = true;
-                }
-                if t.len() != 1 {
                     unsupported = true;
                 }
             }
@@ -186,8 +192,15 @@ pub(super) async fn match_generated(
                 .map_err(|_| StoreError::InvalidSource)?;
             crate::pause::match_event(c, &incoming, &g.internal_id, now).await?;
         }
+        // Go Event.Map(): the `event` of trigger and cancellation expressions.
+        let event_value: Value =
+            native_step_state::terminal::ProjectionEventV1::from_json(&g.delivery_event_json)
+                .and_then(|e| e.map_json())
+                .ok()
+                .and_then(|map| serde_json::from_str(&map).ok())
+                .ok_or(StoreError::InvalidSource)?;
         for reg in &regs {
-            let (version, indices, selection) = selected(reg, &event.name);
+            let (version, indices, selection) = selected(reg, &event.name, &event_value);
             let disposition = match selection {
                 Err(reason) => MatchDisposition::Skipped {
                     reason: reason.into(),
@@ -306,14 +319,6 @@ pub(super) async fn match_generated(
                                     .await?;
                                 // Go Schedule -> createCancellationPauses for
                                 // the run this lifecycle event triggers.
-                                let trigger: Value =
-                                    native_step_state::terminal::ProjectionEventV1::from_json(
-                                        &g.delivery_event_json,
-                                    )
-                                    .and_then(|e| e.map_json())
-                                    .ok()
-                                    .and_then(|map| serde_json::from_str(&map).ok())
-                                    .ok_or(StoreError::InvalidSource)?;
                                 crate::pause::create_cancellations(
                                     c,
                                     &crate::pause::NewCancellations {
@@ -321,7 +326,7 @@ pub(super) async fn match_generated(
                                         function_id: &reg.id,
                                         account_id: &ident.account_id,
                                         cancel: &schedule.cancel,
-                                        trigger_event: &trigger,
+                                        trigger_event: &event_value,
                                     },
                                     now,
                                 )
