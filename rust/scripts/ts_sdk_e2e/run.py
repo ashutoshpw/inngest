@@ -443,6 +443,8 @@ def main() -> int:
 
         dropped_duplicates("rate-limit", "e2e/rate-limited")
         dropped_duplicates("idempotency", "e2e/idempotent")
+        # Singleton (skip) keyed by user: u1,u1,u1,u2 -> one run per user.
+        dropped_duplicates("singleton", "e2e/singleton")
         # Priority 600s for event.data.hi: with concurrency 1, "first" takes the
         # slot, then the later "high" event runs before the earlier "low" one.
         try:

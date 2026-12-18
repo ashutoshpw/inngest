@@ -3495,3 +3495,103 @@ async fn finish_timeout_does_not_affect_a_run_that_finishes_in_time() {
     );
     harness.shutdown().await;
 }
+
+async fn singleton_locks(harness: &Harness) -> Vec<String> {
+    sqlx::query_scalar("SELECT run_id FROM native_singletons ORDER BY singleton_key")
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn singleton_skip_drops_events_while_a_run_holds_the_lock() {
+    // Go executor.schedule with Singleton mode skip: an event arriving while
+    // the function's run is in progress starts no run; once it ends, the next
+    // event runs.
+    let flight: Arc<Flight> = Default::default();
+    let harness = Harness::start_custom(
+        flight_stub(flight.clone(), Duration::from_millis(1500)),
+        None,
+        1,
+        4,
+        json!({"singleton": {"mode": "skip"}}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    let first = harness.run_id.clone();
+    assert_eq!(singleton_locks(&harness).await, vec![first.clone()]);
+    harness.send("svc/event", json!({})).await;
+    harness.send("svc/event", json!({})).await;
+    assert_eq!(scheduled_runs(&harness).await, vec![first.clone()]);
+    harness.wait_run_status(&first, "completed").await;
+    assert_eq!(singleton_locks(&harness).await, Vec::<String>::new());
+    harness.send("svc/event", json!({})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 2);
+    harness.wait_run_status(&runs[1], "completed").await;
+    assert_eq!(flight.begun.lock().unwrap().len(), 2);
+    let events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_name = 'svc/event'")
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 4, "skipped events are still accepted");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn singleton_key_locks_each_key_value_separately() {
+    let flight: Arc<Flight> = Default::default();
+    let harness = Harness::start_custom(
+        flight_stub(flight.clone(), Duration::from_millis(1500)),
+        None,
+        1,
+        4,
+        json!({"singleton": {"key": "event.data.user", "mode": "skip"}}),
+        json!({"user": "u1"}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({"user": "u1"})).await;
+    harness.send("svc/event", json!({"user": "u2"})).await;
+    harness.send("svc/event", json!({"user": "u2"})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 2, "u1 and u2 each start one run");
+    for run in &runs {
+        harness.wait_run_status(run, "completed").await;
+    }
+    assert_eq!(singleton_locks(&harness).await, Vec::<String>::new());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn singleton_cancel_cancels_the_running_instance_and_starts_the_new_one() {
+    // Go SingletonModeCancel: the run holding the lock is cancelled and the
+    // new event's run takes the lock.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_custom(
+        wait_stub(calls.clone(), SLEEP_30S.into()),
+        None,
+        1,
+        4,
+        json!({"singleton": {"mode": "cancel"}}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    let first = harness.run_id.clone();
+    harness.wait_held(&first).await;
+    harness.send("svc/event", json!({})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 2);
+    let second = runs[1].clone();
+    harness.wait_run_status(&first, "cancelled").await;
+    harness.assert_cancelled_once(&first).await;
+    // The new run replaced it as the lock owner and ran to completion (the
+    // stub finishes every call after the first).
+    let body = harness.wait_run_status(&second, "completed").await;
+    assert_eq!(body["output"], json!({"done": true}), "{body}");
+    assert_eq!(singleton_locks(&harness).await, Vec::<String>::new());
+    harness.shutdown().await;
+}

@@ -532,7 +532,8 @@ pub(crate) async fn remove_run(
     .bind(cancelled)
     .execute(&mut *connection)
     .await?;
-    crate::timeouts::remove_run(connection, run_id).await?;
+    crate::timeouts::remove_run(&mut *connection, run_id).await?;
+    crate::singleton::release(connection, run_id).await?;
     Ok(())
 }
 
@@ -838,6 +839,10 @@ mod tests {
         .await
         .unwrap();
         sqlx::raw_sql(include_str!("../native_migrations/000013_run_timeouts.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../native_migrations/000014_singletons.sql"))
             .execute(&pool)
             .await
             .unwrap();

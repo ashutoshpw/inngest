@@ -35,7 +35,7 @@ pub(crate) fn xxhash36(input: &str) -> String {
 }
 
 /// Go `fmt.Sprintf("%v", value)` for the JSON values an expression returns.
-fn display_value(value: &Value) -> String {
+pub(crate) fn display_value(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Null => "<nil>".to_owned(),

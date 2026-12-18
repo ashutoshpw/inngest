@@ -17,6 +17,7 @@ mod runtime_accounting;
 pub mod schedule_dispatch;
 pub mod schedule_store;
 mod signals;
+mod singleton;
 mod terminal_retention;
 mod timeouts;
 mod valkey;
@@ -275,6 +276,8 @@ struct ParsedFunction {
     priority: Option<Value>,
     /// Go inngest.Function.Timeouts, canonical `{start?, finish?}`.
     timeouts: Option<Value>,
+    /// Go inngest.Function.Singleton, canonical `{key?, mode}`.
+    singleton: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -418,7 +421,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
                 "singleton",
             ],
         )?;
-        for field in ["debounce", "checkpoint", "batchEvents", "singleton"] {
+        for field in ["debounce", "checkpoint", "batchEvents"] {
             if function.get(field).is_some_and(|value| !value.is_null()) {
                 return Err("M1 does not support function execution options");
             }
@@ -519,6 +522,9 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
         let timeouts = timeouts::parse(function.get("timeouts"), |fields| {
             reject_aliases(fields, &["start", "finish"])
         })?;
+        let singleton = singleton::parse(function.get("singleton"), |fields| {
+            reject_aliases(fields, &["key", "mode"])
+        })?;
         functions.push(ParsedFunction {
             slug: slug.to_owned(),
             name: name.to_owned(),
@@ -536,6 +542,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             throttle,
             priority,
             timeouts,
+            singleton,
         });
     }
 
@@ -933,6 +940,9 @@ fn canonical_function(function: &ParsedFunction, id: &str, version: i64) -> Stri
     }
     if let Some(timeouts) = &function.timeouts {
         config.insert("timeouts".to_owned(), timeouts.clone());
+    }
+    if let Some(singleton) = &function.singleton {
+        config.insert("singleton".to_owned(), singleton.clone());
     }
     let mut step = Map::new();
     step.insert("id".to_owned(), json!(function.step.id));
@@ -1703,6 +1713,61 @@ mod tests {
             .unwrap();
         let config: Value = serde_json::from_str(&config).unwrap();
         assert_eq!(config["timeouts"], accepted);
+        state.close().await;
+    }
+
+    #[tokio::test]
+    async fn singleton_registers_as_go_inngest_singleton() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state(&valkey, &directory).await;
+        let router = state.router();
+        let register = |singleton: Value| {
+            let router = router.clone();
+            async move {
+                let mut request: Value = serde_json::from_str(&registration_body()).unwrap();
+                request["functions"][0]["singleton"] = singleton;
+                router
+                    .oneshot(authenticated_request(
+                        "POST",
+                        "/fn/register",
+                        Some(&request.to_string()),
+                    ))
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        for rejected in [
+            json!({"mode": "replace"}),
+            json!({"mode": 1}),
+            json!({"key": 5}),
+            json!({"key": "event.data."}),
+            json!({"Mode": "skip"}),
+            json!("skip"),
+        ] {
+            assert_eq!(
+                register(rejected.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{rejected}"
+            );
+        }
+        // Go's mode defaults to skip; the canonical config is stored.
+        assert_eq!(register(json!({})).await, StatusCode::OK);
+        let config = |state: &AppState| {
+            let db = state.db.clone();
+            async move {
+                let config: String = sqlx::query_scalar("SELECT config FROM functions")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+                serde_json::from_str::<Value>(&config).unwrap()
+            }
+        };
+        assert_eq!(config(&state).await["singleton"], json!({"mode": "skip"}));
+        let keyed = json!({"key": "event.data.user", "mode": "cancel"});
+        assert_eq!(register(keyed.clone()).await, StatusCode::OK);
+        assert_eq!(config(&state).await["singleton"], keyed);
         state.close().await;
     }
 

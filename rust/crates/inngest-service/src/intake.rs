@@ -74,6 +74,8 @@ pub(crate) struct FunctionSchedule {
     pub(crate) priority: Option<String>,
     /// Go inngest.Function.Timeouts, canonical `{start?, finish?}`.
     pub(crate) timeouts: Option<Value>,
+    /// Go inngest.Function.Singleton.
+    pub(crate) singleton: Option<crate::singleton::Singleton>,
 }
 
 impl FunctionSchedule {
@@ -276,17 +278,29 @@ async fn schedule_runs(
             .await
             .map_err(|_| error(500, "could not check the function rate limit"))?
         {
-            sqlx::query(
-                "DELETE FROM native_function_event_dedupe
-                 WHERE account_id = ? AND workspace_id = ? AND function_id = ? AND event_id = ?",
+            release_function_event_key(&mut *transaction, &schedule.function_id, function_event_id)
+                .await?;
+            continue;
+        }
+        // Go executor.schedule: the singleton lock. `skip` drops the event
+        // while another run holds it (the dedupe row is released as for a rate
+        // limit), `cancel` cancels the holder and takes the lock.
+        if let Some(singleton) = &schedule.singleton
+            && crate::singleton::admit(
+                &mut *transaction,
+                &schedule.function_id,
+                ACCOUNT_ID,
+                singleton,
+                &event_map(event),
+                &run_id_text,
+                now_ms,
             )
-            .bind(ACCOUNT_ID)
-            .bind(WORKSPACE_ID)
-            .bind(&schedule.function_id)
-            .bind(function_event_id)
-            .execute(&mut *transaction)
             .await
-            .map_err(|_| error(500, "could not release function event idempotency key"))?;
+            .map_err(|_| error(500, "could not check the function singleton"))?
+                == crate::singleton::Admission::Skip
+        {
+            release_function_event_key(&mut *transaction, &schedule.function_id, function_event_id)
+                .await?;
             continue;
         }
         // Go executor.schedule: the factor is computed once from the trigger event.
@@ -397,6 +411,27 @@ async fn schedule_runs(
         .map_err(|_| error(500, "could not persist function timeouts"))?;
     }
 
+    Ok(())
+}
+
+/// Releases the function-scoped event ID key of an event that started no run,
+/// so a later send of the event is judged anew.
+async fn release_function_event_key(
+    transaction: &mut SqliteConnection,
+    function_id: &str,
+    event_id: &str,
+) -> Result<(), IntakeError> {
+    sqlx::query(
+        "DELETE FROM native_function_event_dedupe
+         WHERE account_id = ? AND workspace_id = ? AND function_id = ? AND event_id = ?",
+    )
+    .bind(ACCOUNT_ID)
+    .bind(WORKSPACE_ID)
+    .bind(function_id)
+    .bind(event_id)
+    .execute(transaction)
+    .await
+    .map_err(|_| error(500, "could not release function event idempotency key"))?;
     Ok(())
 }
 
@@ -738,7 +773,7 @@ pub(crate) fn select_function_schedule(
     app_id: String,
     function: &Map<String, Value>,
 ) -> Result<FunctionSchedule, IntakeError> {
-    const SUPPORTED_FUNCTION_FIELDS: [&str; 11] = [
+    const SUPPORTED_FUNCTION_FIELDS: [&str; 12] = [
         "id",
         "fv",
         "name",
@@ -750,6 +785,7 @@ pub(crate) fn select_function_schedule(
         "throttle",
         "priority",
         "timeouts",
+        "singleton",
     ];
     if function
         .keys()
@@ -834,7 +870,15 @@ pub(crate) fn select_function_schedule(
         .get("timeouts")
         .filter(|value| !value.is_null())
         .cloned();
+    let singleton = match function.get("singleton") {
+        None | Some(Value::Null) => None,
+        Some(config) => Some(
+            crate::singleton::Singleton::from_config(config)
+                .ok_or_else(|| error(500, "invalid registered singleton configuration"))?,
+        ),
+    };
     Ok(FunctionSchedule {
+        singleton,
         timeouts,
         priority,
         rate_limit,

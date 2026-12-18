@@ -67,8 +67,8 @@ throttle/rate-limit/debounce/batch/singleton packages, executor `Schedule`.
   (drops events at schedule), throttle (delays starts at claim), function
   idempotency key (rate limit of one run per 24h per key), run priority
   (`priority.run`, queue score and item time), function timeouts (start/finish,
-  `timeouts.rs`).
-- Not started: account concurrency, debounce, event batching, singleton.
+  `timeouts.rs`), singleton (skip/cancel, `singleton.rs`).
+- Not started: account concurrency, debounce, event batching.
   Registration refuses these options.
 
 ### M2 — Cron, signals, lifecycle (partial)

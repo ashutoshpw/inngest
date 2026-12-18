@@ -310,6 +310,20 @@ const finishTimeout = inngest.createFunction(
   },
 );
 
+// singleton (skip): while a run holds the lock for its key, events with the
+// same key start no run (Go executor.schedule, SingletonModeSkip).
+const singletonSkip = inngest.createFunction(
+  {
+    id: "singleton-skip",
+    triggers: [{ event: "e2e/singleton" }],
+    singleton: { key: "event.data.user", mode: "skip" },
+  },
+  async ({ event, step }) => {
+    await step.sleep("hold", "2s");
+    return { user: event.data.user };
+  },
+);
+
 // step.waitForSignal: WaitForSignal opcode -> pause keyed by the signal ID,
 // resumed by POST /v1/signals (Go executor.ResumeSignal) with
 // {signal, data}, or by its timeout with null. step.sendSignal calls that
@@ -394,6 +408,7 @@ export const functions = [
   invokerTimeout,
   cancellable,
   finishTimeout,
+  singletonSkip,
   failing,
   signalWaiter,
   signalWaiterTimeout,
