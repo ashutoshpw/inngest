@@ -413,7 +413,8 @@ async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext)
 /// Fires due cron ticks until shutdown, re-syncing the schedules with the
 /// registered functions at start and then every `CRON_HEALTH_CHECK_INTERVAL`
 /// (Go: InitializeCrons, then the periodic cron health check that re-syncs a
-/// schedule whose queue item is missing). Errors are logged and retried.
+/// schedule whose queue item is missing), and runs the functions of debounces
+/// whose timeout has passed. Errors are logged and retried.
 async fn cron_loop(db: SqlitePool, shutdown: ShutdownContext) {
     let work = async {
         let mut last_sync: Option<Instant> = None;
@@ -427,6 +428,10 @@ async fn cron_loop(db: SqlitePool, shutdown: ShutdownContext) {
             }
             if let Err(error) = crate::cron::fire_due(&db, now).await {
                 eprintln!("inngest-service: cron: {error}");
+            }
+            // Go's KindDebounce queue items, polled with the cron schedules.
+            if let Err(error) = crate::debounce::fire_due(&db, now).await {
+                eprintln!("inngest-service: debounce: {error}");
             }
             tokio::time::sleep(CRON_POLL_INTERVAL).await;
         }

@@ -370,6 +370,8 @@ impl Harness {
                 .unwrap()
         );
         session.start_dispatcher();
+        // Also fires due debounces.
+        session.start_cron_scheduler();
         session.set_retry_backoff_divisor(backoff_divisor);
         session.set_queue_workers(workers);
         session
@@ -404,25 +406,33 @@ impl Harness {
                 "headers":{}, "capabilities":{}}),
         )
         .await;
-        http_post(
-            addr,
-            "/e/event-key",
-            json!({"id":"evt-1", "name":"svc/event", "data":trigger_data}),
-        )
-        .await;
+        // A null `trigger_data` sends no event: for functions whose first
+        // event starts no run (debounce).
+        if !trigger_data.is_null() {
+            http_post(
+                addr,
+                "/e/event-key",
+                json!({"id":"evt-1", "name":"svc/event", "data":trigger_data}),
+            )
+            .await;
+        }
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect(&format!("sqlite://{}", sqlite.display()))
             .await
             .unwrap();
-        let payload: String = sqlx::query_scalar("SELECT payload FROM native_outbox LIMIT 1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        let run_id = ScheduleSourceV1::from_bytes(payload.as_bytes())
-            .unwrap()
-            .identity
-            .run_id;
+        let run_id = if trigger_data.is_null() {
+            String::new()
+        } else {
+            let payload: String = sqlx::query_scalar("SELECT payload FROM native_outbox LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            ScheduleSourceV1::from_bytes(payload.as_bytes())
+                .unwrap()
+                .identity
+                .run_id
+        };
         Self {
             addr,
             pool,
@@ -3593,5 +3603,161 @@ async fn singleton_cancel_cancels_the_running_instance_and_starts_the_new_one() 
     let body = harness.wait_run_status(&second, "completed").await;
     assert_eq!(body["output"], json!({"done": true}), "{body}");
     assert_eq!(singleton_locks(&harness).await, Vec::<String>::new());
+    harness.shutdown().await;
+}
+
+async fn wait_runs(harness: &Harness, count: usize) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let runs = scheduled_runs(harness).await;
+        if runs.len() >= count {
+            return runs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "only {} of {count} runs were scheduled",
+            runs.len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn debounce_rows(harness: &Harness) -> (i64, i64) {
+    let debounces: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_debounces")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    let pointers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_debounce_pointers")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    (debounces, pointers)
+}
+
+#[tokio::test]
+async fn debounce_runs_the_function_once_with_the_last_event() {
+    // Go Debounce: each event replaces the debounced one and pushes the end of
+    // the period out; the function then runs once, with the last event, after
+    // the period (plus Go's 50ms buffer and 1s).
+    let flight: Arc<Flight> = Default::default();
+    let harness = Harness::start_custom(
+        flight_stub(flight.clone(), Duration::from_millis(50)),
+        None,
+        1,
+        4,
+        json!({"debounce": {"period": "1s"}}),
+        serde_json::Value::Null,
+        |_| vec![],
+    )
+    .await;
+    let started = std::time::Instant::now();
+    for user in ["u1", "u2", "u3"] {
+        harness.send("svc/event", json!({"user": user})).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(scheduled_runs(&harness).await.is_empty(), "no run yet");
+    assert_eq!(debounce_rows(&harness).await, (1, 1));
+    let runs = wait_runs(&harness, 1).await;
+    // Last event at ~0.4s + 1s period + 1.05s.
+    assert!(
+        started.elapsed() >= Duration::from_millis(2_300),
+        "{:?}",
+        started.elapsed()
+    );
+    harness.wait_run_status(&runs[0], "completed").await;
+    // Only the last event reached the function; all three were recorded.
+    let begun: Vec<String> = flight
+        .begun
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(user, _)| user.clone())
+        .collect();
+    assert_eq!(begun, vec!["u3".to_owned()]);
+    assert_eq!(debounce_rows(&harness).await, (0, 0));
+    let events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_name = 'svc/event'")
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 3);
+    assert_eq!(scheduled_runs(&harness).await.len(), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn debounce_key_debounces_each_key_value_separately() {
+    let flight: Arc<Flight> = Default::default();
+    let harness = Harness::start_custom(
+        flight_stub(flight.clone(), Duration::from_millis(50)),
+        None,
+        1,
+        4,
+        json!({"debounce": {"period": "1s", "key": "event.data.user"}}),
+        serde_json::Value::Null,
+        |_| vec![],
+    )
+    .await;
+    for (user, n) in [("u1", 1), ("u2", 2), ("u1", 3)] {
+        harness
+            .send("svc/event", json!({"user": user, "n": n}))
+            .await;
+    }
+    assert_eq!(debounce_rows(&harness).await, (2, 2));
+    let runs = wait_runs(&harness, 2).await;
+    for run in &runs {
+        harness.wait_run_status(run, "completed").await;
+    }
+    let mut data: Vec<(String, i64)> = Vec::new();
+    for payload in sqlx::query_scalar::<_, String>("SELECT payload FROM native_outbox")
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap()
+    {
+        let source = ScheduleSourceV1::from_bytes(payload.as_bytes()).unwrap();
+        data.push((
+            source.event.data["user"].as_str().unwrap().to_owned(),
+            source.event.data["n"].as_f64().unwrap() as i64,
+        ));
+    }
+    data.sort();
+    assert_eq!(data, vec![("u1".to_owned(), 3), ("u2".to_owned(), 2)]);
+    assert_eq!(debounce_rows(&harness).await, (0, 0));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn debounce_timeout_stops_events_from_postponing_the_run_forever() {
+    // Go: the debounce's lifetime is capped by `timeout`; an event that would
+    // push the end of the period past it only extends it to the timeout.
+    let flight: Arc<Flight> = Default::default();
+    let harness = Harness::start_custom(
+        flight_stub(flight.clone(), Duration::from_millis(50)),
+        None,
+        1,
+        4,
+        json!({"debounce": {"period": "6s", "timeout": "2s"}}),
+        serde_json::Value::Null,
+        |_| vec![],
+    )
+    .await;
+    let mut last_event = std::time::Instant::now();
+    for _ in 0..5 {
+        harness.send("svc/event", json!({"user": "u"})).await;
+        last_event = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if !scheduled_runs(&harness).await.is_empty() {
+            break;
+        }
+    }
+    let runs = wait_runs(&harness, 1).await;
+    // Without the timeout the run could not start before 6s + 1.05s after the
+    // last event.
+    assert!(
+        last_event.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        last_event.elapsed()
+    );
+    harness.wait_run_status(&runs[0], "completed").await;
     harness.shutdown().await;
 }

@@ -76,6 +76,8 @@ pub(crate) struct FunctionSchedule {
     pub(crate) timeouts: Option<Value>,
     /// Go inngest.Function.Singleton.
     pub(crate) singleton: Option<crate::singleton::Singleton>,
+    /// Go inngest.Function.Debounce.
+    pub(crate) debounce: Option<crate::debounce::Debounce>,
 }
 
 impl FunctionSchedule {
@@ -152,7 +154,7 @@ pub async fn accept(
         &event,
         now_ms,
         idempotency_now_ms,
-        None,
+        RunOrigin::Event,
     )
     .await?;
 
@@ -219,6 +221,17 @@ fn event_map(event: &EventInput) -> Value {
     Value::Object(map)
 }
 
+/// What a scheduled run was started by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunOrigin<'a> {
+    /// An event (also a step.invoke's event).
+    Event,
+    /// A cron tick of this expression.
+    Cron(&'a str),
+    /// A debounce that fired (Go PreventDebounce and PreventRateLimit).
+    Debounced,
+}
+
 /// Creates a run, its status and its schedule outbox row for each function,
 /// skipping a function that already ran for this event ID (Go: the
 /// function-scoped 24-hour event idempotency key).
@@ -229,7 +242,7 @@ async fn schedule_runs(
     event: &EventInput,
     now_ms: i64,
     idempotency_now_ms: i64,
-    cron: Option<&str>,
+    origin: RunOrigin<'_>,
 ) -> Result<(), IntakeError> {
     let internal_id_text = ulid_string(internal_id);
     // An outbox becomes eligible at receipt time. The immutable source keeps
@@ -239,6 +252,38 @@ async fn schedule_runs(
     for schedule in schedules {
         let run_id = random_ulid(now_ms)?;
         let run_id_text = ulid_string(&run_id);
+        // Go executor.schedule: a debounced function's event only creates or
+        // updates its debounce (after the rate limit, which judges every
+        // event). The run is scheduled when the debounce fires (`debounced`:
+        // Go PreventDebounce and PreventRateLimit).
+        if origin != RunOrigin::Debounced
+            && let Some(debounce) = &schedule.debounce
+        {
+            if let Some(rate_limit) = &schedule.rate_limit
+                && !crate::flow::rate_limit_admits(
+                    &mut *transaction,
+                    &schedule.function_id,
+                    rate_limit,
+                    &event_map(event),
+                    now_ms,
+                )
+                .await
+                .map_err(|_| error(500, "could not check the function rate limit"))?
+            {
+                continue;
+            }
+            crate::debounce::debounce(
+                &mut *transaction,
+                &schedule.function_id,
+                debounce,
+                &event_map(event),
+                internal_id,
+                now_ms,
+            )
+            .await
+            .map_err(|_| error(500, "could not debounce the event"))?;
+            continue;
+        }
         // BEGIN IMMEDIATE serializes this insert with other intake processes;
         // the unique key then mirrors Go's function-scoped 24-hour idempotency.
         let claimed = sqlx::query(
@@ -267,7 +312,8 @@ async fn schedule_runs(
         }
         // Go executor.schedule: a rate-limited event starts no run. The
         // dedupe row is released so a later send of the event is judged anew.
-        if let Some(rate_limit) = &schedule.rate_limit
+        if origin != RunOrigin::Debounced
+            && let Some(rate_limit) = &schedule.rate_limit
             && !crate::flow::rate_limit_admits(
                 &mut *transaction,
                 &schedule.function_id,
@@ -358,7 +404,10 @@ async fn schedule_runs(
         .bind(schedule.function_version)
         .bind(internal_id.as_slice())
         .bind(WORKSPACE_ID)
-        .bind(cron)
+        .bind(match origin {
+            RunOrigin::Cron(expression) => Some(expression),
+            _ => None,
+        })
         .execute(&mut *transaction)
         .await
         .map_err(|_| error(500, "could not persist scheduled run"))?;
@@ -467,7 +516,46 @@ pub(crate) async fn schedule_cron(
         &event,
         now_ms,
         now_ms,
-        Some(tick.expression),
+        RunOrigin::Cron(tick.expression),
+    )
+    .await
+}
+
+/// Go `handleDebounce` -> `Schedule` with `PreventDebounce` and
+/// `PreventRateLimit`: schedules the run of a debounce that fired, with its
+/// last event. The event was recorded when it arrived.
+pub(crate) async fn schedule_debounced(
+    transaction: &mut SqliteConnection,
+    schedule: FunctionSchedule,
+    internal_id: &[u8; 16],
+    event: &Value,
+    now_ms: i64,
+) -> Result<(), IntakeError> {
+    prune_expired_function_event_keys(transaction, now_ms).await?;
+    let event = EventInput {
+        external_id: event
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        name: event
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        data: event.get("data").cloned().unwrap_or(Value::Null),
+        user: event.get("user").cloned().unwrap_or(Value::Null),
+        version: event.get("v").and_then(Value::as_str).map(str::to_owned),
+        timestamp_ms: event.get("ts").and_then(Value::as_i64).unwrap_or(now_ms),
+    };
+    schedule_runs(
+        transaction,
+        vec![schedule],
+        internal_id,
+        &event,
+        now_ms,
+        now_ms,
+        RunOrigin::Debounced,
     )
     .await
 }
@@ -561,7 +649,7 @@ pub(crate) async fn publish_invoke(
                 &event,
                 now_ms,
                 now_ms,
-                None,
+                RunOrigin::Event,
             )
             .await
             {
@@ -773,7 +861,7 @@ pub(crate) fn select_function_schedule(
     app_id: String,
     function: &Map<String, Value>,
 ) -> Result<FunctionSchedule, IntakeError> {
-    const SUPPORTED_FUNCTION_FIELDS: [&str; 12] = [
+    const SUPPORTED_FUNCTION_FIELDS: [&str; 13] = [
         "id",
         "fv",
         "name",
@@ -786,6 +874,7 @@ pub(crate) fn select_function_schedule(
         "priority",
         "timeouts",
         "singleton",
+        "debounce",
     ];
     if function
         .keys()
@@ -877,7 +966,15 @@ pub(crate) fn select_function_schedule(
                 .ok_or_else(|| error(500, "invalid registered singleton configuration"))?,
         ),
     };
+    let debounce = match function.get("debounce") {
+        None | Some(Value::Null) => None,
+        Some(config) => Some(
+            crate::debounce::Debounce::from_config(config)
+                .ok_or_else(|| error(500, "invalid registered debounce configuration"))?,
+        ),
+    };
     Ok(FunctionSchedule {
+        debounce,
         singleton,
         timeouts,
         priority,

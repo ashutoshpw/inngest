@@ -310,6 +310,17 @@ const finishTimeout = inngest.createFunction(
   },
 );
 
+// debounce: the run starts once the event stream for its key has been quiet
+// for the period, with the last event (Go debounce.Debounce).
+const debounced = inngest.createFunction(
+  {
+    id: "debounced",
+    triggers: [{ event: "e2e/debounce" }],
+    debounce: { key: "event.data.user", period: "1s" },
+  },
+  async ({ event }) => ({ user: event.data.user, n: event.data.n }),
+);
+
 // singleton (skip): while a run holds the lock for its key, events with the
 // same key start no run (Go executor.schedule, SingletonModeSkip).
 const singletonSkip = inngest.createFunction(
@@ -408,6 +419,7 @@ export const functions = [
   invokerTimeout,
   cancellable,
   finishTimeout,
+  debounced,
   singletonSkip,
   failing,
   signalWaiter,

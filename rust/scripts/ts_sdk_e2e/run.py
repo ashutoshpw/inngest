@@ -445,6 +445,30 @@ def main() -> int:
         dropped_duplicates("idempotency", "e2e/idempotent")
         # Singleton (skip) keyed by user: u1,u1,u1,u2 -> one run per user.
         dropped_duplicates("singleton", "e2e/singleton")
+        # Debounce 1s keyed by user: u1 x3 then u2 -> one run per user, each
+        # with the last event of its key.
+        try:
+            before = set(run_ids())
+            for user, n in (("u1", 1), ("u1", 2), ("u1", 3), ("u2", 1)):
+                send("e2e/debounce", {"user": user, "n": n})
+                time.sleep(0.1)
+            started = wait_for(lambda: (set(run_ids()) - before) if len(set(run_ids()) - before) >= 2 else None,
+                               "two debounced runs", 30)
+            time.sleep(3)
+            started = set(run_ids()) - before
+            finals = []
+            for rid in sorted(started):
+                def done(rid=rid):
+                    s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                    j = json.loads(body)
+                    return j if s == 200 and j["status"] in ("completed", "failed") else None
+                finals.append(wait_for(done, "debounce terminal", 30))
+            outputs = sorted((f["output"]["user"], f["output"]["n"]) for f in finals)
+            print(f"[debounce] runs {outputs}")
+            good = outputs == [("u1", 3), ("u2", 1)] and all(f["status"] == "completed" for f in finals)
+            results["debounce"] = ("PASS" if good else f"FAIL outputs={outputs}") + f" runs={sorted(started)}"
+        except Exception as e:  # noqa: BLE001
+            results["debounce"] = f"FAIL {e}"
         # Priority 600s for event.data.hi: with concurrency 1, "first" takes the
         # slot, then the later "high" event runs before the earlier "low" one.
         try:

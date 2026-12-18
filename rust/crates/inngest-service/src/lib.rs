@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod cron;
+mod debounce;
 mod expression;
 mod flow;
 pub mod gcra;
@@ -278,6 +279,8 @@ struct ParsedFunction {
     timeouts: Option<Value>,
     /// Go inngest.Function.Singleton, canonical `{key?, mode}`.
     singleton: Option<Value>,
+    /// Go inngest.Function.Debounce, canonical `{key?, period, timeout?}`.
+    debounce: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -421,7 +424,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
                 "singleton",
             ],
         )?;
-        for field in ["debounce", "checkpoint", "batchEvents"] {
+        for field in ["checkpoint", "batchEvents"] {
             if function.get(field).is_some_and(|value| !value.is_null()) {
                 return Err("M1 does not support function execution options");
             }
@@ -525,6 +528,9 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
         let singleton = singleton::parse(function.get("singleton"), |fields| {
             reject_aliases(fields, &["key", "mode"])
         })?;
+        let debounce = debounce::parse(function.get("debounce"), |fields| {
+            reject_aliases(fields, &["key", "period", "timeout"])
+        })?;
         functions.push(ParsedFunction {
             slug: slug.to_owned(),
             name: name.to_owned(),
@@ -543,6 +549,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             priority,
             timeouts,
             singleton,
+            debounce,
         });
     }
 
@@ -943,6 +950,9 @@ fn canonical_function(function: &ParsedFunction, id: &str, version: i64) -> Stri
     }
     if let Some(singleton) = &function.singleton {
         config.insert("singleton".to_owned(), singleton.clone());
+    }
+    if let Some(debounce) = &function.debounce {
+        config.insert("debounce".to_owned(), debounce.clone());
     }
     let mut step = Map::new();
     step.insert("id".to_owned(), json!(function.step.id));
@@ -1768,6 +1778,57 @@ mod tests {
         let keyed = json!({"key": "event.data.user", "mode": "cancel"});
         assert_eq!(register(keyed.clone()).await, StatusCode::OK);
         assert_eq!(config(&state).await["singleton"], keyed);
+        state.close().await;
+    }
+
+    #[tokio::test]
+    async fn debounce_registers_as_go_inngest_debounce() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state(&valkey, &directory).await;
+        let router = state.router();
+        let register = |debounce: Value| {
+            let router = router.clone();
+            async move {
+                let mut request: Value = serde_json::from_str(&registration_body()).unwrap();
+                request["functions"][0]["debounce"] = debounce;
+                router
+                    .oneshot(authenticated_request(
+                        "POST",
+                        "/fn/register",
+                        Some(&request.to_string()),
+                    ))
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        for rejected in [
+            json!({}),
+            json!({"period": "500ms"}),
+            json!({"period": "169h"}),
+            json!({"period": "soon"}),
+            json!({"period": 5}),
+            json!({"period": "5s", "key": 1}),
+            json!({"period": "5s", "key": "event.data."}),
+            json!({"period": "5s", "timeout": 3}),
+            json!({"Period": "5s"}),
+            json!("5s"),
+        ] {
+            assert_eq!(
+                register(rejected.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{rejected}"
+            );
+        }
+        let accepted = json!({"key": "event.data.user", "period": "5s", "timeout": "1m"});
+        assert_eq!(register(accepted.clone()).await, StatusCode::OK);
+        let config: String = sqlx::query_scalar("SELECT config FROM functions")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["debounce"], accepted);
         state.close().await;
     }
 
