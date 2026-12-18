@@ -1,11 +1,12 @@
 # Rust service migration runtime
 
-This crate provides the standalone Rust service foundation, bounded M2
-event intake and authenticated native run-status reads. It is an unreleased migration artifact. It does not consume
-the schedule outbox or execute SDK functions. SQLite migration ownership must
-be sequential; the offline Go/Rust reopen proof does not permit concurrent
-migration owners. M1/M2 do not claim zero-config development parity or
-production ownership transfer.
+This crate is the standalone Rust service: registration, event intake, the
+schedule outbox, a queue worker that calls SDKs through `sdk-transport` and
+saves step state through `native-step-state`, pauses (waitForEvent, invoke,
+cancelOn), retries and native run status. It is an unreleased migration
+artifact. SQLite migration ownership must be sequential: the Rust and Go
+binaries must not open the same database concurrently. Porting progress is
+tracked in `.agents/tasks/2026-10-26/01-rust-core-migration/`.
 
 ## Build and tests
 
@@ -156,24 +157,19 @@ are deduplicated for 24 hours by caller event ID, or by the normalized internal
 ULID when the caller omits an ID. Unsupported wildcard/expression
 triggers, WebSocket step URIs, Connect apps, sessions, unsupported execution
 features, oversized bodies, and missing event-key configuration reject before
-durable event/run writes. The M2 queue consumer and SDK execution remain held
-until their implementation and integrated fault tests are independently accepted.
-
+durable event/run writes. 
 The event body limit is 64 KiB. Timestamps admit January 1, 1980 through
 January 1, 2100 inclusive; absent or zero timestamps use receipt time. Field
 aliases follow the bounded Go event profile, while distinct aliases and exact
 duplicate keys in the event or direct metadata object return 400 before writes.
 Arbitrary nested data/user maps retain their existing duplicate-key behavior.
 
-The inactive `schedule_dispatch::prepare_next` library claims with Valkey TIME,
-persists an immutable prepared witness under SQL ownership and checks its source
-binding before exposing it. It sends no schedule effect and starts no worker.
-Native schema version 3 stores witnesses, fenced claims, uncertainty and
-permanent recovery blocks. Native version 4 adds immutable operation intents,
-controlled replacement and retained source/run associations for ownership
-recovery. These library components do not activate a worker. The integrated
-ownership sender, continuation and runtime fault gates remain open. Prior
-experimental version-4 layouts are refused; no in-place upgrade is provided.
+The schedule outbox is claimed with Valkey TIME and persisted as an immutable
+prepared witness under SQL ownership (`schedule_dispatch`); the queue worker
+then runs the function against its SDK. Native schema version 3 stores witnesses,
+fenced claims, uncertainty and recovery blocks; version 4 adds operation intents
+and retained source/run associations; later versions add pauses and
+cancellations (see `native_migrations/`).
 
 ## Native run status
 
@@ -187,9 +183,8 @@ last honest status; it does not invent a failed function result.
 Malformed IDs return 400, missing runs 404 and authentication failure 401.
 Unavailable or inconsistent dependent state returns a redacted 503. Reads use
 a bounded read-only SQLite snapshot and make no SDK or Valkey request.
-Finalization reconciliation is true only after its persisted T4 marker; the
-current binary does not yet execute the terminal workflow. This endpoint does
-not establish Go history or trace-backed v2 API parity.
+This endpoint is a native development view; it is not the Go history or
+trace-backed v2 API.
 
 ## Migration and lifecycle
 
@@ -201,8 +196,7 @@ version-0 sentinel and versions 1–5. Existing ledgers missing that sentinel or
 containing incompatible same-version schema are refused for explicit offline
 adoption rather than silently rewritten. Migration refusal occurs before changing the
 existing journal mode; WAL is enabled only after migration succeeds. The binary
-build embeds verified repository Lua compatibility inputs and launches no Go
-runtime. Transitional Go fixture/readback tools are still present and must be
-removed at the final zero-Go gate. SIGINT/SIGTERM is handled during dependency
+build embeds the repository Go Lua scripts it executes (`native-step-state/build.rs`)
+and launches no Go runtime. Go fixture/readback helpers remain for oracle tests. SIGINT/SIGTERM is handled during dependency
 startup and serving. Serving drain and owned-resource cleanup share a deadline
 that starts on shutdown; it does not limit healthy process uptime.
