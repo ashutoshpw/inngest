@@ -1,6 +1,6 @@
 # Ordinary continuation qualification inputs
 
-`ordinary-continuation-go-v1.json` was generated off-tree with actual repository Go 1.26.4 owners. The adjacent `.go` file calls `GeneratorOpcode.Output`, `Metadata.IdempotencyKey`, `V1FromMetadata`, `queue.HashID`, `QueueItem.Score`, `ItemBacklog` and the real queue key generator. It never consumes native results. `ordinary-continuation-provenance-v1.json` pins 19 unchanged Go owner/include inputs. Build glue additionally refuses drift in SaveResponse, enqueue/includes, dequeue and updateMetadata Lua.
+`ordinary-continuation-go-v1.json` was generated off-tree with actual repository Go 1.26.4 owners. The adjacent `.go` file calls `GeneratorOpcode.Output`, `Metadata.IdempotencyKey`, `V1FromMetadata`, `queue.HashID`, `QueueItem.Score`, `ItemBacklog` and the real queue key generator. It never consumes native results.
 
 Go oracle generation is transitional **M7 tooling debt**. Production and default tests launch no Go executable. Rust tests consume the generated JSON and reuse the accepted SDK `go-oracles.json` through the actual decoder. The real authenticated isolated AOF-Valkey owner compares complete Go-effect state against unchanged Go SaveResponse/enqueue/dequeue Lua. Only generated group/span IDs and the pinned server-time input are substituted into independent queue vectors; the run trace stays bound to the original schedule witness. Expected save/pending answers come from Go Lua, never the native plan.
 

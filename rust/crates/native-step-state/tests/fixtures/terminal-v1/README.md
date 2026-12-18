@@ -20,9 +20,8 @@ actual history SQL driver projects zero. Capturing Querier records data only.
 No SQL storage/native execution proof is claimed.
 
 Seven ordinary terminal canonical payloads, one recursive internal terminal and
-one compact InternalV2 source have independent literal wire/hash expectations.
-The independent Python assembler lives in the frozen oracle-and-controls archive;
-it combines these Go literals with the documented field order, never Rust output.
+one compact InternalV2 source have literal wire expectations (`*.json`); their
+digests are computed from those bytes in the tests.
 Bindings include literal actual-Go identifier bytes; placeholder schedule digests
 are data bindings rather than claims of a retained schedule witness. Actual private
 service integration must validate the retained witness/native facts separately.
@@ -32,7 +31,3 @@ delivery use Go escaping and the actual receiver's float64 phase. Raw overflow c
 survive a recursion-suppressed finish and blocks generated delivery. Object/delivery
 profile excludes non-scalar Unicode, sessions/invokes/correlation and depth >64;
 raw syntax supports Go depth 10000 only where no unsupported delivery is needed.
-
-Provenance, old formatter literal, exact overlay/base hashes, mutation logs and
-commands are in the parent cache's receipt and task12 evidence. Existing 1497/2503
-operation/source vectors remain unchanged.

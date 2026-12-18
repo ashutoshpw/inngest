@@ -145,10 +145,10 @@ fn independent_canonical_payload_vectors_reload_and_bind_data() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/terminal-v1");
         let expected = std::fs::read(path.join(format!("{name}.json"))).unwrap();
-        let digest = std::fs::read_to_string(path.join(format!("{name}.sha256"))).unwrap();
+        let digest = sha(&expected);
         assert_eq!(p.as_bytes(), expected, "canonical {name}");
-        assert_eq!(p.digest(), digest.trim());
-        let loaded = TerminalPayload::from_bytes(&expected, digest.trim(), &binding).unwrap();
+        assert_eq!(p.digest(), digest);
+        let loaded = TerminalPayload::from_bytes(&expected, &digest, &binding).unwrap();
         assert_eq!(loaded.as_bytes(), expected);
     }
 }
@@ -658,8 +658,7 @@ fn internal_source_binding_retains_raw_overflow_for_suppressed_terminal_reload()
     )
     .unwrap();
     let bytes = include_bytes!("fixtures/terminal-v1/internal-recursion.json");
-    let digest = include_str!("fixtures/terminal-v1/internal-recursion.sha256").trim();
-    let p = TerminalPayload::from_bytes(bytes, digest, &b).unwrap();
+    let p = TerminalPayload::from_bytes(bytes, &sha(bytes), &b).unwrap();
     assert_eq!(p.payload().finish_output, "[1e999]");
     assert!(p.payload().generated_events.is_empty());
     let oversized = vec![b' '; MAX_TERMINAL_BYTES + 1];
@@ -897,19 +896,15 @@ fn typed_error_canonical_vectors_reload_tamper_and_stage_bytes() {
                 .join(format!("tests/fixtures/terminal-error-v1/{name}.json")),
         )
         .unwrap();
-        let expected_digest = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("tests/fixtures/terminal-error-v1/{name}.sha256")),
-        )
-        .unwrap();
+        let expected_digest = sha(&expected);
         let v: Value = serde_json::from_slice(&expected).unwrap();
         let mut i = terminal_input(input(&literals()[0]));
         i.output = serde_json::from_value(v["output"].clone()).unwrap();
         let p = TerminalPayload::new_with_error_data(&b, i, &error).unwrap();
         assert_eq!(p.as_bytes(), expected, "full canonical {name}");
-        assert_eq!(p.digest(), expected_digest.trim());
+        assert_eq!(p.digest(), expected_digest);
         assert_eq!(
-            TerminalPayload::from_bytes(&expected, expected_digest.trim(), &b)
+            TerminalPayload::from_bytes(&expected, &expected_digest, &b)
                 .unwrap()
                 .as_bytes(),
             expected

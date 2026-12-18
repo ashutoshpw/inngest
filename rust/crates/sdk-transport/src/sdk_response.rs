@@ -1,6 +1,4 @@
 //! Pure, inactive M2 response boundary. No checkpoint, queue or terminal effects.
-// Selectively adapted from donor sdk_response.rs (SHA-256
-// 25f64365a71df4aeec71e4600225c3f312a817b0ac7de653af87ce9fce5fdfd9).
 // Go owners: httpdriver/{parse,httpdriver}.go and state/{opcode,driver_response}.go.
 use crate::sdk_http::{MAX_SDK_RESPONSE_BODY_SIZE, SdkHttpResponse};
 use serde::{Deserialize, Serialize};

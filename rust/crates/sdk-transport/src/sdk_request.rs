@@ -1,6 +1,4 @@
-// Adapted from the preserved inactive runtime, HEAD 5a451ff9362f252be22461d00ad57c9d98775501.
-// Source SHA-256: e2acbb71c93628c8766c754758978983db9bbf0439593e5efef518a5c7fb9f17
-// See SOURCE-INVENTORY.json for provenance; old test receipts do not qualify this source.
+// Go owner: pkg/execution/driver (Request.MarshalV1).
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;

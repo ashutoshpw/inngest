@@ -1,6 +1,4 @@
-// Adapted from the preserved inactive runtime, HEAD 5a451ff9362f252be22461d00ad57c9d98775501.
-// Source SHA-256: c9355c541c7727d30e4879c1d58e1f14cb126ebece5afa74fed052ecae9008a9
-// See SOURCE-INVENTORY.json for provenance; old test receipts do not qualify this source.
+// Go owners: pkg/backoff (TableBackoff), pkg/dateutil (Retry-After parsing).
 const BACKOFF_MS: [i64; 10] = [
     15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 1_200_000, 2_400_000, 3_600_000, 7_200_000,
 ];

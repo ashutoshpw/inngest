@@ -1,6 +1,6 @@
 // Source baseline: inngest PR22, Git a22468200, src/runtime.rs; source notices retained.
 use crate::{
-    ENQUEUE_LUA, ENQUEUE_SHA1, EnqueueRequest, PreparationError, SAVE_LUA, SAVE_SHA1, SaveRequest,
+    ENQUEUE_LUA, EnqueueRequest, PreparationError, SAVE_LUA, SaveRequest, enqueue_sha1, save_sha1,
 };
 use redis::IntoConnectionInfo;
 use serde::{Deserialize, Serialize};
@@ -244,7 +244,8 @@ impl Runtime {
             }
             c
         };
-        let result = match self.command::<i64>(ctx, &command("EVALSHA", ENQUEUE_SHA1.as_bytes())) {
+        let result = match self.command::<i64>(ctx, &command("EVALSHA", enqueue_sha1().as_bytes()))
+        {
             Err(f) if f.class == "NOSCRIPT" => self.command(ctx, &command("EVAL", ENQUEUE_LUA)),
             result => result,
         };
@@ -306,7 +307,7 @@ impl Runtime {
                 .arg(request.metadata_delta);
             c
         };
-        match self.command(ctx, &command("EVALSHA", SAVE_SHA1.as_bytes())) {
+        match self.command(ctx, &command("EVALSHA", save_sha1().as_bytes())) {
             Err(f) if f.class == "NOSCRIPT" => self.command(ctx, &command("EVAL", SAVE_LUA)),
             result => result,
         }

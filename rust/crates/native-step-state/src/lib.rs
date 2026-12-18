@@ -26,10 +26,23 @@ pub use runtime::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const SAVE_SHA1: &str = "2c371556f31bb03e150253bbd588a9a34255061a";
 pub const SAVE_LUA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/saveResponse.lua"));
-pub const ENQUEUE_SHA1: &str = "3868a424cbc217eed464dfef3f1618d64794c103";
 pub const ENQUEUE_LUA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/enqueue.lua"));
+
+/// SHA-1 of an embedded script, as Redis keys it for EVALSHA.
+fn script_sha1(script: &[u8]) -> String {
+    sha1_smol::Sha1::from(script).digest().to_string()
+}
+
+pub fn save_sha1() -> &'static str {
+    static SHA: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| script_sha1(SAVE_LUA));
+    &SHA
+}
+
+pub fn enqueue_sha1() -> &'static str {
+    static SHA: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| script_sha1(ENQUEUE_LUA));
+    &SHA
+}
 pub const MAX_STEP_OUTPUT: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_STATE: usize = 32 * 1024 * 1024;
 

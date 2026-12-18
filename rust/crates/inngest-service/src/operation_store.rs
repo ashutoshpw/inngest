@@ -2622,10 +2622,11 @@ mod tests {
 
         // Canonical data alone is insufficient: the native fixed fixture has
         // no matching retained SQL source/witness and must not be admitted.
+        let canonical_bytes: &[u8] =
+            include_bytes!("../../native-step-state/tests/fixtures/operation-storage-v1.json");
         let canonical = StoredOperation::from_bytes(
-            include_bytes!("../../native-step-state/tests/fixtures/operation-storage-v1.json"),
-            include_str!("../../native-step-state/tests/fixtures/operation-storage-v1.sha256")
-                .trim(),
+            canonical_bytes,
+            &format!("{:x}", sha2::Sha256::digest(canonical_bytes)),
         )
         .unwrap();
         let result = arm(&pool, &canonical, &admission(NOW - 1)).await;

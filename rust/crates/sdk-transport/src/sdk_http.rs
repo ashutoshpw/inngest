@@ -1,6 +1,4 @@
-// Adapted from the preserved inactive runtime, HEAD 5a451ff9362f252be22461d00ad57c9d98775501.
-// Source SHA-256: 6e4fd70eee4c3eee3e6b7fe8c288f7acc1de94b271640ce24c85e5254b3e2617
-// See SOURCE-INVENTORY.json for provenance; old test receipts do not qualify this source.
+// Go owners: pkg/execution/driver/httpdriver (request/response handling), pkg/execution/exechttp (signing).
 use crate::retry::parse_retry_after_ms;
 use crate::sdk_request::{
     InitialRequest, ReplayRequest, initial_request_body, replay_request_body,
