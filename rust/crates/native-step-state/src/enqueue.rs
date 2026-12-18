@@ -223,6 +223,8 @@ pub(crate) struct StartConfig<'a> {
     pub carrier: &'a str,
     pub scheduled_at_ms: i64,
     pub max_attempts: u32,
+    /// Go Function.RunPriorityFactor, in seconds.
+    pub priority_factor: i64,
 }
 
 impl EnqueueRequest {
@@ -254,9 +256,15 @@ impl EnqueueRequest {
         let stored_id = hash_id(&format!("{}:{logical_key}", id.function_id));
         let run_start = ulid_time(&id.run_id).ok_or(PreparationError::InvalidConfiguration)?;
         let at_ms = d.scheduled_at_ms.max(run_start);
+        // Go GetPriorityFactor: seconds -> milliseconds. QueueItem.Score takes it
+        // off the run start time, and Enqueue then takes it off AtMS.
+        let priority = d
+            .priority_factor
+            .checked_mul(1000)
+            .ok_or(PreparationError::InvalidConfiguration)?;
 
         // Mirror QueueItem.Score's two-second future gate using the producer's
-        // first clock sample. Start jobs have no priority factor in this profile.
+        // first clock sample.
         let producer = clock()?;
         let producer_ms = i64::try_from(producer.as_millis())
             .map_err(|_| PreparationError::InvalidConfiguration)?;
@@ -264,6 +272,8 @@ impl EnqueueRequest {
             at_ms
         } else {
             run_start
+                .checked_sub(priority)
+                .ok_or(PreparationError::InvalidConfiguration)?
         };
 
         // EnqueueItem samples time after receiving the score. An already-due
@@ -279,7 +289,10 @@ impl EnqueueRequest {
         } else {
             score_ms
         };
-        if [at_ms, score_ms, enqueued_ms, pointer_ms]
+        let stored_at_ms = at_ms
+            .checked_sub(priority)
+            .ok_or(PreparationError::InvalidConfiguration)?;
+        if [stored_at_ms, score_ms, enqueued_ms, pointer_ms]
             .iter()
             .any(|value| value.unsigned_abs() > (1_u64 << 53) - 1)
         {
@@ -289,7 +302,7 @@ impl EnqueueRequest {
         let event_ids = [d.event_id.to_owned()];
         let item = encode(&QueueItem {
             id: &stored_id,
-            at: at_ms,
+            at: stored_at_ms,
             wt: if before_enqueue { enqueued_ms } else { at_ms },
             function: &id.function_id,
             env: &id.env_id,
@@ -310,7 +323,7 @@ impl EnqueueRequest {
                     account: &id.account_id,
                     env: &id.env_id,
                     app: &id.app_id,
-                    pf: Some(0),
+                    pf: Some(d.priority_factor),
                 },
                 payload: Payload {
                     edge: Edge {
@@ -320,7 +333,7 @@ impl EnqueueRequest {
                     },
                 },
                 metadata: BTreeMap::from([("user-otel-ctx", d.carrier)]),
-                pf: Some(0),
+                pf: Some(d.priority_factor),
             },
         });
         let partition = encode(&Partition {
@@ -517,12 +530,19 @@ impl EnqueueRequest {
             return Err(PreparationError::InvalidConfiguration);
         }
         let id = &state.identity;
-        let priority = d
-            .priority_factor
-            .or(d.identifier_priority_factor)
-            .unwrap_or(0)
-            .checked_mul(1000)
-            .ok_or(PreparationError::InvalidConfiguration)?;
+        // Go GetPriorityFactor applies to start/edge items only. A step held
+        // for a time (the native sleep and wait successors, Go KindSleep and
+        // pause timeouts) keeps its wake time, so the factor never moves it.
+        let timed = d.run_at_ms.is_some() || d.hold_until_ms.is_some();
+        let priority = if timed {
+            0
+        } else {
+            d.priority_factor
+                .or(d.identifier_priority_factor)
+                .unwrap_or(0)
+                .checked_mul(1000)
+                .ok_or(PreparationError::InvalidConfiguration)?
+        };
         let run_at = d.run_at_ms.unwrap_or(d.now_ms);
         if run_at < d.now_ms {
             return Err(PreparationError::InvalidConfiguration);

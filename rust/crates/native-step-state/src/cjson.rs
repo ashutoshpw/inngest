@@ -27,7 +27,7 @@
 #[derive(Clone)]
 pub(crate) enum Value {
     String(String),
-    Integer(u32),
+    Integer(i64),
     Bool(bool),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),

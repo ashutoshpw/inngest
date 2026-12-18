@@ -206,6 +206,13 @@ pub(super) async fn match_generated(
                         let run = intake::ulid_string(&child);
                         let version = u32::try_from(schedule.function_version)
                             .map_err(|_| StoreError::InvalidSource)?;
+                        let priority_factor = Some(
+                            schedule.priority_factor(
+                                &serde_json::from_str(&g.delivery_event_json)
+                                    .map_err(|_| StoreError::InvalidSource)?,
+                            ),
+                        )
+                        .filter(|factor| *factor != 0);
                         let source = InternalSourceV2 {
                             v: 2,
                             identity: RunIdentity {
@@ -225,6 +232,7 @@ pub(super) async fn match_generated(
                                 step_uri: schedule.step_uri,
                                 retries: u32::try_from(schedule.retries)
                                     .map_err(|_| StoreError::InvalidSource)?,
+                                priority_factor,
                             },
                             event_json: g.delivery_event_json.clone(),
                             received_at_ms: now,

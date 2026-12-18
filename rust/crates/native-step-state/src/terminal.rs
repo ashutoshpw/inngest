@@ -212,7 +212,7 @@ impl TerminalBinding {
             || id.account_id != identity.account_id
             || id.env_id != identity.env_id
             || id.app_id != identity.app_id
-            || id.pf != 0
+            || id.pf != function.priority()
             || id.key
                 != format!(
                     "{}-{}",
@@ -461,6 +461,7 @@ impl InternalSourceV2 {
             _ => return Err(TerminalError::InvalidSource),
         };
         if self.v != 2
+            || !crate::schedule::PRIORITY_FACTOR_RANGE.contains(&self.function.priority())
             || p.v != 1
             || !projection::valid_run(&p.parent_run_id)
             || !(1..=MAX_EXACT).contains(&p.parent_outbox_id)

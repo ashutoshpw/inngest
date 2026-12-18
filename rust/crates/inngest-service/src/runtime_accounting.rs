@@ -1870,6 +1870,7 @@ mod tests {
                 step_name: "step".into(),
                 step_uri: "http://127.0.0.1:9999/step".into(),
                 retries: 0,
+                priority_factor: None,
             },
             event: ScheduleEvent {
                 id: "external".into(),

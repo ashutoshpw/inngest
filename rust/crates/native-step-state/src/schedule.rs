@@ -40,6 +40,8 @@ pub struct ScheduleEvent {
     pub v: Option<String>,
     pub user: Value,
 }
+/// Go `consts.PriorityFactorMin..=PriorityFactorMax`, in seconds.
+pub const PRIORITY_FACTOR_RANGE: std::ops::RangeInclusive<i64> = -43_200..=43_200;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleFunction {
@@ -50,6 +52,16 @@ pub struct ScheduleFunction {
     pub step_name: String,
     pub step_uri: String,
     pub retries: u32,
+    /// Go `Function.RunPriorityFactor` for this run's trigger event, in seconds
+    /// (clamped to `consts.PriorityFactorMin..=PriorityFactorMax`). Absent is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_factor: Option<i64>,
+}
+impl ScheduleFunction {
+    /// The run's priority factor in seconds.
+    pub fn priority(&self) -> i64 {
+        self.priority_factor.unwrap_or(0)
+    }
 }
 /// Intake-owned source facts, separate from effect bytes. Public deserialization
 /// does not grant admission: prepare/load always validates the complete schema.
@@ -304,6 +316,7 @@ impl ScheduleSourceV1 {
             || f.version == 0
             || f.version > i32::MAX as u32
             || f.retries > 20
+            || !PRIORITY_FACTOR_RANGE.contains(&f.priority())
             || [
                 f.name.as_str(),
                 f.slug.as_str(),
@@ -613,6 +626,7 @@ fn build(original: &ScheduleSource, g: Generated) -> Result<PreparedScheduleV1, 
             carrier: &carrier,
             scheduled_at_ms: source.scheduled_at_ms,
             max_attempts: 21,
+            priority_factor: source.function.priority(),
         },
         &mut || Ok(Duration::from_millis(g.prepared_at_ms as u64)),
     )
@@ -622,14 +636,14 @@ fn build(original: &ScheduleSource, g: Generated) -> Result<PreparedScheduleV1, 
     let ident = Cj::object(vec![
         ("runID", cstr(&id.run_id)),
         ("wID", cstr(&id.function_id)),
-        ("wv", Cj::Integer(source.function.version)),
+        ("wv", Cj::Integer(source.function.version.into())),
         ("evtID", cstr(source.internal_event_id)),
         ("eventIDs", Cj::Array(vec![cstr(source.internal_event_id)])),
         ("key", cstr(&logical)),
         ("aID", cstr(&id.account_id)),
         ("wsID", cstr(&id.env_id)),
         ("appID", cstr(&id.app_id)),
-        ("pf", Cj::Integer(0)),
+        ("pf", Cj::Integer(source.function.priority())),
     ]);
     let ctx = source.context(&g.run_span, &g.trace)?;
     let metadata: BTreeMap<String, String> = BTreeMap::from([

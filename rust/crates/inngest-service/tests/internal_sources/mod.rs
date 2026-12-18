@@ -189,6 +189,7 @@ async fn sealed_children_unreconciled(f: &Fixture, change: &str) -> Children {
         step_name: step["name"].as_str().unwrap().into(),
         step_uri: step["uri"].as_str().unwrap().into(),
         retries: step["retries"].as_u64().unwrap() as u32,
+        priority_factor: None,
     };
     let row = sqlx::query("SELECT id,payload,prepared_payload,prepared_sha256 FROM native_outbox")
         .fetch_one(&f.db.pool)

@@ -200,6 +200,7 @@ pub fn source(now: i64) -> ScheduleSourceV1 {
             step_name: "step".into(),
             step_uri: "http://localhost:3000/serve".into(),
             retries: 0,
+            priority_factor: None,
         },
         event: ScheduleEvent {
             id: "event".into(),

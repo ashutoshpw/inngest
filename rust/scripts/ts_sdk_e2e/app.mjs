@@ -165,6 +165,23 @@ const limited = inngest.createFunction(
     }),
 );
 
+// priority.run: a factor in seconds taken off the run start time that scores
+// the run's queue items, so with the function held to one item at a time the
+// queued run with the larger factor starts first.
+const prioritized = inngest.createFunction(
+  {
+    id: "prioritized",
+    concurrency: 1,
+    priority: { run: "event.data.hi ? 600 : 0" },
+    triggers: [{ event: "e2e/prioritized" }],
+  },
+  async ({ event, step }) =>
+    step.run("hold", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      return { name: event.data.name, at: Date.now() };
+    }),
+);
+
 // rateLimit: a hard limit applied when an event would start a run (Go
 // executor.schedule): events over one run per hour per user are dropped.
 const rateLimited = inngest.createFunction(
@@ -295,6 +312,7 @@ export const functions = [
   slow,
   limited,
   rateLimited,
+  prioritized,
   idempotent,
   throttled,
   parallelSlow,

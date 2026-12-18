@@ -266,6 +266,8 @@ struct ParsedFunction {
     rate_limit: Option<Value>,
     /// Go inngest.Function.Throttle, canonical `{limit, period, burst, key?}`.
     throttle: Option<Value>,
+    /// Go inngest.Function.Priority, canonical `{run}`.
+    priority: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -410,7 +412,6 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             ],
         )?;
         for field in [
-            "priority",
             "timeouts",
             "debounce",
             "checkpoint",
@@ -511,6 +512,9 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
         let throttle = flow::parse_throttle(function.get("throttle"), |fields| {
             reject_aliases(fields, &["limit", "period", "burst", "key"])
         })?;
+        let priority = flow::parse_priority(function.get("priority"), |fields| {
+            reject_aliases(fields, &["run"])
+        })?;
         functions.push(ParsedFunction {
             slug: slug.to_owned(),
             name: name.to_owned(),
@@ -526,6 +530,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             concurrency,
             rate_limit,
             throttle,
+            priority,
         });
     }
 
@@ -881,6 +886,9 @@ fn canonical_function(function: &ParsedFunction, id: &str, version: i64) -> Stri
     }
     if let Some(throttle) = &function.throttle {
         config.insert("throttle".to_owned(), throttle.clone());
+    }
+    if let Some(priority) = &function.priority {
+        config.insert("priority".to_owned(), priority.clone());
     }
     let mut step = Map::new();
     step.insert("id".to_owned(), json!(function.step.id));

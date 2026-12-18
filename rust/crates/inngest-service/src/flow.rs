@@ -358,6 +358,61 @@ pub(crate) async fn rate_limit_admits(
     .await
 }
 
+/// Go `consts.PriorityFactorMax` (12 hours, in seconds); the minimum is its
+/// negation.
+const PRIORITY_FACTOR_MAX: i64 = 12 * 60 * 60;
+
+/// Registration: Go `inngest.Priority` (`Run` is a CEL expression over the
+/// event whose integer result is the run's priority factor in seconds; `{}`
+/// means none). Returns the canonical `{run}` or None.
+pub(crate) fn parse_priority(
+    value: Option<&Value>,
+    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
+) -> Result<Option<Value>, &'static str> {
+    let fields = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(fields)) => fields,
+        Some(_) => return Err("priority must be an object"),
+    };
+    reject_aliases(fields)?;
+    match fields.get("run") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(run)) => {
+            validate_key(run, "Priority.Run expression is invalid")?;
+            Ok(Some(json!({ "run": run })))
+        }
+        Some(_) => Err("priority run must be a string"),
+    }
+}
+
+/// Go `Function.RunPriorityFactor`: the expression over the trigger event must
+/// be an integer, clamped to +-12 hours (seconds). An evaluation error or a
+/// non-integer result is no priority (the executor ignores the error).
+pub(crate) fn run_priority_factor(run: Option<&str>, event: &Value) -> i64 {
+    let Some(run) = run else {
+        return 0;
+    };
+    let Ok(expression) = Expression::parse(run) else {
+        return 0;
+    };
+    // Go accepts only a CEL int; the evaluator here keeps every number as a
+    // float, so an integral value stands for an int.
+    let integral = |number: &serde_json::Number| {
+        number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|float| float.fract() == 0.0 && float.abs() < 1e15)
+                .map(|float| float as i64)
+        })
+    };
+    match expression.value(event) {
+        Ok(Value::Number(number)) => integral(&number)
+            .map(|factor| factor.clamp(-PRIORITY_FACTOR_MAX, PRIORITY_FACTOR_MAX))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// Go `queue.Throttle` for the start items of a function.
 struct Throttle {
     limit: u64,
@@ -678,6 +733,40 @@ mod tests {
         // Go: strconv.FormatUint(xxhash.Sum64String(""), 36)
         assert_eq!(xxhash36(""), "3mzsru4d4ty1l");
         assert_eq!(xxhash36("a"), "374uz2vg91isb");
+    }
+
+    #[test]
+    fn priority_registration_validates_the_run_expression() {
+        assert_eq!(parse_priority(None, aliases).unwrap(), None);
+        assert_eq!(parse_priority(Some(&json!({})), aliases).unwrap(), None);
+        assert_eq!(
+            parse_priority(
+                Some(&json!({"run": "event.data.plan == 'pro' ? 60 : 0"})),
+                aliases
+            )
+            .unwrap(),
+            Some(json!({"run": "event.data.plan == 'pro' ? 60 : 0"}))
+        );
+        assert!(parse_priority(Some(&json!({"run": "event.data.id +"})), aliases).is_err());
+        assert!(parse_priority(Some(&json!({"run": ""})), aliases).is_err());
+        assert!(parse_priority(Some(&json!({"run": 5})), aliases).is_err());
+        assert!(parse_priority(Some(&json!("5")), aliases).is_err());
+    }
+
+    #[test]
+    fn run_priority_factor_follows_go_bounds_and_types() {
+        let event = json!({"data": {"plan": "pro", "n": 99999, "text": "x"}});
+        let factor = |run: &str| run_priority_factor(Some(run), &event);
+        assert_eq!(run_priority_factor(None, &event), 0);
+        assert_eq!(factor("event.data.plan == 'pro' ? 60 : 0"), 60);
+        assert_eq!(factor("event.data.plan == 'free' ? 60 : -5"), -5);
+        // Clamped to +-12 hours.
+        assert_eq!(factor("event.data.n"), 43_200);
+        assert_eq!(factor("-100000"), -43_200);
+        // A non-integer or failing expression is no priority (Go ignores the error).
+        assert_eq!(factor("event.data.text"), 0);
+        assert_eq!(factor("2.5"), 0);
+        assert_eq!(factor("event.data.missing"), 0);
     }
 
     #[test]

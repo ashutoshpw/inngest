@@ -10,7 +10,10 @@
 //! * string (`'x'`, `"x"`), number, `true`, `false` and `null` literals;
 //! * `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!` and parentheses.
 //!
-//! Anything else (function calls, `in`, arithmetic, ternaries, lists, ...) is
+//! * negative number literals;
+//! * the conditional `cond ? a : b` (the form priority expressions use).
+//!
+//! Anything else (function calls, `in`, arithmetic, lists, ...) is
 //! rejected with [`ExpressionError::Unsupported`]; a pause whose expression is
 //! unsupported never matches. This is deliberately not a general CEL engine.
 use serde_json::Value;
@@ -53,6 +56,8 @@ enum Expr {
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Compare(Cmp, Box<Expr>, Box<Expr>),
+    /// `cond ? then : otherwise`; only the chosen branch is evaluated.
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
 /// A parsed expression, checked to use only the supported subset.
@@ -63,7 +68,7 @@ impl Expression {
     pub(crate) fn parse(text: &str) -> Result<Self, ExpressionError> {
         let tokens = tokenize(text)?;
         let mut parser = Parser { tokens, at: 0 };
-        let expr = parser.or()?;
+        let expr = parser.conditional()?;
         if parser.at != parser.tokens.len() {
             return Err(unsupported(format!(
                 "unexpected {:?}",
@@ -115,6 +120,7 @@ fn reads_async(expr: &Expr) -> bool {
         Expr::Literal(_) => false,
         Expr::Path(root, _) => root == "async",
         Expr::Not(inner) => reads_async(inner),
+        Expr::If(c, a, b) => reads_async(c) || reads_async(a) || reads_async(b),
         Expr::And(left, right) | Expr::Or(left, right) | Expr::Compare(_, left, right) => {
             reads_async(left) || reads_async(right)
         }
@@ -138,6 +144,9 @@ enum Token {
     Not,
     And,
     Or,
+    Question,
+    Colon,
+    Minus,
     Cmp(Cmp),
 }
 
@@ -168,6 +177,18 @@ fn tokenize(text: &str) -> Result<Vec<Token>, ExpressionError> {
             }
             ')' => {
                 tokens.push(Token::RParen);
+                i += 1;
+            }
+            '-' => {
+                tokens.push(Token::Minus);
+                i += 1;
+            }
+            '?' => {
+                tokens.push(Token::Question);
+                i += 1;
+            }
+            ':' => {
+                tokens.push(Token::Colon);
                 i += 1;
             }
             '&' if next == Some('&') => {
@@ -279,6 +300,23 @@ impl Parser {
         }
     }
 
+    fn conditional(&mut self) -> Result<Expr, ExpressionError> {
+        let condition = self.or()?;
+        if !self.eat(&Token::Question) {
+            return Ok(condition);
+        }
+        let then = self.conditional()?;
+        if !self.eat(&Token::Colon) {
+            return Err(unsupported("missing : in conditional"));
+        }
+        let otherwise = self.conditional()?;
+        Ok(Expr::If(
+            Box::new(condition),
+            Box::new(then),
+            Box::new(otherwise),
+        ))
+    }
+
     fn or(&mut self) -> Result<Expr, ExpressionError> {
         let mut left = self.and()?;
         while self.eat(&Token::Or) {
@@ -309,6 +347,18 @@ impl Parser {
         if self.eat(&Token::Not) {
             return Ok(Expr::Not(Box::new(self.unary()?)));
         }
+        // A negative number literal (`-60`); general negation is not supported.
+        if self.eat(&Token::Minus) {
+            return match self.peek().cloned() {
+                Some(Token::Num(number)) => {
+                    self.at += 1;
+                    Ok(Expr::Literal(
+                        serde_json::Number::from_f64(-number).map_or(Value::Null, Value::Number),
+                    ))
+                }
+                _ => Err(unsupported("negation of a non-literal")),
+            };
+        }
         self.primary()
     }
 
@@ -323,7 +373,7 @@ impl Parser {
                 serde_json::Number::from_f64(number).map_or(Value::Null, Value::Number),
             )),
             Token::LParen => {
-                let inner = self.or()?;
+                let inner = self.conditional()?;
                 if !self.eat(&Token::RParen) {
                     return Err(unsupported("missing )"));
                 }
@@ -393,6 +443,11 @@ fn eval(expr: &Expr, event: &Value, async_event: &Value) -> Result<Value, Expres
         // side decides the result (`false && error` is false).
         Expr::And(left, right) => logical(left, right, false, event, async_event),
         Expr::Or(left, right) => logical(left, right, true, event, async_event),
+        Expr::If(condition, then, otherwise) => match eval(condition, event, async_event)? {
+            Value::Bool(true) => eval(then, event, async_event),
+            Value::Bool(false) => eval(otherwise, event, async_event),
+            _ => Err(ExpressionError::Eval("conditional needs a boolean".into())),
+        },
         Expr::Compare(cmp, left, right) => {
             let left = eval(left, event, async_event)?;
             let right = eval(right, event, async_event)?;
@@ -546,7 +601,8 @@ mod tests {
             "async.data.id in ['u1']",
             "async.data.n + 1 == 4",
             "size(async.data.id) > 1",
-            "async.data.n == 3 ? true : false",
+            "async.data.n == 3 ? true",
+            "async.data.n == 3 ? true :",
             "other.data.id == 'x'",
             "async.data.id == 'unterminated",
             "async.data.id ==",
@@ -561,6 +617,28 @@ mod tests {
                 "{text:?} should be unsupported"
             );
         }
+    }
+
+    #[test]
+    fn conditionals_evaluate_only_the_chosen_branch() {
+        let (event, _) = pair();
+        let value = |text: &str| Expression::parse(text).unwrap().value(&event);
+        assert_eq!(value("event.data.n == 3 ? 120 : 0"), Ok(json!(120.0)));
+        assert_eq!(value("event.data.n == 4 ? 120 : -5"), Ok(json!(-5.0)));
+        // The unchosen branch is never evaluated, so its missing field is fine.
+        assert_eq!(
+            value("event.data.id == 'u1' ? 7 : event.data.missing"),
+            Ok(json!(7.0))
+        );
+        // Nested and right associative.
+        assert_eq!(
+            value("event.data.id == 'x' ? 1 : event.data.n == 3 ? 2 : 3"),
+            Ok(json!(2.0))
+        );
+        assert!(matches!(
+            value("event.data.id ? 1 : 2"),
+            Err(ExpressionError::Eval(_))
+        ));
     }
 
     #[test]

@@ -70,6 +70,14 @@ pub(crate) struct FunctionSchedule {
     pub(crate) cancel: Vec<Value>,
     /// Go inngest.Function.RateLimit (also the `idempotency` option).
     pub(crate) rate_limit: Option<crate::flow::RateLimit>,
+    /// Go Function.RunPriorityFactor of the run's trigger event, in seconds.
+    pub(crate) priority: Option<String>,
+}
+
+impl FunctionSchedule {
+    pub(crate) fn priority_factor(&self, event: &Value) -> i64 {
+        crate::flow::run_priority_factor(self.priority.as_deref(), event)
+    }
 }
 
 pub async fn accept(
@@ -277,6 +285,9 @@ async fn schedule_runs(
             .map_err(|_| error(500, "could not release function event idempotency key"))?;
             continue;
         }
+        // Go executor.schedule: the factor is computed once from the trigger event.
+        let priority_factor =
+            Some(schedule.priority_factor(&event_map(event))).filter(|factor| *factor != 0);
         let source = ScheduleSourceV1 {
             v: 1,
             identity: RunIdentity {
@@ -297,6 +308,7 @@ async fn schedule_runs(
                 step_uri: schedule.step_uri,
                 retries: u32::try_from(schedule.retries)
                     .map_err(|_| error(501, "retry count is outside the M2 profile"))?,
+                priority_factor,
             },
             event: ScheduleEvent {
                 id: event.external_id.clone(),
@@ -666,7 +678,7 @@ pub(crate) fn select_function_schedule(
     app_id: String,
     function: &Map<String, Value>,
 ) -> Result<FunctionSchedule, IntakeError> {
-    const SUPPORTED_FUNCTION_FIELDS: [&str; 9] = [
+    const SUPPORTED_FUNCTION_FIELDS: [&str; 10] = [
         "id",
         "fv",
         "name",
@@ -676,6 +688,7 @@ pub(crate) fn select_function_schedule(
         "concurrency",
         "rateLimit",
         "throttle",
+        "priority",
     ];
     if function
         .keys()
@@ -751,7 +764,13 @@ pub(crate) fn select_function_schedule(
                 .ok_or_else(|| error(500, "invalid registered rate limit configuration"))?,
         ),
     };
+    let priority = function
+        .get("priority")
+        .and_then(|priority| priority.get("run"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     Ok(FunctionSchedule {
+        priority,
         rate_limit,
         cancel,
         app_id,

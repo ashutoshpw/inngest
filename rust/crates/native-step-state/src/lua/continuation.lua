@@ -160,8 +160,8 @@ local function ordinary_item(raw,resolved_start)
   local d=item.data
   if not only(d,{groupID=true,wsID=true,kind=true,identifier=true,atts=true,maxAtts=true,payload=true,metadata=true,pf=true}) then return nil end
   local i=d.identifier
-  if not only(i,{runID=true,wID=true,wv=true,evtID=true,eventIDs=true,key=true,aID=true,wsID=true,appID=true,pf=true}) or not ulid(i.runID) or not positive_uuid(i.wID) or not uuid(i.aID) or not uuid(i.wsID) or not uuid(i.appID) or not integer(i.wv,1,COUNTER) or not ulid(i.evtID) or type(i.eventIDs)~='table' or #i.eventIDs~=1 or i.eventIDs[1]~=i.evtID or (i.key~=nil and not str(i.key,65536)) or (i.pf~=nil and i.pf~=cjson.null and i.pf~=0) then return nil end
-  if not ol_itemid(item.id) or item.wfID~=i.wID or item.wsID~=i.wsID or d.wsID~=i.wsID or not positive_uuid(d.groupID) or not integer(item.genID,1,COUNTER) or not integer(item.at,1,TIME_MAX) or not integer(item.wt,1,TIME_MAX) or not integer(item.eat,1,TIME_MAX) or not integer(d.atts,0,COUNTER) or not integer(d.maxAtts,1,COUNTER) or (d.kind~='start' and d.kind~='edge' and d.kind~='edge-error') or (d.pf~=nil and d.pf~=0) then return nil end
+  if not only(i,{runID=true,wID=true,wv=true,evtID=true,eventIDs=true,key=true,aID=true,wsID=true,appID=true,pf=true}) or not ulid(i.runID) or not positive_uuid(i.wID) or not uuid(i.aID) or not uuid(i.wsID) or not uuid(i.appID) or not integer(i.wv,1,COUNTER) or not ulid(i.evtID) or type(i.eventIDs)~='table' or #i.eventIDs~=1 or i.eventIDs[1]~=i.evtID or (i.key~=nil and not str(i.key,65536)) or (i.pf~=nil and i.pf~=cjson.null and not integer(i.pf,-43200,43200)) then return nil end
+  if not ol_itemid(item.id) or item.wfID~=i.wID or item.wsID~=i.wsID or d.wsID~=i.wsID or not positive_uuid(d.groupID) or not integer(item.genID,1,COUNTER) or not integer(item.at,1,TIME_MAX) or not integer(item.wt,1,TIME_MAX) or not integer(item.eat,1,TIME_MAX) or not integer(d.atts,0,COUNTER) or not integer(d.maxAtts,1,COUNTER) or (d.kind~='start' and d.kind~='edge' and d.kind~='edge-error') or (d.pf~=nil and not integer(d.pf,-43200,43200)) then return nil end
   for _,f in ipairs({'pt','rat'}) do if item[f]~=nil and not integer(item[f],0,TIME_MAX) then return nil end end
   if item.sc~=nil and not integer(item.sc,0,COUNTER) then return nil end
   if item.rf~=nil and not str(item.rf,256) then return nil end
@@ -178,6 +178,14 @@ local function new_lineage(item,raw,provenance,job)
   local edge=item.data.payload.edge
   return {v=1,current={v=1,id=item.id,sha1=redis.sha1hex(raw),generation=item.genID,kind=item.data.kind,incoming=edge.incoming,outgoing=edge.outgoing,job_id=job,provenance=provenance}}
 end
+-- Go EnqueueItem: an item scored before the (pinned) enqueue time moves the
+-- partition pointer to that time, otherwise the pointer is the item score. A
+-- timed item (sleep, wait) is scored at its wake time, which the caller gives.
+local function pointer_second(timed,score_at,score,prepared)
+  if timed then return math.floor(score_at/1000) end
+  if score<prepared then return math.floor(prepared/1000) end
+  return math.floor(score/1000)
+end
 -- One item of a batch: Go handleGeneratorStepPlanned targets the step through
 -- edge.gen; sleep and waitForEvent members are parked on edge.outgoing.
 local function planned_item(p,c,w,sw,parent_outgoing,mdid)
@@ -188,7 +196,9 @@ local function planned_item(p,c,w,sw,parent_outgoing,mdid)
   local run_at=p.kind=='sleep' and p.at_ms or c.generated.prepared_at_ms
   local score_at=p.at_ms or c.generated.prepared_at_ms
   local score,pointer=number(a[3],1,MAX),number(a[4],1,MAX)
-  if fresh.id~=p.successor_id or fresh.data.kind~='edge' or fresh.genID~=1 or fresh.data.atts~=0 or fresh.data.maxAtts~=sw.source['function'].retries+1 or fresh.data.groupID~=c.generated.group or fresh.at~=run_at or fresh.eat~=c.generated.prepared_at_ms or fresh.wt~=run_at or edge.incoming~=sw.source['function'].step_id or fid.runID~=w.identity.runId or fid.wID~=w.identity.functionId or fid.aID~=w.identity.accountId or fid.wsID~=w.identity.envId or fid.appID~=w.identity.appId or fid.wv~=sw.source['function'].version or fid.evtID~=sw.source.internal_event_id or (fid.key~=nil and fid.key~=mdid.key) or not score or not pointer or pointer~=math.floor(score_at/1000) or (p.at_ms and score~=p.at_ms) or a[5]~=decimal(c.generated.prepared_at_ms) or a[7]~=w.identity.functionId or a[8]~=w.identity.accountId or a[9]~=w.identity.runId or a[10]~='0' or a[11]~='{"fv":0}' or a[12]~='{}' or a[13]~='' or a[14]~='' then return nil end
+  local pf=sw.source['function'].priority_factor or 0
+  local shift=p.at_ms and 0 or pf*1000
+  if fresh.id~=p.successor_id or fresh.data.kind~='edge' or fresh.genID~=1 or fresh.data.atts~=0 or fresh.data.maxAtts~=sw.source['function'].retries+1 or fresh.data.groupID~=c.generated.group or (fresh.data.pf or 0)~=pf or (fresh.data.identifier.pf or 0)~=pf or fresh.at~=run_at-shift or fresh.eat~=c.generated.prepared_at_ms or fresh.wt~=run_at or edge.incoming~=sw.source['function'].step_id or fid.runID~=w.identity.runId or fid.wID~=w.identity.functionId or fid.aID~=w.identity.accountId or fid.wsID~=w.identity.envId or fid.appID~=w.identity.appId or fid.wv~=sw.source['function'].version or fid.evtID~=sw.source.internal_event_id or (fid.key~=nil and fid.key~=mdid.key) or not score or not pointer or pointer~=pointer_second(p.at_ms~=nil,score_at,score,c.generated.prepared_at_ms) or (p.at_ms and score~=p.at_ms) or a[5]~=decimal(c.generated.prepared_at_ms) or a[7]~=w.identity.functionId or a[8]~=w.identity.accountId or a[9]~=w.identity.runId or a[10]~='0' or a[11]~='{"fv":0}' or a[12]~='{}' or a[13]~='' or a[14]~='' then return nil end
   if p.kind=='run' then
     if edge.gen~=p.opcode_id or edge.outgoing~=parent_outgoing then return nil end
   elseif edge.gen~=nil or edge.outgoing~=p.opcode_id then return nil end
@@ -289,7 +299,10 @@ continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last
     -- A held (WaitForEvent) successor is runnable now but scored at hold_until_ms.
     local score_at=c.generated.hold_until_ms or run_at
     pointer=number(a[4],1,MAX)
-    if fresh.id~=c.successor_id or fresh.data.kind~=successor_kind or fresh.genID~=1 or fresh.data.atts~=0 or fresh.data.maxAtts~=sw.source['function'].retries+1 or fresh.data.groupID~=c.generated.group or fresh.at~=run_at or fresh.eat~=c.generated.prepared_at_ms or fresh.wt~=run_at or fresh.data.payload.edge.incoming~=sw.source['function'].step_id or fresh.data.payload.edge.outgoing~=c.opcode_id or fresh.data.payload.edge.gen~=nil or fid.runID~=w.identity.runId or fid.wID~=w.identity.functionId or fid.aID~=w.identity.accountId or fid.wsID~=w.identity.envId or fid.appID~=w.identity.appId or fid.wv~=sw.source['function'].version or fid.evtID~=sw.source.internal_event_id or not successor_score or not pointer or pointer~=math.floor(score_at/1000) or ((c.generated.run_at_ms or c.generated.hold_until_ms) and successor_score~=score_at) or a[5]~=decimal(c.generated.prepared_at_ms) or a[7]~=w.identity.functionId or a[8]~=w.identity.accountId or a[9]~=w.identity.runId or a[10]~='0' or a[11]~='{"fv":0}' or a[12]~='{}' or a[13]~='' or a[14]~='' then return nil end
+    local pf=sw.source['function'].priority_factor or 0
+    local timed=(c.generated.run_at_ms or c.generated.hold_until_ms)~=nil
+    local shift=timed and 0 or pf*1000
+    if fresh.id~=c.successor_id or fresh.data.kind~=successor_kind or fresh.genID~=1 or fresh.data.atts~=0 or fresh.data.maxAtts~=sw.source['function'].retries+1 or fresh.data.groupID~=c.generated.group or (fresh.data.pf or 0)~=pf or (fresh.data.identifier.pf or 0)~=pf or fresh.at~=run_at-shift or fresh.eat~=c.generated.prepared_at_ms or fresh.wt~=run_at or fresh.data.payload.edge.incoming~=sw.source['function'].step_id or fresh.data.payload.edge.outgoing~=c.opcode_id or fresh.data.payload.edge.gen~=nil or fid.runID~=w.identity.runId or fid.wID~=w.identity.functionId or fid.aID~=w.identity.accountId or fid.wsID~=w.identity.envId or fid.appID~=w.identity.appId or fid.wv~=sw.source['function'].version or fid.evtID~=sw.source.internal_event_id or not successor_score or not pointer or pointer~=pointer_second(timed,score_at,successor_score,c.generated.prepared_at_ms) or ((c.generated.run_at_ms or c.generated.hold_until_ms) and successor_score~=score_at) or a[5]~=decimal(c.generated.prepared_at_ms) or a[7]~=w.identity.functionId or a[8]~=w.identity.accountId or a[9]~=w.identity.runId or a[10]~='0' or a[11]~='{"fv":0}' or a[12]~='{}' or a[13]~='' or a[14]~='' then return nil end
   end
   if gated then handoff='pending'
   elseif not planning then

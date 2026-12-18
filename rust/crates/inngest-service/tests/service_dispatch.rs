@@ -2454,6 +2454,87 @@ async fn function_concurrency_limit_serializes_runs_of_the_function() {
 }
 
 #[tokio::test]
+async fn priority_factor_runs_later_events_of_higher_priority_first() {
+    // Go: the priority factor (seconds) is taken off the run start time that
+    // scores each queue item of the function, so with the function held at one
+    // concurrent item the queued run with the larger factor runs first.
+    let flight: Arc<Flight> = Default::default();
+    let stub = flight_stub(flight.clone(), Duration::from_millis(600));
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        4,
+        json!({
+            "concurrency": 1,
+            "priority": {"run": "event.data.tier == 'high' ? 600 : event.data.tier == 'low' ? -1 : 0"}
+        }),
+        json!({"user": "first"}),
+        |_| vec![],
+    )
+    .await;
+    // `first` takes the only slot; the rest queue behind it in this order. A
+    // negative factor delays the run (here by one second), as in Go.
+    for (user, tier) in [("low", "low"), ("normal", "normal"), ("high", "high")] {
+        let mut data = json!({"user": user, "tier": tier});
+        data["user"] = json!(user);
+        harness.send("svc/event", data).await;
+    }
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 4);
+    for run in &runs {
+        harness.wait_run_status(run, "completed").await;
+    }
+    let order: Vec<String> = flight
+        .begun
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(user, _)| user.clone())
+        .collect();
+    assert_eq!(order, ["first", "high", "normal", "low"]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn priority_factor_carries_through_planned_steps_retries_and_sleeps() {
+    // Every item of a prioritised run (start, planned steps, a retried step,
+    // the post-sleep discovery) carries the factor in its identifier, and the
+    // run completes exactly as without a priority.
+    for factor in ["600", "-1"] {
+        let calls: Calls = Default::default();
+        let stub = parallel_stub(calls.clone(), PLAN_STEP_AND_SLEEP, |id, n| {
+            if n == 0 {
+                request_failed(false)
+            } else {
+                step_ran(id)
+            }
+        });
+        let harness = Harness::start_custom(
+            stub,
+            None,
+            4,
+            4,
+            json!({"priority": {"run": factor}}),
+            json!({}),
+            |_| vec![],
+        )
+        .await;
+        assert_completed_once(&harness, &calls, 4).await;
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(
+                step_ids(&calls),
+                ["step", "a", "a", "step"],
+                "factor {factor}"
+            );
+            assert_eq!(calls[3].1["steps"]["a"], json!({"data":"a-out"}));
+        }
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn function_concurrency_limit_of_two_runs_two_at_a_time() {
     let flight: Arc<Flight> = Default::default();
     let stub = flight_stub(flight.clone(), Duration::from_millis(700));

@@ -406,6 +406,27 @@ def main() -> int:
 
         dropped_duplicates("rate-limit", "e2e/rate-limited")
         dropped_duplicates("idempotency", "e2e/idempotent")
+        # Priority 600s for event.data.hi: with concurrency 1, "first" takes the
+        # slot, then the later "high" event runs before the earlier "low" one.
+        try:
+            before = set(run_ids())
+            for name, hi in (("first", False), ("low", False), ("high", True)):
+                send("e2e/prioritized", {"name": name, "hi": hi})
+                time.sleep(0.3 if name == "first" else 0.05)
+            started = {}
+            for rid in wait_for(lambda: (set(run_ids()) - before) if len(set(run_ids()) - before) == 3 else None,
+                                "three run creations", 15):
+                def done(rid=rid):
+                    s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                    j = json.loads(body)
+                    return j if s == 200 and j["status"] in ("completed", "failed") else None
+                final = wait_for(done, "priority terminal", 60)
+                started[final["output"]["name"]] = final["output"]["at"]
+            order = sorted(started, key=started.get)
+            print(f"[priority] execution order {order}")
+            results["priority"] = ("PASS" if order == ["first", "high", "low"] else f"FAIL order={order}")
+        except Exception as e:  # noqa: BLE001
+            results["priority"] = f"FAIL {e}"
         # Throttle 1 per 3s: both events start a run, 3s apart.
         two_runs("throttle", "e2e/throttled", starts_throttled)
 

@@ -138,6 +138,8 @@ local account=id.accountId
 local env=id.envId
 local app=id.appId
 if not str(run,26) or #run~=26 or not run:match('^[0-7][0-9A-HJKMNP-TV-Z]+$') or not uuid(fn) or not uuid(account) or not uuid(env) or not uuid(app) then return preflight() end
+local pf=s['function'].priority_factor or 0
+if not integer(pf,-43200,43200) then return preflight() end
 if not integer(s['function'].version,1,COUNTER) or not integer(s.scheduled_at_ms,1,MAX) or not integer(event.ts,TIME_MIN,TIME_MAX) then return preflight() end
 if not str(s.internal_event_id,26) or #s.internal_event_id~=26 or not str(event.id,65536) or #event.id==0 then return preflight() end
 local g=w.generated
@@ -178,7 +180,7 @@ if m.status~='5' or m.debugger~='false' or m.runType~='' or m.version~='1' or m.
 local identifier=decode(m.id)
 local ctx=decode(m.ctx)
 local function identity(v)
-  return type(v)=='table' and v.runID==run and v.wID==fn and v.wv==s['function'].version and v.evtID==s.internal_event_id and type(v.eventIDs)=='table' and #v.eventIDs==1 and v.eventIDs[1]==s.internal_event_id and v.aID==account and v.wsID==env and v.appID==app and v.pf==0
+  return type(v)=='table' and v.runID==run and v.wID==fn and v.wv==s['function'].version and v.evtID==s.internal_event_id and type(v.eventIDs)=='table' and #v.eventIDs==1 and v.eventIDs[1]==s.internal_event_id and v.aID==account and v.wsID==env and v.appID==app and v.pf==pf
 end
 if not identity(identifier) or identifier.key~=w.idempotency_key or not ctx then return preflight() end
 local a=w.queue_args
@@ -189,9 +191,9 @@ local partition=partition_decode(a[6])
 local score=tonumber(a[3])
 local pointer=tonumber(a[4])
 if not item or not partition or not integer(score,1,MAX) or not integer(pointer,1,math.floor(MAX/1000)) or not integer(tonumber(a[5]),1,MAX) or tonumber(a[5])~=g.prepared_at_ms or a[2]~=itemid or a[7]~=fn or a[8]~=account or a[9]~=run or a[10]~='0' or a[11]~='{"fv":0}' or a[12]~='{}' or a[13]~='' or a[14]~='' then return preflight() end
-if item.id~=itemid or item.at~=s.scheduled_at_ms or not integer(item.wt,1,MAX) or item.eat~=g.prepared_at_ms or item.wfID~=fn or item.wsID~=env or item.genID~=1 or type(item.data)~='table' then return preflight() end
+if item.id~=itemid or item.at~=s.scheduled_at_ms-pf*1000 or not integer(item.wt,1,MAX) or item.eat~=g.prepared_at_ms or item.wfID~=fn or item.wsID~=env or item.genID~=1 or type(item.data)~='table' then return preflight() end
 local data=item.data
-if not identity(data.identifier) or data.kind~='start' or data.atts~=0 or data.maxAtts~=21 or data.groupID~=g.group or data.wsID~=env or data.pf~=0 or type(data.payload)~='table' or type(data.payload.edge)~='table' or data.payload.edge.incoming~='$trigger' or data.payload.edge.outgoing~='' then return preflight() end
+if not identity(data.identifier) or data.kind~='start' or data.atts~=0 or data.maxAtts~=21 or data.groupID~=g.group or data.wsID~=env or data.pf~=pf or type(data.payload)~='table' or type(data.payload.edge)~='table' or data.payload.edge.incoming~='$trigger' or data.payload.edge.outgoing~='' then return preflight() end
 -- Admit only the function-partition profile, with every Go QueuePartition
 -- field checked. Null optional pointers are legitimate; system queues are not.
 -- Signed millisecond fields are bounded to Lua's exact integer range rather

@@ -81,7 +81,7 @@ local function allowed(t,names)
   return true
 end
 if not allowed(item,{id=true,at=true,wt=true,wfID=true,wsID=true,genID=true,data=true,eat=true,leaseID=true,pt=true,sc=true,jobID=true,rf=true,rat=true}) or not allowed(data,{groupID=true,wsID=true,kind=true,identifier=true,atts=true,maxAtts=true,payload=true,metadata=true,pf=true}) or not allowed(ident,{runID=true,wID=true,wv=true,evtID=true,eventIDs=true,key=true,aID=true,wsID=true,appID=true,pf=true}) then return reply('PREFLIGHT') end
-if not integer(item.genID,1,COUNTER) or not integer(item.at,1,TIME_MAX) or not integer(item.wt,1,TIME_MAX) or not integer(item.eat,1,TIME_MAX) or not integer(data.atts,0,COUNTER) or not integer(data.maxAtts,1,COUNTER) or not integer(ident.wv,1,COUNTER) or not integer(item.sc or 0,0,COUNTER) or not integer(item.pt or 0,0,TIME_MAX) or not ulid(ident.evtID) or type(ident.eventIDs)~='table' or #ident.eventIDs~=1 or ident.eventIDs[1]~=ident.evtID or (data.pf and data.pf~=0) or (ident.pf and ident.pf~=0) or not uuid(data.groupID) then return reply('PREFLIGHT') end
+if not integer(item.genID,1,COUNTER) or not integer(item.at,1,TIME_MAX) or not integer(item.wt,1,TIME_MAX) or not integer(item.eat,1,TIME_MAX) or not integer(data.atts,0,COUNTER) or not integer(data.maxAtts,1,COUNTER) or not integer(ident.wv,1,COUNTER) or not integer(item.sc or 0,0,COUNTER) or not integer(item.pt or 0,0,TIME_MAX) or not ulid(ident.evtID) or type(ident.eventIDs)~='table' or #ident.eventIDs~=1 or ident.eventIDs[1]~=ident.evtID or (data.pf and not integer(data.pf,-43200,43200)) or (ident.pf and not integer(ident.pf,-43200,43200)) or not uuid(data.groupID) then return reply('PREFLIGHT') end
 if item.jobID~=nil and not str(item.jobID,256) then return reply('PREFLIGHT') end
 if item.rf~=nil and not str(item.rf,256) then return reply('PREFLIGHT') end
 if not integer(item.rat or 0,0,TIME_MAX) then return reply('PREFLIGHT') end
@@ -163,7 +163,7 @@ local function metadata_identifier(raw)
       local magnitude=token:gsub('^-','')
       if (#magnitude>1 and magnitude:sub(1,1)=='0') or #magnitude>10 or (#magnitude==10 and magnitude>'2147483647') then return nil end
       value=tonumber(token)
-      if (key=='wv' and not integer(value,1,COUNTER)) or (key=='pf' and value~=0) then return nil end
+      if (key=='wv' and not integer(value,1,COUNTER)) or (key=='pf' and not integer(value,-43200,43200)) then return nil end
     end
     if value==nil then return nil end
     result[key]=value

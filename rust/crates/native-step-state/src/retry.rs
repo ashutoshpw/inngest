@@ -165,8 +165,8 @@ pub(crate) fn build(
         || item.generation >= i32::MAX as u32
         || item.data.atts > i32::MAX as u32
         || item.data.max == 0
-        || item.data.pf.is_some_and(|v| v != 0)
-        || item.data.identifier.pf.is_some_and(|v| v != 0)
+        || item.data.pf.unwrap_or(0) != source.function().priority()
+        || item.data.identifier.pf.unwrap_or(0) != source.function().priority()
         || item.data.metadata.keys().any(|k| k != "user-otel-ctx")
         || !(315_532_800_000..=4_102_444_770_000).contains(&now)
         || !(1..=4_102_444_800_000).contains(&facts.requested_at_ms)
