@@ -1,6 +1,6 @@
 # Behavior and persistence contracts
 
-These are observable contracts to capture as fixtures and preserve through the migration. The list is grounded in current source and package documentation; it is not a claim that all behavior already has complete test coverage.
+These are observable Go contracts the Rust port must preserve; use them as a checklist when porting a feature (Go source is the spec). The list is grounded in current source and package documentation; it is not a claim that all behavior already has complete test coverage.
 
 ## SDK and serialization compatibility
 
@@ -25,4 +25,4 @@ These are observable contracts to capture as fixtures and preserve through the m
 
 - [`docs/defer.md`](../../../../../docs/defer.md) records lazy defer add/abort behavior, Redis atomic writes, size/count caps, finalization events, and a missing `run_type = Defer` end-to-end test blocked on Go SDK support. Preserve those semantics and track the SDK dependency separately.
 - [`realtime/broadcaster.md`](../../../../../pkg/execution/realtime/docs/broadcaster.md) and [`durable-endpoints/streaming.md`](../../../../../docs/durable-endpoints/streaming.md) describe Redis pub/sub streaming of raw bytes without replay or buffering. Preserve those boundaries unless a separate protocol change is approved.
-- Keep Go Connect gateways initially. [`connect.proto`](../../../../../proto/connect/v1/connect.proto) defines the protocol; [plan 003](../../../../../docs/plans/003-connect-gateway-lifecycle-controller.org) tracks worker ACK acceptance/forwarding, while executor ACK is best-effort. If gateways move later, require a dedicated protocol and lifecycle parity gate.
+- Connect gateways are a later milestone (M6). [`connect.proto`](../../../../../proto/connect/v1/connect.proto) defines the protocol; [plan 003](../../../../../docs/plans/003-connect-gateway-lifecycle-controller.org) tracks worker ACK acceptance/forwarding, while executor ACK is best-effort. Port the gateway against the same protocol and lifecycle behaviour.
