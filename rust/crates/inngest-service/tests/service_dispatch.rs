@@ -583,7 +583,7 @@ async fn unsupported_opcode_fails_the_run_without_redelivery() {
                 (
                     axum::http::StatusCode::PARTIAL_CONTENT,
                     SDK_HEADERS,
-                    r#"[{"op":"WaitForSignal","id":"signal","name":"signal","opts":{"signal":"s","timeout":"1m"}}]"#,
+                    r#"[{"op":"Gateway","id":"gateway","name":"gateway"}]"#,
                 )
             }
         }),
@@ -3027,5 +3027,385 @@ async fn completed_run_does_not_trigger_its_on_failure_function() {
     harness.wait_status("completed").await;
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert!(path_calls(&calls, "/child").is_empty());
+    harness.shutdown().await;
+}
+
+// step.waitForSignal. Go: handleGeneratorWaitForSignal writes a pause keyed by
+// the signal ID and a timeout item; POST /v1/signals (executor.ResumeSignal)
+// resumes it with `{"data":{"signal":<id>,"data":<payload>}}`, the timeout
+// resumes it with null.
+
+/// The opcode the TS SDK sends for `step.waitForSignal("wait", {signal, timeout})`.
+fn signal_opcode(signal: &str, timeout: &str, conflict: &str) -> String {
+    format!(
+        r#"[{{"id":"wait","op":"WaitForSignal","name":"{signal}","displayName":"wait","opts":{{"signal":"{signal}","timeout":"{timeout}","conflict":"{conflict}"}},"userland":{{"id":"wait"}}}}]"#
+    )
+}
+
+/// Every call: (wall-clock ms, request body). A run's first call answers the
+/// WaitForSignal opcode, built from its trigger event's data (`signal`,
+/// `timeout`, `conflict`); once the request carries the replayed `wait` step
+/// the run finishes with `{"done":true}`.
+fn signal_stub(calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>>) -> Router {
+    use axum::response::IntoResponse;
+    Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let calls = calls.clone();
+            async move {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                calls.lock().unwrap().push((now, request.clone()));
+                let data = &request["event"]["data"];
+                let (status, text) = if request["steps"].get("wait").is_some() {
+                    (axum::http::StatusCode::OK, r#"{"done":true}"#.to_owned())
+                } else {
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        signal_opcode(
+                            data["signal"].as_str().unwrap_or("approve"),
+                            data["timeout"].as_str().unwrap_or("30s"),
+                            data["conflict"].as_str().unwrap_or(""),
+                        ),
+                    )
+                };
+                let mut response = (status, text).into_response();
+                for (name, value) in sdk_headers() {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    )
+}
+
+/// POST /v1/signals with the given Authorization header value (or none).
+async fn send_signal(
+    addr: std::net::SocketAddr,
+    authorization: Option<&str>,
+    body: &str,
+) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let auth = authorization.map_or(String::new(), |value| format!("Authorization: {value}\r\n"));
+    let request = format!(
+        "POST /v1/signals HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    let status = response.split(' ').nth(1).unwrap().parse().unwrap();
+    let body = response.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (status, serde_json::from_str(body).unwrap_or_default())
+}
+
+impl Harness {
+    async fn signal(&self, signal: &str, data: serde_json::Value) -> (u16, serde_json::Value) {
+        send_signal(
+            self.addr,
+            Some("Bearer signkey-test-service"),
+            &json!({"signal": signal, "data": data}).to_string(),
+        )
+        .await
+    }
+
+    /// Waits until a signal pause exists (cancel pauses exist from schedule).
+    async fn wait_signal_pause(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM native_pauses WHERE signal_id IS NOT NULL",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "signal pause never created"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The run's pause state (None when it has no pause).
+    async fn signal_pause_state(&self, run_id: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT state FROM native_pauses WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn signal_resumes_the_run_with_the_signal_and_its_data() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_custom(
+        signal_stub(calls.clone()),
+        None,
+        1,
+        4,
+        json!({}),
+        json!({"signal": "approve", "timeout": "30s"}),
+        |_| vec![],
+    )
+    .await;
+    harness.wait_pause().await;
+    let sent_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    // Unknown signals find nothing; so does a request without credentials.
+    let (status, _) = harness.signal("other", json!({})).await;
+    assert_eq!(status, 404);
+    let (status, _) = send_signal(harness.addr, None, r#"{"signal":"approve"}"#).await;
+    assert_eq!(status, 401);
+    let (status, _) = send_signal(
+        harness.addr,
+        Some("Bearer signkey-test-service"),
+        "not json",
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(harness.pause_state().await, "pending");
+
+    let (status, body) = harness.signal("approve", json!({"ok": true, "n": 5})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["run_id"], json!(harness.run_id), "{body}");
+    harness.wait_status("completed").await;
+    assert_eq!(harness.finish_output().await, json!({"done":true}));
+    assert_eq!(harness.pause_state().await, "consumed");
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1].1["steps"]["wait"],
+            json!({"data": {"signal": "approve", "data": {"ok": true, "n": 5}}})
+        );
+        assert_eq!(calls[1].1["ctx"]["stack"]["stack"], json!(["wait"]));
+        assert!(
+            calls[1].0 - sent_at < 25_000,
+            "resumed {}ms after the signal, not at the 30s timeout",
+            calls[1].0 - sent_at
+        );
+    }
+    // The pause is gone: a second signal finds nothing and the timeout is a no-op.
+    let (status, _) = harness.signal("approve", json!({})).await;
+    assert_eq!(status, 404);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn signal_timeout_resumes_the_run_with_null() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_custom(
+        signal_stub(calls.clone()),
+        None,
+        1,
+        4,
+        json!({}),
+        json!({"signal": "approve", "timeout": "2s"}),
+        |_| vec![],
+    )
+    .await;
+    harness.wait_status("completed").await;
+    assert_eq!(harness.pause_state().await, "timed_out");
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].1["steps"]["wait"], json!({"data":null}));
+        assert!(
+            calls[1].0 - calls[0].0 >= 2_000,
+            "second call after {}ms, before the 2s timeout",
+            calls[1].0 - calls[0].0
+        );
+    }
+    // A signal after the timeout finds nothing (Go: expired pause).
+    let (status, _) = harness.signal("approve", json!({})).await;
+    assert_eq!(status, 404);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn signal_without_data_resumes_with_null_data() {
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_custom(
+        signal_stub(calls.clone()),
+        None,
+        1,
+        4,
+        json!({}),
+        json!({"signal": "approve"}),
+        |_| vec![],
+    )
+    .await;
+    harness.wait_pause().await;
+    let (status, body) = send_signal(
+        harness.addr,
+        Some("Bearer signkey-test-service"),
+        r#"{"signal":"approve"}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    harness.wait_status("completed").await;
+    assert_eq!(
+        calls.lock().unwrap()[1].1["steps"]["wait"],
+        json!({"data": {"signal": "approve", "data": null}})
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn second_wait_for_a_pending_signal_fails_its_run() {
+    // Go ErrSignalConflict: the run fails at once with a standard error.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_custom(
+        signal_stub(calls.clone()),
+        Some(3),
+        1,
+        4,
+        json!({}),
+        json!({"signal": "approve"}),
+        |_| vec![],
+    )
+    .await;
+    harness.wait_pause().await;
+    harness
+        .send("svc/event", json!({"signal": "approve"}))
+        .await;
+    let runs = loop {
+        let runs = scheduled_runs(&harness).await;
+        if runs.len() == 2 {
+            break runs;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let body = harness.wait_run_status(&runs[1], "failed").await;
+    assert_eq!(
+        body["error"]["message"], "Signal conflict; signal wait already exists for another run",
+        "{body}"
+    );
+    // No retry: the conflicting run called the SDK once.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    // The first run still waits for the signal and takes it.
+    assert_eq!(harness.signal_pause_state(&runs[1]).await, None);
+    assert_eq!(harness.pause_state().await, "pending");
+    let (status, body) = harness.signal("approve", json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["run_id"], json!(runs[0]));
+    harness.wait_run_status(&runs[0], "completed").await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn replacing_wait_takes_over_the_signal() {
+    // Go ReplaceSignalOnConflict: the newer wait receives the signal; the
+    // superseded one keeps waiting until its own timeout.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_custom(
+        signal_stub(calls.clone()),
+        None,
+        1,
+        4,
+        json!({}),
+        json!({"signal": "approve", "timeout": "4s"}),
+        |_| vec![],
+    )
+    .await;
+    harness.wait_pause().await;
+    harness
+        .send(
+            "svc/event",
+            json!({"signal": "approve", "timeout": "30s", "conflict": "replace"}),
+        )
+        .await;
+    let runs = loop {
+        let runs = scheduled_runs(&harness).await;
+        if runs.len() == 2 {
+            break runs;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while harness.signal_pause_state(&runs[1]).await.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "no replacing pause");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, body) = harness.signal("approve", json!({"to": "newer"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["run_id"], json!(runs[1]), "{body}");
+    harness.wait_run_status(&runs[1], "completed").await;
+    // The first run was not signalled: it times out with null.
+    harness.wait_run_status(&runs[0], "completed").await;
+    {
+        let calls = calls.lock().unwrap();
+        let waits: Vec<&serde_json::Value> = calls
+            .iter()
+            .filter_map(|c| c.1["steps"].get("wait"))
+            .collect();
+        assert!(waits.contains(&&json!({"data": null})), "{waits:?}");
+        assert!(
+            waits.contains(&&json!({"data": {"signal": "approve", "data": {"to": "newer"}}})),
+            "{waits:?}"
+        );
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_signal_wait_resumes_and_discovers_once() {
+    // A batch of a planned step and a signal wait: the signal parks like a wait.
+    let calls: Calls = Default::default();
+    let plan: &'static str = r#"[{"op":"StepPlanned","id":"a","name":"a"},{"id":"wait","op":"WaitForSignal","name":"approve","opts":{"signal":"approve","timeout":"30s"}}]"#;
+    let stub = parallel_stub(calls.clone(), plan, |id, _| step_ran(id));
+    let harness = Harness::start(stub).await;
+    harness.wait_pause().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "discovery before the signal"
+    );
+    let (status, body) = harness.signal("approve", json!({"n": 7})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_completed_once(&harness, &calls, 3).await;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(step_ids(&calls), ["step", "a", "step"]);
+        assert_eq!(
+            calls[2].1["steps"]["wait"],
+            json!({"data": {"signal": "approve", "data": {"n": 7}}})
+        );
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn signal_to_a_cancelled_run_finds_nothing() {
+    // Go executor.Cancel deletes the run's pauses.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_custom(
+        signal_stub(calls.clone()),
+        None,
+        1,
+        4,
+        json!({"cancel": [{"event": "svc/cancel"}]}),
+        json!({"signal": "approve"}),
+        |_| vec![],
+    )
+    .await;
+    harness.wait_signal_pause().await;
+    harness.send("svc/cancel", json!({})).await;
+    harness.wait_status("cancelled").await;
+    let (status, _) = harness.signal("approve", json!({})).await;
+    assert_eq!(status, 404);
+    assert_eq!(calls.lock().unwrap().len(), 1);
     harness.shutdown().await;
 }

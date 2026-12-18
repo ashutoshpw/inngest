@@ -55,7 +55,7 @@ Detail and current status are in the [roadmap](references/full-rust-backend-road
   multi-step/parallel runs, retries, sleep, waitForEvent, invoke, cancelOn, run status,
   real TypeScript SDK end-to-end driver (`rust/scripts/ts_sdk_e2e`).
 - [ ] M1 Flow control (partial: function concurrency, throttle, rate limit, idempotency, priority done; debounce, batch, singleton, timeouts, account concurrency pending)
-- [ ] M2 Cron, signals, lifecycle (partial: cron triggers done; signals, onFailure, defers, remaining lifecycle events pending)
+- [ ] M2 Cron, signals, lifecycle (partial: cron triggers, signals, onFailure done; defers, remaining lifecycle events pending)
 - [ ] M3 CEL
 - [ ] M4 REST, GraphQL, CLI
 - [ ] M5 Postgres and throughput

@@ -9,3 +9,4 @@ pub mod sdk_request;
 pub mod sdk_response;
 pub mod sleep;
 pub mod wait_for_event;
+pub mod wait_for_signal;

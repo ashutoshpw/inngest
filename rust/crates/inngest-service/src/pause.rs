@@ -27,6 +27,13 @@
 //! Pause.GetResumeData) and the timeout placeholder is the
 //! InngestInvokeTimeoutError step error (Go handlePauseTimeout).
 //!
+//! `step.waitForSignal` (Go handleGeneratorWaitForSignal / ResumeSignal) uses
+//! pauses with opcode `WaitForSignal`, no event name and the signal ID. The
+//! signal API (`resume_signal`) consumes the pending pause of a signal with
+//! `{"data":{"signal":<id>,"data":<payload>}}` (Go SignalStepReturn); the
+//! signal ID is unique among pending pauses, so a second wait is a conflict
+//! (Go ErrSignalConflict) unless it replaces the first.
+//!
 //! Function `cancelOn` (Go createCancellationPauses / HandlePauses with
 //! `pause.Cancel`) writes one cancel pause per `cancel` entry when the run is
 //! scheduled, in the scheduling transaction. A matching event marks it
@@ -64,6 +71,7 @@ pub(crate) fn now_ms() -> i64 {
 pub(crate) enum PauseOpcode {
     WaitForEvent,
     InvokeFunction,
+    WaitForSignal,
 }
 
 impl PauseOpcode {
@@ -71,6 +79,7 @@ impl PauseOpcode {
         match self {
             Self::WaitForEvent => "WaitForEvent",
             Self::InvokeFunction => "InvokeFunction",
+            Self::WaitForSignal => "WaitForSignal",
         }
     }
 
@@ -89,12 +98,15 @@ pub(crate) struct NewPause<'a> {
     pub step_id: &'a str,
     pub function_id: &'a str,
     pub account_id: &'a str,
-    pub event_name: &'a str,
+    /// The event a wait or invoke matches; None for a signal.
+    pub event_name: Option<&'a str>,
     pub expression: Option<&'a str>,
     /// The run's trigger event JSON, the expression's `event` variable.
     pub trigger_event: &'a str,
     pub expires_at_ms: i64,
     pub opcode: PauseOpcode,
+    /// The signal a WaitForSignal pause waits for.
+    pub signal_id: Option<&'a str>,
 }
 
 /// Writes the pause and returns its expiry. Idempotent per (run, step): when
@@ -122,8 +134,8 @@ pub(crate) async fn insert(
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO native_pauses
          (run_id, step_id, function_id, account_id, event_name, expression, trigger_event,
-          created_at_ms, expires_at_ms, state, opcode)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+          created_at_ms, expires_at_ms, state, opcode, signal_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
     )
     .bind(pause.run_id)
     .bind(pause.step_id)
@@ -135,6 +147,7 @@ pub(crate) async fn insert(
     .bind(now_ms())
     .bind(pause.expires_at_ms)
     .bind(pause.opcode.as_str())
+    .bind(pause.signal_id)
     .execute(&mut *connection)
     .await?
     .rows_affected()
@@ -147,6 +160,140 @@ pub(crate) async fn insert(
     .fetch_one(&mut *connection)
     .await?;
     Ok((inserted, expires_at_ms))
+}
+
+/// The outcome of writing a WaitForSignal pause.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SignalWrite {
+    /// The pause exists (written now or by an earlier delivery of the
+    /// opcode); its expiry.
+    Written(i64),
+    /// Another pause still waits for the signal (Go ErrSignalConflict).
+    Conflict,
+}
+
+/// Go savePause.lua for a signal: one pending pause per signal ID. A second
+/// wait for the same signal is a conflict, except when it is the same
+/// run/step (an idempotent retry, as Go compares pause IDs) or `replace` is
+/// set, which makes the new wait the signal's pause; the superseded pause
+/// keeps waiting until its own timeout but can no longer be signalled.
+pub(crate) async fn create_signal(
+    pool: &SqlitePool,
+    pause: &NewPause<'_>,
+    replace: bool,
+) -> Result<SignalWrite, sqlx::Error> {
+    let signal = pause.signal_id.unwrap_or_default();
+    let mut connection = pool.acquire().await?;
+    let mut transaction = sqlx::Connection::begin_with(&mut *connection, "BEGIN IMMEDIATE").await?;
+    let waiting: Option<(String, String)> = sqlx::query_as(
+        "SELECT run_id, step_id FROM native_pauses WHERE signal_id = ? AND state = 'pending'",
+    )
+    .bind(signal)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    if let Some((run_id, step_id)) = waiting
+        && (run_id != pause.run_id || step_id != pause.step_id)
+    {
+        if !replace {
+            return Ok(SignalWrite::Conflict);
+        }
+        sqlx::query("UPDATE native_pauses SET signal_id = NULL WHERE run_id = ? AND step_id = ?")
+            .bind(&run_id)
+            .bind(&step_id)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let (_, expires_at_ms) = insert(&mut transaction, pause).await?;
+    transaction.commit().await?;
+    Ok(SignalWrite::Written(expires_at_ms))
+}
+
+/// Whether a pending pause already waits for `signal` for another run/step,
+/// and this wait would therefore conflict.
+pub(crate) async fn signal_conflicts(
+    pool: &SqlitePool,
+    run_id: &str,
+    step_id: &str,
+    signal: &str,
+) -> Result<bool, sqlx::Error> {
+    let waiting: Option<(String, String)> = sqlx::query_as(
+        "SELECT run_id, step_id FROM native_pauses WHERE signal_id = ? AND state = 'pending'",
+    )
+    .bind(signal)
+    .fetch_optional(pool)
+    .await?;
+    Ok(waiting.is_some_and(|(run, step)| run != run_id || step != step_id))
+}
+
+/// Go executor.ResumeSignal: consumes the pending, unexpired pause waiting
+/// for `signal` and returns its run, or None when nothing waits (a missing or
+/// expired pause). `data` is the request's JSON payload. The matched pause is
+/// resumed like an event match: the worker saves
+/// `{"data":{"signal":<id>,"data":<payload>}}` (Go SignalStepReturn) as the
+/// step output and wakes the run.
+pub(crate) async fn resume_signal(
+    pool: &SqlitePool,
+    signal: &str,
+    data: Option<&serde_json::value::RawValue>,
+    now_ms: i64,
+) -> Result<Option<String>, ResumeSignalError> {
+    #[derive(serde::Serialize)]
+    struct SignalStepReturn<'a> {
+        signal: &'a str,
+        data: &'a serde_json::value::RawValue,
+    }
+    #[derive(serde::Serialize)]
+    struct Resumed<'a> {
+        data: SignalStepReturn<'a>,
+    }
+    let null = serde_json::value::RawValue::from_string("null".into()).expect("null is JSON");
+    let resume_data = serde_json::to_string(&Resumed {
+        data: SignalStepReturn {
+            signal,
+            data: data.unwrap_or(&null),
+        },
+    })
+    .map_err(|_| ResumeSignalError::TooLarge)?;
+    if resume_data.len() > MAX_RESUME_DATA {
+        return Err(ResumeSignalError::TooLarge);
+    }
+    let mut connection = pool.acquire().await?;
+    let mut transaction = sqlx::Connection::begin_with(&mut *connection, "BEGIN IMMEDIATE").await?;
+    let waiting: Option<(String, String)> = sqlx::query_as(
+        "SELECT run_id, step_id FROM native_pauses
+         WHERE signal_id = ? AND state = 'pending' AND expires_at_ms > ?",
+    )
+    .bind(signal)
+    .bind(now_ms)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let Some((run_id, step_id)) = waiting else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "UPDATE native_pauses SET state = 'consumed', resume_data = ?
+         WHERE run_id = ? AND step_id = ? AND state = 'pending'",
+    )
+    .bind(&resume_data)
+    .bind(&run_id)
+    .bind(&step_id)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(Some(run_id))
+}
+
+#[derive(Debug)]
+pub(crate) enum ResumeSignalError {
+    /// The payload does not fit in a step output.
+    TooLarge,
+    Store(sqlx::Error),
+}
+
+impl From<sqlx::Error> for ResumeSignalError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Store(error)
+    }
 }
 
 /// Whether the run's pause for `step_id` is a step.invoke.
@@ -370,18 +517,21 @@ pub(crate) async fn cancellation_requested(
 }
 
 /// Removes the pauses of a run that has ended, in its finalization
-/// transaction: its cancel pauses, or every pause when it was `cancelled`.
-/// Settled wait/invoke rows of a finished run stay as before.
+/// transaction: its cancel pauses and the waits still pending (a signal sent
+/// to an ended run finds nothing, as Go's run pause cleanup), or every pause
+/// when it was `cancelled`. Settled wait/invoke rows of a finished run stay.
 pub(crate) async fn remove_run(
     connection: &mut SqliteConnection,
     run_id: &str,
     cancelled: bool,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM native_pauses WHERE run_id = ? AND (cancel = 1 OR ?)")
-        .bind(run_id)
-        .bind(cancelled)
-        .execute(&mut *connection)
-        .await?;
+    sqlx::query(
+        "DELETE FROM native_pauses WHERE run_id = ? AND (cancel = 1 OR state = 'pending' OR ?)",
+    )
+    .bind(run_id)
+    .bind(cancelled)
+    .execute(&mut *connection)
+    .await?;
     Ok(())
 }
 
@@ -676,6 +826,12 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../native_migrations/000012_signal_pauses.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         pool
     }
 
@@ -685,11 +841,28 @@ mod tests {
             step_id: "wait",
             function_id: "fn",
             account_id: "acct",
-            event_name: "e2e/continue",
+            event_name: Some("e2e/continue"),
             expression,
             trigger_event: r#"{"name":"e2e/start","data":{"id":"u1"}}"#,
             expires_at_ms: expires,
             opcode: PauseOpcode::WaitForEvent,
+            signal_id: None,
+        }
+    }
+
+    fn signal_pause<'a>(
+        run: &'a str,
+        step: &'a str,
+        signal: &'a str,
+        expires: i64,
+    ) -> NewPause<'a> {
+        NewPause {
+            step_id: step,
+            event_name: None,
+            expression: None,
+            opcode: PauseOpcode::WaitForSignal,
+            signal_id: Some(signal),
+            ..pause(run, None, expires)
         }
     }
 
@@ -910,5 +1083,140 @@ mod tests {
         let first = create(&pool, &pause("r", None, 1_000_000)).await.unwrap();
         let second = create(&pool, &pause("r", None, 2_000_000)).await.unwrap();
         assert_eq!((first, second), (1_000_000, 1_000_000));
+    }
+
+    async fn signalled(pool: &SqlitePool, signal: &str, data: Option<&str>) -> Option<String> {
+        let raw = data.map(|data| serde_json::value::RawValue::from_string(data.into()).unwrap());
+        resume_signal(pool, signal, raw.as_deref(), now_ms())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn signal_resumes_the_pending_pause_with_go_signal_step_return() {
+        let pool = pool().await;
+        let later = now_ms() + 60_000;
+        let written = create_signal(&pool, &signal_pause("r1", "wait", "approve", later), false)
+            .await
+            .unwrap();
+        assert_eq!(written, SignalWrite::Written(later));
+        assert_eq!(signalled(&pool, "other", None).await, None);
+        assert_eq!(
+            signalled(&pool, "approve", Some(r#"{"n": 5}"#)).await,
+            Some("r1".into())
+        );
+        let (settled, data) = state(&pool, "r1").await;
+        assert_eq!(settled, "consumed");
+        assert_eq!(
+            serde_json::from_str::<Value>(&data.unwrap()).unwrap(),
+            json!({"data": {"signal": "approve", "data": {"n": 5}}})
+        );
+        // Consumed: nothing waits any more, and the signal is free again.
+        assert_eq!(signalled(&pool, "approve", None).await, None);
+        assert_eq!(
+            create_signal(&pool, &signal_pause("r2", "wait", "approve", later), false)
+                .await
+                .unwrap(),
+            SignalWrite::Written(later)
+        );
+        // A signal without data resumes with null data (Go: nil RawMessage).
+        assert_eq!(signalled(&pool, "approve", None).await, Some("r2".into()));
+        assert_eq!(
+            state(&pool, "r2").await.1.unwrap(),
+            r#"{"data":{"signal":"approve","data":null}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_signal_pause_is_not_resumed() {
+        let pool = pool().await;
+        create_signal(
+            &pool,
+            &signal_pause("r1", "wait", "approve", now_ms() - 1),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(signalled(&pool, "approve", None).await, None);
+        assert_eq!(state(&pool, "r1").await.0, "pending");
+    }
+
+    #[tokio::test]
+    async fn signal_conflicts_follow_save_pause() {
+        // Go savePause.lua: a second pause for a waited-on signal is a
+        // conflict unless it is the same pause again (idempotent retry) or
+        // replaces it; a replaced pause can no longer be signalled.
+        let pool = pool().await;
+        let later = now_ms() + 60_000;
+        let wait = |run, replace| {
+            let pool = pool.clone();
+            async move {
+                create_signal(&pool, &signal_pause(run, "wait", "approve", later), replace)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(wait("r1", false).await, SignalWrite::Written(later));
+        assert_eq!(wait("r1", false).await, SignalWrite::Written(later));
+        assert_eq!(wait("r2", false).await, SignalWrite::Conflict);
+        assert!(
+            signal_conflicts(&pool, "r2", "wait", "approve")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !signal_conflicts(&pool, "r1", "wait", "approve")
+                .await
+                .unwrap()
+        );
+        assert!(
+            signal_conflicts(&pool, "r1", "other-step", "approve")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !signal_conflicts(&pool, "r2", "wait", "elsewhere")
+                .await
+                .unwrap()
+        );
+        // The conflicting wait wrote nothing.
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_pauses")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(wait("r2", true).await, SignalWrite::Written(later));
+        assert_eq!(signalled(&pool, "approve", None).await, Some("r2".into()));
+        // The superseded pause is still pending (it ends at its timeout).
+        assert_eq!(state(&pool, "r1").await.0, "pending");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_signal_pause_frees_its_signal_and_ended_runs_drop_pending_waits() {
+        let pool = pool().await;
+        let later = now_ms() + 60_000;
+        create_signal(&pool, &signal_pause("r1", "wait", "approve", later), false)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_pauses SET state = 'timed_out' WHERE run_id = 'r1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            create_signal(&pool, &signal_pause("r2", "wait", "approve", later), false)
+                .await
+                .unwrap(),
+            SignalWrite::Written(later)
+        );
+        let mut connection = pool.acquire().await.unwrap();
+        remove_run(&mut connection, "r2", false).await.unwrap();
+        drop(connection);
+        // The ended run's pending wait is gone; the settled one stays.
+        let runs: Vec<String> = sqlx::query_scalar("SELECT run_id FROM native_pauses")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, ["r1"]);
+        assert_eq!(signalled(&pool, "approve", None).await, None);
     }
 }

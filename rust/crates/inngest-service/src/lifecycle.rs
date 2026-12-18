@@ -13,7 +13,7 @@ use native_step_state::{
 };
 use sdk_transport::{
     sdk_http::AddressPolicy,
-    sdk_response::{SdkDisposition, StepErrorAction},
+    sdk_response::{GeneratorOpcode, SdkDisposition, StepErrorAction},
 };
 use sqlx::SqlitePool;
 use std::{
@@ -600,6 +600,35 @@ async fn process_item(
     }
 }
 
+/// Go state.WrapInStandardError(ErrSignalConflict, "Error", ...): the run
+/// fails at once, without retries.
+const SIGNAL_CONFLICT: &str = "Signal conflict; signal wait already exists for another run";
+
+/// Whether any WaitForSignal opcode of the response conflicts with a wait that
+/// another run or step still holds (and does not ask to replace it).
+async fn signal_conflicts(
+    dispatcher: &Dispatcher,
+    run_id: &str,
+    ops: &[GeneratorOpcode],
+) -> Result<bool, String> {
+    for opcode in ops.iter().filter(|op| op.op == "WaitForSignal") {
+        let Ok(wait) = opcode.wait_for_signal(now_ms()) else {
+            continue;
+        };
+        if wait.replace_on_conflict {
+            continue;
+        }
+        if dispatcher
+            .signal_conflict(run_id, &opcode.id, &wait.signal)
+            .await
+            .map_err(|error| format!("check signal of run {run_id}: {error}"))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Go: executor.Execute -> handleGeneratorResponse. StepRun saves the output
 /// and enqueues the next edge; a final result finalizes the run; retryable
 /// errors requeue the item (queue process.go) until attempts are exhausted.
@@ -672,6 +701,31 @@ async fn handle_outcome(
                     .map(|_| ())
                     .map_err(|error| format!("continue run {run_id}: {error}"))
             }
+            // Go: handleGeneratorWaitForSignal writes the pause and the timeout
+            // item; the run resumes when the signal API receives the signal
+            // or at the timeout. A signal another run still waits for fails
+            // the run (state.ErrSignalConflict).
+            SdkDisposition::WaitForSignal(opcode) => {
+                if signal_conflicts(dispatcher, run_id, std::slice::from_ref(opcode)).await? {
+                    let (_, authority) = (*proposal).into_authority();
+                    eprintln!("inngest-service: run {run_id}: {SIGNAL_CONFLICT}");
+                    return finalize(
+                        "failed",
+                        dispatcher
+                            .fail_owned_sdk(authority, SIGNAL_CONFLICT.to_owned())
+                            .await,
+                    );
+                }
+                eprintln!(
+                    "inngest-service: run {run_id} step {} waiting for a signal",
+                    opcode.id
+                );
+                dispatcher
+                    .continue_owned_sdk(*proposal)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("continue run {run_id}: {error}"))
+            }
             // Go: handleGeneratorInvokeFunction writes the pause and publishes
             // the invocation event; the run resumes when the invoked run
             // finishes (function.finished) or fails the step at the timeout.
@@ -699,6 +753,16 @@ async fn handle_outcome(
                     return finalize(
                         "failed",
                         dispatcher.fail_owned_sdk(authority, message).await,
+                    );
+                }
+                if signal_conflicts(dispatcher, run_id, ops).await? {
+                    let (_, authority) = (*proposal).into_authority();
+                    eprintln!("inngest-service: run {run_id}: {SIGNAL_CONFLICT}");
+                    return finalize(
+                        "failed",
+                        dispatcher
+                            .fail_owned_sdk(authority, SIGNAL_CONFLICT.to_owned())
+                            .await,
                     );
                 }
                 eprintln!("inngest-service: run {run_id} planned {count} parallel steps");

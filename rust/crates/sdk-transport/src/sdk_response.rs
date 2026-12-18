@@ -31,8 +31,11 @@ pub enum SdkDisposition {
     /// step.invoke. Options were validated at decode; callers read them with
     /// `GeneratorOpcode::invoke_function`.
     InvokeFunction(GeneratorOpcode),
+    /// step.waitForSignal. Options were validated at decode; callers read them
+    /// with `GeneratorOpcode::wait_for_signal`.
+    WaitForSignal(GeneratorOpcode),
     /// A parallel batch (e.g. Promise.all), or a single StepPlanned. Every op
-    /// is StepPlanned, Sleep, WaitForEvent or InvokeFunction with a distinct
+    /// is StepPlanned, Sleep, WaitForEvent, WaitForSignal or InvokeFunction with a distinct
     /// ID, validated at decode like the single forms.
     Parallel(Vec<GeneratorOpcode>),
     RunComplete(ParsedOutput),
@@ -131,6 +134,8 @@ pub enum SdkResponseError {
     InvalidSleep,
     /// A WaitForEvent opcode whose options Go's WaitForEventOpts rejects.
     InvalidWaitForEvent,
+    /// A WaitForSignal opcode whose options Go's SignalOpts or Expires rejects.
+    InvalidWaitForSignal,
     /// An InvokeFunction opcode whose options Go's InvokeFunctionOpts or
     /// Expires rejects.
     InvalidInvokeFunction,
@@ -169,6 +174,7 @@ impl SdkResponseFailure {
             | SdkResponseError::InvalidGenerator
             | SdkResponseError::InvalidSleep
             | SdkResponseError::InvalidWaitForEvent
+            | SdkResponseError::InvalidWaitForSignal
             | SdkResponseError::InvalidInvokeFunction
             | SdkResponseError::MissingStepError => FailureClass::Request,
             SdkResponseError::UnsupportedJsonRepresentation
@@ -227,6 +233,7 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
                     | "StepFailed"
                     | "Sleep"
                     | "WaitForEvent"
+                    | "WaitForSignal"
                     | "InvokeFunction"
             ) {
                 return Err(SdkResponseError::UnsupportedOpcode(op.op));
@@ -235,6 +242,7 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
             return Ok(match op.op.as_str() {
                 "Sleep" => SdkDisposition::Sleep(op),
                 "WaitForEvent" => SdkDisposition::WaitForEvent(op),
+                "WaitForSignal" => SdkDisposition::WaitForSignal(op),
                 "InvokeFunction" => SdkDisposition::InvokeFunction(op),
                 "StepRun" => SdkDisposition::StepRun(op),
                 "StepError" => SdkDisposition::StepError(op),
@@ -584,8 +592,11 @@ fn admit_ordinary(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
         if opts
             .get("type")
             .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-            .is_some_and(|v| !v.is_empty() && v != "step.run")
+            .is_some_and(|v| !v.is_empty() && v != "step.run" && v != "step.sendSignal")
         {
+            // Go uses the run type only for Insights step typing. The SDK runs
+            // `step.sendSignal` itself (via POST /v1/signals), so it is a plain
+            // planned step to the executor; other types stay unverified.
             return Err(SdkResponseError::UnsupportedRunType);
         }
     }
@@ -610,6 +621,12 @@ fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
             op.wait_for_event(now_ms())
                 .map_err(|_| SdkResponseError::InvalidWaitForEvent)?;
         }
+        // Go handleGeneratorWaitForSignal returns an error (the request is
+        // retried) when the opts or timeout do not parse or the signal is empty.
+        "WaitForSignal" => {
+            op.wait_for_signal(now_ms())
+                .map_err(|_| SdkResponseError::InvalidWaitForSignal)?;
+        }
         // Go handleGeneratorInvokeFunction returns an error (the request is
         // retried) when the opts or timeout do not parse.
         "InvokeFunction" => {
@@ -629,7 +646,7 @@ fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
     Ok(())
 }
 /// Go HandleGeneratorResponse's multi-opcode case. Only planned steps, sleeps,
-/// waits and invokes are admitted: batches that carry results (StepRun) are not.
+/// waits (for events or signals) and invokes are admitted: batches that carry results (StepRun) are not.
 fn decode_parallel(ops: Vec<GeneratorOpcode>) -> Result<SdkDisposition, SdkResponseError> {
     if ops.len() > MAX_PARALLEL_OPS {
         return Err(SdkResponseError::ProfileSizeLimit);
@@ -638,7 +655,7 @@ fn decode_parallel(ops: Vec<GeneratorOpcode>) -> Result<SdkDisposition, SdkRespo
     for op in &ops {
         if !matches!(
             op.op.as_str(),
-            "StepPlanned" | "Sleep" | "WaitForEvent" | "InvokeFunction"
+            "StepPlanned" | "Sleep" | "WaitForEvent" | "WaitForSignal" | "InvokeFunction"
         ) || op.id.is_empty()
             || !ids.insert(op.id.as_str())
         {

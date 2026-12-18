@@ -75,11 +75,13 @@ throttle/rate-limit/debounce/batch/singleton packages, executor `Schedule`.
 Go: `pkg/execution/runner` (cron), `pkg/execution/state` signals,
 `executor` finalize/lifecycle, defers (`docs/defer.md`).
 
-- Done: `function.finished`/`function.cancelled`, `cancelOn`, `waitForEvent`,
-  `step.invoke`, `step.sleep`, cron triggers (`inngest-service/src/cron.rs`).
-- Not started: signals (`step.waitForSignal` and the signal API),
-  `onFailure` handler functions and `inngest/function.failed` triggers, defers,
-  `step.sendEvent` verification, lifecycle events beyond finished/cancelled.
+- Done: `function.finished`/`function.failed`/`function.cancelled`, `cancelOn`,
+  `waitForEvent`, `step.invoke`, `step.sleep`, cron triggers
+  (`inngest-service/src/cron.rs`), `step.waitForSignal` with `POST /v1/signals`
+  (`signals.rs`, `pause.rs`), `onFailure` handlers (event trigger
+  expressions on `inngest/function.failed`).
+- Not started: defers, `step.sendEvent` verification, lifecycle events beyond
+  finished/failed/cancelled, wildcard event triggers.
 
 ### M3 — CEL (not started)
 

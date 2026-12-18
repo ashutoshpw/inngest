@@ -16,6 +16,7 @@ mod run_status;
 mod runtime_accounting;
 pub mod schedule_dispatch;
 pub mod schedule_store;
+mod signals;
 mod terminal_retention;
 mod valkey;
 
@@ -196,6 +197,7 @@ impl AppState {
             .route("/native/v1/runs/{run_id}", get(run_status::read))
             .route("/ready", get(readiness))
             .route("/fn/register", post(register))
+            .route("/v1/signals", post(signals::receive))
             .route("/v1/apps/{app_id}/functions", get(readback))
             .route(
                 "/e/{event_key}",

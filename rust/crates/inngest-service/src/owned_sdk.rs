@@ -289,13 +289,15 @@ impl EffectDispatcher {
                 // (Go handleGeneratorSleep). WaitForEvent writes a pause, saves
                 // null (the timeout result) and holds the next edge until the
                 // timeout (Go handleGeneratorWaitForEvent; see pause.rs).
-                // InvokeFunction does the same with the invoke timeout error
+                // WaitForSignal does the same with a signal pause (Go
+                // handleGeneratorWaitForSignal). InvokeFunction does the same with the invoke timeout error
                 // and publishes the invocation event (Go
                 // handleGeneratorInvokeFunction).
                 let (opcode, is_error) = match &response.disposition {
                     sdk_response::SdkDisposition::StepRun(opcode)
                     | sdk_response::SdkDisposition::Sleep(opcode)
                     | sdk_response::SdkDisposition::WaitForEvent(opcode)
+                    | sdk_response::SdkDisposition::WaitForSignal(opcode)
                     | sdk_response::SdkDisposition::InvokeFunction(opcode) => (opcode, false),
                     sdk_response::SdkDisposition::StepFailed(opcode)
                     | sdk_response::SdkDisposition::StepError(opcode) => (opcode, true),
@@ -315,6 +317,9 @@ impl EffectDispatcher {
                 let hold_until = match &response.disposition {
                     sdk_response::SdkDisposition::WaitForEvent(opcode) => {
                         Some(state.create_pause(opcode, &facts, &snapshot).await?)
+                    }
+                    sdk_response::SdkDisposition::WaitForSignal(opcode) => {
+                        Some(state.create_signal(opcode, &facts, &snapshot).await?)
                     }
                     sdk_response::SdkDisposition::InvokeFunction(opcode) => {
                         Some(state.create_invoke(opcode, &facts, &snapshot).await?)
@@ -429,6 +434,26 @@ impl EffectDispatcher {
                     .arm_continue(prepared, &facts, &mut _invocation)
                     .await?;
                 Ok(result)
+            })
+        })
+        .await
+        .map_err(OwnedSdkError::Dispatch)
+    }
+    /// Go handleGeneratorWaitForSignal: whether `signal` is still waited on by
+    /// another run or step, so that this wait must fail the run
+    /// (state.ErrSignalConflict). Checked before the opcode is handled.
+    pub async fn signal_conflict(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        signal: &str,
+    ) -> Result<bool, OwnedSdkError> {
+        let (run_id, step_id, signal) = (run_id.to_owned(), step_id.to_owned(), signal.to_owned());
+        self.bounded(move |state| {
+            Box::pin(async move {
+                crate::pause::signal_conflicts(&state.pool, &run_id, &step_id, &signal)
+                    .await
+                    .map_err(|_| DispatchError::Store)
             })
         })
         .await
@@ -916,15 +941,58 @@ impl State {
                 step_id: &opcode.id,
                 function_id: &identity.function_id,
                 account_id: &identity.account_id,
-                event_name: &wait.event,
+                event_name: Some(&wait.event),
                 expression: wait.expression.as_deref(),
                 trigger_event,
                 expires_at_ms: wait.expires_at_ms,
                 opcode: crate::pause::PauseOpcode::WaitForEvent,
+                signal_id: None,
             },
         )
         .await
         .map_err(|_| DispatchError::Store)
+    }
+
+    /// Go: handleGeneratorWaitForSignal writes the pause; returns its expiry.
+    /// A signal that another run still waits for is refused before this
+    /// (`Dispatcher::signal_conflict`), so a conflict here is only a race.
+    async fn create_signal(
+        &mut self,
+        opcode: &sdk_response::GeneratorOpcode,
+        facts: &TrustedRunFacts,
+        snapshot: &SdkSnapshot,
+    ) -> Result<i64, DispatchError> {
+        let wait = opcode
+            .wait_for_signal(system_now_ms())
+            .map_err(|_| DispatchError::Invariant)?;
+        let identity = facts.retained.source.identity();
+        let trigger_event = snapshot
+            .events
+            .first()
+            .and_then(|event| std::str::from_utf8(event).ok())
+            .ok_or(DispatchError::Invariant)?;
+        let written = crate::pause::create_signal(
+            &self.pool,
+            &crate::pause::NewPause {
+                run_id: &identity.run_id,
+                step_id: &opcode.id,
+                function_id: &identity.function_id,
+                account_id: &identity.account_id,
+                event_name: None,
+                expression: None,
+                trigger_event,
+                expires_at_ms: wait.expires_at_ms,
+                opcode: crate::pause::PauseOpcode::WaitForSignal,
+                signal_id: Some(&wait.signal),
+            },
+            wait.replace_on_conflict,
+        )
+        .await
+        .map_err(|_| DispatchError::Store)?;
+        match written {
+            crate::pause::SignalWrite::Written(expires_at_ms) => Ok(expires_at_ms),
+            crate::pause::SignalWrite::Conflict => Err(DispatchError::Invariant),
+        }
     }
 
     /// Go: handleGeneratorInvokeFunction. Writes the invoke pause (event
@@ -972,11 +1040,12 @@ impl State {
                 step_id: &opcode.id,
                 function_id: &identity.function_id,
                 account_id: &identity.account_id,
-                event_name: crate::pause::FUNCTION_FINISHED,
+                event_name: Some(crate::pause::FUNCTION_FINISHED),
                 expression: Some(&expression),
                 trigger_event,
                 expires_at_ms: invoke.expires_at_ms,
                 opcode: crate::pause::PauseOpcode::InvokeFunction,
+                signal_id: None,
             },
             correlation_id: &correlation_id,
             target: &invoke.function_id,
@@ -995,8 +1064,9 @@ impl State {
     }
 
     /// Go: HandleGeneratorResponse for a batch: handleGeneratorStepPlanned,
-    /// handleGeneratorSleep, handleGeneratorWaitForEvent and
-    /// handleGeneratorInvokeFunction each add one item.
+    /// handleGeneratorSleep, handleGeneratorWaitForEvent,
+    /// handleGeneratorWaitForSignal and handleGeneratorInvokeFunction each add
+    /// one item.
     async fn continue_parallel(
         &mut self,
         ops: &[sdk_response::GeneratorOpcode],
@@ -1018,6 +1088,9 @@ impl State {
                 "Sleep" => PlanWake::SleepUntil(sleep_wake_ms(opcode)?),
                 "WaitForEvent" => {
                     PlanWake::WaitUntil(self.create_pause(opcode, &facts, &snapshot).await?)
+                }
+                "WaitForSignal" => {
+                    PlanWake::WaitUntil(self.create_signal(opcode, &facts, &snapshot).await?)
                 }
                 // A parked invoke waits like a parked waitForEvent.
                 "InvokeFunction" => {

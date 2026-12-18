@@ -169,7 +169,7 @@ def caught_child_failure(output: object) -> bool:
 
 def wait_for_pause(db: sqlite3.Connection, rid: str) -> None:
     wait_for(lambda: db.execute("SELECT 1 FROM native_pauses WHERE run_id = ?", (rid,)).fetchone(),
-             "waitForEvent pause", 20)
+             "waitForEvent/waitForSignal pause", 20)
 
 
 def main() -> int:
@@ -285,6 +285,31 @@ def main() -> int:
                     send("e2e/cancel", {"id": "c-1"})
             return follow
 
+        def signal_over_http(rid: str) -> None:
+            """Another signal leaves the wait pending; the right one resumes it."""
+            wait_for_pause(db, rid)
+            status, raw = http("POST", f"{svc}/v1/signals", {"signal": "sig-other", "data": {}})
+            if status != 404:
+                raise RuntimeError(f"signal nobody waits for: {status} {raw[:200]!r}")
+            status, raw = http("POST", f"{svc}/v1/signals", {"signal": "sig-http", "data": {"hello": "world"}})
+            if status != 200 or json.loads(raw)["data"]["run_id"] != rid:
+                raise RuntimeError(f"signal POST {status} {raw[:200]!r}")
+
+        def signal_from_sdk(rid: str) -> None:
+            """A second function sends the signal with step.sendSignal."""
+            wait_for_pause(db, rid)
+            before = set(run_ids())
+            send("e2e/signal-send", {"signal": "sig-sdk", "payload": {"via": "sdk"}})
+            sender = wait_for(lambda: min(set(run_ids()) - before, default=None), "sender run", 15)
+
+            def done():
+                s, body = http("GET", f"{svc}/native/v1/runs/{sender}")
+                j = json.loads(body)
+                return j if s == 200 and j["status"] in ("completed", "failed") else None
+            final = wait_for(done, "sender terminal", 30)
+            if final["status"] != "completed" or final.get("output") != {"runId": rid}:
+                raise RuntimeError(f"sendSignal run: {final}")
+
         cases = [
             ("multi-step", {"name": "e2e/multi", "data": {"n": 20}}, "completed",
              {"first": {"doubled": 40}, "second": {"total": 41}, "done": True}),
@@ -296,6 +321,14 @@ def main() -> int:
              release_waiter),
             ("waiter-timeout", {"name": "e2e/wait-timeout", "data": {"id": "t-1"}}, "completed",
              {"timedOut": True}),
+            ("signal", {"name": "e2e/signal-wait", "data": {"signal": "sig-http"}}, "completed",
+             {"a": {"ran": True}, "got": {"signal": "sig-http", "data": {"hello": "world"}}},
+             signal_over_http),
+            ("signal-sdk", {"name": "e2e/signal-wait", "data": {"signal": "sig-sdk"}}, "completed",
+             {"a": {"ran": True}, "got": {"signal": "sig-sdk", "data": {"via": "sdk"}}},
+             signal_from_sdk),
+            ("signal-timeout", {"name": "e2e/signal-wait-timeout", "data": {"signal": "sig-never"}},
+             "completed", {"timedOut": True}),
             ("parallel", {"name": "e2e/parallel", "data": {}}, "completed",
              {"sum": 6, "d": 7, "e": 8,
               "runs": {name: 1 for name in ("pa", "pb", "pc", "sum", "pd", "pe")}}),

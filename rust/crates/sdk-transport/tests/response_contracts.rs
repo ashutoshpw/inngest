@@ -636,19 +636,19 @@ fn run_complete_opcode_is_the_function_output() {
 }
 
 #[test]
-fn parallel_batches_admit_planned_sleep_wait_and_invoke_opcodes_only() {
-    let body = br#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"Sleep","id":"b","opts":{"duration":"1s"}},{"op":"WaitForEvent","id":"c","opts":{"event":"x/y","timeout":"1m","parallelMode":"wait"}},{"op":"InvokeFunction","id":"d","opts":{"function_id":"app-child","payload":{"data":{}},"timeout":"1m"}}]"#;
+fn parallel_batches_admit_planned_sleep_wait_signal_and_invoke_opcodes_only() {
+    let body = br#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"Sleep","id":"b","opts":{"duration":"1s"}},{"op":"WaitForEvent","id":"c","opts":{"event":"x/y","timeout":"1m","parallelMode":"wait"}},{"op":"InvokeFunction","id":"d","opts":{"function_id":"app-child","payload":{"data":{}},"timeout":"1m"}},{"op":"WaitForSignal","id":"e","opts":{"signal":"approve","timeout":"1m"}}]"#;
     let SdkDisposition::Parallel(ops) = decode(response(206, body)).unwrap().disposition else {
         panic!("expected a parallel batch")
     };
     assert_eq!(
         ops.iter().map(|op| op.id.as_str()).collect::<Vec<_>>(),
-        ["a", "b", "c", "d"]
+        ["a", "b", "c", "d", "e"]
     );
     for refused in [
         br#"[{"op":"StepPlanned","id":"a"},{"op":"StepPlanned","id":"a"}]"#.as_slice(),
         br#"[{"op":"StepPlanned","id":"a"},{"op":"StepPlanned"}]"#,
-        br#"[{"op":"StepPlanned","id":"a"},{"op":"WaitForSignal","id":"b"}]"#,
+        br#"[{"op":"StepPlanned","id":"a"},{"op":"Gateway","id":"b"}]"#,
         br#"[{"op":"StepPlanned","id":"a","opts":{"parallelMode":"race"}}]"#,
     ] {
         assert_eq!(
@@ -673,6 +673,48 @@ fn parallel_batches_admit_planned_sleep_wait_and_invoke_opcodes_only() {
         .unwrap_err()
         .error,
         SdkResponseError::InvalidInvokeFunction
+    );
+}
+
+// Go handleGeneratorWaitForSignal: a single WaitForSignal opcode; an empty
+// signal, bad opts or a bad timeout fail the request (retried).
+#[test]
+fn wait_for_signal_opcode_is_admitted_with_valid_opts() {
+    let d = decode(response(
+        206,
+        br#"[{"op":"WaitForSignal","id":"sig","name":"approve","opts":{"signal":"approve","timeout":"1h","conflict":"replace"}}]"#,
+    ))
+    .unwrap();
+    let SdkDisposition::WaitForSignal(op) = d.disposition else {
+        panic!("{:?}", d.disposition)
+    };
+    let wait = op.wait_for_signal(0).unwrap();
+    assert_eq!(wait.signal, "approve");
+    assert!(wait.replace_on_conflict);
+    for refused in [
+        br#"[{"op":"WaitForSignal","id":"sig","opts":{"signal":""}}]"#.as_slice(),
+        br#"[{"op":"WaitForSignal","id":"sig"}]"#,
+        br#"[{"op":"WaitForSignal","id":"sig","opts":{"signal":"s","timeout":"soon"}}]"#,
+    ] {
+        let failed = decode(response(206, refused)).unwrap_err();
+        assert_eq!(failed.error, SdkResponseError::InvalidWaitForSignal);
+        assert!(failed.retryable());
+    }
+}
+
+// The TS SDK sends `opts.type = "step.sendSignal"` for a step it runs itself;
+// the executor treats it as an ordinary planned step.
+#[test]
+fn send_signal_step_type_is_admitted_as_a_planned_step() {
+    let d = decode(response(
+        206,
+        br#"[{"op":"StepPlanned","id":"s","name":"send","opts":{"type":"step.sendSignal","signal":"x"}}]"#,
+    ))
+    .unwrap();
+    assert!(
+        matches!(d.disposition, SdkDisposition::Parallel(_)),
+        "{:?}",
+        d.disposition
     );
 }
 

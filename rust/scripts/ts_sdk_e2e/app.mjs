@@ -299,6 +299,35 @@ const cancellable = inngest.createFunction(
   },
 );
 
+// step.waitForSignal: WaitForSignal opcode -> pause keyed by the signal ID,
+// resumed by POST /v1/signals (Go executor.ResumeSignal) with
+// {signal, data}, or by its timeout with null. step.sendSignal calls that
+// API from the SDK.
+const signalWaiter = inngest.createFunction(
+  { id: "signal-waiter", triggers: [{ event: "e2e/signal-wait" }] },
+  async ({ event, step }) => {
+    const a = await step.run("a", () => ({ ran: true }));
+    const got = await step.waitForSignal("approval", { signal: event.data.signal, timeout: "30s" });
+    return { a, got };
+  },
+);
+
+const signalWaiterTimeout = inngest.createFunction(
+  { id: "signal-waiter-timeout", triggers: [{ event: "e2e/signal-wait-timeout" }] },
+  async ({ event, step }) => {
+    const got = await step.waitForSignal("approval", { signal: event.data.signal, timeout: "2s" });
+    return { timedOut: got === null };
+  },
+);
+
+const signalSender = inngest.createFunction(
+  { id: "signal-sender", triggers: [{ event: "e2e/signal-send" }] },
+  async ({ event, step }) => {
+    const sent = await step.sendSignal("send", { signal: event.data.signal, data: event.data.payload });
+    return { runId: sent.runId };
+  },
+);
+
 // cron trigger: the service publishes inngest/scheduled.timer for each tick
 // (Go executor.handleCron) and the run's event carries the cron expression.
 const scheduled = inngest.createFunction(
@@ -354,6 +383,9 @@ export const functions = [
   invokerTimeout,
   cancellable,
   failing,
+  signalWaiter,
+  signalWaiterTimeout,
+  signalSender,
   scheduled,
 ];
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
