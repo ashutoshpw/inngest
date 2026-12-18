@@ -56,7 +56,7 @@ Detail and current status are in the [roadmap](references/full-rust-backend-road
   real TypeScript SDK end-to-end driver (`rust/scripts/ts_sdk_e2e`).
 - [ ] M1 Flow control (partial: function concurrency, throttle, rate limit, idempotency, priority, timeouts, singleton, debounce, batch done; account concurrency pending)
 - [ ] M2 Cron, signals, lifecycle (partial: cron triggers, signals, onFailure done; defers, remaining lifecycle events pending)
-- [ ] M3 CEL
+- [ ] M3 CEL (blocked 2026-12-18: no CEL crate in the offline cargo cache; see status.md)
 - [ ] M4 REST, GraphQL, CLI
 - [ ] M5 Postgres and throughput
 - [ ] M6 Connect, realtime, observability
