@@ -331,6 +331,15 @@ pub(super) async fn match_generated(
                                     now,
                                 )
                                 .await?;
+                                crate::timeouts::create(
+                                    c,
+                                    &run,
+                                    &reg.id,
+                                    &ident.account_id,
+                                    schedule.timeouts.as_ref(),
+                                    now,
+                                )
+                                .await?;
                                 MatchDisposition::Scheduled {
                                     reservation,
                                     run_association: Box::new(assoc),

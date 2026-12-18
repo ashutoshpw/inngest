@@ -532,6 +532,7 @@ pub(crate) async fn remove_run(
     .bind(cancelled)
     .execute(&mut *connection)
     .await?;
+    crate::timeouts::remove_run(connection, run_id).await?;
     Ok(())
 }
 
@@ -596,6 +597,10 @@ impl Resumer {
             .await
             .map_err(|error| format!("time out pauses: {error}"))?;
         }
+        // Go: the eager cancellation jobs of start and finish timeouts.
+        crate::timeouts::cancel_due(&self.pool, now_ms())
+            .await
+            .map_err(|error| format!("cancel timed out runs: {error}"))?;
         self.wake_cancelled().await?;
         self.resume_consumed().await
     }
@@ -832,6 +837,10 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!("../native_migrations/000013_run_timeouts.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
         pool
     }
 

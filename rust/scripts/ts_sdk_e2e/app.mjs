@@ -299,6 +299,17 @@ const cancellable = inngest.createFunction(
   },
 );
 
+// timeouts.finish: the run is cancelled once it has run `finish` since its first
+// execution, even while it only sleeps (Go handleEagerCancelFinishTimeout).
+const finishTimeout = inngest.createFunction(
+  { id: "finish-timeout", triggers: [{ event: "e2e/finish-timeout" }], timeouts: { finish: "3s" } },
+  async ({ step }) => {
+    const a = await step.run("a", () => ({ ran: true }));
+    await step.sleep("nap", "30s");
+    return { a, late: true };
+  },
+);
+
 // step.waitForSignal: WaitForSignal opcode -> pause keyed by the signal ID,
 // resumed by POST /v1/signals (Go executor.ResumeSignal) with
 // {signal, data}, or by its timeout with null. step.sendSignal calls that
@@ -382,6 +393,7 @@ export const functions = [
   sleepyChild,
   invokerTimeout,
   cancellable,
+  finishTimeout,
   failing,
   signalWaiter,
   signalWaiterTimeout,
@@ -393,10 +405,13 @@ const handler = serve({ client: inngest, functions, servePath: "/api/inngest" })
 const port = Number(process.env.PORT);
 createServer((req, res) => {
   if (req.url.startsWith("/api/inngest")) {
-    if (sleepReturnedAt && !wokeCallAt) wokeCallAt = Date.now();
+    // Only the sleeper's own requests count: another run's call (the cron
+    // function ticks every minute) would otherwise look like the wake-up.
+    const isSleeper = req.url.includes("sleeper");
+    if (isSleeper && sleepReturnedAt && !wokeCallAt) wokeCallAt = Date.now();
     const end = res.end.bind(res);
     res.end = (chunk, ...rest) => {
-      if (chunk && String(chunk).includes('"op":"Sleep"')) sleepReturnedAt = Date.now();
+      if (isSleeper && chunk && String(chunk).includes('"op":"Sleep"')) sleepReturnedAt = Date.now();
       return end(chunk, ...rest);
     };
     return handler(req, res);

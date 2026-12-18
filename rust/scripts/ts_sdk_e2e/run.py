@@ -349,6 +349,7 @@ def main() -> int:
              "cancelled", None, cancel_during_sleep(True)),
             ("cancel-on-non-matching", {"name": "e2e/cancellable", "data": {"id": "c-2", "sleep": "3s"}},
              "completed", {"a": {"ran": True}, "late": True}, cancel_during_sleep(False)),
+            ("finish-timeout", {"name": "e2e/finish-timeout", "data": {}}, "cancelled", None),
         ]
         if args.with_retry:
             cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",

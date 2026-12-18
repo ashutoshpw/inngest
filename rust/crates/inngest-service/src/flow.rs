@@ -691,8 +691,23 @@ impl FlowGate {
     }
 }
 
-impl ClaimGate for FlowGate {
-    async fn admits(
+impl FlowGate {
+    /// Whether the run has been cancelled (`cancelOn`, a timeout, a singleton).
+    /// Go dequeues every item of a cancelled run (`finalizeRemoveJobs`), so
+    /// limits never hold it back; here a worker finalizes the run from one of
+    /// its items, which therefore is admitted without consuming capacity.
+    async fn run_cancelled(&self, run_id: &str) -> Result<bool, ScheduleError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_pauses
+             WHERE run_id = ? AND cancel = 1 AND state = 'consumed')",
+        )
+        .bind(run_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| ScheduleError::Transport)
+    }
+
+    async fn limits_admit(
         &mut self,
         queue: &mut QueueClient,
         candidate: &QueueCandidate,
@@ -717,6 +732,19 @@ impl ClaimGate for FlowGate {
                 .await;
         }
         Ok(true)
+    }
+}
+
+impl ClaimGate for FlowGate {
+    async fn admits(
+        &mut self,
+        queue: &mut QueueClient,
+        candidate: &QueueCandidate,
+    ) -> Result<bool, ScheduleError> {
+        if self.limits_admit(queue, candidate).await? {
+            return Ok(true);
+        }
+        self.run_cancelled(candidate.run_id()).await
     }
 }
 

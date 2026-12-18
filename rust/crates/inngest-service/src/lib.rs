@@ -18,6 +18,7 @@ pub mod schedule_dispatch;
 pub mod schedule_store;
 mod signals;
 mod terminal_retention;
+mod timeouts;
 mod valkey;
 
 pub use config::{Config, DEFAULT_QUEUE_WORKERS, ValkeyConfig, queue_workers_from_env};
@@ -272,6 +273,8 @@ struct ParsedFunction {
     throttle: Option<Value>,
     /// Go inngest.Function.Priority, canonical `{run}`.
     priority: Option<Value>,
+    /// Go inngest.Function.Timeouts, canonical `{start?, finish?}`.
+    timeouts: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -415,13 +418,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
                 "singleton",
             ],
         )?;
-        for field in [
-            "timeouts",
-            "debounce",
-            "checkpoint",
-            "batchEvents",
-            "singleton",
-        ] {
+        for field in ["debounce", "checkpoint", "batchEvents", "singleton"] {
             if function.get(field).is_some_and(|value| !value.is_null()) {
                 return Err("M1 does not support function execution options");
             }
@@ -519,6 +516,9 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
         let priority = flow::parse_priority(function.get("priority"), |fields| {
             reject_aliases(fields, &["run"])
         })?;
+        let timeouts = timeouts::parse(function.get("timeouts"), |fields| {
+            reject_aliases(fields, &["start", "finish"])
+        })?;
         functions.push(ParsedFunction {
             slug: slug.to_owned(),
             name: name.to_owned(),
@@ -535,6 +535,7 @@ fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static st
             rate_limit,
             throttle,
             priority,
+            timeouts,
         });
     }
 
@@ -929,6 +930,9 @@ fn canonical_function(function: &ParsedFunction, id: &str, version: i64) -> Stri
     }
     if let Some(priority) = &function.priority {
         config.insert("priority".to_owned(), priority.clone());
+    }
+    if let Some(timeouts) = &function.timeouts {
+        config.insert("timeouts".to_owned(), timeouts.clone());
     }
     let mut step = Map::new();
     step.insert("id".to_owned(), json!(function.step.id));
@@ -1654,6 +1658,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(schedules, 0);
+        state.close().await;
+    }
+
+    #[tokio::test]
+    async fn timeouts_register_as_go_inngest_timeouts() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state(&valkey, &directory).await;
+        let router = state.router();
+        let register = |timeouts: Value| {
+            let router = router.clone();
+            async move {
+                let mut request: Value = serde_json::from_str(&registration_body()).unwrap();
+                request["functions"][0]["timeouts"] = timeouts;
+                router
+                    .oneshot(authenticated_request(
+                        "POST",
+                        "/fn/register",
+                        Some(&request.to_string()),
+                    ))
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        // Go Timeouts has string fields only; an alias of a field name is
+        // not silently dropped.
+        for rejected in [json!({"start": 10}), json!("10s"), json!({"Start": "10s"})] {
+            assert_eq!(
+                register(rejected.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{rejected}"
+            );
+        }
+        // Go never validates the strings: an unparseable one is no timeout.
+        let accepted = json!({"start": "10s", "finish": "1m30s"});
+        assert_eq!(register(accepted.clone()).await, StatusCode::OK);
+        assert_eq!(register(json!({"finish": "soon"})).await, StatusCode::OK);
+        assert_eq!(register(accepted.clone()).await, StatusCode::OK);
+        let config: String = sqlx::query_scalar("SELECT config FROM functions")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["timeouts"], accepted);
         state.close().await;
     }
 

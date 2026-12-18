@@ -3409,3 +3409,89 @@ async fn signal_to_a_cancelled_run_finds_nothing() {
     assert_eq!(calls.lock().unwrap().len(), 1);
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn finish_timeout_cancels_a_run_that_is_still_sleeping() {
+    // Go handleEagerCancelFinishTimeout: a run that has not finished `finish`
+    // after its first execution began is cancelled, even though it is only
+    // waiting on a sleep.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start_custom(
+        wait_stub(calls.clone(), SLEEP_30S.into()),
+        None,
+        1,
+        4,
+        json!({"timeouts": {"finish": "2s"}}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    let run = harness.run_id.clone();
+    harness.wait_held(&run).await;
+    let began = tokio::time::Instant::now();
+    harness.wait_status("cancelled").await;
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "the finish timeout is 2s, the sleep 30s"
+    );
+    harness.assert_cancelled_once(&run).await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(harness.run_items(&run).await, vec![]);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_run_timeouts")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "the run's timeouts are removed when it ends");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn start_timeout_cancels_a_run_queued_behind_a_concurrency_limit() {
+    // Go handleEagerCancelStartTimeout: the second run cannot start within 2s
+    // because the function's one slot is busy for 3.5s, so it is cancelled
+    // without ever calling the SDK. The first run had started in time and is
+    // not affected.
+    let flight: Arc<Flight> = Default::default();
+    let harness = Harness::start_custom(
+        flight_stub(flight.clone(), Duration::from_millis(3500)),
+        None,
+        1,
+        4,
+        json!({"concurrency": 1, "timeouts": {"start": "2s"}}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    harness.send("svc/event", json!({})).await;
+    let runs = scheduled_runs(&harness).await;
+    assert_eq!(runs.len(), 2);
+    harness.wait_run_status(&runs[0], "completed").await;
+    harness.wait_run_status(&runs[1], "cancelled").await;
+    harness.assert_cancelled_once(&runs[1]).await;
+    assert_eq!(flight.begun.lock().unwrap().len(), 1, "one SDK call only");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn finish_timeout_does_not_affect_a_run_that_finishes_in_time() {
+    let flight: Arc<Flight> = Default::default();
+    let harness = Harness::start_custom(
+        flight_stub(flight.clone(), Duration::from_millis(10)),
+        None,
+        1,
+        4,
+        json!({"timeouts": {"start": "1m", "finish": "1m"}}),
+        json!({}),
+        |_| vec![],
+    )
+    .await;
+    harness.wait_status("completed").await;
+    assert!(
+        harness
+            .events_named("inngest/function.cancelled")
+            .await
+            .is_empty()
+    );
+    harness.shutdown().await;
+}

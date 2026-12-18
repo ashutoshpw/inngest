@@ -681,9 +681,10 @@ impl EffectDispatcher {
             .bounded_http(move |state| {
                 Box::pin(async move {
                     let permit = state.http_permit(owner).await?;
-                    let cancelled = state
-                        .cancellation_requested(permit.authority.owner.run_id())
-                        .await?;
+                    let run_id = permit.authority.owner.run_id();
+                    // Go runValidator: timeouts are judged before the call.
+                    let cancelled = state.cancellation_requested(run_id).await?
+                        || state.timeout_expired(run_id).await?;
                     Ok((permit, cancelled))
                 })
             })
@@ -890,6 +891,13 @@ impl State {
     /// Go: the run was cancelled by a matching `cancelOn` event.
     async fn cancellation_requested(&self, run_id: &str) -> Result<bool, DispatchError> {
         crate::pause::cancellation_requested(&self.pool, run_id)
+            .await
+            .map_err(|_| DispatchError::Store)
+    }
+
+    /// Go runValidator.checkStartTimeout / checkFinishTimeout.
+    async fn timeout_expired(&self, run_id: &str) -> Result<bool, DispatchError> {
+        crate::timeouts::expired_before_call(&self.pool, run_id, crate::pause::now_ms())
             .await
             .map_err(|_| DispatchError::Store)
     }

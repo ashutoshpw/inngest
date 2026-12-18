@@ -2048,6 +2048,7 @@ expected_owner:None,owner_expiry_ms:None,predecessor_lineage:json!({
                         | "native_pauses"
                         | "native_gcra"
                         | "native_cron_schedules"
+                        | "native_run_timeouts"
                 )
             {
                 continue;
@@ -2908,7 +2909,7 @@ let archived=StoredOperation::new(e).unwrap();
 
             assert_eq!(
                 after.iter().map(|r| r.0).collect::<Vec<_>>(),
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
             );
 
             for (name, sql) in ddl {

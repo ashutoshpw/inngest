@@ -72,6 +72,8 @@ pub(crate) struct FunctionSchedule {
     pub(crate) rate_limit: Option<crate::flow::RateLimit>,
     /// Go Function.RunPriorityFactor of the run's trigger event, in seconds.
     pub(crate) priority: Option<String>,
+    /// Go inngest.Function.Timeouts, canonical `{start?, finish?}`.
+    pub(crate) timeouts: Option<Value>,
 }
 
 impl FunctionSchedule {
@@ -382,6 +384,17 @@ async fn schedule_runs(
         )
         .await
         .map_err(|_| error(500, "could not persist cancellation pauses"))?;
+        // Go Schedule: the start timeout's eager cancellation job.
+        crate::timeouts::create(
+            &mut *transaction,
+            &run_id_text,
+            &schedule.function_id,
+            ACCOUNT_ID,
+            schedule.timeouts.as_ref(),
+            now_ms,
+        )
+        .await
+        .map_err(|_| error(500, "could not persist function timeouts"))?;
     }
 
     Ok(())
@@ -725,7 +738,7 @@ pub(crate) fn select_function_schedule(
     app_id: String,
     function: &Map<String, Value>,
 ) -> Result<FunctionSchedule, IntakeError> {
-    const SUPPORTED_FUNCTION_FIELDS: [&str; 10] = [
+    const SUPPORTED_FUNCTION_FIELDS: [&str; 11] = [
         "id",
         "fv",
         "name",
@@ -736,6 +749,7 @@ pub(crate) fn select_function_schedule(
         "rateLimit",
         "throttle",
         "priority",
+        "timeouts",
     ];
     if function
         .keys()
@@ -816,7 +830,12 @@ pub(crate) fn select_function_schedule(
         .and_then(|priority| priority.get("run"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let timeouts = function
+        .get("timeouts")
+        .filter(|value| !value.is_null())
+        .cloned();
     Ok(FunctionSchedule {
+        timeouts,
         priority,
         rate_limit,
         cancel,
