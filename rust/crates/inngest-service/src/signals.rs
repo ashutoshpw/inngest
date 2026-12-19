@@ -21,7 +21,7 @@ struct ReceiveSignalRequest {
 }
 
 /// Go publicerr.Error as publicerr.WriteHTTP encodes it.
-fn public_error(status: StatusCode, message: &str) -> Response {
+pub(crate) fn public_error(status: StatusCode, message: &str) -> Response {
     (
         status,
         Json(json!({"error": message, "data": null, "status": status.as_u16()})),

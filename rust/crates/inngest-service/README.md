@@ -171,6 +171,27 @@ fenced claims, uncertainty and recovery blocks; version 4 adds operation intents
 and retained source/run associations; later versions add pauses and
 cancellations (see `native_migrations/`).
 
+## REST read API
+
+Ported from Go `pkg/api/apiv1` (all require the signing-key Bearer header;
+errors are Go `publicerr` bodies `{"error", "data": null, "status"}`):
+
+- `GET /v1/events` (`limit` 1-51 default 20, `cursor`, `received_after` default
+  one hour ago, `received_before`, `name`; internal `inngest/` events hidden),
+  `GET /v1/events/{id}` and `GET /v1/events/{id}/runs`: Go `cqrs.Event` /
+  `cqrs.FunctionRun` in the `{"data", "metadata"}` envelope (`cached_until`
+  and `Cache-Control` where Go caches: 5s event, 15s event runs).
+- `GET /v1/runs/{id}` (3s cache) and `GET /v1/runs/{id}/jobs` (Go `RunJobs`:
+  the first 10 members of the queue's `idx:run` set with their queue position;
+  `JobID`, `at`, `position`, `kind`, `attempt`, `Raw`). As in Go, a run that
+  cannot be loaded is a 500, not a 404.
+- `GET /v1/functions`: every active function as Go `cqrs.Function`. Go v1
+  only has the per-app `GET /v1/apps/{app}/functions`; this list is the
+  `GetFunctions` query behind it.
+
+Not ported: cancel (`DELETE /v1/runs/{id}`), cancellations, run metadata,
+`/v1/prom`, traces; run status comes from `function_finishes`, not spans.
+
 ## Native run status
 
 `GET /native/v1/runs/{run_id}` requires the same signing-key Bearer header.

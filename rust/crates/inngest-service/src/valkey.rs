@@ -131,3 +131,29 @@ async fn check(
         Err("authenticated Valkey PING failed".to_owned())
     }
 }
+
+/// A fresh authenticated connection for reading queue data (the probe's own
+/// connection only answers PING).
+pub(crate) async fn data_connection(
+    config: &ValkeyConfig,
+) -> Result<redis::aio::MultiplexedConnection, String> {
+    let mut redis_settings = RedisConnectionInfo::default()
+        .set_password(config.password.clone())
+        .set_protocol(ProtocolVersion::RESP2)
+        .set_skip_set_lib_name();
+    if let Some(username) = &config.username {
+        redis_settings = redis_settings.set_username(username.clone());
+    }
+    let info = (config.host.clone(), config.port)
+        .into_connection_info()
+        .map_err(|_| "invalid Valkey host or port".to_owned())?
+        .set_redis_settings(redis_settings);
+    let client = redis::Client::open(info).map_err(|error| format!("valkey client: {error}"))?;
+    let settings = AsyncConnectionConfig::new()
+        .set_connection_timeout(Some(config.connect_timeout))
+        .set_response_timeout(Some(config.command_timeout));
+    client
+        .get_multiplexed_async_connection_with_config(&settings)
+        .await
+        .map_err(|error| format!("valkey connect: {error}"))
+}

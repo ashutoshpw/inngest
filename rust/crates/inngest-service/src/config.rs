@@ -14,6 +14,7 @@ pub struct Config {
     pub valkey: ValkeyConfig,
 }
 
+#[derive(Clone)]
 pub struct ValkeyConfig {
     pub host: String,
     pub port: u16,

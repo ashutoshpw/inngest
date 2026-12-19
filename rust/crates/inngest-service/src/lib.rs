@@ -14,6 +14,7 @@ mod migrations;
 pub mod operation_store;
 mod pause;
 mod registration_url;
+mod rest_api;
 mod run_status;
 mod runtime_accounting;
 pub mod schedule_dispatch;
@@ -53,6 +54,8 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct AppState {
     db: SqlitePool,
     valkey: Arc<valkey::ValkeyProbe>,
+    /// Opens the data connection of the queue reads (`/v1/runs/{id}/jobs`).
+    valkey_config: ValkeyConfig,
     signing_key: Arc<String>,
     event_keys: Arc<Vec<String>>,
 }
@@ -104,6 +107,7 @@ async fn initialize_resources(
             .as_ref()
             .expect("startup Valkey connected above")
             .clone(),
+        valkey_config: config.valkey.clone(),
         signing_key: Arc::new(config.signing_key.clone()),
         event_keys: Arc::new(config.event_keys.clone()),
     })
@@ -202,6 +206,12 @@ impl AppState {
             .route("/ready", get(readiness))
             .route("/fn/register", post(register))
             .route("/v1/signals", post(signals::receive))
+            .route("/v1/events", get(rest_api::list_events))
+            .route("/v1/events/{event_id}", get(rest_api::get_event))
+            .route("/v1/events/{event_id}/runs", get(rest_api::event_runs))
+            .route("/v1/runs/{run_id}", get(rest_api::get_run))
+            .route("/v1/runs/{run_id}/jobs", get(rest_api::get_run_jobs))
+            .route("/v1/functions", get(rest_api::list_functions))
             .route("/v1/apps/{app_id}/functions", get(readback))
             .route(
                 "/e/{event_key}",

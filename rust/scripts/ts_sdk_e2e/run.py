@@ -581,6 +581,31 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             results["cron"] = f"FAIL {e}"
 
+        # REST read API (Go pkg/api/apiv1): the multi-step run created above,
+        # read back through the events, runs, jobs and functions endpoints.
+        try:
+            def get_json(path: str):
+                s, body = http("GET", f"{svc}{path}")
+                if s != 200:
+                    raise RuntimeError(f"GET {path} -> {s} {body[:200]!r}")
+                return json.loads(body)
+            events = get_json("/v1/events?name=e2e/multi")["data"]
+            runs = get_json(f"/v1/events/{events[0]['internal_id']}/runs")["data"]
+            run = get_json(f"/v1/runs/{runs[0]['run_id']}")["data"]
+            jobs = get_json(f"/v1/runs/{run['run_id']}/jobs")["data"]
+            functions = get_json("/v1/functions")
+            print(f"[rest-api] event {events[0]['internal_id']} run {run['run_id']} "
+                  f"{run['status']} jobs={jobs} functions={len(functions)}")
+            good = (len(events) == 1 and events[0]["name"] == "e2e/multi"
+                    and events[0]["data"] == {"n": 20}
+                    and run == runs[0] and run["status"] == "Completed"
+                    and run["output"] == {"first": {"doubled": 40}, "second": {"total": 41}, "done": True}
+                    and jobs == []
+                    and any(f["name"] for f in functions) and len(functions) > 10)
+            results["rest-api"] = "PASS" if good else f"FAIL {run}"
+        except Exception as e:  # noqa: BLE001
+            results["rest-api"] = f"FAIL {e}"
+
         db.close()
         print()
         for name, line in results.items():

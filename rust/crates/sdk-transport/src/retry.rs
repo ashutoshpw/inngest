@@ -103,7 +103,7 @@ pub fn parse_retry_after_ms(value: &str, now_ms: i64) -> Option<i64> {
     Some(requested)
 }
 
-fn parse_go_date_ms(value: &str) -> Option<i64> {
+pub fn parse_go_date_ms(value: &str) -> Option<i64> {
     // Keep these layouts aligned with pkg/dateutil/dateutil.go. Chrono's date
     // parser accepts leap seconds and arbitrary zone names; Go's parser does not.
     // Parse Go's field grammar here and use Chrono only for calendar validation.
