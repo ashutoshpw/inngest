@@ -96,12 +96,12 @@ Go: `pkg/expressions`, `pkg/run/cel.go`.
 - Needed: event trigger `if`, cancelOn `if`, idempotency, concurrency/throttle keys,
   batch/debounce keys, and SQL lowering of filters.
 
-### M4 — REST, GraphQL, CLI (not started)
+### M4 — REST, GraphQL, CLI (REST read APIs done 2026-12-18)
 
 Go: `pkg/api` (v1/v2), `pkg/coreapi` (GraphQL `/v0/gql`), `cmd`, dev server UI APIs.
 
 - Today: `/health`, `/ready`, `/fn/register`, `/e/{key}`, `/v1/apps/{id}/functions`,
-  `/native/v1/runs/{id}`.
+  `/native/v1/runs/{id}`, `/v1/events[/{id}[/runs]]`, `/v1/runs/{id}[/jobs]`, `/v1/functions`.
 - Needed: dev-server routes, run/event/function REST and GraphQL reads, `invoke`,
   `/fn/remove`, the CLI (`start`, `dev`).
 

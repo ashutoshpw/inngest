@@ -57,7 +57,7 @@ Detail and current status are in the [roadmap](references/full-rust-backend-road
 - [ ] M1 Flow control (partial: function concurrency, throttle, rate limit, idempotency, priority, timeouts, singleton, debounce, batch done; account concurrency pending)
 - [ ] M2 Cron, signals, lifecycle (partial: cron triggers, signals, onFailure done; defers, remaining lifecycle events pending)
 - [ ] M3 CEL (blocked 2026-12-18: no CEL crate in the offline cargo cache; see status.md)
-- [ ] M4 REST, GraphQL, CLI
+- [ ] M4 REST, GraphQL, CLI (partial: REST read APIs for events, runs, run jobs and functions done; cancel, cancellations, GraphQL, CLI pending)
 - [ ] M5 Postgres and throughput
 - [ ] M6 Connect, realtime, observability
 - [ ] M7 Release and cutover
