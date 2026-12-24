@@ -907,7 +907,7 @@ mod tests {
         create(&pool, &pause("r-open", None, later)).await.unwrap();
         create(
             &pool,
-            &pause("r-unsupported", Some("size(async.data.id) > 0"), later),
+            &pause("r-unsupported", Some("nope(async.data.id) > 0"), later),
         )
         .await
         .unwrap();

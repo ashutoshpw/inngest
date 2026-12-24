@@ -1,81 +1,112 @@
-//! Minimal evaluator for the `if` expressions of `step.waitForEvent`.
+//! CEL expressions over the run's trigger event (`event`) and, for pauses, the
+//! incoming event (`async`), as Go pkg/expressions evaluates them with cel-go.
+//! Evaluation is the `cel` crate; this file only binds the data and keeps Go's
+//! variable set (pkg/expressions/exprenv `defaultKeys`).
 //!
-//! Go evaluates these with CEL (pkg/expressions) over `event` (the run's
-//! trigger event) and `async` (the incoming event). No CEL engine is available
-//! offline, so this supports the forms the TypeScript SDK emits
-//! (`event.data.id == async.data.id` from `match`) and the common hand-written
-//! ones:
-//!
-//! * variables `event` and `async` with `.field` / `["field"]` access;
-//! * string (`'x'`, `"x"`), number, `true`, `false` and `null` literals;
-//! * `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!` and parentheses.
-//!
-//! * negative number literals;
-//! * the conditional `cond ? a : b` (the form priority expressions use).
-//!
-//! Anything else (function calls, `in`, arithmetic, lists, ...) is
-//! rejected with [`ExpressionError::Unsupported`]; a pause whose expression is
-//! unsupported never matches. This is deliberately not a general CEL engine.
+//! Go's loose typing on top of standard CEL (missing attributes and null as
+//! values, mixed-type `+`, truthy `&&`/`||`) and its custom functions (`date`,
+//! `lowercase`, ...) are not ported yet: here a missing attribute or a type
+//! mismatch is an evaluation error, so nothing matches.
+use cel::{Context, Program, Value as CelValue};
 use serde_json::Value;
-use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExpressionError {
-    /// Syntax outside the supported subset (or malformed expressions).
-    Unsupported(String),
-    /// A field that does not exist or a comparison between unrelated types.
-    /// CEL reports these as evaluation errors, which Go treats as no match.
+    /// Malformed, or it names a variable or function that does not exist.
+    Compile(String),
+    /// A missing field, a type mismatch and the like. CEL reports these as
+    /// evaluation errors, which Go treats as no match.
     Eval(String),
 }
 
 impl std::fmt::Display for ExpressionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unsupported(what) => write!(f, "unsupported expression: {what}"),
+            Self::Compile(what) => write!(f, "error compiling expression: {what}"),
             Self::Eval(what) => write!(f, "expression evaluation error: {what}"),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cmp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
+/// Go `exprenv.defaultKeys`, and CEL's type names, which parse as identifiers.
+const VARIABLES: &[&str] = &[
+    "event",
+    "async",
+    "vars",
+    "bool",
+    "bytes",
+    "double",
+    "int",
+    "list",
+    "map",
+    "null_type",
+    "string",
+    "type",
+    "uint",
+];
 
-#[derive(Debug, Clone, PartialEq)]
-enum Expr {
-    Literal(Value),
-    /// A root variable followed by field names.
-    Path(String, Vec<String>),
-    Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-    Compare(Cmp, Box<Expr>, Box<Expr>),
-    /// `cond ? then : otherwise`; only the chosen branch is evaluated.
-    If(Box<Expr>, Box<Expr>, Box<Expr>),
-}
+/// cel-go's standard functions. Operators are not listed: their names do not
+/// start with a letter.
+const FUNCTIONS: &[&str] = &[
+    "bool",
+    "bytes",
+    "contains",
+    "double",
+    "duration",
+    "dyn",
+    "endsWith",
+    "getDate",
+    "getDayOfMonth",
+    "getDayOfWeek",
+    "getDayOfYear",
+    "getFullYear",
+    "getHours",
+    "getMilliseconds",
+    "getMinutes",
+    "getMonth",
+    "getSeconds",
+    "int",
+    "matches",
+    "size",
+    "startsWith",
+    "string",
+    "timestamp",
+    "type",
+    "uint",
+];
 
-/// A parsed expression, checked to use only the supported subset.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Expression(Expr);
+/// A compiled expression.
+#[derive(Debug, Clone)]
+pub(crate) struct Expression(Arc<Program>);
 
 impl Expression {
+    /// Go registration compiles against the environment, so unknown variables
+    /// and functions are refused here rather than at evaluation.
     pub(crate) fn parse(text: &str) -> Result<Self, ExpressionError> {
-        let tokens = tokenize(text)?;
-        let mut parser = Parser { tokens, at: 0 };
-        let expr = parser.conditional()?;
-        if parser.at != parser.tokens.len() {
-            return Err(unsupported(format!(
-                "unexpected {:?}",
-                parser.tokens[parser.at]
-            )));
+        let program =
+            Program::compile(text).map_err(|error| ExpressionError::Compile(error.to_string()))?;
+        {
+            let references = program.references();
+            if let Some(name) = references
+                .variables()
+                .into_iter()
+                .find(|name| !VARIABLES.contains(name))
+            {
+                return Err(ExpressionError::Compile(format!(
+                    "undeclared reference to '{name}'"
+                )));
+            }
+            if let Some(name) = references.functions().into_iter().find(|name| {
+                name.starts_with(|c: char| c.is_ascii_alphabetic()) && !FUNCTIONS.contains(name)
+            }) {
+                return Err(ExpressionError::Compile(format!(
+                    "undeclared function '{name}'"
+                )));
+            }
         }
-        Ok(Self(expr))
+        Ok(Self(Arc::new(program)))
     }
 
     /// Evaluates against the run's trigger event and the incoming event. Go
@@ -85,19 +116,17 @@ impl Expression {
         event: &Value,
         async_event: &Value,
     ) -> Result<bool, ExpressionError> {
-        match eval(&self.0, event, async_event)? {
-            Value::Bool(result) => Ok(result),
-            _ => Ok(false),
-        }
+        Ok(self.evaluate(event, Some(async_event))? == CelValue::Bool(true))
     }
-}
 
-impl Expression {
     /// The expression's value over the trigger event alone, as Go
     /// `expressions.Evaluate(ctx, expr, {"event": evt})` computes flow-control
-    /// keys (concurrency, rate limit, throttle) and the priority factor.
+    /// keys (concurrency, rate limit, throttle) and the priority factor. A CEL
+    /// int stays a JSON integer and a double a JSON float.
     pub(crate) fn value(&self, event: &Value) -> Result<Value, ExpressionError> {
-        eval(&self.0, event, &Value::Null)
+        self.evaluate(event, None)?
+            .json()
+            .map_err(|error| ExpressionError::Eval(error.to_string()))
     }
 
     /// The result when the expression reads only the run's trigger event:
@@ -105,419 +134,47 @@ impl Expression {
     /// createCancellationPauses skips a cancel pause whose expression is
     /// `false`. None when it reads `async` or does not evaluate to a boolean.
     pub(crate) fn constant(&self, event: &Value) -> Option<bool> {
-        if reads_async(&self.0) {
+        if self.0.references().has_variable("async") {
             return None;
         }
-        match eval(&self.0, event, &Value::Null) {
-            Ok(Value::Bool(result)) => Some(result),
+        match self.evaluate(event, None) {
+            Ok(CelValue::Bool(result)) => Some(result),
             _ => None,
         }
     }
-}
 
-fn reads_async(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(_) => false,
-        Expr::Path(root, _) => root == "async",
-        Expr::Not(inner) => reads_async(inner),
-        Expr::If(c, a, b) => reads_async(c) || reads_async(a) || reads_async(b),
-        Expr::And(left, right) | Expr::Or(left, right) | Expr::Compare(_, left, right) => {
-            reads_async(left) || reads_async(right)
+    fn evaluate(
+        &self,
+        event: &Value,
+        async_event: Option<&Value>,
+    ) -> Result<CelValue, ExpressionError> {
+        let mut context = Context::default();
+        context.add_variable_from_value("event", bind(event));
+        if let Some(async_event) = async_event {
+            context.add_variable_from_value("async", bind(async_event));
         }
+        self.0
+            .execute(&context)
+            .map_err(|error| ExpressionError::Eval(error.to_string()))
     }
 }
 
-fn unsupported(what: impl Into<String>) -> ExpressionError {
-    ExpressionError::Unsupported(what.into())
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Token {
-    Ident(String),
-    Str(String),
-    Num(f64),
-    Dot,
-    LBracket,
-    RBracket,
-    LParen,
-    RParen,
-    Not,
-    And,
-    Or,
-    Question,
-    Colon,
-    Minus,
-    Cmp(Cmp),
-}
-
-fn tokenize(text: &str) -> Result<Vec<Token>, ExpressionError> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        match c {
-            c if c.is_whitespace() => i += 1,
-            '.' => {
-                tokens.push(Token::Dot);
-                i += 1;
-            }
-            '[' => {
-                tokens.push(Token::LBracket);
-                i += 1;
-            }
-            ']' => {
-                tokens.push(Token::RBracket);
-                i += 1;
-            }
-            '(' => {
-                tokens.push(Token::LParen);
-                i += 1;
-            }
-            ')' => {
-                tokens.push(Token::RParen);
-                i += 1;
-            }
-            '-' => {
-                tokens.push(Token::Minus);
-                i += 1;
-            }
-            '?' => {
-                tokens.push(Token::Question);
-                i += 1;
-            }
-            ':' => {
-                tokens.push(Token::Colon);
-                i += 1;
-            }
-            '&' if next == Some('&') => {
-                tokens.push(Token::And);
-                i += 2;
-            }
-            '|' if next == Some('|') => {
-                tokens.push(Token::Or);
-                i += 2;
-            }
-            '=' if next == Some('=') => {
-                tokens.push(Token::Cmp(Cmp::Eq));
-                i += 2;
-            }
-            '!' if next == Some('=') => {
-                tokens.push(Token::Cmp(Cmp::Ne));
-                i += 2;
-            }
-            '!' => {
-                tokens.push(Token::Not);
-                i += 1;
-            }
-            '<' | '>' => {
-                let (cmp, width) = match (c, next) {
-                    ('<', Some('=')) => (Cmp::Le, 2),
-                    ('>', Some('=')) => (Cmp::Ge, 2),
-                    ('<', _) => (Cmp::Lt, 1),
-                    _ => (Cmp::Gt, 1),
-                };
-                tokens.push(Token::Cmp(cmp));
-                i += width;
-            }
-            '\'' | '"' => {
-                let (value, end) = string_literal(&chars, i)?;
-                tokens.push(Token::Str(value));
-                i = end;
-            }
-            c if c.is_ascii_digit() => {
-                let start = i;
-                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
-                    // `1.field` is not valid; a dot must be followed by a digit.
-                    if chars[i] == '.' && !chars.get(i + 1).is_some_and(char::is_ascii_digit) {
-                        break;
-                    }
-                    i += 1;
-                }
-                let literal: String = chars[start..i].iter().collect();
-                let number = literal
-                    .parse::<f64>()
-                    .map_err(|_| unsupported(format!("number {literal}")))?;
-                tokens.push(Token::Num(number));
-            }
-            c if c.is_alphabetic() || c == '_' => {
-                let start = i;
-                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                    i += 1;
-                }
-                tokens.push(Token::Ident(chars[start..i].iter().collect()));
-            }
-            other => return Err(unsupported(format!("character {other:?}"))),
-        }
-    }
-    Ok(tokens)
-}
-
-fn string_literal(chars: &[char], start: usize) -> Result<(String, usize), ExpressionError> {
-    let quote = chars[start];
-    let mut value = String::new();
-    let mut i = start + 1;
-    while i < chars.len() {
-        match chars[i] {
-            c if c == quote => return Ok((value, i + 1)),
-            '\\' => {
-                i += 1;
-                value.push(match chars.get(i) {
-                    Some('n') => '\n',
-                    Some('t') => '\t',
-                    Some('r') => '\r',
-                    Some(c @ ('\\' | '\'' | '"')) => *c,
-                    other => return Err(unsupported(format!("string escape {other:?}"))),
-                });
-                i += 1;
-            }
-            c => {
-                value.push(c);
-                i += 1;
-            }
-        }
-    }
-    Err(unsupported("unterminated string"))
-}
-
-struct Parser {
-    tokens: Vec<Token>,
-    at: usize,
-}
-
-impl Parser {
-    fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.at)
-    }
-
-    fn eat(&mut self, token: &Token) -> bool {
-        if self.peek() == Some(token) {
-            self.at += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn conditional(&mut self) -> Result<Expr, ExpressionError> {
-        let condition = self.or()?;
-        if !self.eat(&Token::Question) {
-            return Ok(condition);
-        }
-        let then = self.conditional()?;
-        if !self.eat(&Token::Colon) {
-            return Err(unsupported("missing : in conditional"));
-        }
-        let otherwise = self.conditional()?;
-        Ok(Expr::If(
-            Box::new(condition),
-            Box::new(then),
-            Box::new(otherwise),
-        ))
-    }
-
-    fn or(&mut self) -> Result<Expr, ExpressionError> {
-        let mut left = self.and()?;
-        while self.eat(&Token::Or) {
-            left = Expr::Or(Box::new(left), Box::new(self.and()?));
-        }
-        Ok(left)
-    }
-
-    fn and(&mut self) -> Result<Expr, ExpressionError> {
-        let mut left = self.comparison()?;
-        while self.eat(&Token::And) {
-            left = Expr::And(Box::new(left), Box::new(self.comparison()?));
-        }
-        Ok(left)
-    }
-
-    fn comparison(&mut self) -> Result<Expr, ExpressionError> {
-        let left = self.unary()?;
-        if let Some(Token::Cmp(cmp)) = self.peek().cloned() {
-            self.at += 1;
-            let right = self.unary()?;
-            return Ok(Expr::Compare(cmp, Box::new(left), Box::new(right)));
-        }
-        Ok(left)
-    }
-
-    fn unary(&mut self) -> Result<Expr, ExpressionError> {
-        if self.eat(&Token::Not) {
-            return Ok(Expr::Not(Box::new(self.unary()?)));
-        }
-        // A negative number literal (`-60`); general negation is not supported.
-        if self.eat(&Token::Minus) {
-            return match self.peek().cloned() {
-                Some(Token::Num(number)) => {
-                    self.at += 1;
-                    Ok(Expr::Literal(
-                        serde_json::Number::from_f64(-number).map_or(Value::Null, Value::Number),
-                    ))
-                }
-                _ => Err(unsupported("negation of a non-literal")),
-            };
-        }
-        self.primary()
-    }
-
-    fn primary(&mut self) -> Result<Expr, ExpressionError> {
-        let Some(token) = self.peek().cloned() else {
-            return Err(unsupported("unexpected end of expression"));
-        };
-        self.at += 1;
-        match token {
-            Token::Str(value) => Ok(Expr::Literal(Value::String(value))),
-            Token::Num(number) => Ok(Expr::Literal(
-                serde_json::Number::from_f64(number).map_or(Value::Null, Value::Number),
-            )),
-            Token::LParen => {
-                let inner = self.conditional()?;
-                if !self.eat(&Token::RParen) {
-                    return Err(unsupported("missing )"));
-                }
-                Ok(inner)
-            }
-            Token::Ident(name) => match name.as_str() {
-                "true" => Ok(Expr::Literal(Value::Bool(true))),
-                "false" => Ok(Expr::Literal(Value::Bool(false))),
-                "null" => Ok(Expr::Literal(Value::Null)),
-                "event" | "async" => self.path(name),
-                _ => Err(unsupported(format!("identifier {name}"))),
-            },
-            other => Err(unsupported(format!("unexpected {other:?}"))),
-        }
-    }
-
-    fn path(&mut self, root: String) -> Result<Expr, ExpressionError> {
-        let mut fields = Vec::new();
-        loop {
-            if self.eat(&Token::Dot) {
-                match self.peek().cloned() {
-                    Some(Token::Ident(field)) => {
-                        self.at += 1;
-                        // A call such as `event.name.startsWith(...)`.
-                        if self.peek() == Some(&Token::LParen) {
-                            return Err(unsupported(format!("function call {field}()")));
-                        }
-                        fields.push(field);
-                    }
-                    other => return Err(unsupported(format!("field name {other:?}"))),
-                }
-            } else if self.eat(&Token::LBracket) {
-                match self.peek().cloned() {
-                    Some(Token::Str(field)) => {
-                        self.at += 1;
-                        fields.push(field);
-                    }
-                    other => return Err(unsupported(format!("index {other:?}"))),
-                }
-                if !self.eat(&Token::RBracket) {
-                    return Err(unsupported("missing ]"));
-                }
-            } else {
-                return Ok(Expr::Path(root, fields));
-            }
-        }
-    }
-}
-
-fn eval(expr: &Expr, event: &Value, async_event: &Value) -> Result<Value, ExpressionError> {
-    match expr {
-        Expr::Literal(value) => Ok(value.clone()),
-        Expr::Path(root, fields) => {
-            let mut value = if root == "event" { event } else { async_event };
-            for field in fields {
-                value = value
-                    .get(field)
-                    .ok_or_else(|| ExpressionError::Eval(format!("no such key: {field}")))?;
-            }
-            Ok(value.clone())
-        }
-        Expr::Not(inner) => match eval(inner, event, async_event)? {
-            Value::Bool(value) => Ok(Value::Bool(!value)),
-            _ => Err(ExpressionError::Eval("! needs a boolean".into())),
-        },
-        // CEL logical operators absorb an error on one side when the other
-        // side decides the result (`false && error` is false).
-        Expr::And(left, right) => logical(left, right, false, event, async_event),
-        Expr::Or(left, right) => logical(left, right, true, event, async_event),
-        Expr::If(condition, then, otherwise) => match eval(condition, event, async_event)? {
-            Value::Bool(true) => eval(then, event, async_event),
-            Value::Bool(false) => eval(otherwise, event, async_event),
-            _ => Err(ExpressionError::Eval("conditional needs a boolean".into())),
-        },
-        Expr::Compare(cmp, left, right) => {
-            let left = eval(left, event, async_event)?;
-            let right = eval(right, event, async_event)?;
-            compare(*cmp, &left, &right).map(Value::Bool)
-        }
-    }
-}
-
-/// `decisive` is the operand value that settles the operator: `false` for
-/// `&&`, `true` for `||`.
-fn logical(
-    left: &Expr,
-    right: &Expr,
-    decisive: bool,
-    event: &Value,
-    async_event: &Value,
-) -> Result<Value, ExpressionError> {
-    let operand = |expr: &Expr| match eval(expr, event, async_event) {
-        Ok(Value::Bool(value)) => Ok(value),
-        Ok(_) => Err(ExpressionError::Eval(
-            "logical operand is not boolean".into(),
-        )),
-        Err(error) => Err(error),
-    };
-    let (left, right) = (operand(left), operand(right));
-    match (left, right) {
-        (Ok(l), _) if l == decisive => Ok(Value::Bool(decisive)),
-        (_, Ok(r)) if r == decisive => Ok(Value::Bool(decisive)),
-        (Ok(_), Ok(_)) => Ok(Value::Bool(!decisive)),
-        (Err(error), _) | (_, Err(error)) => Err(error),
-    }
-}
-
-fn compare(cmp: Cmp, left: &Value, right: &Value) -> Result<bool, ExpressionError> {
-    match cmp {
-        Cmp::Eq => Ok(equal(left, right)),
-        Cmp::Ne => Ok(!equal(left, right)),
-        _ => {
-            let ordering = match (left, right) {
-                (Value::Number(a), Value::Number(b)) => a
-                    .as_f64()
-                    .partial_cmp(&b.as_f64())
-                    .ok_or_else(|| ExpressionError::Eval("NaN comparison".into()))?,
-                (Value::String(a), Value::String(b)) => a.cmp(b),
-                _ => return Err(ExpressionError::Eval("ordering of unrelated types".into())),
-            };
-            Ok(match cmp {
-                Cmp::Lt => ordering == Ordering::Less,
-                Cmp::Le => ordering != Ordering::Greater,
-                Cmp::Gt => ordering == Ordering::Greater,
-                _ => ordering != Ordering::Less,
-            })
-        }
-    }
-}
-
-/// CEL heterogeneous equality over decoded JSON: numbers compare by value
-/// (event data is float64 in Go), other types never equal each other.
-fn equal(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(key, a)| b.get(key).is_some_and(|b| equal(a, b)))
-        }
-        _ => left == right,
+/// Event data as cel-go sees Go's decoded JSON: every number is a float64,
+/// including `ts` (Go `Event.Map`).
+fn bind(value: &Value) -> CelValue {
+    match value {
+        Value::Null => CelValue::Null,
+        Value::Bool(value) => CelValue::Bool(*value),
+        Value::Number(number) => number.as_f64().map_or(CelValue::Null, CelValue::Float),
+        Value::String(text) => CelValue::from(text.as_str()),
+        Value::Array(items) => CelValue::List(Arc::new(items.iter().map(bind).collect())),
+        Value::Object(fields) => CelValue::Map(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), bind(value)))
+                .collect::<HashMap<_, _>>()
+                .into(),
+        ),
     }
 }
 
@@ -595,26 +252,21 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_syntax_is_rejected() {
+    fn invalid_expressions_do_not_compile() {
         for text in [
-            "event.data.id.startsWith('u')",
-            "async.data.id in ['u1']",
-            "async.data.n + 1 == 4",
-            "size(async.data.id) > 1",
             "async.data.n == 3 ? true",
             "async.data.n == 3 ? true :",
             "other.data.id == 'x'",
+            "nope(event.data.id)",
+            "event.data.id.nope()",
             "async.data.id == 'unterminated",
             "async.data.id ==",
             "(async.data.id == 'u1'",
             "",
         ] {
             assert!(
-                matches!(
-                    Expression::parse(text),
-                    Err(ExpressionError::Unsupported(_))
-                ),
-                "{text:?} should be unsupported"
+                matches!(Expression::parse(text), Err(ExpressionError::Compile(_))),
+                "{text:?} should not compile"
             );
         }
     }
@@ -623,17 +275,17 @@ mod tests {
     fn conditionals_evaluate_only_the_chosen_branch() {
         let (event, _) = pair();
         let value = |text: &str| Expression::parse(text).unwrap().value(&event);
-        assert_eq!(value("event.data.n == 3 ? 120 : 0"), Ok(json!(120.0)));
-        assert_eq!(value("event.data.n == 4 ? 120 : -5"), Ok(json!(-5.0)));
+        assert_eq!(value("event.data.n == 3 ? 120 : 0"), Ok(json!(120)));
+        assert_eq!(value("event.data.n == 4 ? 120 : -5"), Ok(json!(-5)));
         // The unchosen branch is never evaluated, so its missing field is fine.
         assert_eq!(
             value("event.data.id == 'u1' ? 7 : event.data.missing"),
-            Ok(json!(7.0))
+            Ok(json!(7))
         );
         // Nested and right associative.
         assert_eq!(
             value("event.data.id == 'x' ? 1 : event.data.n == 3 ? 2 : 3"),
-            Ok(json!(2.0))
+            Ok(json!(2))
         );
         assert!(matches!(
             value("event.data.id ? 1 : 2"),
@@ -655,5 +307,98 @@ mod tests {
     fn non_boolean_results_do_not_match() {
         let (event, incoming) = pair();
         assert_eq!(run("async.data.status", event, incoming), Ok(false));
+    }
+
+    /// Go pkg/expressions/expressions_test.go `TestEvaluateExpression` cases
+    /// that need only standard CEL.
+    #[test]
+    fn go_evaluate_cases() {
+        let event = json!({"data": {
+            "action": "opened", "tags": ["a", "b", "c"], "issue": "Bug",
+            "int": 8, "float": 1.111, "status": "400", "error": true,
+            "a": {"eval": "ok", "num": 9}, "b": {"eval": "ok", "num": 1.161},
+            "f": false, "t": true,
+        }});
+        let incoming = json!({"status": "200"});
+        for (text, expected) in [
+            ("event.data.action == 'opened'", true),
+            ("'hello'.contains('llo')", true),
+            ("'hello'.contains('what')", false),
+            ("size(event.data.action) > 0", true),
+            ("size(event.data.action) == 6", true),
+            ("int(async.status) == 200", true),
+            ("async.status == 200", false),
+            (
+                "int(event.data.status) >= 400 &&\n\t event.data.error == true",
+                true,
+            ),
+            ("size(event.data.tags) > 2", true),
+            ("event.data.tags.exists(x, x == 'a')", true),
+            ("event.data.tags.exists(x, x == 'd' || x == 'a')", true),
+            ("event.data.tags.exists(x, x == 'd')", false),
+            ("event.data.tags.exists(x, x == 'd') == false", true),
+            ("event.data.issue in ['Bug', 'Issue', 'Epic'] == true", true),
+            (
+                "event.data.issue in ['LOL', 'Issue', 'Epic'] == false",
+                true,
+            ),
+            (
+                "[1, 2, 3].all(x, x > 0) && event.data.status == '400'",
+                true,
+            ),
+            ("event.data.int > 3.141 && event.data.float <= 2", true),
+            ("event.data == event.data", true),
+            ("event.data.a == event.data.b", false),
+            (
+                "!((has(event.data.f) && event.data.f) || (has(event.data.zz) && event.data.zz))",
+                true,
+            ),
+            ("!(has(event.data.t) && event.data.t)", false),
+        ] {
+            assert_eq!(
+                run(text, event.clone(), incoming.clone()),
+                Ok(expected),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn macros_arithmetic_and_string_functions() {
+        let event = json!({
+            "id": "01", "name": "app/start", "ts": 1000,
+            "data": {"ingressId": "IN_1", "userId": "u-2", "n": 3, "tags": ["a", "b"]},
+        });
+        let value = |text: &str| Expression::parse(text).unwrap().value(&event);
+        assert_eq!(value("5 + 4"), Ok(json!(9)));
+        assert_eq!(value("(7 - 1) * 3 / 2 % 5"), Ok(json!(4)));
+        assert_eq!(value("event.data.n * 2.0 + 0.5"), Ok(json!(6.5)));
+        assert_eq!(value("int(event.data.n) % 2"), Ok(json!(1)));
+        assert_eq!(value("-event.data.n"), Ok(json!(-3.0)));
+        assert_eq!(value("event.ts"), Ok(json!(1000.0)));
+        assert_eq!(
+            value("event.data.ingressId + '-' + event.data.userId"),
+            Ok(json!("IN_1-u-2"))
+        );
+        assert_eq!(value("event.id"), Ok(json!("01")));
+        assert_eq!(value("event.name"), Ok(json!("app/start")));
+        assert_eq!(value("event.name.startsWith('app/')"), Ok(json!(true)));
+        assert_eq!(value("event.name.endsWith('stop')"), Ok(json!(false)));
+        assert_eq!(value("event.name.matches('^app/s.a')"), Ok(json!(true)));
+        assert_eq!(
+            value("event.data.tags.map(t, t + '!')"),
+            Ok(json!(["a!", "b!"]))
+        );
+        assert_eq!(
+            value("event.data.tags.filter(t, t != 'a')"),
+            Ok(json!(["b"]))
+        );
+        assert_eq!(
+            value("event.data.tags.exists_one(t, t == 'b')"),
+            Ok(json!(true))
+        );
+        assert_eq!(value("event.data.tags[1]"), Ok(json!("b")));
+        assert_eq!(value("has(event.data.zz)"), Ok(json!(false)));
+        assert!(matches!(value("1 / 0"), Err(ExpressionError::Eval(_))));
     }
 }

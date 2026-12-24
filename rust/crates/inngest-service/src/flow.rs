@@ -395,18 +395,11 @@ pub(crate) fn run_priority_factor(run: Option<&str>, event: &Value) -> i64 {
     let Ok(expression) = Expression::parse(run) else {
         return 0;
     };
-    // Go accepts only a CEL int; the evaluator here keeps every number as a
-    // float, so an integral value stands for an int.
-    let integral = |number: &serde_json::Number| {
-        number.as_i64().or_else(|| {
-            number
-                .as_f64()
-                .filter(|float| float.fract() == 0.0 && float.abs() < 1e15)
-                .map(|float| float as i64)
-        })
-    };
+    // Go accepts only a CEL int. Event data numbers are doubles, so a bare
+    // attribute needs `int(...)`.
     match expression.value(event) {
-        Ok(Value::Number(number)) => integral(&number)
+        Ok(Value::Number(number)) => number
+            .as_i64()
             .map(|factor| factor.clamp(-PRIORITY_FACTOR_MAX, PRIORITY_FACTOR_MAX))
             .unwrap_or(0),
         _ => 0,
@@ -789,11 +782,13 @@ mod tests {
         assert_eq!(factor("event.data.plan == 'pro' ? 60 : 0"), 60);
         assert_eq!(factor("event.data.plan == 'free' ? 60 : -5"), -5);
         // Clamped to +-12 hours.
-        assert_eq!(factor("event.data.n"), 43_200);
+        assert_eq!(factor("int(event.data.n)"), 43_200);
         assert_eq!(factor("-100000"), -43_200);
         // A non-integer or failing expression is no priority (Go ignores the error).
         assert_eq!(factor("event.data.text"), 0);
         assert_eq!(factor("2.5"), 0);
+        // A double is not an int, even when integral.
+        assert_eq!(factor("event.data.n"), 0);
         assert_eq!(factor("event.data.missing"), 0);
     }
 
@@ -832,10 +827,10 @@ mod tests {
         rejected(json!([{"limit": 1}, {"limit": 2}, {"limit": 3}]));
         // env and account scopes need a key.
         rejected(json!({"limit": 1, "scope": "env"}));
-        // Unknown scope, wrong types, unsupported key syntax, semaphores.
+        // Unknown scope, wrong types, an undeclared function, semaphores.
         rejected(json!({"limit": 1, "scope": "galaxy"}));
         rejected(json!({"limit": "1"}));
-        rejected(json!({"limit": 1, "key": "size(event.data.a)"}));
+        rejected(json!({"limit": 1, "key": "nope(event.data.a)"}));
         rejected(json!({"fn": [{"limit": 1}]}));
         assert_eq!(parse_concurrency(Some(&Value::Null), aliases), Ok(None));
     }
@@ -859,7 +854,7 @@ mod tests {
         rejected(json!({"limit": 1, "period": "soon"}));
         // More than consts.FunctionIdempotencyPeriod.
         rejected(json!({"limit": 1, "period": "25h"}));
-        rejected(json!({"limit": 1, "period": "1m", "key": "size(event.data.a)"}));
+        rejected(json!({"limit": 1, "period": "1m", "key": "nope(event.data.a)"}));
         assert!(parse_rate_limit(Some(&json!({"limit": 1, "period": "24h"})), aliases).is_ok());
     }
 

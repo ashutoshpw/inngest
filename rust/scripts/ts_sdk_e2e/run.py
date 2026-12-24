@@ -262,6 +262,16 @@ def main() -> int:
                     if state != ("pending",):
                         raise RuntimeError(f"non-matching event changed the pause: {state}")
 
+        def release_cel_waiter(rid: str) -> None:
+            """The `in` / concatenation expression rejects one event, then matches."""
+            wait_for_pause(db, rid)
+            send("e2e/cel-reply", {"kind": "rejected", "id": "cel-1-reply"})
+            time.sleep(0.5)
+            state = db.execute("SELECT state FROM native_pauses WHERE run_id = ?", (rid,)).fetchone()
+            if state != ("pending",):
+                raise RuntimeError(f"non-matching event changed the pause: {state}")
+            send("e2e/cel-reply", {"kind": "approved", "id": "cel-1-reply"})
+
         def cancel_pauses(rid: str) -> list[tuple[str]]:
             return db.execute("SELECT state FROM native_pauses WHERE run_id = ?", (rid,)).fetchall()
 
@@ -321,6 +331,8 @@ def main() -> int:
              release_waiter),
             ("waiter-timeout", {"name": "e2e/wait-timeout", "data": {"id": "t-1"}}, "completed",
              {"timedOut": True}),
+            ("cel-waiter", {"name": "e2e/cel", "data": {"id": "cel-1", "tags": ["cel"]}}, "completed",
+             {"got": {"kind": "approved", "id": "cel-1-reply"}}, release_cel_waiter),
             ("signal", {"name": "e2e/signal-wait", "data": {"signal": "sig-http"}}, "completed",
              {"a": {"ran": True}, "got": {"signal": "sig-http", "data": {"hello": "world"}}},
              signal_over_http),

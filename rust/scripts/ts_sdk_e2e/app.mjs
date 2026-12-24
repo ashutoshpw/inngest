@@ -86,6 +86,28 @@ const waiterTimeout = inngest.createFunction(
   },
 );
 
+// CEL beyond comparisons: a macro and a string function filter the trigger, and
+// the wait's `if` uses `in` and string concatenation.
+const celWaiter = inngest.createFunction(
+  {
+    id: "cel-waiter",
+    triggers: [
+      {
+        event: "e2e/cel",
+        if: "event.data.tags.exists(t, t == 'cel') && event.data.id.startsWith('cel-')",
+      },
+    ],
+  },
+  async ({ step }) => {
+    const got = await step.waitForEvent("wait", {
+      event: "e2e/cel-reply",
+      timeout: "30s",
+      if: "async.data.kind in ['approved', 'ok'] && async.data.id == event.data.id + '-reply'",
+    });
+    return { got: got && got.data };
+  },
+);
+
 // Promise.all: StepPlanned opcodes, one SDK call per planned step (stepId) and
 // one discovery after the last. `runs` counts callback executions: each once.
 const runs = {};
@@ -416,6 +438,7 @@ export const functions = [
   sleeper,
   waiter,
   waiterTimeout,
+  celWaiter,
   parallel,
   parallelSleep,
   parallelError,

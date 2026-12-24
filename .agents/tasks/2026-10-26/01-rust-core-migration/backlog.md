@@ -9,7 +9,7 @@ oracles/e2e in a throwaway `golang:1.26` container.
 
 ## A. Foundations
 
-- [ ] R001 **CEL evaluator**. `pkg/expressions/{expressions,parser,env}.go`. Replace `it/src/expression.rs` with the `cel` crate for event/async/output bindings at every current call site. Accept: all current expression tests plus cases from `pkg/expressions/expressions_test.go` (macros, `in`, ternary, arithmetic, string functions).
+- [x] R001 **CEL evaluator**. `pkg/expressions/{expressions,parser,env}.go`. Replace `it/src/expression.rs` with the `cel` crate for event/async/output bindings at every current call site. Accept: all current expression tests plus cases from `pkg/expressions/expressions_test.go` (macros, `in`, ternary, arithmetic, string functions).
 - [ ] R002 **CEL Go semantics**. `pkg/expressions/{custom_funcs,unknowns,coerce}*`, `evaluator.go`. Missing attributes and null comparisons, int/uint/double coercion, custom functions (date etc.), macro limits, registration-time validation errors. Accept: table tests ported from the Go tests give identical results/errors.
 - [ ] R003 **Expression interpolation and aggregate matching**. `pkg/expressions/interpolate*`, `executor` waitForEvent/cancel `if` interpolation, InvalidExpression failing the run. Accept: stored pause expression equals Go's; invalid expression fails the run as Go; `event` values are frozen at pause creation.
 - [ ] R004 **Delete dead code: runtime_accounting**. `it/src/runtime_accounting.rs` (no runtime user; keep migration 6 SQL, drop the module and its tests only as dead-code removal, say so in the commit). Accept: workspace gates and TS e2e pass; schema unchanged.

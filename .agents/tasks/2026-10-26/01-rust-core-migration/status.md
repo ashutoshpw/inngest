@@ -1,5 +1,7 @@
 # Status
 
+- **CEL evaluator, 2026-12-24 (R001).** `expression.rs` now compiles and evaluates with the `cel` crate (0.16.1, default environment plus regex) instead of the hand-written subset, at every call site. Data numbers bind as doubles (Go decoded JSON), so `value()` returns ints only for CEL ints: a priority `run` that reads a bare event attribute is now no priority, as Go `RunPriorityFactor` (use `int(...)`). Undeclared variables and non-standard functions are refused at compile time. Still different from Go, for R002: missing attributes and null comparisons are errors, no mixed-type `+` or truthy `&&`/`||`, no `date`/`now*`/`lowercase`/`uppercase`/`b64decode`/`json_parse` (refused at registration), no type check at registration (`1 + 'a'` registers) and no restrictive policy for cancel/waitForEvent `if`; `matches` uses Rust regex, and list/map key values are stringified as JSON rather than Go `%v`.
+
 - **State:** direct porting with standard crates; event-to-result slice works against the real TypeScript SDK (see roadmap for per-milestone status)
 - **Updated:** 2026-12-18
 

@@ -10,6 +10,7 @@ sdk-transport = { path = "../sdk-transport" }
 native-step-state = { path = "../native-step-state" }
 axum = "=0.8.9"
 base64 = "=0.22.1"
+cel = { version = "=0.16.1", default-features = false, features = ["chrono", "json", "regex"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 chrono-tz = "=0.10.4"
 cron = "=0.16.0"
