@@ -1,24 +1,39 @@
 //! CEL expressions over the run's trigger event (`event`) and, for pauses, the
-//! incoming event (`async`), as Go pkg/expressions evaluates them with cel-go.
-//! Evaluation is the `cel` crate; this file only binds the data and keeps Go's
-//! variable set (pkg/expressions/exprenv `defaultKeys`).
+//! incoming event (`async`), as Go pkg/expressions evaluates them: cel-go plus
+//! Go's loose typing, where missing attributes and null act as values.
 //!
-//! Go's loose typing on top of standard CEL (missing attributes and null as
-//! values, mixed-type `+`, truthy `&&`/`||`) and its custom functions (`date`,
-//! `lowercase`, ...) are not ported yet: here a missing attribute or a type
-//! mismatch is an evaluation error, so nothing matches.
-use cel::{Context, Program, Value as CelValue};
+//! [`Expression`] is Go `NewExpressionEvaluator` (literals lifted, no checks);
+//! [`validate`] is Go `Validate`.
+
+mod eval;
+mod functions;
+mod lift;
+mod validate;
+
+#[cfg(test)]
+mod go_cases;
+
+pub(crate) use functions::display_value;
+pub(crate) use validate::{Policy, validate};
+
+use cel::common::ast::Expr;
+use cel::parser::PrattParser;
+use cel::{IdedExpr, Value as CelValue};
+use eval::{Evaluator, NoResult, Term};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExpressionError {
-    /// Malformed, or it names a variable or function that does not exist.
+    /// Malformed, or refused by [`validate`].
     Compile(String),
-    /// A missing field, a type mismatch and the like. CEL reports these as
-    /// evaluation errors, which Go treats as no match.
+    /// The evaluation failed (Go `ErrInvalidResult` and `ErrNoResult`), which
+    /// Go treats as no match.
     Eval(String),
+    /// Refused by the [`Policy`] given to [`validate`] (Go
+    /// `ErrValidationFailed`).
+    Policy(String),
 }
 
 impl std::fmt::Display for ExpressionError {
@@ -26,87 +41,46 @@ impl std::fmt::Display for ExpressionError {
         match self {
             Self::Compile(what) => write!(f, "error compiling expression: {what}"),
             Self::Eval(what) => write!(f, "expression evaluation error: {what}"),
+            Self::Policy(what) => write!(f, "validation failed: {what}"),
         }
     }
 }
 
-/// Go `exprenv.defaultKeys`, and CEL's type names, which parse as identifiers.
-const VARIABLES: &[&str] = &[
-    "event",
-    "async",
-    "vars",
-    "bool",
-    "bytes",
-    "double",
-    "int",
-    "list",
-    "map",
-    "null_type",
-    "string",
-    "type",
-    "uint",
-];
+/// cel-go's parser limit on nesting.
+const MAX_RECURSION: u16 = 250;
 
-/// cel-go's standard functions. Operators are not listed: their names do not
-/// start with a letter.
-const FUNCTIONS: &[&str] = &[
-    "bool",
-    "bytes",
-    "contains",
-    "double",
-    "duration",
-    "dyn",
-    "endsWith",
-    "getDate",
-    "getDayOfMonth",
-    "getDayOfWeek",
-    "getDayOfYear",
-    "getFullYear",
-    "getHours",
-    "getMilliseconds",
-    "getMinutes",
-    "getMonth",
-    "getSeconds",
-    "int",
-    "matches",
-    "size",
-    "startsWith",
-    "string",
-    "timestamp",
-    "type",
-    "uint",
-];
+fn syntax_tree(text: &str) -> Result<IdedExpr, ExpressionError> {
+    // The standard macros are built in. The Pratt parser needs far less stack
+    // per level than the crate's default one.
+    PrattParser::new()
+        .max_recursion_depth(MAX_RECURSION)
+        .parse(text)
+        .map_err(|error| ExpressionError::Compile(error.to_string()))
+}
+
+#[derive(Debug)]
+struct Parsed {
+    tree: IdedExpr,
+    /// The lifted literals.
+    vars: CelValue,
+    paths: Vec<Vec<String>>,
+}
 
 /// A compiled expression.
 #[derive(Debug, Clone)]
-pub(crate) struct Expression(Arc<Program>);
+pub(crate) struct Expression(Arc<Parsed>);
 
 impl Expression {
-    /// Go registration compiles against the environment, so unknown variables
-    /// and functions are refused here rather than at evaluation.
+    /// Go `NewExpressionEvaluator`: only the syntax is checked.
     pub(crate) fn parse(text: &str) -> Result<Self, ExpressionError> {
-        let program =
-            Program::compile(text).map_err(|error| ExpressionError::Compile(error.to_string()))?;
-        {
-            let references = program.references();
-            if let Some(name) = references
-                .variables()
-                .into_iter()
-                .find(|name| !VARIABLES.contains(name))
-            {
-                return Err(ExpressionError::Compile(format!(
-                    "undeclared reference to '{name}'"
-                )));
-            }
-            if let Some(name) = references.functions().into_iter().find(|name| {
-                name.starts_with(|c: char| c.is_ascii_alphabetic()) && !FUNCTIONS.contains(name)
-            }) {
-                return Err(ExpressionError::Compile(format!(
-                    "undeclared function '{name}'"
-                )));
-            }
-        }
-        Ok(Self(Arc::new(program)))
+        let (lifted, vars) = lift::lift(text);
+        let tree = syntax_tree(&lifted)?;
+        let paths = eval::used_paths(&tree);
+        Ok(Self(Arc::new(Parsed {
+            tree,
+            vars: CelValue::Map(vars.into()),
+            paths,
+        })))
     }
 
     /// Evaluates against the run's trigger event and the incoming event. Go
@@ -124,17 +98,26 @@ impl Expression {
     /// keys (concurrency, rate limit, throttle) and the priority factor. A CEL
     /// int stays a JSON integer and a double a JSON float.
     pub(crate) fn value(&self, event: &Value) -> Result<Value, ExpressionError> {
-        self.evaluate(event, None)?
-            .json()
-            .map_err(|error| ExpressionError::Eval(error.to_string()))
+        self.json_result(self.evaluate(event, None)?)
+    }
+
+    /// Go builds a `map`/`filter` result as a slice that stays nil, hence JSON
+    /// null, when nothing is appended.
+    fn json_result(&self, value: CelValue) -> Result<Value, ExpressionError> {
+        match (&self.0.tree.expr, &value) {
+            (Expr::Comprehension(_), CelValue::List(items)) if items.is_empty() => Ok(Value::Null),
+            _ => to_json(&value),
+        }
     }
 
     /// The result when the expression reads only the run's trigger event:
     /// Go's expressions.Interpolate then reduces it to a literal, and
     /// createCancellationPauses skips a cancel pause whose expression is
-    /// `false`. None when it reads `async` or does not evaluate to a boolean.
+    /// `false`. None when it reads `async`, reads a missing attribute, or does
+    /// not evaluate to a boolean.
     pub(crate) fn constant(&self, event: &Value) -> Option<bool> {
-        if self.0.references().has_variable("async") {
+        let data = self.data(event, None);
+        if reads(&self.0.tree, "async") || !self.missing(&data).is_empty() {
             return None;
         }
         match self.evaluate(event, None) {
@@ -143,20 +126,100 @@ impl Expression {
         }
     }
 
+    fn data(&self, event: &Value, async_event: Option<&Value>) -> BTreeMap<&'static str, CelValue> {
+        let mut data = BTreeMap::from([("event", bind(event)), ("vars", self.0.vars.clone())]);
+        if let Some(async_event) = async_event {
+            data.insert("async", bind(async_event));
+        }
+        data
+    }
+
+    fn missing(&self, data: &BTreeMap<&'static str, CelValue>) -> eval::Missing {
+        let exists = |path: &[String]| {
+            let mut current = data.get(path[0].as_str());
+            for name in &path[1..] {
+                current = match current {
+                    Some(CelValue::Map(map)) => map
+                        .map
+                        .get(&cel::objects::Key::String(Arc::new(name.clone()))),
+                    _ => None,
+                };
+            }
+            current.is_some()
+        };
+        self.0
+            .paths
+            .iter()
+            .filter(|path| !exists(path))
+            .cloned()
+            .collect()
+    }
+
+    /// Go `expressionEvaluator.Evaluate`.
     fn evaluate(
         &self,
         event: &Value,
         async_event: Option<&Value>,
     ) -> Result<CelValue, ExpressionError> {
-        let mut context = Context::default();
-        context.add_variable_from_value("event", bind(event));
-        if let Some(async_event) = async_event {
-            context.add_variable_from_value("async", bind(async_event));
+        let data = self.data(event, async_event);
+        let missing = self.missing(&data);
+        let mut evaluator = Evaluator {
+            data: &data,
+            missing: &missing,
+            locals: Vec::new(),
+        };
+        match evaluator.eval(&self.0.tree) {
+            Ok(Term::Value(result)) => Ok(result),
+            Ok(Term::Unknown) => Ok(CelValue::Bool(false)),
+            Ok(Term::Error(failure)) => Err(ExpressionError::Eval(format!(
+                "invalid type comparison: {}: expression errored",
+                failure.message
+            ))),
+            Ok(Term::Nil) | Err(NoResult) => Err(ExpressionError::Eval(
+                "expression did not return true or false".to_owned(),
+            )),
         }
-        self.0
-            .execute(&context)
-            .map_err(|error| ExpressionError::Eval(error.to_string()))
     }
+}
+
+/// Whether the tree names the variable anywhere.
+fn reads(node: &IdedExpr, variable: &str) -> bool {
+    let any = |nodes: &[&IdedExpr]| nodes.iter().any(|node| reads(node, variable));
+    match &node.expr {
+        Expr::Ident(name) => name == variable,
+        Expr::Select(select) => reads(&select.operand, variable),
+        Expr::Call(call) => call
+            .target
+            .as_deref()
+            .into_iter()
+            .chain(&call.args)
+            .any(|node| reads(node, variable)),
+        Expr::List(list) => list.elements.iter().any(|node| reads(node, variable)),
+        Expr::Map(map) => map.entries.iter().any(|entry| match &entry.expr {
+            cel::common::ast::EntryExpr::MapEntry(entry) => any(&[&entry.key, &entry.value]),
+            cel::common::ast::EntryExpr::StructField(field) => reads(&field.value, variable),
+        }),
+        Expr::Comprehension(c) => any(&[
+            &c.iter_range,
+            &c.accu_init,
+            &c.loop_cond,
+            &c.loop_step,
+            &c.result,
+        ]),
+        _ => false,
+    }
+}
+
+/// The result as Go's `json.Marshal` writes it.
+fn to_json(value: &CelValue) -> Result<Value, ExpressionError> {
+    Ok(match value {
+        CelValue::Timestamp(time) => Value::String(functions::rfc3339(time)),
+        CelValue::Duration(duration) => duration.num_nanoseconds().map_or(Value::Null, Value::from),
+        CelValue::List(items) => Value::Array(items.iter().map(to_json).collect::<Result<_, _>>()?),
+        other => other
+            .json()
+            .map_err(|error| ExpressionError::Eval(error.to_string()))?,
+    })
 }
 
 /// Event data as cel-go sees Go's decoded JSON: every number is a float64,
@@ -235,16 +298,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_are_errors_unless_the_other_side_decides() {
+    fn missing_fields_are_values_and_type_mismatches_are_errors() {
         let (event, incoming) = pair();
         let t = |text: &str| run(text, event.clone(), incoming.clone());
-        assert!(matches!(
-            t("async.data.missing == 'x'"),
-            Err(ExpressionError::Eval(_))
-        ));
-        // CEL absorbs the error when the other operand settles the result.
-        assert_eq!(t("async.data.missing == 'x' && false"), Ok(false));
-        assert_eq!(t("async.data.missing == 'x' || true"), Ok(true));
+        assert_eq!(t("async.data.missing == 'x'"), Ok(false));
+        assert_eq!(t("async.data.missing == null"), Ok(true));
+        assert_eq!(t("async.data.missing != 'x'"), Ok(true));
         assert!(matches!(
             t("async.data.status < 3"),
             Err(ExpressionError::Eval(_))
@@ -256,10 +315,6 @@ mod tests {
         for text in [
             "async.data.n == 3 ? true",
             "async.data.n == 3 ? true :",
-            "other.data.id == 'x'",
-            "nope(event.data.id)",
-            "event.data.id.nope()",
-            "async.data.id == 'unterminated",
             "async.data.id ==",
             "(async.data.id == 'u1'",
             "",
@@ -267,6 +322,21 @@ mod tests {
             assert!(
                 matches!(Expression::parse(text), Err(ExpressionError::Compile(_))),
                 "{text:?} should not compile"
+            );
+        }
+        // Only `validate` resolves names (Go `Validate`).
+        for text in [
+            "other.data.id == 'x'",
+            "nope(event.data.id)",
+            "event.data.id.nope()",
+            "event.data.id.lowercase()",
+            // The literal lifter closes the string that cel-go refuses.
+            "async.data.id == 'unterminated",
+        ] {
+            assert!(Expression::parse(text).is_ok(), "{text}");
+            assert!(
+                matches!(validate(text, None), Err(ExpressionError::Compile(_))),
+                "{text} should not validate"
             );
         }
     }
@@ -287,10 +357,8 @@ mod tests {
             value("event.data.id == 'x' ? 1 : event.data.n == 3 ? 2 : 3"),
             Ok(json!(2))
         );
-        assert!(matches!(
-            value("event.data.id ? 1 : 2"),
-            Err(ExpressionError::Eval(_))
-        ));
+        // A condition is truthy, not necessarily boolean.
+        assert_eq!(value("event.data.id ? 1 : 2"), Ok(json!(1)));
     }
 
     #[test]

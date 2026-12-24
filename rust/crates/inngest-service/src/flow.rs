@@ -6,7 +6,7 @@
 //! again later (`queue.Lease` constraint checks, partition/backlog refill).
 //! Here the worker's claim scan asks [`FlowGate`] about each due item in queue
 //! order and claims the first one that is admitted.
-use crate::expression::Expression;
+use crate::expression::{Expression, display_value, validate};
 use native_step_state::queue::{ClaimGate, QueueCandidate, QueueClient};
 use native_step_state::schedule::{ScheduleError, ScheduleSourceV1};
 use serde_json::{Map, Value, json};
@@ -32,20 +32,6 @@ pub(crate) fn xxhash36(input: &str) -> String {
     }
     digits.reverse();
     String::from_utf8(digits).expect("base36 digits are ASCII")
-}
-
-/// Go `fmt.Sprintf("%v", value)` for the JSON values an expression returns.
-pub(crate) fn display_value(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Null => "<nil>".to_owned(),
-        Value::Number(number) => match number.as_f64() {
-            // Go's %v prints a float64 with %g.
-            Some(float) if float.fract() == 0.0 && float.abs() < 1e21 => format!("{float:.0}"),
-            _ => number.to_string(),
-        },
-        other => other.to_string(),
-    }
 }
 
 /// Go `enums.ConcurrencyScope`.
@@ -180,7 +166,7 @@ fn unsigned(
 /// Validates a flow-control key expression at registration, as Go
 /// `expressions.Validate` does.
 pub(crate) fn validate_key(key: &str, unsupported: &'static str) -> Result<(), &'static str> {
-    Expression::parse(key).map(|_| ()).map_err(|_| unsupported)
+    validate(key, None).map_err(|_| unsupported)
 }
 
 fn expression_key(
@@ -219,6 +205,9 @@ pub(crate) fn parse_rate_limit(
         return Err("limit must be greater than 0");
     }
     let key = expression_key(fields, "rateLimit key expression is not supported")?;
+    if let Some(key) = &key {
+        validate_key(key, "rateLimit key expression is not supported")?;
+    }
     let period = match fields.get("period") {
         Some(Value::String(period)) if !period.is_empty() => period,
         _ => return Err("period must be specified"),
@@ -378,7 +367,8 @@ pub(crate) fn parse_priority(
     match fields.get("run") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(run)) => {
-            validate_key(run, "Priority.Run expression is invalid")?;
+            // Go registration only parses it (`NewExpressionEvaluator`).
+            Expression::parse(run).map_err(|_| "Priority.Run expression is invalid")?;
             Ok(Some(json!({ "run": run })))
         }
         Some(_) => Err("priority run must be a string"),
@@ -392,6 +382,10 @@ pub(crate) fn run_priority_factor(run: Option<&str>, event: &Value) -> i64 {
     let Some(run) = run else {
         return 0;
     };
+    // Go validates again before evaluating.
+    if validate(run, None).is_err() {
+        return 0;
+    }
     let Ok(expression) = Expression::parse(run) else {
         return 0;
     };
@@ -827,10 +821,11 @@ mod tests {
         rejected(json!([{"limit": 1}, {"limit": 2}, {"limit": 3}]));
         // env and account scopes need a key.
         rejected(json!({"limit": 1, "scope": "env"}));
-        // Unknown scope, wrong types, an undeclared function, semaphores.
+        // Unknown scope, wrong types, a syntax error, semaphores. Go only
+        // parses a concurrency key, so an undeclared function registers.
         rejected(json!({"limit": 1, "scope": "galaxy"}));
         rejected(json!({"limit": "1"}));
-        rejected(json!({"limit": 1, "key": "nope(event.data.a)"}));
+        rejected(json!({"limit": 1, "key": "event.data.a +"}));
         rejected(json!({"fn": [{"limit": 1}]}));
         assert_eq!(parse_concurrency(Some(&Value::Null), aliases), Ok(None));
     }
@@ -884,7 +879,8 @@ mod tests {
             keyed.key("fn-1", &event),
             Ok(Some(format!("fn-1-{}", xxhash36("u1"))))
         );
-        // `false` means not rate limited; a missing field cannot be evaluated.
+        // `false` means not rate limited, which is what Go reads a missing
+        // field as; only a failed evaluation is an error.
         let skipped =
             RateLimit::from_config(&json!({"limit": 1, "period": "1m", "key": "event.data.skip"}))
                 .unwrap();
@@ -892,7 +888,11 @@ mod tests {
         let missing =
             RateLimit::from_config(&json!({"limit": 1, "period": "1m", "key": "event.data.nope"}))
                 .unwrap();
-        assert_eq!(missing.key("fn-1", &event), Err(()));
+        assert_eq!(missing.key("fn-1", &event), Ok(None));
+        let broken =
+            RateLimit::from_config(&json!({"limit": 1, "period": "1m", "key": "int('q')"}))
+                .unwrap();
+        assert_eq!(broken.key("fn-1", &event), Err(()));
     }
 
     #[test]

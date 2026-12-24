@@ -677,7 +677,7 @@ fn parse_event_triggers(value: Option<&Value>) -> Result<Value, &'static str> {
         match trigger.get("expression") {
             None | Some(Value::Null) => {}
             Some(Value::String(expression)) => {
-                expression::Expression::parse(expression)
+                expression::validate(expression, None)
                     .map_err(|_| "trigger expression is invalid or not supported")?;
             }
             Some(_) => return Err("trigger expression must be a string"),
@@ -730,6 +730,9 @@ fn parse_cancellations(value: Option<&Value>) -> Result<Option<Value>, &'static 
         match entry.get("if") {
             None | Some(Value::Null) => {}
             Some(Value::String(expression)) if !expression.trim().is_empty() => {
+                // Go Function.Validate refuses macros and non-logic calls here.
+                expression::validate(expression, Some(&expression::Policy::RESTRICTIVE))
+                    .map_err(|_| "Cancellation expression is invalid")?;
                 cancel.insert("if".to_owned(), json!(expression));
             }
             Some(_) => return Err("Cancellation expression is invalid"),

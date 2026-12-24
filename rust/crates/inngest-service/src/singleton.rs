@@ -93,7 +93,7 @@ impl Singleton {
         }
         Ok(Some(format!(
             "{function_id}-{}",
-            crate::flow::xxhash36(&crate::flow::display_value(&value))
+            crate::flow::xxhash36(&crate::expression::display_value(&value))
         )))
     }
 }
@@ -217,14 +217,17 @@ mod tests {
             keyed.key("fn-1", &event),
             Ok(Some(format!("fn-1-{}", crate::flow::xxhash36("u1"))))
         );
-        // `false` is not a singleton; an expression that cannot be evaluated
-        // (or an empty one) is ignored.
+        // `false`, which is what Go reads a missing field as, is not a
+        // singleton; an expression that cannot be evaluated (or an empty one)
+        // is ignored.
         let off =
             Singleton::from_config(&json!({"key": "event.data.off", "mode": "skip"})).unwrap();
         assert_eq!(off.key("fn-1", &event), Ok(None));
         let missing =
             Singleton::from_config(&json!({"key": "event.data.nope", "mode": "skip"})).unwrap();
-        assert_eq!(missing.key("fn-1", &event), Err(()));
+        assert_eq!(missing.key("fn-1", &event), Ok(None));
+        let broken = Singleton::from_config(&json!({"key": "int('q')", "mode": "skip"})).unwrap();
+        assert_eq!(broken.key("fn-1", &event), Err(()));
         let empty = Singleton::from_config(&json!({"key": "", "mode": "skip"})).unwrap();
         assert_eq!(empty.key("fn-1", &event), Err(()));
     }

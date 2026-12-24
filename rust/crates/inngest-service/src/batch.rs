@@ -8,7 +8,7 @@
 //! `maxSize` events or the timeout passes, whichever comes first. An event that
 //! does not satisfy `if` (or whose key cannot be evaluated) is not batched and
 //! runs on its own.
-use crate::expression::Expression;
+use crate::expression::{Expression, validate};
 use serde_json::{Map, Value, json};
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 
@@ -80,7 +80,7 @@ pub(crate) fn parse(
         match fields.get(name) {
             None | Some(Value::Null) => {}
             Some(Value::String(expression)) => {
-                Expression::parse(expression).map_err(|_| message)?;
+                validate(expression, None).map_err(|_| message)?;
                 canonical.insert(name.to_owned(), json!(expression));
             }
             Some(_) => return Err(message),
@@ -135,7 +135,7 @@ impl Batch {
             return Ok("default".to_owned());
         };
         let value = key.value(event).map_err(|_| ())?;
-        Ok(crate::flow::display_value(&value))
+        Ok(crate::expression::display_value(&value))
     }
 }
 
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(ids, ["e1", "e4"]);
         // A key that cannot be evaluated runs the event on its own.
         let broken =
-            Batch::from_config(&json!({"maxSize": 2, "timeout": "10s", "key": "event.data.nope"}))
+            Batch::from_config(&json!({"maxSize": 2, "timeout": "10s", "key": "int('q')"}))
                 .unwrap();
         assert!(matches!(
             append_event(&pool, &broken, 5, "e5", "u").await,

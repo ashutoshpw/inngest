@@ -11,7 +11,7 @@
 //! first event). The function runs once, with the last event, `period + 50ms +
 //! 1s` after the last event; that is when Go's timeout job is due (the second
 //! keeps the job from racing the pointer's expiry).
-use crate::expression::Expression;
+use crate::expression::{Expression, validate};
 use serde_json::{Map, Value, json};
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 
@@ -43,7 +43,7 @@ pub(crate) fn parse(
         None | Some(Value::Null) => {}
         Some(Value::String(key)) if key.is_empty() => {}
         Some(Value::String(key)) => {
-            Expression::parse(key).map_err(|_| "Debounce expression is invalid")?;
+            validate(key, None).map_err(|_| "Debounce expression is invalid")?;
             canonical.insert("key".to_owned(), json!(key));
         }
         Some(_) => return Err("debounce key must be a string"),
@@ -107,7 +107,7 @@ impl Debounce {
             return function_id.to_owned();
         };
         match expression.value(event) {
-            Ok(value) => crate::flow::display_value(&value),
+            Ok(value) => crate::expression::display_value(&value),
             Err(_) => "<invalid>".to_owned(),
         }
     }
@@ -432,8 +432,12 @@ mod tests {
         let number =
             Debounce::from_config(&json!({"period": "5s", "key": "event.data.n"})).unwrap();
         assert_eq!(number.key("fn-1", &event), "7");
-        let broken =
+        // Go: a missing attribute evaluates to false, only an error is invalid.
+        let absent =
             Debounce::from_config(&json!({"period": "5s", "key": "event.data.nope"})).unwrap();
+        assert_eq!(absent.key("fn-1", &event), "false");
+        let broken =
+            Debounce::from_config(&json!({"period": "5s", "key": "int(event.data.user)"})).unwrap();
         assert_eq!(broken.key("fn-1", &event), "<invalid>");
     }
 

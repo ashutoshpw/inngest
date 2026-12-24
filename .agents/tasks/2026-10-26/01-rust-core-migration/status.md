@@ -64,3 +64,26 @@
 - **Reset to direct porting, 2026-10-30.** Per user direction, removed the `system-resolver`, `resolver-prototype` and `native-observation` crates, the native-DNS path in `sdk-transport`, and the 2026-10-28..30 task packets. Everything is archived on `rust-core/archive-pre-reset-20261030` plus a local tarball. Remaining workspace (native-step-state, inngest-service, sdk-transport) builds clean under strict clippy and passes all tests with `--test-threads=4`. Notes below this entry are historical. See the plan's Reset section for working rules.
 
 - **History before the reset.** Notes from 2026-10-26 to 2026-10-30 described the compatibility baseline, the M1/M2 recovery design reviews, evidence packets, hash inventories and the custom DNS/observation experiments. They are removed from this file and from `references/`; they remain in git history (before the 2026-12-18 cleanup commit) and on branch `rust-core/archive-pre-reset-20261030`.
+
+## 2026-12-24: R002 CEL Go semantics
+
+`it/src/expression/` now evaluates as Go `pkg/expressions`: missing attributes
+(cel-go unknowns, including the prefix quirk) and null as values, truthy
+`&&`/`||`/`?:`, mixed-type `+`, the custom functions, `liftLiterals` (string
+escapes are not processed), and `Validate` with the restrictive policy at the
+registration points Go uses (trigger, cancel `if`, debounce, batch, rate limit,
+idempotency). The `cel` crate has no decorator hook or type checker, so the AST
+walk and the checker are ours; parsing, macros, values and standard operators
+stay the crate's (`parser_pratt` feature: the default parser overflowed a 2 MB
+stack at about six nesting levels in debug builds).
+
+`testdata/go_expressions.json` holds about 3,500 results recorded from Go
+(`Evaluate`, `Validate`, restrictive policy) for Go's own table inputs and
+extra edge cases; all match. It was recorded with a `go test -overlay` oracle
+kept outside the tree (Go 1.26, vendored modules).
+
+Remaining differences, left out of the fixture: CEL type names used as values
+(`string(int)`), the JSON of a list *literal* holding a null, duration or type
+(Go serialises its wrappers), and map iteration order (Go's is random).
+Compile error *text* is not cel-go's (no Rust caller surfaces it). `waitForEvent`
+policy warnings, `InvalidExpression` failures and interpolation are R003.
