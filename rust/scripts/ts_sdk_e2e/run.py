@@ -270,7 +270,7 @@ def main() -> int:
             state = db.execute("SELECT state FROM native_pauses WHERE run_id = ?", (rid,)).fetchone()
             if state != ("pending",):
                 raise RuntimeError(f"non-matching event changed the pause: {state}")
-            send("e2e/cel-reply", {"kind": "approved", "id": "cel-1-reply"})
+            send("e2e/cel-reply", {"kind": "approved", "id": "cel-1-reply", "tag": "GO", "n": 7})
 
         def cancel_pauses(rid: str) -> list[tuple[str]]:
             return db.execute("SELECT state FROM native_pauses WHERE run_id = ?", (rid,)).fetchall()
@@ -332,7 +332,8 @@ def main() -> int:
             ("waiter-timeout", {"name": "e2e/wait-timeout", "data": {"id": "t-1"}}, "completed",
              {"timedOut": True}),
             ("cel-waiter", {"name": "e2e/cel", "data": {"id": "cel-1", "tags": ["cel"]}}, "completed",
-             {"got": {"kind": "approved", "id": "cel-1-reply"}}, release_cel_waiter),
+             {"got": {"kind": "approved", "id": "cel-1-reply", "tag": "GO", "n": 7}},
+             release_cel_waiter),
             ("signal", {"name": "e2e/signal-wait", "data": {"signal": "sig-http"}}, "completed",
              {"a": {"ran": True}, "got": {"signal": "sig-http", "data": {"hello": "world"}}},
              signal_over_http),

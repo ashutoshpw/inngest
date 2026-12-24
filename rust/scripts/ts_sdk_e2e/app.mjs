@@ -87,14 +87,16 @@ const waiterTimeout = inngest.createFunction(
 );
 
 // CEL beyond comparisons: a macro and a string function filter the trigger, and
-// the wait's `if` uses `in` and string concatenation.
+// the wait's `if` uses `in` and string concatenation. Both also rely on Go's
+// loose typing: a missing attribute is null, number + string concatenates, and
+// Go's `lowercase` exists.
 const celWaiter = inngest.createFunction(
   {
     id: "cel-waiter",
     triggers: [
       {
         event: "e2e/cel",
-        if: "event.data.tags.exists(t, t == 'cel') && event.data.id.startsWith('cel-')",
+        if: "event.data.tags.exists(t, t == 'cel') && event.data.id.startsWith('cel-') && event.data.absent == null",
       },
     ],
   },
@@ -102,7 +104,9 @@ const celWaiter = inngest.createFunction(
     const got = await step.waitForEvent("wait", {
       event: "e2e/cel-reply",
       timeout: "30s",
-      if: "async.data.kind in ['approved', 'ok'] && async.data.id == event.data.id + '-reply'",
+      if:
+        "async.data.kind in ['approved', 'ok'] && async.data.id == event.data.id + '-reply' && " +
+        "async.data.absent == null && lowercase(async.data.tag) + async.data.n == 'go7'",
     });
     return { got: got && got.data };
   },
