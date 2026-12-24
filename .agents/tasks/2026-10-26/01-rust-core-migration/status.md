@@ -87,3 +87,28 @@ Remaining differences, left out of the fixture: CEL type names used as values
 (Go serialises its wrappers), and map iteration order (Go's is random).
 Compile error *text* is not cel-go's (no Rust caller surfaces it). `waitForEvent`
 policy warnings, `InvalidExpression` failures and interpolation are R003.
+
+## 2026-12-24: R003 expression interpolation for pauses
+
+`it/src/expression/interpolate.rs` ports Go `expressions.Interpolate`: cel-go's
+residual (`PruneAst` + `Unparse`), then the `github.com/inngest/expr` predicate
+walk and printer that turn leftover `event` operands into `null`. The result is
+stored in `native_pauses` for waitForEvent (also inside parallel batches) and
+`cancelOn` when the pause is written, and matching binds only `async`. A wait
+`if` that does not compile fails the run with `InvalidExpression`; a failed
+interpolation retries the request. An empty stored expression matches every
+event, and a cancel expression that interpolates to `false` creates no pause.
+`unicode-general-category` was added for Go's `strconv.Quote`.
+
+The stored text is Go's, including its quirks: a term can be dropped (computed
+index, `+` operand), `3 < async.n` becomes `async.n < 3`, and text such as
+`x select null` never matches. `testdata/go_interpolate.json` holds about 870
+results recorded from Go 1.26 with a `go test -overlay` oracle kept outside the
+tree.
+
+Remaining differences: `type()` values are printed as their name; a map literal
+operand prints a Go pointer (neither side ever matches it); Go's map key order
+in a printed map is random, ours is sorted; after the retries of a failed
+interpolation Go leaves the run waiting, here it fails; compile error text is
+not cel-go's; the waitForEvent opts in history are not rewritten; matching is
+one evaluation per pending pause, not Go's aggregate tree.

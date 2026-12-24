@@ -1084,6 +1084,46 @@ async fn matching_event_resumes_the_run_with_the_event_as_step_output() {
 }
 
 #[tokio::test]
+async fn the_stored_wait_expression_holds_the_trigger_values() {
+    // Go: handleGeneratorWaitForEvent interpolates `event.*` before it writes
+    // the pause.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("10s"))).await;
+    harness.wait_pause().await;
+    let stored: String = sqlx::query_scalar("SELECT expression FROM native_pauses")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "async.data.ok == true");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_invalid_wait_expression_fails_the_run() {
+    // Go: expressions.Validate fails to compile -> InvalidExpression, and
+    // HandleResponse finalizes the run without retrying.
+    let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
+    let opcode = r#"[{"id":"wait","op":"WaitForEvent","name":"svc/continue","opts":{"timeout":"10s","if":"event.data.id =="}}]"#;
+    let harness = Harness::start(wait_stub(calls.clone(), opcode.to_owned())).await;
+    harness.wait_status("failed").await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    let output = harness.finish_output().await.to_string();
+    assert!(
+        output.contains("InvalidExpression")
+            && output.contains("Wait for event If expression failed to compile"),
+        "{output}"
+    );
+    let pauses: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_pauses")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(pauses, 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn timeout_resumes_the_run_with_null_step_output() {
     // Go: the KindPause timeout item resumes with null data.
     let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();

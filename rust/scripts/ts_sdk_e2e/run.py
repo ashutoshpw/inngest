@@ -272,6 +272,14 @@ def main() -> int:
                 raise RuntimeError(f"non-matching event changed the pause: {state}")
             send("e2e/cel-reply", {"kind": "approved", "id": "cel-1-reply", "tag": "GO", "n": 7})
 
+        def release_frozen_waiter(rid: str) -> None:
+            """The stored expression holds the trigger's values, not `event`."""
+            wait_for_pause(db, rid)
+            (stored,) = db.execute("SELECT expression FROM native_pauses WHERE run_id = ?", (rid,)).fetchone()
+            if stored != 'async.data.id == "f-1" && async.data.nope == null':
+                raise RuntimeError(f"stored expression: {stored}")
+            send("e2e/frozen-reply", {"id": "f-1"})
+
         def cancel_pauses(rid: str) -> list[tuple[str]]:
             return db.execute("SELECT state FROM native_pauses WHERE run_id = ?", (rid,)).fetchall()
 
@@ -331,6 +339,9 @@ def main() -> int:
              release_waiter),
             ("waiter-timeout", {"name": "e2e/wait-timeout", "data": {"id": "t-1"}}, "completed",
              {"timedOut": True}),
+            ("frozen-waiter", {"name": "e2e/frozen", "data": {"id": "f-1"}}, "completed",
+             {"got": {"id": "f-1"}}, release_frozen_waiter),
+            ("invalid-wait", {"name": "e2e/invalid-wait", "data": {"id": "i-1"}}, "failed", None),
             ("cel-waiter", {"name": "e2e/cel", "data": {"id": "cel-1", "tags": ["cel"]}}, "completed",
              {"got": {"kind": "approved", "id": "cel-1-reply", "tag": "GO", "n": 7}},
              release_cel_waiter),

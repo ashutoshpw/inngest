@@ -32,7 +32,7 @@ pub use operation::{ObservedOwner, OperationDispatchResult};
 mod owned_sdk;
 pub use owned_sdk::{
     OwnedHeldStep, OwnedSdkAuthority, OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome,
-    OwnedSdkProposal, SdkExecutionConfig,
+    OwnedSdkProposal, SdkExecutionConfig, WaitExpressionError,
 };
 
 #[path = "terminal_dispatch.rs"]

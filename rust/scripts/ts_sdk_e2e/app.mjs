@@ -86,6 +86,32 @@ const waiterTimeout = inngest.createFunction(
   },
 );
 
+// Go writes the trigger's values into the `if` when the pause is created, and
+// a field the trigger lacks reads as null.
+const frozenWaiter = inngest.createFunction(
+  { id: "frozen-waiter", triggers: [{ event: "e2e/frozen" }] },
+  async ({ step }) => {
+    const got = await step.waitForEvent("wait", {
+      event: "e2e/frozen-reply",
+      timeout: "30s",
+      if: "event.data.id == async.data.id && event.data.nope == async.data.nope",
+    });
+    return { got: got && got.data };
+  },
+);
+
+// An `if` that does not compile fails the run (Go InvalidExpression).
+const invalidWaiter = inngest.createFunction(
+  { id: "invalid-waiter", triggers: [{ event: "e2e/invalid-wait" }] },
+  async ({ step }) => {
+    await step.waitForEvent("wait", {
+      event: "e2e/never",
+      timeout: "30s",
+      if: "event.data.id ==",
+    });
+  },
+);
+
 // CEL beyond comparisons: a macro and a string function filter the trigger, and
 // the wait's `if` uses `in` and string concatenation. Both also rely on Go's
 // loose typing: a missing attribute is null, number + string concatenates, and
@@ -443,6 +469,8 @@ export const functions = [
   sleeper,
   waiter,
   waiterTimeout,
+  frozenWaiter,
+  invalidWaiter,
   celWaiter,
   parallel,
   parallelSleep,

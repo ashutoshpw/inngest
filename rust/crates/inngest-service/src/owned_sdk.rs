@@ -40,6 +40,14 @@ impl SdkExecutionConfig {
 /// A service-created proposal, not a terminal result or an effect receipt.
 /// Only borrowing accessors are public; no deserializer or public constructor
 /// can turn caller SDK data plus an observed tuple into commit authority.
+/// Why a waitForEvent `if` expression cannot be stored.
+#[derive(Debug)]
+pub enum WaitExpressionError {
+    /// Go: `InvalidExpression`, which fails the run at once.
+    Invalid(String),
+    /// Go: expressions.Interpolate failed; the request is retried.
+    Interpolate(String),
+}
 pub struct OwnedSdkProposal {
     pub(super) response: DecodedSdkResponse,
     pub(super) owner: ObservedOwner,
@@ -454,6 +462,41 @@ impl EffectDispatcher {
                 crate::pause::signal_conflicts(&state.pool, &run_id, &step_id, &signal)
                     .await
                     .map_err(|_| DispatchError::Store)
+            })
+        })
+        .await
+        .map_err(OwnedSdkError::Dispatch)
+    }
+    /// Go handleGeneratorWaitForEvent: validates the `if` expression (a
+    /// policy violation only warns) and interpolates the run's trigger event
+    /// into it. Checked before the opcode is handled.
+    pub async fn check_wait_expression(
+        &self,
+        run_id: &str,
+        expression: &str,
+    ) -> Result<Option<WaitExpressionError>, OwnedSdkError> {
+        use crate::expression::{ExpressionError, Policy, validate};
+        match validate(expression, Some(&Policy::RESTRICTIVE)) {
+            Ok(()) => {}
+            Err(error @ ExpressionError::Policy(_)) => eprintln!(
+                "inngest-service: run {run_id}: waitForEvent If expression failed validation: {error}"
+            ),
+            Err(error) => return Ok(Some(WaitExpressionError::Invalid(error.to_string()))),
+        }
+        let (run_id, expression) = (run_id.to_owned(), expression.to_owned());
+        self.bounded(move |state| {
+            Box::pin(async move {
+                let (facts, _) = state.http_facts(&run_id).await?;
+                let events: Vec<Box<serde_json::value::RawValue>> =
+                    serde_json::from_str(facts.retained.witness.events())
+                        .map_err(|_| DispatchError::Invariant)?;
+                let event = events
+                    .first()
+                    .and_then(|event| crate::pause::trigger_event_map(event.get().as_bytes()))
+                    .ok_or(DispatchError::Invariant)?;
+                Ok(crate::expression::interpolate(&expression, &event)
+                    .err()
+                    .map(|error| WaitExpressionError::Interpolate(error.to_string())))
             })
         })
         .await
@@ -943,6 +986,16 @@ impl State {
             .first()
             .and_then(|event| std::str::from_utf8(event).ok())
             .ok_or(DispatchError::Invariant)?;
+        // Go freezes the trigger event's values into the stored expression.
+        // `check_wait_expression` has already refused what cannot be.
+        let expression = match &wait.expression {
+            Some(text) => Some(
+                crate::pause::trigger_event_map(trigger_event.as_bytes())
+                    .and_then(|event| crate::expression::interpolate(text, &event).ok())
+                    .ok_or(DispatchError::Invariant)?,
+            ),
+            None => None,
+        };
         crate::pause::create(
             &self.pool,
             &crate::pause::NewPause {
@@ -951,7 +1004,7 @@ impl State {
                 function_id: &identity.function_id,
                 account_id: &identity.account_id,
                 event_name: Some(&wait.event),
-                expression: wait.expression.as_deref(),
+                expression: expression.as_deref(),
                 trigger_event,
                 expires_at_ms: wait.expires_at_ms,
                 opcode: crate::pause::PauseOpcode::WaitForEvent,

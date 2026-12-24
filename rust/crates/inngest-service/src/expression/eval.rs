@@ -147,6 +147,9 @@ pub(super) struct Evaluator<'a> {
     pub missing: &'a Missing,
     /// Comprehension variables, innermost last.
     pub locals: Vec<(String, Term)>,
+    /// cel-go without Go's decorator, as the residual evaluation behind
+    /// interpolation runs it: unknowns and errors stay what they are.
+    pub plain: bool,
 }
 
 /// A child of the standard library context, for delegating one operation.
@@ -282,7 +285,12 @@ impl Evaluator<'_> {
                 }
             }
             Expr::Ident(_) => self.attribute(node, true),
-            Expr::Select(select) if select.test => self.presence(&select.operand, &select.field),
+            Expr::Select(select) if select.test => {
+                if self.plain && self.unknown_field(&select.operand, &select.field) {
+                    return Ok(Term::Unknown);
+                }
+                self.presence(&select.operand, &select.field)
+            }
             Expr::Select(_) => self.attribute(node, true),
             Expr::Call(call) => self.call(node, call),
             Expr::List(list) => {
@@ -387,6 +395,40 @@ impl Evaluator<'_> {
         Ok(current)
     }
 
+    /// Whether the attribute is one the data does not have, so that cel-go
+    /// returns unknown without resolving any of its prefixes. An index that is
+    /// not a constant value is not.
+    pub(super) fn pattern_unknown(&mut self, node: &IdedExpr) -> bool {
+        match &node.expr {
+            Expr::Ident(name) => self.unknown(name, &[]),
+            Expr::Select(_) | Expr::Call(_) => {
+                let mut qualifiers = Vec::new();
+                let mut base = node;
+                loop {
+                    match &base.expr {
+                        Expr::Select(select) => {
+                            qualifiers.push(Value::String(Arc::new(select.field.clone())));
+                            base = &select.operand;
+                        }
+                        Expr::Call(call)
+                            if call.func_name == operators::INDEX && call.args.len() == 2 =>
+                        {
+                            let Ok(Term::Value(index)) = self.eval(&call.args[1]) else {
+                                return false;
+                            };
+                            qualifiers.push(index);
+                            base = &call.args[0];
+                        }
+                        _ => break,
+                    }
+                }
+                qualifiers.reverse();
+                matches!(&base.expr, Expr::Ident(name) if self.unknown(name, &qualifiers))
+            }
+            _ => false,
+        }
+    }
+
     fn unknown(&self, root: &str, qualifiers: &[Value]) -> bool {
         self.missing.iter().any(|path| {
             path[0] == root
@@ -394,6 +436,19 @@ impl Evaluator<'_> {
                     matches!(qualifier, Value::String(text) if text.as_str() == name)
                 })
         })
+    }
+
+    /// Whether `operand.field` is a path the data does not have.
+    fn unknown_field(&mut self, operand: &IdedExpr, field: &str) -> bool {
+        let select = IdedExpr {
+            id: 0,
+            expr: Expr::Select(cel::common::ast::SelectExpr {
+                operand: Box::new(operand.clone()),
+                field: field.to_owned(),
+                test: false,
+            }),
+        };
+        self.pattern_unknown(&select)
     }
 
     /// Go `evalPresenceTest`: `has()` reads the data itself, and a path that
@@ -422,6 +477,23 @@ impl Evaluator<'_> {
             (operators::INDEX, [_, _]) if call.target.is_none() => {
                 return self.attribute(node, true);
             }
+            (operators::CONDITIONAL, [condition, yes, no]) if self.plain => {
+                // cel-go's exhaustive evaluation runs both branches.
+                let condition = self.eval(condition)?;
+                let (yes, no) = (self.eval(yes)?, self.eval(no)?);
+                return Ok(match condition {
+                    Term::Value(Value::Bool(condition)) => {
+                        if condition {
+                            yes
+                        } else {
+                            no
+                        }
+                    }
+                    Term::Value(_) => Term::Error(Failure::overload(name)),
+                    Term::Nil => return Err(NoResult),
+                    other => other,
+                });
+            }
             // Conditions are truthy, so a missing field picks the else branch.
             (operators::CONDITIONAL, [condition, yes, no]) => {
                 let condition = self.eval(condition)?;
@@ -430,7 +502,12 @@ impl Evaluator<'_> {
             (operators::LOGICAL_AND | operators::LOGICAL_OR, [left, right]) => {
                 let left = self.eval(left)?;
                 let right = self.eval(right)?;
-                return Ok(logical(name == operators::LOGICAL_OR, left, right));
+                let or = name == operators::LOGICAL_OR;
+                return Ok(if self.plain {
+                    plain_logical(or, left, right)
+                } else {
+                    logical(or, left, right)
+                });
             }
             _ => {}
         }
@@ -441,7 +518,17 @@ impl Evaluator<'_> {
         for argument in &call.args {
             args.push(self.eval(argument)?);
         }
-        decorated(name, call.target.is_some(), &args)
+        self.apply(name, call.target.is_some(), &args)
+    }
+
+    fn apply(&self, function: &str, member: bool, args: &[Term]) -> Step {
+        if !self.plain {
+            decorated(function, member, args)
+        } else if matches!(function, operators::EQUALS | operators::NOT_EQUALS) {
+            native_equality(function, args)
+        } else {
+            native(function, member, args)
+        }
     }
 
     fn comprehension(&mut self, comprehension: &ComprehensionExpr) -> Step {
@@ -516,8 +603,27 @@ impl Evaluator<'_> {
         };
         // An unknown or failed element, or an accumulator an earlier one turned
         // into text, goes through the loose `+`.
-        *slot = decorated(operators::ADD, false, &[slot.clone(), list])?;
+        let operands = [slot.clone(), list];
+        self.locals[accumulator].1 = self.apply(operators::ADD, false, &operands)?;
         Ok(())
+    }
+}
+
+/// cel-go's own `&&` and `||`: the deciding boolean wins over unknowns and
+/// errors, and unknowns over errors.
+fn plain_logical(or: bool, left: Term, right: Term) -> Term {
+    let is =
+        |term: &Term, wanted| matches!(term, Term::Value(Value::Bool(value)) if *value == wanted);
+    if is(&left, or) || is(&right, or) {
+        return Term::Value(Value::Bool(or));
+    }
+    if is(&left, !or) && is(&right, !or) {
+        return Term::Value(Value::Bool(!or));
+    }
+    match (left, right) {
+        (Term::Unknown, _) | (_, Term::Unknown) => Term::Unknown,
+        (error @ Term::Error(_), _) | (_, error @ Term::Error(_)) => error,
+        _ => Term::Error(Failure::new("no such overload")),
     }
 }
 

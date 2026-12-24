@@ -7,6 +7,7 @@
 
 mod eval;
 mod functions;
+mod interpolate;
 mod lift;
 mod validate;
 
@@ -14,6 +15,7 @@ mod validate;
 mod go_cases;
 
 pub(crate) use functions::display_value;
+pub(crate) use interpolate::interpolate;
 pub(crate) use validate::{Policy, validate};
 
 use cel::common::ast::Expr;
@@ -197,22 +199,6 @@ impl Expression {
         }
     }
 
-    /// The result when the expression reads only the run's trigger event:
-    /// Go's expressions.Interpolate then reduces it to a literal, and
-    /// createCancellationPauses skips a cancel pause whose expression is
-    /// `false`. None when it reads `async`, reads a missing attribute, or does
-    /// not evaluate to a boolean.
-    pub(crate) fn constant(&self, event: &Value) -> Option<bool> {
-        let data = self.data(event, None);
-        if reads(&self.0.tree, "async") || !self.missing(&data).is_empty() {
-            return None;
-        }
-        match self.evaluate(event, None) {
-            Ok(CelValue::Bool(result)) => Some(result),
-            _ => None,
-        }
-    }
-
     fn data(&self, event: &Value, async_event: Option<&Value>) -> BTreeMap<&'static str, CelValue> {
         let mut data = BTreeMap::from([("event", bind(event)), ("vars", self.0.vars.clone())]);
         if let Some(async_event) = async_event {
@@ -254,6 +240,7 @@ impl Expression {
             data: &data,
             missing: &missing,
             locals: Vec::new(),
+            plain: false,
         };
         match evaluator.eval(&self.0.tree) {
             Ok(Term::Value(result)) => Ok(result),
@@ -266,34 +253,6 @@ impl Expression {
                 "expression did not return true or false".to_owned(),
             )),
         }
-    }
-}
-
-/// Whether the tree names the variable anywhere.
-fn reads(node: &IdedExpr, variable: &str) -> bool {
-    let any = |nodes: &[&IdedExpr]| nodes.iter().any(|node| reads(node, variable));
-    match &node.expr {
-        Expr::Ident(name) => name == variable,
-        Expr::Select(select) => reads(&select.operand, variable),
-        Expr::Call(call) => call
-            .target
-            .as_deref()
-            .into_iter()
-            .chain(&call.args)
-            .any(|node| reads(node, variable)),
-        Expr::List(list) => list.elements.iter().any(|node| reads(node, variable)),
-        Expr::Map(map) => map.entries.iter().any(|entry| match &entry.expr {
-            cel::common::ast::EntryExpr::MapEntry(entry) => any(&[&entry.key, &entry.value]),
-            cel::common::ast::EntryExpr::StructField(field) => reads(&field.value, variable),
-        }),
-        Expr::Comprehension(c) => any(&[
-            &c.iter_range,
-            &c.accu_init,
-            &c.loop_cond,
-            &c.loop_step,
-            &c.result,
-        ]),
-        _ => false,
     }
 }
 
@@ -451,16 +410,6 @@ mod tests {
         );
         // A condition is truthy, not necessarily boolean.
         assert_eq!(value("event.data.id ? 1 : 2"), Ok(json!(1)));
-    }
-
-    #[test]
-    fn expressions_without_async_reduce_to_a_constant() {
-        let (event, _) = pair();
-        let constant = |text: &str| Expression::parse(text).unwrap().constant(&event);
-        assert_eq!(constant("event.data.id == 'nope'"), Some(false));
-        assert_eq!(constant("event.data.id == event.data.id"), Some(true));
-        assert_eq!(constant("event.data.id == async.data.id"), None);
-        assert_eq!(constant("event.data.missing == 1"), None);
     }
 
     #[test]

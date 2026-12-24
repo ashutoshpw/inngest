@@ -20,6 +20,10 @@
 //! only wakes the item when nothing else is pending. Resumption runs in the
 //! worker, between queue operations.
 //!
+//! As in Go, the trigger event's values are written into a wait or cancel
+//! expression when its pause is created (`expression::interpolate`), so
+//! matching binds only `async`. The `trigger_event` column is no longer read.
+//!
 //! `step.invoke` (Go handleGeneratorInvokeFunction) uses the same pauses with
 //! opcode `InvokeFunction`: event `inngest/function.finished`, expression
 //! `async.data.correlation_id == "<run>.<step>"`. A match resumes with the
@@ -40,7 +44,7 @@
 //! consumed; the run is then cancelled by the worker from one of its own
 //! queue items (`cancellation_requested`), whose held items the Resumer makes
 //! due (`cancel_wake.lua`). Every pause of a run is removed when it ends.
-use crate::expression::Expression;
+use crate::expression::{Expression, interpolate};
 use native_step_state::schedule::ScheduleStoreConfig;
 use redis::aio::MultiplexedConnection;
 use serde_json::Value;
@@ -109,6 +113,38 @@ pub(crate) struct NewPause<'a> {
     pub signal_id: Option<&'a str>,
 }
 
+/// The stored trigger event (`raw`) as Go's `Event.Map()`, the `event`
+/// variable of a waitForEvent expression.
+pub(crate) fn trigger_event_map(raw: &[u8]) -> Option<Value> {
+    let event: Value = serde_json::from_slice(raw).ok()?;
+    let object = |name: &str| {
+        event
+            .get(name)
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}))
+    };
+    let text = |name: &str| event.get(name).and_then(Value::as_str).unwrap_or_default();
+    let mut map = serde_json::json!({
+        "name": text("name"),
+        "data": object("data"),
+        "user": object("user"),
+        "id": text("id"),
+        "ts": event.get("ts").and_then(Value::as_i64).unwrap_or(0),
+    });
+    if !text("v").is_empty() {
+        map["v"] = text("v").into();
+    }
+    if let Some(sessions) = event
+        .pointer("/meta/sessions")
+        .filter(|sessions| sessions.as_object().is_none_or(|s| !s.is_empty()))
+        .filter(|sessions| !sessions.is_null())
+    {
+        map["meta"] = serde_json::json!({ "sessions": sessions });
+    }
+    Some(map)
+}
+
 /// Writes the pause and returns its expiry. Idempotent per (run, step): when
 /// the opcode is delivered again the existing pause, state and expiry win (Go
 /// ignores ErrPauseAlreadyExists).
@@ -123,7 +159,7 @@ pub(crate) async fn insert(
     connection: &mut SqliteConnection,
     pause: &NewPause<'_>,
 ) -> Result<(bool, i64), sqlx::Error> {
-    if let Some(expression) = pause.expression
+    if let Some(expression) = pause.expression.filter(|text| !text.is_empty())
         && let Err(error) = Expression::parse(expression)
     {
         eprintln!(
@@ -351,7 +387,7 @@ pub(crate) async fn match_event(
         return Ok(0);
     };
     let rows = sqlx::query(
-        "SELECT run_id, step_id, expression, trigger_event, opcode, cancel FROM native_pauses
+        "SELECT run_id, step_id, expression, opcode, cancel FROM native_pauses
          WHERE event_name = ? AND state = 'pending' AND expires_at_ms > ?
          ORDER BY created_at_ms",
     )
@@ -367,17 +403,18 @@ pub(crate) async fn match_event(
         let run_id: String = row.try_get("run_id")?;
         let step_id: String = row.try_get("step_id")?;
         let expression: Option<String> = row.try_get("expression")?;
-        let trigger_event: String = row.try_get("trigger_event")?;
         let opcode: String = row.try_get("opcode")?;
         let cancel: bool = row.try_get("cancel")?;
         // Crockford ULID strings sort like their bytes.
         if cancel && event_internal_id <= run_id.as_str() {
             continue;
         }
-        if let Some(expression) = expression {
-            let trigger = serde_json::from_str::<Value>(&trigger_event).unwrap_or(Value::Null);
+        // The trigger event's values were written into the expression when
+        // the pause was, so only `async` is bound (Go HandlePauses). An empty
+        // expression matches everything (Go's aggregate engine).
+        if let Some(expression) = expression.filter(|text| !text.is_empty()) {
             let outcome = Expression::parse(&expression)
-                .and_then(|parsed| parsed.matches(&trigger, incoming));
+                .and_then(|parsed| parsed.matches(&Value::Null, incoming));
             match outcome {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -441,11 +478,9 @@ pub(crate) struct NewCancellations<'a> {
 /// transaction: one cancel pause per `cancel` entry, on its event, expiring
 /// at `timeout` (strtimeout.ParseTimeout) or after consts.CancelTimeout.
 ///
-/// Go interpolates `event.*` into the expression (expressions.Interpolate)
-/// and skips the pause when the result is the literal `false`. Here the
-/// trigger event is stored with the pause and the expression is evaluated
-/// against it on each match, as for waitForEvent; an expression that does
-/// not read `async` is evaluated now and a false one creates no pause.
+/// The trigger event's values are written into the expression
+/// (expressions.Interpolate), and no pause is created when that leaves the
+/// literal `false`. When interpolation fails Go logs and keeps the original.
 pub(crate) async fn create_cancellations(
     connection: &mut SqliteConnection,
     cancellations: &NewCancellations<'_>,
@@ -460,25 +495,23 @@ pub(crate) async fn create_cancellations(
         let Some(event_name) = entry.get("event").and_then(Value::as_str) else {
             continue;
         };
-        let expression = entry.get("if").and_then(Value::as_str);
+        let expression = entry.get("if").and_then(Value::as_str).map(|text| {
+            interpolate(text, cancellations.trigger_event).unwrap_or_else(|error| {
+                eprintln!(
+                    "inngest-service: run {} cancellation {index}: error interpolating: {error}",
+                    cancellations.run_id
+                );
+                text.to_owned()
+            })
+        });
         let expires_at_ms = match entry.get("timeout").and_then(Value::as_str) {
             // Registration admits only parseable timeouts.
             Some(timeout) => sdk_transport::wait_for_event::parse_timeout_ms(timeout, now_ms)
                 .unwrap_or(now_ms.saturating_add(CANCEL_TIMEOUT_MS)),
             None => now_ms.saturating_add(CANCEL_TIMEOUT_MS),
         };
-        if let Some(expression) = expression {
-            match Expression::parse(expression) {
-                Ok(parsed) => {
-                    if parsed.constant(cancellations.trigger_event) == Some(false) {
-                        continue;
-                    }
-                }
-                Err(error) => eprintln!(
-                    "inngest-service: run {} cancellation {index}: {error}; it can never match",
-                    cancellations.run_id
-                ),
-            }
+        if expression.as_deref() == Some("false") {
+            continue;
         }
         sqlx::query(
             "INSERT OR IGNORE INTO native_pauses
@@ -491,7 +524,7 @@ pub(crate) async fn create_cancellations(
         .bind(cancellations.function_id)
         .bind(cancellations.account_id)
         .bind(event_name)
-        .bind(expression)
+        .bind(&expression)
         .bind(&trigger_event)
         .bind(now_ms)
         .bind(expires_at_ms)
@@ -894,13 +927,13 @@ mod tests {
         let later = now_ms() + 60_000;
         create(
             &pool,
-            &pause("r-match", Some("event.data.id == async.data.id"), later),
+            &pause("r-match", Some("\"u1\" == async.data.id"), later),
         )
         .await
         .unwrap();
         create(
             &pool,
-            &pause("r-other", Some("event.data.id == async.data.id"), later),
+            &pause("r-other", Some("\"u9\" == async.data.id"), later),
         )
         .await
         .unwrap();
@@ -911,11 +944,6 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE native_pauses SET trigger_event = ? WHERE run_id = 'r-other'")
-            .bind(r#"{"data":{"id":"u9"}}"#)
-            .execute(&pool)
-            .await
-            .unwrap();
         let wrong_name = json!({"name":"e2e/other","data":{"id":"u1"}});
         let event = json!({"name":"e2e/continue","data":{"id":"u1"},"id":"x"});
         let mut connection = pool.acquire().await.unwrap();

@@ -3,8 +3,8 @@ use crate::{
     Config, SHUTDOWN_DRAIN_TIMEOUT, ServiceSession, initialize_resources,
     schedule_dispatch::effect_dispatch::{
         DispatchError, DispatchResult, EffectDispatcher as Dispatcher, ObservedOwner,
-        OperationDispatchResult, OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome,
-        SdkExecutionConfig,
+        OperationDispatchResult, OwnedSdkError, OwnedSdkFailure, OwnedSdkOutcome, OwnedSdkProposal,
+        SdkExecutionConfig, WaitExpressionError,
     },
 };
 use native_step_state::{
@@ -609,6 +609,85 @@ async fn process_item(
     }
 }
 
+/// Go handleGeneratorWaitForEvent refuses an `if` expression before it writes
+/// the pause: the first of the response's waits that cannot be stored.
+async fn wait_expression_error(
+    dispatcher: &Dispatcher,
+    run_id: &str,
+    ops: &[GeneratorOpcode],
+) -> Result<Option<WaitExpressionError>, String> {
+    for opcode in ops.iter().filter(|op| op.op == "WaitForEvent") {
+        let Some(expression) = opcode
+            .wait_for_event(now_ms())
+            .ok()
+            .and_then(|wait| wait.expression)
+        else {
+            continue;
+        };
+        let error = dispatcher
+            .check_wait_expression(run_id, &expression)
+            .await
+            .map_err(|error| format!("check wait of run {run_id}: {error}"))?;
+        if error.is_some() {
+            return Ok(error);
+        }
+    }
+    Ok(None)
+}
+
+/// Go HandleResponse: an InvalidExpression (a compile error) fails the run at
+/// once; a failed interpolation is returned to the queue, which retries the
+/// request while attempts remain. Go then leaves the run; here it fails.
+async fn refuse_wait(
+    dispatcher: &Dispatcher,
+    run_id: &str,
+    proposal: OwnedSdkProposal,
+    error: WaitExpressionError,
+    backoff_divisor: u32,
+) -> Result<(), String> {
+    let (attempt, max) = (proposal.attempt(), proposal.max_attempts());
+    let request_version = proposal.response().source.request_version;
+    let (_, authority) = proposal.into_authority();
+    let failed = match error {
+        WaitExpressionError::Invalid(stack) => {
+            eprintln!("inngest-service: run {run_id}: invalid waitForEvent expression: {stack}");
+            dispatcher
+                .fail_owned_sdk_opcode(
+                    authority,
+                    "InvalidExpression",
+                    "Wait for event If expression failed to compile",
+                    &stack,
+                )
+                .await
+        }
+        WaitExpressionError::Interpolate(error) => {
+            let message = format!("error interpolating wait for event expression: {error}");
+            eprintln!("inngest-service: run {run_id}: {message}");
+            let at = (attempt.saturating_add(1) < max)
+                .then(|| retry_at(None, now_ms(), attempt, backoff_divisor))
+                .flatten();
+            if let Some(requested_at_ms) = at {
+                return dispatcher
+                    .retry_owned_sdk(
+                        authority,
+                        RetryFacts {
+                            reason: RetryReason::Request,
+                            requested_at_ms,
+                            negotiated_request_version: Some(request_version),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("retry run {run_id}: {error}"));
+            }
+            dispatcher.fail_owned_sdk(authority, message).await
+        }
+    };
+    failed
+        .map(|result| eprintln!("inngest-service: run {run_id} failed: {result:?}"))
+        .map_err(|error| format!("finalize run {run_id}: {error}"))
+}
+
 /// Go state.WrapInStandardError(ErrSignalConflict, "Error", ...): the run
 /// fails at once, without retries.
 const SIGNAL_CONFLICT: &str = "Signal conflict; signal wait already exists for another run";
@@ -700,6 +779,11 @@ async fn handle_outcome(
             // Go: handleGeneratorWaitForEvent writes the pause and the timeout
             // item; the run resumes on a matching event or at the timeout.
             SdkDisposition::WaitForEvent(opcode) => {
+                let ops = std::slice::from_ref(opcode);
+                if let Some(error) = wait_expression_error(dispatcher, run_id, ops).await? {
+                    return refuse_wait(dispatcher, run_id, *proposal, error, backoff_divisor)
+                        .await;
+                }
                 eprintln!(
                     "inngest-service: run {run_id} step {} waiting for event",
                     opcode.id
@@ -773,6 +857,10 @@ async fn handle_outcome(
                             .fail_owned_sdk(authority, SIGNAL_CONFLICT.to_owned())
                             .await,
                     );
+                }
+                if let Some(error) = wait_expression_error(dispatcher, run_id, ops).await? {
+                    return refuse_wait(dispatcher, run_id, *proposal, error, backoff_divisor)
+                        .await;
                 }
                 eprintln!("inngest-service: run {run_id} planned {count} parallel steps");
                 dispatcher

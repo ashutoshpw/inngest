@@ -102,28 +102,36 @@ impl EffectDispatcher {
         failure: &SdkResponseFailure,
         message: String,
     ) -> Result<TerminalDispatchResult, OwnedSdkError> {
-        let end = match driver_failure(failure).map(|(err, output)| {
-            Ok::<_, String>((
-                standard_error_from_driver_data(Some(&err), &output)
-                    .and_then(|error| error.string_fields_json())
-                    .map_err(|e| e.to_string())?,
-                history_result_output_from_driver_data(Some(&err), &output)
-                    .map_err(|e| format!("{e:?}"))?,
-            ))
-        }) {
-            Some(Ok((error_json, output))) => RunEnd::DriverFailed {
-                error_json,
-                output,
-                fallback: message,
-            },
-            Some(Err(error)) => {
-                eprintln!(
-                    "inngest-service: SDK error not representable ({error}); storing {message:?}"
-                );
-                RunEnd::Failed(message)
-            }
+        let end = match driver_failure(failure) {
+            Some((err, output)) => driver_end(&err, &output, message),
             None => RunEnd::Failed(message),
         };
+        let (owner, invocation) = authority.into_parts();
+        self.finish_owned(owner, invocation, end).await
+    }
+
+    /// Finalizes the run as Failed on an error the executor raised itself
+    /// while handling an opcode. Go: HandleResponse's fail-early path sets the
+    /// response's error to `name` and its output to the serialized
+    /// StandardError under "error".
+    pub async fn fail_owned_sdk_opcode(
+        &self,
+        authority: OwnedSdkAuthority,
+        name: &str,
+        message: &str,
+        stack: &str,
+    ) -> Result<TerminalDispatchResult, OwnedSdkError> {
+        let output = GoDriverOutputDataV1::Text(
+            serde_json::json!({"error": {
+                "error": format!("{name}: {message}"),
+                "name": name,
+                "message": message,
+                "stack": stack,
+            }})
+            .to_string(),
+        );
+        let fallback = format!("{name}: {message}: {stack}");
+        let end = driver_end(name, &output, fallback);
         let (owner, invocation) = authority.into_parts();
         self.finish_owned(owner, invocation, end).await
     }
@@ -664,6 +672,32 @@ fn generic_failure(
         },
     )
     .map_err(|_| DispatchError::Invariant)
+}
+
+/// The end of a run that failed with a driver response error `err` and
+/// `output`; `fallback` is stored when Go's forms cannot be represented.
+fn driver_end(err: &str, output: &GoDriverOutputDataV1, fallback: String) -> RunEnd {
+    let fields = standard_error_from_driver_data(Some(err), output)
+        .and_then(|error| error.string_fields_json())
+        .map_err(|e| e.to_string())
+        .and_then(|error_json| {
+            history_result_output_from_driver_data(Some(err), output)
+                .map(|output| (error_json, output))
+                .map_err(|e| format!("{e:?}"))
+        });
+    match fields {
+        Ok((error_json, output)) => RunEnd::DriverFailed {
+            error_json,
+            output,
+            fallback,
+        },
+        Err(error) => {
+            eprintln!(
+                "inngest-service: SDK error not representable ({error}); storing {fallback:?}"
+            );
+            RunEnd::Failed(fallback)
+        }
+    }
 }
 
 /// Go httpdriver.HandleHttpResponse for a failed non-generator response:
