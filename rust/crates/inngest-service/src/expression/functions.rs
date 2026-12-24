@@ -4,6 +4,7 @@
 use base64::Engine as _;
 use cel::Value;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use icu_casemap::{CaseMapper, CaseMapperBorrowed};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -48,8 +49,9 @@ pub(super) fn call(name: &str, args: &[Value]) -> Outcome {
             Value::Int(number) => timestamp(unix_date(*number)),
             _ => Outcome::Nil,
         },
-        "lowercase" => string(text().to_lowercase()),
-        "uppercase" => string(text().to_uppercase()),
+        // Go's strings.ToLower/ToUpper map rune by rune: 'ß' stays 'ß'.
+        "lowercase" => string(map_case(text(), CaseMapper::new(), false)),
+        "uppercase" => string(map_case(text(), CaseMapper::new(), true)),
         "b64decode" => string(String::from_utf8_lossy(&decode_base64(text())).into_owned()),
         "json_parse" => Outcome::Value(json_parse(text())),
         "now_plus" | "now_minus" => {
@@ -70,6 +72,18 @@ pub(super) fn call(name: &str, args: &[Value]) -> Outcome {
         }
         _ => Outcome::NoOverload,
     }
+}
+
+fn map_case(text: &str, mapper: CaseMapperBorrowed<'_>, upper: bool) -> String {
+    text.chars()
+        .map(|c| {
+            if upper {
+                mapper.simple_uppercase(c)
+            } else {
+                mapper.simple_lowercase(c)
+            }
+        })
+        .collect()
 }
 
 fn timestamp(value: Option<DateTime<FixedOffset>>) -> Outcome {

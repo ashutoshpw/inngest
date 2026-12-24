@@ -89,7 +89,7 @@ const waiterTimeout = inngest.createFunction(
 // CEL beyond comparisons: a macro and a string function filter the trigger, and
 // the wait's `if` uses `in` and string concatenation. Both also rely on Go's
 // loose typing: a missing attribute is null, number + string concatenates, and
-// Go's `lowercase` exists.
+// Go's `lowercase` exists; its `uppercase` maps rune by rune, so 'ß' stays.
 const celWaiter = inngest.createFunction(
   {
     id: "cel-waiter",
@@ -106,7 +106,8 @@ const celWaiter = inngest.createFunction(
       timeout: "30s",
       if:
         "async.data.kind in ['approved', 'ok'] && async.data.id == event.data.id + '-reply' && " +
-        "async.data.absent == null && lowercase(async.data.tag) + async.data.n == 'go7'",
+        "async.data.absent == null && lowercase(async.data.tag) + async.data.n == 'go7' && " +
+        "uppercase(async.data.tag + 'ß') == 'GOß'",
     });
     return { got: got && got.data };
   },

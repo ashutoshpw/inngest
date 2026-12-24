@@ -27,6 +27,8 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 uuid = { version = "1", features = ["v4", "v5"] }
 url = "=2.5.8"
 xxhash-rust = { version = "=0.8.15", features = ["xxh64"] }
+stacker = "0.1.25"
+icu_casemap = "2.4.0"
 
 [dev-dependencies]
 tempfile = "3"

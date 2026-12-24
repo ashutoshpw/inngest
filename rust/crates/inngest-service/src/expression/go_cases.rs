@@ -71,3 +71,104 @@ fn nesting_is_limited() {
     assert_eq!(parsed.value(&Value::Null), Ok(Value::Bool(false)));
     assert!(validate(&chain, None).is_ok());
 }
+
+/// Go counts 250 operators, selections, indexes and member calls along a path:
+/// `n` terms of each shape are accepted up to Go's maximum and refused above it,
+/// and a chain as long as an expression may be does not overflow the stack.
+#[test]
+fn chains_are_limited() {
+    let chain =
+        |head: &str, unit: &str, tail: &str, n: usize| format!("{head}{}{tail}", unit.repeat(n));
+    // Recorded from Go: the longest accepted chain of each shape.
+    for (head, unit, tail, most) in [
+        ("event.a", " + 1", "", 249),
+        ("event", " * event", "", 250),
+        ("event", " == event", "", 250),
+        ("event", ".a", "", 250),
+        ("event", "[0]", "", 250),
+        ("event.a", ".size()", "", 249),
+        ("event", ".map(x, x)", "", 250),
+        ("has(event", ".a", ")", 250),
+    ] {
+        let accepted = chain(head, unit, tail, most);
+        let parsed = Expression::parse(&accepted).unwrap_or_else(|e| panic!("{accepted}: {e}"));
+        let _ = parsed.value(&Value::Null);
+        let _ = validate(&accepted, Some(&Policy::RESTRICTIVE));
+        for n in [most + 1, 20_000 / unit.len().max(1) * 4] {
+            let refused = chain(head, unit, tail, n);
+            assert!(
+                matches!(
+                    Expression::parse(&refused),
+                    Err(ExpressionError::Compile(_))
+                ),
+                "{n} of {unit:?}"
+            );
+            assert!(matches!(
+                validate(&refused, None),
+                Err(ExpressionError::Compile(_))
+            ));
+        }
+    }
+    let ternary = |n| chain("", "event.a ? 1 : ", "1", n);
+    assert!(Expression::parse(&ternary(249)).is_ok());
+    for refused in [
+        ternary(7_000),
+        // A syntax error after a long chain drops the partial tree.
+        chain("1", "+1", " +", 49_000),
+        chain("event", ".a", "", 49_000),
+    ] {
+        assert!(matches!(
+            Expression::parse(&refused),
+            Err(ExpressionError::Compile(_))
+        ));
+    }
+    // Logical and unary operators do not count.
+    for long in [
+        chain("", "!", "true", 10_000),
+        chain("", "-", "1", 10_000),
+        chain("true", " && true", "", 5_000),
+    ] {
+        let parsed = Expression::parse(&long).expect("accepted, as in Go");
+        assert!(parsed.value(&Value::Null).is_ok());
+    }
+    let oversized = format!("'{}'", "x".repeat(100_000));
+    assert!(validate(&oversized, None).is_err());
+}
+
+/// cel-go appends to the list `map` and `filter` build; copying it every step
+/// would take minutes here.
+#[test]
+fn map_and_filter_are_linear() {
+    let event = serde_json::json!({ "l": vec![1; 100_000] });
+    let value = |text: &str| Expression::parse(text).expect(text).value(&event);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        value("size(event.l.map(x, x).filter(x, x == 1))"),
+        Ok(serde_json::json!(100_000))
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
+
+/// Recorded from Go: simple case mapping, and `%v` of non-finite doubles.
+#[test]
+fn case_mapping_and_non_finite_results_match_go() {
+    let value = |text: &str| Expression::parse(text).expect(text).value(&Value::Null);
+    assert_eq!(
+        value("uppercase('straße İ ǅ ŉ ﬁ ΰ')"),
+        Ok(serde_json::json!("STRAßE İ Ǆ ŉ ﬁ ΰ"))
+    );
+    assert_eq!(
+        value("lowercase('İ ǅ ΣΑΣ Σ K Å ẞ')"),
+        Ok(serde_json::json!("i ǆ σασ σ k å ß"))
+    );
+    for (text, expected) in [
+        ("1.0/0.0", "+Inf"),
+        ("-1.0/0.0", "-Inf"),
+        ("0.0/0.0", "NaN"),
+    ] {
+        assert_eq!(
+            value(text).map(|v| super::display_value(&v)),
+            Ok(expected.to_owned())
+        );
+    }
+}

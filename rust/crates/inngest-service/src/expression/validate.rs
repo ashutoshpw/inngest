@@ -4,6 +4,7 @@
 //! The `cel` crate has no type checker, so cel-go's is ported for the types an
 //! expression can have here; event data is `dyn`.
 
+use super::eval::{RED_ZONE, STACK_SIZE};
 use super::{ExpressionError, syntax_tree};
 use cel::IdedExpr;
 use cel::common::ast::{CallExpr, EntryExpr, Expr, LiteralValue, operators};
@@ -233,6 +234,10 @@ fn mismatch(name: &str) -> String {
 
 /// cel-go's checker: the type of the node, or the first error.
 fn check(node: &IdedExpr, locals: &mut Vec<(String, Type)>) -> Result<Type, String> {
+    stacker::maybe_grow(RED_ZONE, STACK_SIZE, || check_node(node, locals))
+}
+
+fn check_node(node: &IdedExpr, locals: &mut Vec<(String, Type)>) -> Result<Type, String> {
     Ok(match &node.expr {
         Expr::Literal(literal) => match literal {
             LiteralValue::Boolean(_) => Type::Bool,
@@ -386,6 +391,12 @@ fn check_call(call: &CallExpr, locals: &mut Vec<(String, Type)>) -> Result<Type,
 /// Go `validateAST`: every violation, without looking inside macros, lists,
 /// maps or a member call's target.
 fn restrict(policy: &Policy, node: &IdedExpr, violations: &mut Vec<String>) {
+    stacker::maybe_grow(RED_ZONE, STACK_SIZE, || {
+        restrict_node(policy, node, violations)
+    });
+}
+
+fn restrict_node(policy: &Policy, node: &IdedExpr, violations: &mut Vec<String>) {
     match &node.expr {
         Expr::Comprehension(_) => {
             if policy.disallow_macros {

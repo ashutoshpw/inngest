@@ -73,6 +73,70 @@ fn value(value: Value) -> Step {
 /// path is a prefix of one, or extends one, is unknown.
 pub(super) type Missing = Vec<Vec<String>>;
 
+/// The stack kept free by the walks that recurse over a tree, and the size of
+/// each segment added when less is left.
+pub(super) const RED_ZONE: usize = 128 * 1024;
+pub(super) const STACK_SIZE: usize = 2 * 1024 * 1024;
+
+/// Whether cel-go's visitor counts the node towards its recursion limit. The
+/// calls a macro expands to, which all read its accumulator, are not written.
+pub(super) fn counts_towards_depth(node: &Expr) -> bool {
+    match node {
+        Expr::Select(_) | Expr::Comprehension(_) => true,
+        Expr::Call(call) => {
+            let synthetic = call
+                .args
+                .iter()
+                .any(|arg| matches!(&arg.expr, Expr::Ident(name) if name.starts_with('@')));
+            let operator = [
+                operators::CONDITIONAL,
+                operators::EQUALS,
+                operators::NOT_EQUALS,
+                operators::LESS,
+                operators::LESS_EQUALS,
+                operators::GREATER,
+                operators::GREATER_EQUALS,
+                operators::IN,
+                operators::INDEX,
+                operators::ADD,
+                operators::SUBSTRACT,
+                operators::MULTIPLY,
+                operators::DIVIDE,
+                operators::MODULO,
+            ]
+            .contains(&call.func_name.as_str());
+            call.target.is_some() || (operator && !synthetic)
+        }
+        _ => false,
+    }
+}
+
+/// The condition and element of a `map` or `filter` step: `accu + [element]`,
+/// possibly as `condition ? accu + [element] : accu`.
+fn append_step<'a>(
+    step: &'a IdedExpr,
+    accumulator: &str,
+) -> Option<(Option<&'a IdedExpr>, &'a IdedExpr)> {
+    let is_accumulator =
+        |node: &IdedExpr| matches!(&node.expr, Expr::Ident(name) if name == accumulator);
+    let Expr::Call(call) = &step.expr else {
+        return None;
+    };
+    match (call.func_name.as_str(), call.args.as_slice()) {
+        (operators::ADD, [accu, list]) if is_accumulator(accu) => match &list.expr {
+            Expr::List(list) if list.elements.len() == 1 => Some((None, &list.elements[0])),
+            _ => None,
+        },
+        (operators::CONDITIONAL, [condition, yes, no]) if is_accumulator(no) => {
+            match append_step(yes, accumulator)? {
+                (None, element) => Some((Some(condition), element)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 enum Qualifier<'a> {
     Field(&'a str),
     Index(&'a IdedExpr),
@@ -204,6 +268,11 @@ fn strict(args: &[Term]) -> Result<Result<Vec<Value>, Term>, NoResult> {
 
 impl Evaluator<'_> {
     pub(super) fn eval(&mut self, node: &IdedExpr) -> Step {
+        // One level per node, up to the depth cel-go accepts.
+        stacker::maybe_grow(RED_ZONE, STACK_SIZE, || self.eval_node(node))
+    }
+
+    fn eval_node(&mut self, node: &IdedExpr) -> Step {
         match &node.expr {
             Expr::Literal(literal) => {
                 let literal = literal.to_val();
@@ -393,6 +462,7 @@ impl Evaluator<'_> {
             .push((comprehension.accu_var.clone(), accumulator));
         self.locals
             .push((comprehension.iter_var.clone(), Term::Unknown));
+        let append = append_step(&comprehension.loop_step, &comprehension.accu_var);
         let mut result = (|| {
             for item in range {
                 self.locals[depth + 1].1 = Term::Value(item);
@@ -402,7 +472,10 @@ impl Evaluator<'_> {
                 ) {
                     break;
                 }
-                self.locals[depth].1 = self.eval(&comprehension.loop_step)?;
+                match append {
+                    Some((condition, element)) => self.append(depth, condition, element)?,
+                    None => self.locals[depth].1 = self.eval(&comprehension.loop_step)?,
+                }
             }
             self.eval(&comprehension.result)
         })();
@@ -411,6 +484,40 @@ impl Evaluator<'_> {
             result = Err(NoResult);
         }
         result
+    }
+}
+
+impl Evaluator<'_> {
+    /// One `map` or `filter` step. cel-go appends to a mutable list; adding
+    /// `[element]` through the crate would copy the accumulator every time.
+    fn append(
+        &mut self,
+        accumulator: usize,
+        condition: Option<&IdedExpr>,
+        element: &IdedExpr,
+    ) -> Result<(), NoResult> {
+        if let Some(condition) = condition
+            && !truthy(&self.eval(condition)?)
+        {
+            return Ok(());
+        }
+        let element = self.eval(element)?;
+        let slot = &mut self.locals[accumulator].1;
+        let list = match element {
+            Term::Value(element) => {
+                if let Term::Value(Value::List(items)) = slot {
+                    Arc::make_mut(items).push(element);
+                    return Ok(());
+                }
+                Term::Value(Value::List(Arc::new(vec![element])))
+            }
+            Term::Nil => return Err(NoResult),
+            other => other,
+        };
+        // An unknown or failed element, or an accumulator an earlier one turned
+        // into text, goes through the loose `+`.
+        *slot = decorated(operators::ADD, false, &[slot.clone(), list])?;
+        Ok(())
     }
 }
 

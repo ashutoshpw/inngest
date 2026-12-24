@@ -49,13 +49,100 @@ impl std::fmt::Display for ExpressionError {
 /// cel-go's parser limit on nesting.
 const MAX_RECURSION: u16 = 250;
 
+/// cel-go's limit on the size of an expression.
+const MAX_CODE_POINTS: usize = 100_000;
+
+/// The crate's parser takes quadratic time over a chain of macro calls, which
+/// cel-go refuses at 250. Each call opens a parenthesis, so this bounds the
+/// chain before it is parsed; no written expression comes close.
+const MAX_PARENTHESES: usize = 4_000;
+
 fn syntax_tree(text: &str) -> Result<IdedExpr, ExpressionError> {
-    // The standard macros are built in. The Pratt parser needs far less stack
-    // per level than the crate's default one.
-    PrattParser::new()
-        .max_recursion_depth(MAX_RECURSION)
-        .parse(text)
-        .map_err(|error| ExpressionError::Compile(error.to_string()))
+    let size = text.chars().count();
+    if size > MAX_CODE_POINTS {
+        return Err(ExpressionError::Compile(format!(
+            "expression code point size exceeds limit: size: {size}, limit {MAX_CODE_POINTS}"
+        )));
+    }
+    if text.bytes().filter(|b| *b == b'(').count() > MAX_PARENTHESES {
+        return Err(ExpressionError::Compile(
+            "max recursion depth exceeded".to_owned(),
+        ));
+    }
+    // The parser builds a tree with a level for every term of a chain, and
+    // dropping it recurses once per level, so a long expression needs a stack to
+    // match even when it is refused.
+    let stack = 512 * 1024 + size * 1024;
+    stacker::maybe_grow(stack, stack, || {
+        // The standard macros are built in. The Pratt parser needs far less
+        // stack per level than the crate's default one.
+        let tree = PrattParser::new()
+            .max_recursion_depth(MAX_RECURSION)
+            .parse(text)
+            .map_err(|errors| ExpressionError::Compile(syntax_errors(&errors)))?;
+        if too_deep(&tree) {
+            return Err(ExpressionError::Compile(
+                "max recursion depth exceeded".to_owned(),
+            ));
+        }
+        Ok(tree)
+    })
+}
+
+/// The crate's message, without the source snippet when a column is too wide for
+/// it to format (it panics from 65,536).
+fn syntax_errors(errors: &cel::ParseErrors) -> String {
+    if errors.errors.iter().all(|error| error.pos.1 < 1_000) {
+        return errors.to_string();
+    }
+    errors
+        .errors
+        .iter()
+        .map(|e| format!("ERROR: <input>:{}:{}: {}", e.pos.0, e.pos.1, e.msg))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// cel-go's visitor refuses a path with more than 250 operators, selections,
+/// indexes and member calls (the logical operators and `!`/`-` do not count).
+fn too_deep(root: &IdedExpr) -> bool {
+    let mut stack = vec![(root, 0)];
+    while let Some((node, outer)) = stack.pop() {
+        let depth = outer + u16::from(eval::counts_towards_depth(&node.expr));
+        if depth > MAX_RECURSION {
+            return true;
+        }
+        let mut push = |child| stack.push((child, depth));
+        match &node.expr {
+            Expr::Select(select) => push(&select.operand),
+            Expr::Call(call) => call
+                .target
+                .as_deref()
+                .into_iter()
+                .chain(&call.args)
+                .for_each(push),
+            Expr::List(list) => list.elements.iter().for_each(push),
+            Expr::Map(map) => {
+                for entry in &map.entries {
+                    if let cel::common::ast::EntryExpr::MapEntry(entry) = &entry.expr {
+                        push(&entry.key);
+                        push(&entry.value);
+                    }
+                }
+            }
+            Expr::Comprehension(c) => [
+                &c.iter_range,
+                &c.accu_init,
+                &c.loop_cond,
+                &c.loop_step,
+                &c.result,
+            ]
+            .into_iter()
+            .for_each(push),
+            _ => {}
+        }
+    }
+    false
 }
 
 #[derive(Debug)]
@@ -216,6 +303,11 @@ fn to_json(value: &CelValue) -> Result<Value, ExpressionError> {
         CelValue::Timestamp(time) => Value::String(functions::rfc3339(time)),
         CelValue::Duration(duration) => duration.num_nanoseconds().map_or(Value::Null, Value::from),
         CelValue::List(items) => Value::Array(items.iter().map(to_json).collect::<Result<_, _>>()?),
+        // JSON has no infinity or NaN. Go's flow-control keys are the `%v` text
+        // of the result ("+Inf"), not null.
+        CelValue::Float(number) if !number.is_finite() => {
+            Value::String(functions::go_float(*number))
+        }
         other => other
             .json()
             .map_err(|error| ExpressionError::Eval(error.to_string()))?,
