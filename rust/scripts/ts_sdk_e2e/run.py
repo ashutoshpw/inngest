@@ -367,8 +367,10 @@ def main() -> int:
              {"res": {"doubled": 42, "invoked": "inngest/function.invoked"}}),
             ("invoke-only", {"name": "e2e/invoke-only", "data": {}}, "completed",
              {"n": 5, "maxAttempts": 16}),
-            ("wildcard-neighbour", {"name": "e2e/wildcard/neighbour", "data": {}}, "completed",
-             {"name": "e2e/wildcard/neighbour"}),
+            ("wildcard-slash", {"name": "e2e/wildcard/a/b", "data": {}}, "completed",
+             {"name": "e2e/wildcard/a/b"}),
+            ("wildcard-dot", {"name": "e2e.wild.dotted", "data": {"ok": True}}, "completed",
+             {"name": "e2e.wild.dotted"}),
             ("invoke-catch", {"name": "e2e/invoke-catch", "data": {}}, "completed",
              caught_child_failure),
             ("invoke-timeout", {"name": "e2e/invoke-timeout", "data": {}}, "completed",
@@ -499,6 +501,25 @@ def main() -> int:
         two_runs("concurrent-runs", "e2e/slow", runs_overlapped)
         # Function concurrency 1: the same two events must run back to back.
         two_runs("concurrency-limit", "e2e/limited", runs_serialized)
+
+        # One event runs the function on its name and the one whose wildcard
+        # trigger matches it.
+        try:
+            before = set(run_ids())
+            send("e2e/wildcard/neighbour", {})
+            rids = wait_for(lambda: (set(run_ids()) - before) if len(set(run_ids()) - before) == 2 else None,
+                            "two run creations", 15)
+            finals = []
+            for rid in sorted(rids):
+                def done(rid=rid):
+                    s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                    j = json.loads(body)
+                    return j if s == 200 and j["status"] in ("completed", "failed") else None
+                finals.append(wait_for(done, "wildcard neighbour terminal", 30))
+            good = [f.get("output") for f in finals] == [{"name": "e2e/wildcard/neighbour"}] * 2
+            results["wildcard-neighbour"] = ("PASS" if good else f"FAIL {finals}") + f" runs={sorted(rids)}"
+        except Exception as e:  # noqa: BLE001
+            results["wildcard-neighbour"] = f"FAIL {e}"
 
         # Rate limit 1/h per user: three events for u1 and one for u2 start
         # two runs; the dropped events are accepted but start nothing.

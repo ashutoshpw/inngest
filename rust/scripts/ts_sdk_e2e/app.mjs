@@ -540,11 +540,17 @@ const fanIn = inngest.createFunction(
 );
 functions.push(fanOut, fanIn);
 
-// The service cannot schedule wildcard triggers yet. That must not stop the
-// other functions on the same event.
+// Wildcard triggers: after `/` or `.`, matching everything that follows. An
+// event runs them beside the functions on its exact name.
 const wildcard = inngest.createFunction(
-  { id: "wildcard", triggers: [{ event: "e2e/wildcard/*" }] },
-  async () => null,
+  {
+    id: "wildcard",
+    triggers: [
+      { event: "e2e/wildcard/*" },
+      { event: "e2e.wild.*", if: "event.data.ok == true" },
+    ],
+  },
+  async ({ event }) => ({ name: event.name }),
 );
 const wildcardNeighbour = inngest.createFunction(
   { id: "wildcard-neighbour", triggers: [{ event: "e2e/wildcard/neighbour" }] },

@@ -2814,47 +2814,88 @@ pub(crate) mod tests {
         .fetch_all(&state.db)
         .await
         .unwrap();
-        assert_eq!(started, [healthy["id"].as_str().unwrap()]);
+        // `test/*` matches `test/event` too.
+        let mut started = started;
+        started.sort();
+        let mut want = [healthy["id"].as_str().unwrap(), "wildcard"];
+        want.sort_unstable();
+        assert_eq!(started, want);
         state.close().await;
     }
 
+    /// Go `runner.functions` with `event_trigger_patterns`: a function runs once
+    /// when any of its triggers is the event's name or a wildcard of it.
     #[tokio::test]
-    async fn wildcard_and_non_http_step_admission_stop_before_event_writes() {
+    async fn wildcard_triggers_start_the_functions_they_match() {
         let valkey = TestValkey::start().await;
         let directory = TempDir::new().unwrap();
         let state = open_state_with_keys(&valkey, &directory, vec!["evt-key".to_owned()]).await;
         let router = state.router();
 
-        let mut wildcard: Value = serde_json::from_str(&m2_registration_body()).unwrap();
-        wildcard["functions"][0]["triggers"] = json!([{"event": "orders/*"}]);
+        let mut request: Value = serde_json::from_str(&m2_registration_body()).unwrap();
+        let base = request["functions"][0].clone();
+        let function = |id: &str, triggers: Value| {
+            let mut function = base.clone();
+            function["id"] = json!(id);
+            function["name"] = json!(id);
+            function["triggers"] = triggers;
+            function
+        };
+        request["functions"] = json!([
+            function("app-all", json!([{"event": "app/*"}])),
+            function("app-user", json!([{"event": "app/user.*"}])),
+            // Two matching triggers still start one run.
+            function(
+                "both",
+                json!([{"event": "app/*"}, {"event": "app/user.created"}])
+            ),
+            // The expression belongs to the wildcard trigger.
+            function(
+                "filtered",
+                json!([{"event": "app/*", "expression": "event.data.ok == true"}])
+            ),
+            // Wildcards only follow a delimiter, and are not prefixes.
+            function("mid-word", json!([{"event": "app/us*"}])),
+            function("other", json!([{"event": "apps/*"}])),
+        ]);
         let registered = router
             .clone()
             .oneshot(authenticated_request(
                 "POST",
                 "/fn/register",
-                Some(&serde_json::to_string(&wildcard).unwrap()),
+                Some(&request.to_string()),
             ))
             .await
             .unwrap();
         assert_eq!(registered.status(), StatusCode::OK);
-        let wildcard_event = router
-            .clone()
+
+        let sent = router
             .oneshot(event_request(
                 "/e/evt-key",
-                r#"{"name":"orders/created","data":{}}"#,
+                r#"{"name":"app/user.created","data":{"ok":false}}"#,
                 None,
             ))
             .await
             .unwrap();
-        assert_eq!(wildcard_event.status(), StatusCode::NOT_IMPLEMENTED);
-        let after_wildcard: (i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM function_runs),
-                    (SELECT COUNT(*) FROM native_outbox)",
+        assert_eq!(sent.status(), StatusCode::OK);
+        let started: Vec<String> = sqlx::query_scalar(
+            "SELECT functions.name FROM function_runs
+             JOIN functions ON functions.id = function_runs.function_id
+             ORDER BY functions.name",
         )
-        .fetch_one(&state.db)
+        .fetch_all(&state.db)
         .await
         .unwrap();
-        assert_eq!(after_wildcard, (0, 0, 0));
+        assert_eq!(started, ["app-all", "app-user", "both"]);
+        state.close().await;
+    }
+
+    #[tokio::test]
+    async fn non_http_step_admission_stops_before_event_writes() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state_with_keys(&valkey, &directory, vec!["evt-key".to_owned()]).await;
+        let router = state.router();
 
         let mut websocket: Value = serde_json::from_str(&m2_registration_body()).unwrap();
         websocket["functions"][0]["steps"]["step-one"]["runtime"]["url"] =

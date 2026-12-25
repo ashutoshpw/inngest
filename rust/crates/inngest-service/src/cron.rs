@@ -1021,6 +1021,38 @@ mod tests {
         assert_eq!(counts(&pool).await, (2, 2, 2));
     }
 
+    /// Go publishes the timer event, so a wildcard trigger on it runs as well;
+    /// the cron function itself runs once.
+    #[tokio::test]
+    async fn the_timer_event_starts_the_functions_whose_triggers_match_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(&dir).await;
+        register(
+            &pool,
+            1,
+            serde_json::json!([{"cron": "TZ=UTC * * * * *"}, {"event": "inngest/*"}]),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO functions (id, app_id, name, slug, config)
+             SELECT '22222222-2222-4222-a222-222222222222', app_id, 'Listener', 'listener',
+                    json_set(config, '$.slug', 'listener', '$.name', 'Listener',
+                             '$.triggers', json('[{\"event\":\"inngest/*\"}]'))
+             FROM functions",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sync_all(&pool, ms(NOW)).await.unwrap();
+        assert_eq!(
+            fire_due(&pool, ms("2026-12-18T10:01:00Z") + 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(counts(&pool).await, (1, 2, 2));
+    }
+
     #[tokio::test]
     async fn a_long_outage_catches_up_one_tick_at_a_time_in_order() {
         let dir = tempfile::tempdir().unwrap();

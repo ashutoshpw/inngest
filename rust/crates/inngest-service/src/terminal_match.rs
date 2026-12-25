@@ -42,14 +42,14 @@ fn selected(
     };
     let mut indices = vec![];
     let mut unsupported = false;
-    let wildcards = intake::wildcard_patterns(event);
+    let patterns = intake::matching_patterns(event);
     for (i, t) in triggers.iter().enumerate() {
         let Some(t) = t.as_object() else {
             unsupported = true;
             continue;
         };
         match t.get("event").and_then(Value::as_str) {
-            Some(n) if n == event => {
+            Some(n) if patterns.iter().any(|p| p == n) => {
                 if t.keys().any(|key| key != "event" && key != "expression") {
                     unsupported = true;
                 }
@@ -64,7 +64,6 @@ fn selected(
                     unsupported = true;
                 }
             }
-            Some(n) if wildcards.iter().any(|p| p == n) => unsupported = true,
             Some(_) => {}
             None if t.contains_key("cron") => {}
             None => unsupported = true,
@@ -371,6 +370,27 @@ pub(super) async fn match_generated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `runner.functions` matches the published `inngest/function.*` events
+    /// against wildcard triggers too.
+    #[test]
+    fn a_wildcard_trigger_matches_a_published_function_event() {
+        let registration = Registration {
+            id: "listener".into(),
+            app: Some("app".into()),
+            raw: json!({"fv":1,"name":"listener","slug":"listener",
+                "triggers":[{"event":"orders/*"},{"event":"inngest/*"}],
+                "steps":[{"id":"step","name":"step","uri":"http://127.0.0.1:9999/sdk"}]})
+            .to_string()
+            .into_bytes(),
+            method: Some("serve".into()),
+        };
+        let name = "inngest/function.finished";
+        let (_, indices, selection) = selected(&registration, name, &json!({"name": name}));
+        assert_eq!(indices, [1]);
+        assert!(selection.is_ok());
+    }
+
     // Authoring gate: same function matching both generated events must get two
     // pair-key decisions/reservations/children. This is honestly SQL component
     // Failed DATA, not D authority or a fabricated SDK completion. Existing

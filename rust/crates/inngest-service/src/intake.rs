@@ -8,7 +8,7 @@ use native_step_state::{
 };
 use serde::Serialize;
 use serde_json::{Map, Number, Value, json};
-use sqlx::{Connection, Row, Sqlite, SqliteConnection, SqlitePool};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::{
     borrow::Cow,
     time::{SystemTime, UNIX_EPOCH},
@@ -223,6 +223,53 @@ async fn accept(
         .await
         .map_err(|_| error(500, "could not commit event transaction"))?;
     Ok(internal_id_text)
+}
+
+/// Go `runner.functions` for an event the server publishes itself: runs every
+/// function with a matching trigger. A function outside the schedule profile is
+/// skipped without failing the caller's transaction.
+async fn trigger_published(
+    transaction: &mut SqliteConnection,
+    internal_id: &[u8; 16],
+    event: &EventInput,
+    now_ms: i64,
+) -> Result<(), IntakeError> {
+    let (schedules, _) = matching_functions(transaction, &event.name, &event_map(event)).await?;
+    for schedule in schedules {
+        let function_id = schedule.function_id.clone();
+        sqlx::query("SAVEPOINT published_trigger")
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| error(500, "could not begin a triggered schedule"))?;
+        let scheduled = schedule_published(
+            &mut *transaction,
+            vec![schedule],
+            internal_id,
+            event,
+            now_ms,
+            now_ms,
+        )
+        .await;
+        match scheduled {
+            Ok(()) => {}
+            Err(failed) if failed.status == 501 => {
+                eprintln!(
+                    "inngest-service: event {}: function {function_id} skipped: {}",
+                    event.name, failed.message
+                );
+                sqlx::query("ROLLBACK TO published_trigger")
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|_| error(500, "could not undo a triggered schedule"))?;
+            }
+            Err(failed) => return Err(failed),
+        }
+        sqlx::query("RELEASE published_trigger")
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| error(500, "could not end a triggered schedule"))?;
+    }
+    Ok(())
 }
 
 /// Stores an accepted event and consumes the pauses it satisfies (Go:
@@ -660,7 +707,9 @@ pub(crate) async fn schedule_cron(
         now_ms,
         RunOrigin::Cron(tick.expression),
     )
-    .await
+    .await?;
+    // Go publishes the timer event, so triggers on it run too.
+    trigger_published(transaction, &internal_id, &event, now_ms).await
 }
 
 /// The `EventInput` of a stored `Event.Map()`.
@@ -1030,7 +1079,11 @@ pub(crate) async fn publish_invoke(
             sessions: Default::default(),
         };
         record_event(&mut transaction, &failed_id, &failed, now_ms).await?;
+        trigger_published(&mut transaction, &failed_id, &failed, now_ms).await?;
     }
+    // Go runner.functions also matches the invocation event against triggers,
+    // beside the invoked function (which its event ID keeps from running twice).
+    trigger_published(&mut transaction, &internal_id, &event, now_ms).await?;
     transaction
         .commit()
         .await
@@ -1109,7 +1162,7 @@ pub(crate) async fn prune_expired_function_event_keys(
 /// The functions an event starts, and why the first matching one that cannot
 /// be scheduled cannot: that one is skipped so the others still run.
 async fn matching_functions(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     event_name: &str,
     event: &Value,
 ) -> Result<(Vec<FunctionSchedule>, Option<IntakeError>), IntakeError> {
@@ -1118,7 +1171,7 @@ async fn matching_functions(
          FROM functions JOIN apps ON apps.id = functions.app_id
          WHERE functions.archived_at IS NULL AND apps.archived_at IS NULL",
     )
-    .fetch_all(&mut **transaction)
+    .fetch_all(&mut *transaction)
     .await
     .map_err(|_| error(500, "could not read registered functions"))?;
     let mut schedules = Vec::new();
@@ -1159,7 +1212,7 @@ fn match_function(
     event_name: &str,
     event: &Value,
 ) -> Result<Option<FunctionSchedule>, IntakeError> {
-    let wildcard_matches = wildcard_patterns(event_name);
+    let patterns = matching_patterns(event_name);
     let config: Value = serde_json::from_str(config_text)
         .map_err(|_| error(500, "invalid registered function configuration"))?;
     let function = config
@@ -1187,24 +1240,20 @@ fn match_function(
                 "registered trigger configuration is outside the M2 profile",
             ));
         };
-        if name != event_name && wildcard_matches.iter().any(|pattern| pattern == name) {
-            return Err(error(
-                501,
-                "wildcard event triggers are outside the M2 profile",
-            ));
+        // Go EventTrigger.MatchesAnyPattern: the name or a wildcard of it.
+        if !patterns.iter().any(|pattern| pattern == name) {
+            continue;
         }
-        if name == event_name
-            && trigger
-                .keys()
-                .any(|key| key != "event" && key != "expression")
+        if trigger
+            .keys()
+            .any(|key| key != "event" && key != "expression")
         {
             return Err(error(
                 501,
                 "registered trigger configuration is outside the M2 profile",
             ));
         }
-        matched |=
-            name == event_name && trigger_expression_passes(trigger.get("expression"), event, id);
+        matched |= trigger_expression_passes(trigger.get("expression"), event, id);
     }
     if !matched {
         return Ok(None);
@@ -1392,8 +1441,11 @@ pub(crate) fn trigger_expression_passes(
     }
 }
 
-pub(crate) fn wildcard_patterns(event_name: &str) -> Vec<String> {
-    let mut patterns = Vec::new();
+/// Go `event_trigger_patterns.GenerateMatchingPatterns`: every trigger event
+/// name that matches the event, its own name first. A wildcard follows a `/` or
+/// a `.` and stands for everything after it.
+pub(crate) fn matching_patterns(event_name: &str) -> Vec<String> {
+    let mut patterns = vec![event_name.to_owned()];
     let slash_parts: Vec<&str> = event_name.split('/').collect();
     for count in 1..slash_parts.len() {
         patterns.push(format!("{}/*", slash_parts[..count].join("/")));
@@ -1560,7 +1612,23 @@ pub(crate) fn error(status: u16, message: impl Into<Cow<'static, str>>) -> Intak
 
 #[cfg(test)]
 mod tests {
-    use super::{seeded_ulid, sqlite_timestamp, ulid_string};
+    use super::{matching_patterns, seeded_ulid, sqlite_timestamp, ulid_string};
+
+    /// Go `pkg/event_trigger_patterns/patterns_test.go`.
+    #[test]
+    fn matching_patterns_are_the_name_and_its_wildcards() {
+        for (name, want) in [
+            (
+                "app/user.created",
+                &["app/user.created", "app/*", "app/user.*"][..],
+            ),
+            ("api/v1/users", &["api/v1/users", "api/*", "api/v1/*"][..]),
+            ("user.updated", &["user.updated", "user.*"][..]),
+            ("simple", &["simple"][..]),
+        ] {
+            assert_eq!(matching_patterns(name), want);
+        }
+    }
 
     #[test]
     fn seeded_ulid_matches_go_entropy_increment_and_binary_string() {

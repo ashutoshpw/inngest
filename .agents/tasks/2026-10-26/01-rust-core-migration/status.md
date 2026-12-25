@@ -368,3 +368,23 @@ The server only does out-of-band syncs, as Go: nothing in Go's server sends
 Differences: pings ignore proxy environment variables; a 400 with an unreadable
 body stores a serde message; placeholder metadata is `{}` (Go: empty string).
 Not here: `GET /dev`, and adding an app from the UI (GraphQL items).
+
+## 2026-12-25: R017 Wildcard event triggers
+
+`intake::matching_patterns` is Go
+`event_trigger_patterns.GenerateMatchingPatterns`; a trigger matches when its
+event is the name or one of its wildcards, for public events and the
+`function.finished/failed/cancelled` events. As Go's runner, the cron timer,
+`function.invoked` and failed-invoke events now run the functions whose triggers
+match them too (`trigger_published`), exact names included. So a function on
+`inngest/*` also matches its own lifecycle events and loops, as in Go. A
+function still runs once per event ID.
+
+Differences: the functions matched by lifecycle events (`terminal_match`) still
+skip rate limit, singleton, debounce and batching, as before.
+
+TS e2e, three runs with this change: `wildcard-slash`, `wildcard-dot` and
+`wildcard-neighbour` passed in all three. No run was fully green: the timing
+cases `throttle` (step starts 1815 ms and 2101 ms apart, 2500 needed; 4041 ms
+in the other run) and `priority` (once) failed intermittently. Every other case
+passed. The two were not compared against the base commit.
