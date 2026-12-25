@@ -7,6 +7,10 @@ use native_step_state::continuation::{
     PlanWake, SleepStep,
 };
 
+// Go's scripts as build.rs embeds them, to seed state the way Go writes it.
+const SAVE_LUA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/saveResponse.lua"));
+const ENQUEUE_LUA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/enqueue.lua"));
+
 mod errors;
 mod item_leases;
 use native_step_state::error_continuation::{ContinuationKind, ErrorCheckpoint};
@@ -637,7 +641,7 @@ pub(super) fn go_snapshot(store: &Store) -> BTreeMap<String, Value> {
 }
 pub(super) fn go_save(c: &mut redis::Connection, op: &str, out: &str, delta: i64) -> Vec<i64> {
     redis::cmd("EVAL")
-        .arg(native_step_state::SAVE_LUA)
+        .arg(SAVE_LUA)
         .arg(5)
         .arg(state_key("actions"))
         .arg(key("metadata"))
@@ -712,7 +716,7 @@ fn go_commit(
     let partition =
         format!(r#"{{"id":"{FN}","wid":"{FN}","aID":"{ACCOUNT}","last":0,"forceAtMS":0}}"#);
     let enqueue_result: i64 = redis::cmd("EVAL")
-        .arg(native_step_state::ENQUEUE_LUA)
+        .arg(ENQUEUE_LUA)
         .arg(qkeys.len())
         .arg(&qkeys)
         .arg(go_successor(request))
@@ -1306,7 +1310,7 @@ fn unsupported_topology_blocks_only_native_lineage_and_preserves_actual_go_pendi
                         for n in 0..1000 {
                             pipeline
                                 .cmd("EVAL")
-                                .arg(native_step_state::SAVE_LUA)
+                                .arg(SAVE_LUA)
                                 .arg(5)
                                 .arg(state_key("actions"))
                                 .arg(key("metadata"))

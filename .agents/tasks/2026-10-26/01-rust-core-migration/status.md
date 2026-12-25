@@ -206,3 +206,13 @@ Review follow-up to the R008 part. As Go (`ErrTimeoutTooLong` in
 `InngestErrTimeoutTooLong`, in the running service and in `executor.rs`; before,
 it was retried. TS e2e case `long-sleep`. Still retried, unlike Go: the same
 limit on waitForEvent, waitForSignal and invoke timeouts. R008 stays open.
+
+## 2026-12-25: R009 (part) test helper bin removed
+
+Deleted the `native-step-test-helper` binary, its `test-helper` feature and the
+code only it reached: the isolated response projection, the blocking
+`Runtime` for save and enqueue, `prepare_response`, `SaveRequest` and the
+standalone discovery encoder. The service never used them, so there is no SDK
+behaviour change. Their tests went with them; the Go output-preparation fixture
+and size and scanner cases now run against `prepare_step_run_output`. The rest
+of R009 waits for R008 to move the service off the journaled path.

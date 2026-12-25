@@ -5,10 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
-[features]
-# A fresh-process integration artifact, never part of the shipped CLI.
-test-helper = []
-
 [dependencies]
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 rand = "0.9"
@@ -21,11 +17,6 @@ uuid = { version = "1", features = ["v4"] }
 ulid = "1"
 url = "=2.5.8"
 xxhash-rust = { version = "=0.8.15", features = ["xxh64"] }
-
-[[bin]]
-name = "native-step-test-helper"
-path = "src/helper.rs"
-required-features = ["test-helper"]
 
 [dev-dependencies]
 sdk-transport = { path = "../sdk-transport" }

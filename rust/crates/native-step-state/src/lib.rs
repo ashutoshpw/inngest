@@ -1,6 +1,5 @@
 // Source baseline: inngest PR22, Git a22468200, src/lib.rs; source notices retained.
-//! Internal, synchronous native-owner experiment. No worker, Go callbacks or
-//! production selector. See the task's native-save and native-enqueue references.
+//! State and queue semantics on Valkey, ported from Go.
 mod cjson;
 pub mod continuation;
 mod enqueue;
@@ -15,39 +14,15 @@ pub mod queue_consumer;
 pub mod queue_item;
 pub mod queue_partition;
 pub mod queue_store;
-#[cfg(feature = "test-helper")]
-pub mod response;
 pub mod retry;
 pub mod run_state;
-mod runtime;
 pub mod schedule;
 pub mod schedule_inspect;
 pub mod terminal;
 pub mod terminal_effect;
-pub use enqueue::{DiscoveryConfig, EnqueueRequest, QueueConfig, QueueMode};
-pub use runtime::{
-    CallContext, EnqueueClass, EnqueueOutcome, ErrorClass, Runtime, SaveOutcome, StoreConfig,
-    WriteStatus,
-};
+pub use enqueue::{EnqueueRequest, QueueConfig, QueueMode};
 use serde::{Deserialize, Serialize};
 
-pub const SAVE_LUA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/saveResponse.lua"));
-pub const ENQUEUE_LUA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/enqueue.lua"));
-
-/// SHA-1 of an embedded script, as Redis keys it for EVALSHA.
-fn script_sha1(script: &[u8]) -> String {
-    sha1_smol::Sha1::from(script).digest().to_string()
-}
-
-pub fn save_sha1() -> &'static str {
-    static SHA: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| script_sha1(SAVE_LUA));
-    &SHA
-}
-
-pub fn enqueue_sha1() -> &'static str {
-    static SHA: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| script_sha1(ENQUEUE_LUA));
-    &SHA
-}
 pub const MAX_STEP_OUTPUT: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_STATE: usize = 32 * 1024 * 1024;
 
@@ -180,22 +155,6 @@ impl StateConfig {
     }
 }
 
-/// Explicit host admission, not a claim that native tracing or AI metadata is
-/// implemented. Only isolated runs whose trace owner is disabled are eligible.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct PreparationConfig {
-    pub request_version: u8,
-    pub force_step_plan: bool,
-    pub trace_disabled: bool,
-    pub has_ai: bool,
-    pub sdk_metadata: Vec<serde_json::Value>,
-    pub experiments: Vec<serde_json::Value>,
-    pub loaded_state_bytes: usize,
-    /// None mirrors an absent Go stateSizeLimit callback; Some(0) uses default.
-    pub state_limit: Option<usize>,
-}
-
 pub struct PreparedStep {
     step_id: String,
     output: Vec<u8>,
@@ -207,31 +166,6 @@ impl PreparedStep {
     pub fn output(&self) -> &[u8] {
         &self.output
     }
-}
-
-pub fn prepare_response(
-    raw: &[u8],
-    config: &PreparationConfig,
-) -> Result<PreparedStep, PreparationError> {
-    if config.request_version != 2
-        || config.force_step_plan
-        || !config.trace_disabled
-        || config.has_ai
-        || !config.sdk_metadata.is_empty()
-        || !config.experiments.is_empty()
-    {
-        return Err(PreparationError::Ineligible);
-    }
-    let (step_id, data) = json::response(raw)?;
-    prepare_step_run_output(
-        &step_id,
-        data,
-        StepOutputLimits {
-            max_step_output_bytes: MAX_STEP_OUTPUT,
-            loaded_state_bytes: config.loaded_state_bytes,
-            state_limit: config.state_limit,
-        },
-    )
 }
 
 /// Output/state bounds read by the Rust owner. No callback, tracing decision or
@@ -292,31 +226,4 @@ pub fn prepare_step_run_output(
         }
     }
     Ok(PreparedStep { step_id, output })
-}
-
-/// SaveStep itself accepts opaque bytes, just like Go. Preparation is a distinct
-/// owner. A positive adapter delta is supplied explicitly, never generated here.
-pub struct SaveRequest {
-    keys: [String; 5],
-    step_id: Vec<u8>,
-    output: Vec<u8>,
-    metadata_delta: i64,
-}
-impl SaveRequest {
-    pub fn new(
-        config: &StateConfig,
-        step_id: Vec<u8>,
-        output: Vec<u8>,
-        metadata_delta: i64,
-    ) -> Result<Self, PreparationError> {
-        Ok(Self {
-            keys: config.keys()?,
-            step_id,
-            output,
-            metadata_delta,
-        })
-    }
-    pub fn prepared(config: &StateConfig, step: PreparedStep) -> Result<Self, PreparationError> {
-        Self::new(config, step.step_id.into_bytes(), step.output, 0)
-    }
 }

@@ -204,9 +204,6 @@ impl Compacted {
         }
         self.bytes.extend_from_slice(&bytes[..retained]);
     }
-    fn equals(&self, bytes: &[u8]) -> bool {
-        !self.oversized && self.bytes == bytes
-    }
 }
 
 pub(crate) fn compact_bounded(b: &[u8], limit: usize) -> Result<Compacted, PreparationError> {
@@ -277,74 +274,6 @@ pub(crate) fn compact_bounded(b: &[u8], limit: usize) -> Result<Compacted, Prepa
 // Enqueue serialization retains its existing unrestricted compaction contract.
 pub(crate) fn compact(b: &[u8]) -> Result<Vec<u8>, PreparationError> {
     Ok(compact_bounded(b, usize::MAX)?.bytes)
-}
-
-// Strict accepted-response boundary. Unknown or nonempty unsupported fields
-// are eligibility failures, never ignored SDK/AI/trace/experiment metadata.
-pub(crate) fn response(raw: &[u8]) -> Result<(String, Option<&[u8]>), PreparationError> {
-    let finish = end(raw, 0)?;
-    if skip(raw, finish) != raw.len() {
-        return Err(PreparationError::InvalidJson);
-    }
-    let mut i = skip(raw, 0);
-    if raw.get(i) != Some(&b'[') {
-        return Err(PreparationError::Ineligible);
-    }
-    i = skip(raw, i + 1);
-    if raw.get(i) != Some(&b'{') {
-        return Err(PreparationError::Ineligible);
-    }
-    i = skip(raw, i + 1);
-    let mut seen = std::collections::HashSet::new();
-    let mut id = None;
-    let mut op = false;
-    let mut data = None;
-    while raw.get(i) != Some(&b'}') {
-        let key_end = string(raw, i)?;
-        let key: String =
-            serde_json::from_slice(&raw[i..key_end]).map_err(|_| PreparationError::Ineligible)?;
-        if !seen.insert(key.clone()) {
-            return Err(PreparationError::Ineligible);
-        }
-        i = skip(raw, key_end) + 1; // colon already validated by end()
-        i = skip(raw, i);
-        let j = end(raw, i)?;
-        let value = &raw[i..j];
-        match key.as_str() {
-            "op" => op = serde_json::from_slice::<String>(value).is_ok_and(|s| s == "StepRun"),
-            "id" => {
-                id = Some(
-                    serde_json::from_slice::<String>(value)
-                        .map_err(|_| PreparationError::Ineligible)?,
-                )
-            }
-            "data" => data = Some(value),
-            "opts" if compact_bounded(value, 2)?.equals(b"{}") || value == b"null" => {}
-            "metadata" if compact_bounded(value, 2)?.equals(b"[]") || value == b"null" => {}
-            "error" | "displayName" | "userland" if value == b"null" => {}
-            // Ordinary SDK StepRun responses carry a name. It does not affect
-            // output bytes or discovery identity; lifecycle remains Go-owned.
-            "name" => {
-                serde_json::from_slice::<String>(value)
-                    .map_err(|_| PreparationError::Ineligible)?;
-            }
-            _ => return Err(PreparationError::Ineligible),
-        }
-        i = skip(raw, j);
-        if raw.get(i) == Some(&b',') {
-            i = skip(raw, i + 1);
-        } else {
-            break;
-        }
-    }
-    i = skip(raw, i + 1);
-    if raw.get(i) != Some(&b']') || skip(raw, i + 1) != raw.len() || !op {
-        return Err(PreparationError::Ineligible);
-    }
-    let id = id
-        .filter(|s| !s.is_empty())
-        .ok_or(PreparationError::Ineligible)?;
-    Ok((id, data))
 }
 
 #[cfg(test)]
