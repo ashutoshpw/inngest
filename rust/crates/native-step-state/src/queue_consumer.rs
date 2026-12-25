@@ -1,0 +1,587 @@
+//! The queue worker over `QueueStore`, ported from
+//! `pkg/execution/queue/{processor,scan,process_partition,processor_iterator,
+//! lease_item,process,role,sequential,scavenger}.go`: it scans partitions,
+//! leases a partition and then its items, runs them while extending their
+//! leases, requeues or dequeues them, and scavenges expired leases. Several
+//! consumers, in one process or many, share one queue through the leases.
+//!
+//! Defaults are the dev server's run mode: partition scanning, the sequential
+//! and scavenger roles, no account scanning.
+//!
+//! Not ported here: capacity leases and constraints (R027-R030), so the
+//! concurrency-limit partition requeues never happen; continuations, item
+//! hints and earliest peek times (R039); key queues (R040); shard leases,
+//! deleted-account parking, instrumentation and metrics.
+
+use crate::queue_item::{Item, QueueItem};
+use crate::queue_partition::{
+    ACCOUNT_PEEK_MAX, PARTITION_PEEK_MAX, QueuePartition, SCAVENGE_PEEK_SIZE,
+};
+use crate::queue_store::{QueueError, QueueStore};
+use rand::Rng;
+use redis::aio::ConnectionLike;
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    task::JoinSet,
+    time::{Instant, MissedTickBehavior},
+};
+
+/// Go `consts.DefaultRetryCount`.
+const DEFAULT_MAX_ATTEMPTS: i64 = 4;
+/// Go `queue.minWorkersFree`: fewer free workers than this pauses scanning.
+const MIN_WORKERS_FREE: usize = 5;
+/// Go `queue.RoleLeaseDuration`.
+const ROLE_LEASE: Duration = Duration::from_secs(10);
+/// Go `queue.PartitionLookahead`, in milliseconds.
+const PARTITION_LOOKAHEAD_MS: i64 = 1_000;
+/// Go `queue.PartitionRequeueExtension` and `PartitionRequeueMaxJitter`.
+const PARTITION_REQUEUE_MS: i64 = 30_000;
+const PARTITION_REQUEUE_JITTER_MS: i64 = 30_000;
+/// Go `backoff.BackoffTable`, in seconds.
+const BACKOFF_S: [u64; 10] = [15, 30, 60, 120, 300, 600, 1200, 2400, 3600, 7200];
+
+/// Go `QueueOptions`, the settings this port reads.
+#[derive(Debug, Clone)]
+pub struct ConsumerOptions {
+    /// Items run at once. At least 5, or nothing is ever scanned.
+    pub workers: usize,
+    /// Partitions processed at once.
+    pub partition_workers: usize,
+    pub poll_tick: Duration,
+    pub peek_min: i64,
+    pub peek_max: i64,
+    /// Higher values skew random peek sizes towards `peek_min`.
+    pub peek_size_exponent: f64,
+    /// Contend for the role whose holder scans partitions oldest first.
+    pub sequential: bool,
+    pub scavenger: bool,
+    pub scan_partitions: bool,
+    pub scan_accounts: bool,
+    /// 0-100: how often accounts are scanned when both kinds are.
+    pub account_weight: u32,
+    pub lease_duration: Duration,
+    pub partition_lease_duration: Duration,
+    pub scavenge_interval: Duration,
+    /// A fixed retry delay (`--retry-interval`) instead of the backoff table.
+    pub retry_interval: Option<Duration>,
+}
+impl Default for ConsumerOptions {
+    fn default() -> Self {
+        Self {
+            workers: 100,
+            partition_workers: 50,
+            poll_tick: Duration::from_millis(150),
+            peek_min: 300,
+            peek_max: 750,
+            peek_size_exponent: 7.0,
+            sequential: true,
+            scavenger: true,
+            scan_partitions: true,
+            scan_accounts: false,
+            account_weight: 85,
+            lease_duration: Duration::from_secs(30),
+            partition_lease_duration: Duration::from_secs(4),
+            scavenge_interval: Duration::from_secs(30),
+            retry_interval: None,
+        }
+    }
+}
+
+/// Go `queue.RunInfo`, what the run function learns about the dispatch.
+#[derive(Debug, Clone)]
+pub struct RunInfo {
+    pub job_id: String,
+    pub generation_id: i64,
+    /// How often the item was recovered from an expired lease.
+    pub scavenge_count: i64,
+}
+
+/// Whether a failed item is retried (Go `queue.ShouldRetry`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Retry {
+    /// While attempts remain.
+    #[default]
+    Attempts,
+    /// Go `NeverRetryError`.
+    Never,
+    /// Go `AlwaysRetryError`: retried without using an attempt.
+    Always,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunError {
+    pub retry: Retry,
+    /// Go `RetryAtError`: when to retry instead of the backoff.
+    pub retry_at_ms: Option<i64>,
+    pub message: String,
+}
+impl RunError {
+    pub fn new(retry: Retry, message: impl Into<String>) -> Self {
+        Self {
+            retry,
+            retry_at_ms: None,
+            message: message.into(),
+        }
+    }
+}
+
+struct Leased {
+    item: QueueItem,
+    permit: OwnedSemaphorePermit,
+}
+
+/// What the partition iterator does after one item.
+#[derive(PartialEq)]
+enum Flow {
+    Continue,
+    /// No free worker: leaving the rest keeps their order.
+    Stop,
+}
+
+struct Inner<C, F> {
+    store: QueueStore<C>,
+    options: ConsumerOptions,
+    run: F,
+    workers: Arc<Semaphore>,
+    partition_workers: Arc<Semaphore>,
+    sequential_lease: Mutex<Option<String>>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+fn lease_active(lease: Option<&str>) -> bool {
+    lease.is_some_and(|lease| crate::queue_item::ulid_ms(lease) > now_ms())
+}
+
+fn ticker(period: Duration) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker
+}
+
+/// Runs queue items with `run` until `shutdown` resolves, then waits for the
+/// items already leased. As in Go, their leases are no longer extended during
+/// that wait. Dropping the returned future abandons the running items, whose
+/// leases then expire and are scavenged.
+pub async fn consume<C, F, R>(
+    store: QueueStore<C>,
+    options: ConsumerOptions,
+    run: F,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), QueueError>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+    F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
+    R: Future<Output = Result<(), RunError>> + Send + 'static,
+{
+    let workers = options.workers.max(1);
+    let inner = Arc::new(Inner {
+        workers: Arc::new(Semaphore::new(workers)),
+        partition_workers: Arc::new(Semaphore::new(options.partition_workers.max(1))),
+        sequential_lease: Mutex::new(None),
+        store,
+        options,
+        run,
+    });
+    let (dispatch, mut leased) = mpsc::channel(workers);
+    let (stop, stopped) = watch::channel(false);
+    let mut jobs = JoinSet::new();
+    let scanner = inner.clone().scan_loop(dispatch, stopped.clone());
+    let sequential = inner.sequential_role();
+    let scavenger = inner.scavenger_role();
+    tokio::pin!(shutdown, scanner, sequential, scavenger);
+    let mut stopping = false;
+    let outcome = loop {
+        tokio::select! {
+            () = &mut shutdown, if !stopping => {
+                stopping = true;
+                let _ = stop.send(true);
+            }
+            // As Go, a failed scan still lets the running items finish.
+            result = &mut scanner => break result,
+            result = &mut sequential, if !stopping => result?,
+            result = &mut scavenger, if !stopping => result?,
+            Some(job) = leased.recv() => {
+                jobs.spawn(inner.clone().process(job, stopped.clone()));
+            }
+            Some(_) = jobs.join_next() => {}
+        }
+    };
+    while let Some(job) = leased.recv().await {
+        jobs.spawn(inner.clone().process(job, stopped.clone()));
+    }
+    while jobs.join_next().await.is_some() {}
+    outcome
+}
+
+impl<C, F, R> Inner<C, F>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+    F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
+    R: Future<Output = Result<(), RunError>> + Send + 'static,
+{
+    /// Holds the sequential role while no other consumer does. Never returns
+    /// unless the first claim fails.
+    async fn sequential_role(&self) -> Result<(), QueueError> {
+        if !self.options.sequential {
+            return std::future::pending().await;
+        }
+        let mut renew = ticker(ROLE_LEASE / 3);
+        let mut first = true;
+        loop {
+            renew.tick().await;
+            let held = self.sequential_lease.lock().unwrap().clone();
+            let held = self.claim("sequential", held, first).await?;
+            *self.sequential_lease.lock().unwrap() = held;
+            first = false;
+        }
+    }
+
+    async fn scavenger_role(&self) -> Result<(), QueueError> {
+        if !self.options.scavenger {
+            return std::future::pending().await;
+        }
+        let mut lease = self.claim("scavenger", None, true).await?;
+        let mut renew = ticker(ROLE_LEASE / 3);
+        let mut scan = ticker(self.options.scavenge_interval);
+        renew.tick().await;
+        scan.tick().await;
+        loop {
+            tokio::select! {
+                _ = renew.tick() => lease = self.claim("scavenger", lease, false).await?,
+                _ = scan.tick() => {
+                    if !lease_active(lease.as_deref()) {
+                        continue;
+                    }
+                    match self.store.scavenge(SCAVENGE_PEEK_SIZE, now_ms()).await {
+                        Ok(0) => {}
+                        Ok(count) => eprintln!("queue: scavenged {count} lost jobs"),
+                        Err(error) => eprintln!("queue: scavenge failed: {error}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Claims or renews a role. Another holder gives `None`; a store failure
+    /// keeps the current lease, except on the first claim, where it is fatal.
+    async fn claim(
+        &self,
+        role: &str,
+        held: Option<String>,
+        first: bool,
+    ) -> Result<Option<String>, QueueError> {
+        match self
+            .store
+            .role_lease(role, ROLE_LEASE, held.as_deref(), now_ms())
+            .await
+        {
+            Ok(lease) => Ok(Some(lease)),
+            Err(QueueError::RoleAlreadyLeased) => Ok(None),
+            Err(error) if first => Err(error),
+            Err(error) => {
+                eprintln!("queue: could not renew the {role} role: {error}");
+                Ok(held)
+            }
+        }
+    }
+
+    /// Go `executionScan`.
+    async fn scan_loop(
+        self: Arc<Self>,
+        dispatch: mpsc::Sender<Leased>,
+        mut stopped: watch::Receiver<bool>,
+    ) -> Result<(), QueueError> {
+        let mut tick = ticker(self.options.poll_tick);
+        let mut backoff = Duration::from_millis(250);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
+                _ = tick.tick() => {}
+            }
+            // Leave partitions to other consumers when nearly out of workers.
+            if self.workers.available_permits() < MIN_WORKERS_FREE
+                || self.partition_workers.available_permits() == 0
+            {
+                continue;
+            }
+            match self.scan(&dispatch).await {
+                Ok(()) => backoff = Duration::from_millis(250),
+                Err(QueueError::Redis(error)) if error.is_timeout() => {
+                    eprintln!("queue: deadline exceeded scanning partitions");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn scan(self: &Arc<Self>, dispatch: &mpsc::Sender<Leased>) -> Result<(), QueueError> {
+        let options = &self.options;
+        if !options.scan_partitions && !options.scan_accounts {
+            return Ok(());
+        }
+        let sequential = lease_active(self.sequential_lease.lock().unwrap().as_deref());
+        let until = now_ms() + PARTITION_LOOKAHEAD_MS;
+        let by_account = options.scan_accounts
+            && (!options.scan_partitions
+                || rand::rng().random_range(0..=100) <= options.account_weight);
+        if !by_account {
+            let partitions = self
+                .store
+                .partition_peek(sequential, until, PARTITION_PEEK_MAX)
+                .await?;
+            return self.process_partitions(partitions, dispatch).await;
+        }
+        let accounts = self
+            .store
+            .account_peek(sequential, until, ACCOUNT_PEEK_MAX)
+            .await?;
+        if accounts.is_empty() {
+            return Ok(());
+        }
+        // Accounts share the partition budget equally.
+        let limit = (PARTITION_PEEK_MAX / accounts.len() as i64).max(1);
+        let mut scans = JoinSet::new();
+        for account in accounts {
+            let (inner, dispatch) = (self.clone(), dispatch.clone());
+            scans.spawn(async move {
+                let result = match inner
+                    .store
+                    .peek_account_partitions(&account, sequential, until, limit)
+                    .await
+                {
+                    Ok(partitions) => inner.process_partitions(partitions, &dispatch).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    eprintln!("queue: error processing account {account}: {error}");
+                }
+            });
+        }
+        while scans.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    /// Go `processScannedPartitions`: partitions are processed concurrently.
+    async fn process_partitions(
+        self: &Arc<Self>,
+        partitions: Vec<QueuePartition>,
+        dispatch: &mpsc::Sender<Leased>,
+    ) -> Result<(), QueueError> {
+        let mut tasks = JoinSet::new();
+        for partition in partitions {
+            if self.workers.available_permits() == 0 {
+                break;
+            }
+            let Ok(permit) = self.partition_workers.clone().try_acquire_owned() else {
+                break;
+            };
+            let (inner, dispatch) = (self.clone(), dispatch.clone());
+            tasks.spawn(async move {
+                let _permit = permit;
+                inner.process_partition(partition, &dispatch).await
+            });
+        }
+        let mut failure = Ok(());
+        while let Some(result) = tasks.join_next().await {
+            let result = result
+                .unwrap_or_else(|error| Err(QueueError::Invalid(format!("partition: {error}"))));
+            match result {
+                Ok(())
+                | Err(
+                    QueueError::PartitionNotFound
+                    | QueueError::PartitionGarbageCollected
+                    | QueueError::PartitionAlreadyLeased,
+                ) => {}
+                Err(error) => failure = Err(error),
+            }
+        }
+        failure
+    }
+
+    /// Go `ProcessPartition`.
+    async fn process_partition(
+        self: &Arc<Self>,
+        mut partition: QueuePartition,
+        dispatch: &mpsc::Sender<Leased>,
+    ) -> Result<(), QueueError> {
+        let lease_for = self.options.partition_lease_duration;
+        self.store
+            .partition_lease(&mut partition, lease_for, now_ms())
+            .await?;
+
+        // Look up to two seconds ahead; the worker waits for the item's time.
+        let now = now_ms();
+        let until = now - now.rem_euclid(1_000) + PARTITION_LOOKAHEAD_MS;
+        let (min, max) = (self.options.peek_min, self.options.peek_max);
+        let skew = rand::rng()
+            .random::<f64>()
+            .powf(self.options.peek_size_exponent);
+        let size = (min as f64 + (max - min) as f64 * skew) as i64;
+        // A peek may not outlast the partition lease.
+        let items = tokio::time::timeout(
+            lease_for,
+            self.store.peek(&partition, until, size, false, now),
+        )
+        .await
+        .map_err(|_| QueueError::Invalid("peek outlasted the partition lease".into()))??;
+
+        // Batch and cron queues give up FIFO order for throughput.
+        let queue = partition.queue();
+        if queue.starts_with("schedule-batch") || queue.starts_with("cron") {
+            let mut leases = JoinSet::new();
+            for item in items {
+                let (inner, dispatch) = (self.clone(), dispatch.clone());
+                leases.spawn(async move { inner.lease_item(item, &dispatch).await });
+            }
+            while let Some(result) = leases.join_next().await {
+                result.map_err(|error| QueueError::Invalid(format!("leasing: {error}")))??;
+            }
+        } else {
+            for item in items {
+                if self.lease_item(item, dispatch).await? == Flow::Stop {
+                    break;
+                }
+            }
+        }
+
+        // Release the partition for its next unleased item, or later.
+        let jitter = rand::rng().random_range(1..=PARTITION_REQUEUE_JITTER_MS);
+        self.store
+            .partition_requeue(&partition, now_ms() + PARTITION_REQUEUE_MS + jitter, false)
+            .await
+    }
+
+    /// Go `LeaseItem`: takes a worker, then the item's lease, then hands over.
+    async fn lease_item(
+        &self,
+        mut item: QueueItem,
+        dispatch: &mpsc::Sender<Leased>,
+    ) -> Result<Flow, QueueError> {
+        let now = now_ms();
+        if item.is_leased(now) {
+            return Ok(Flow::Continue);
+        }
+        let Ok(permit) = self.workers.clone().try_acquire_owned() else {
+            return Ok(Flow::Stop);
+        };
+        match self
+            .store
+            .lease(&item, self.options.lease_duration, now)
+            .await
+        {
+            Ok(lease) => item.lease_id = Some(lease),
+            // Gone, or another consumer has it.
+            Err(QueueError::ItemNotFound | QueueError::AlreadyLeased) => return Ok(Flow::Continue),
+            Err(error) => return Err(error),
+        }
+        match dispatch.send(Leased { item, permit }).await {
+            Ok(()) => Ok(Flow::Continue),
+            Err(_) => Ok(Flow::Stop),
+        }
+    }
+
+    /// Go `ProcessItem`.
+    async fn process(self: Arc<Self>, job: Leased, stopped: watch::Receiver<bool>) {
+        let Leased { mut item, permit } = job;
+        let _permit = permit;
+        let info = RunInfo {
+            job_id: item.id.clone(),
+            generation_id: item.generation_id,
+            scavenge_count: item.scavenge_count,
+        };
+        let mut running = JoinSet::new();
+        let (inner, data, at_ms) = (self.clone(), item.data.clone(), item.at_ms);
+        running.spawn(async move {
+            let early = u64::try_from(at_ms - now_ms()).unwrap_or(0);
+            tokio::time::sleep(Duration::from_millis(early)).await;
+            (inner.run)(info, data).await
+        });
+        let every = self.options.lease_duration / 2;
+        let mut extend = tokio::time::interval_at(Instant::now() + every, every);
+        let result = loop {
+            tokio::select! {
+                Some(joined) = running.join_next() => {
+                    break joined.unwrap_or_else(|error| {
+                        Err(RunError::new(Retry::Always, format!("job panicked: {error}")))
+                    });
+                }
+                _ = extend.tick() => {
+                    let Some(lease) = item.lease_id.as_deref().filter(|_| !*stopped.borrow())
+                    else {
+                        continue;
+                    };
+                    let extended = self
+                        .store
+                        .extend_lease(&item, lease, self.options.lease_duration, now_ms())
+                        .await;
+                    match extended {
+                        Ok(lease) => item.lease_id = Some(lease),
+                        // Without the lease the job must stop.
+                        Err(error) => {
+                            running.shutdown().await;
+                            break Err(RunError::new(
+                                Retry::Attempts,
+                                format!("error extending lease: {error}"),
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+        self.settle(item, result).await;
+    }
+
+    /// Requeues a retryable failure and dequeues everything else. An item that
+    /// is gone was dequeued or cancelled meanwhile, which is fine.
+    async fn settle(&self, mut item: QueueItem, result: Result<(), RunError>) {
+        let id = item.id.clone();
+        let max = item.data.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+        let retry = result.err().filter(|error| match error.retry {
+            Retry::Always => true,
+            Retry::Never => false,
+            Retry::Attempts => item.data.attempt + 1 < max,
+        });
+        let outcome = match retry {
+            Some(error) => {
+                let now = now_ms();
+                let at = error
+                    .retry_at_ms
+                    .unwrap_or_else(|| now + self.backoff(item.data.attempt).as_millis() as i64);
+                if error.retry != Retry::Always {
+                    item.data.attempt += 1;
+                }
+                self.store.requeue(item, at, now).await.map(drop)
+            }
+            None => self.store.dequeue(&item).await,
+        };
+        match outcome {
+            Ok(()) | Err(QueueError::ItemNotFound) => {}
+            // The lease expires and the scavenger recovers the item.
+            Err(error) => eprintln!("queue: could not settle item {id}: {error}"),
+        }
+    }
+
+    /// Go `TableBackoff`, or the linear backoff of `--retry-interval`.
+    fn backoff(&self, attempt: i64) -> Duration {
+        self.options.retry_interval.unwrap_or_else(|| {
+            let step = usize::try_from(attempt)
+                .unwrap_or(0)
+                .min(BACKOFF_S.len() - 1);
+            Duration::from_secs(BACKOFF_S[step])
+                + Duration::from_millis(rand::rng().random_range(0..30_000))
+        })
+    }
+}

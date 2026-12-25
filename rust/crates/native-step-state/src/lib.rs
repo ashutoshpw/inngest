@@ -11,6 +11,7 @@ mod json;
 pub mod operation;
 pub mod operation_inspect;
 pub mod queue;
+pub mod queue_consumer;
 pub mod queue_item;
 pub mod queue_partition;
 pub mod queue_store;

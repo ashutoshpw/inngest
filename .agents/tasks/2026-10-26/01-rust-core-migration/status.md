@@ -154,3 +154,29 @@ The service does not use the store yet; that is R008, so there is no SDK e2e
 case. Not ported: key queues and throttle refresh (R040), partition peek/lease
 and scavenging (R007), job promotion and the earliest peek time side key (R039),
 the kind-to-queue mapping (empty in the dev server) and queue metrics.
+
+## 2026-12-25: R007 queue consumer and scavenger on Go's Lua scripts
+
+`native-step-state/src/queue_partition.rs` runs Go's `partitionPeek`,
+`partitionLease`, `partitionRequeue`, `peek`, `accountPeek`,
+`cleanupEmptyAccount`, `dropPartitionPointerIfEmpty` and `configLease` scripts
+and ports `Scavenge`. `queue_consumer.rs` is Go's worker: partition and account
+scans, partition then item leases, lease extension, retry backoff, requeue or
+dequeue, and the sequential and scavenger roles. It is one async function,
+`consume(store, options, run, shutdown)`; R008 gives it the service's run
+function. No SDK e2e case: the service does not use it yet.
+
+`tests/fixtures/queue-partition-go-v1.json` is what Go 1.26's queue shard
+returned and left in Valkey 8.0.11 for one scan/lease/requeue/scavenge/role
+sequence on a fake clock, recorded with a `go test -overlay` oracle kept
+outside the tree. Consumer tests cover exclusive execution by two consumers,
+recovery of a dead worker's lease, renewal, retries, shutdown and fairness
+between two partitions.
+
+Differences and omissions: no constraints or capacity leases, so no
+concurrency-limit partition requeue (R027-R030); no continuations, item hints
+or earliest peek time (R039); no paused or migrating functions (R049), allow or
+deny lists, or partition and account priorities (all default, so the weighted
+sample is a uniform shuffle); no peek EWMA, shard leases, deleted-account
+parking or queue metrics. A scan waits for its partition tasks even when the
+workers run out, where Go returns and leaves them running.
