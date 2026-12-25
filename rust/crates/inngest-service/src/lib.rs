@@ -1137,15 +1137,11 @@ async fn readback(State(state): State<AppState>, Path(app_id): Path<String>) -> 
 }
 
 async fn accept_event(
+    _key: server::EventKey,
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(event_key): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    // Go ReceiveEvent checks the keys before it reads the body.
-    if let Some(denied) = server::reject_event_key(&state, &event_key) {
-        return denied;
-    }
     let reply = match body {
         Ok(body) => {
             let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());

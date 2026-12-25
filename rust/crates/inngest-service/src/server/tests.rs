@@ -1,10 +1,13 @@
 //! HTTP table tests of the server shell against Go's `pkg/api` responses.
 
+use std::time::Duration;
+
 use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
 use crate::{
@@ -274,4 +277,28 @@ async fn event_key_errors_follow_require_keys() {
         }
         server.state.close().await;
     }
+}
+
+/// Go checks the event key before it reads the body, so an unknown sender
+/// cannot make the server buffer one. No body byte is ever sent here.
+#[tokio::test]
+async fn an_unknown_event_key_is_refused_before_the_body() {
+    let server = Server::start(ServerKind::Cloud, SIGNING_KEY, &["key"]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = server.state.router();
+    let task = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"POST /e/wrong HTTP/1.1\r\nhost: x\r\ncontent-length: 1048576\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = [0_u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+        .await
+        .expect("answered without the body")
+        .unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 401");
+    task.abort();
+    server.state.close().await;
 }

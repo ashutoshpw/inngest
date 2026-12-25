@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -130,9 +130,25 @@ async fn health() -> Response {
     api_response(StatusCode::OK, "OK", "")
 }
 
-/// The key checks of Go `API.ReceiveEvent`. A dev server without event keys
-/// takes any key.
-pub(crate) fn reject_event_key(state: &AppState, key: &str) -> Option<Response> {
+/// The key checks of Go `API.ReceiveEvent`, as an extractor so that they run
+/// before the body is read. A dev server without event keys takes any key.
+pub(crate) struct EventKey;
+
+impl FromRequestParts<AppState> for EventKey {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
+        let Path(key) = Path::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        match reject_event_key(state, &key) {
+            Some(denied) => Err(denied),
+            None => Ok(Self),
+        }
+    }
+}
+
+fn reject_event_key(state: &AppState, key: &str) -> Option<Response> {
     if state.server_kind.require_keys() && state.event_keys.is_empty() {
         return Some(api_response(
             StatusCode::SERVICE_UNAVAILABLE,
