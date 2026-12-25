@@ -353,3 +353,18 @@ The TS e2e is flaky on the journaled path, also without this change (seen on
 f25b361b1): finalizing a run can fail with "owned SDK dispatch", after which
 the schedule dispatcher stays closed and every later case times out. R008/R009
 replace that path.
+
+## 2026-12-25: R016 App polling and discovery
+
+`discovery.rs` is Go `deploy.Ping`, `devserver.pollSDKs`, `runDiscovery`,
+`upsertErroredApp` and `devserver/discovery`: URL-only placeholder apps for the
+startup URLs, one first sync even without polling, errored apps pinged again,
+the port and path scan until an app exists, signed pings, Go's redirect
+handling and its deploy error codes. A `dev` server polls and discovers by
+default; a `cloud` server only syncs its URLs and errored apps (Go `start`).
+The server only does out-of-band syncs, as Go: nothing in Go's server sends
+`x-inngest-sync-kind: in_band`.
+
+Differences: pings ignore proxy environment variables; a 400 with an unreadable
+body stores a serde message; placeholder metadata is `{}` (Go: empty string).
+Not here: `GET /dev`, and adding an app from the UI (GraphQL items).

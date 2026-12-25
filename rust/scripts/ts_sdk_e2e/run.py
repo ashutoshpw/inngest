@@ -713,7 +713,9 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             results["app-sync"] = f"FAIL {e}"
         # A dev server needs no keys: the SDK registers and runs unsigned, and
-        # any event key is taken.
+        # any event key is taken. It is given the app's URL (Go `-u`), so the
+        # app registers without anyone sending the PUT by hand, although it
+        # starts after the server. No discovery: that would scan this machine.
         try:
             dsport, daport = free_port(), free_port()
             dev = f"http://127.0.0.1:{dsport}"
@@ -721,6 +723,9 @@ def main() -> int:
                        if k not in ("INGEST_SIGNING_KEY", "INGEST_EVENT_KEYS") and not k.startswith("INGEST_VALKEY_")}
             dev_env.update({
                 "INGEST_SERVER_KIND": "dev",
+                "INGEST_SDK_URLS": f"127.0.0.1:{daport}/api/inngest",
+                "INGEST_NO_DISCOVERY": "true",
+                "INGEST_POLL_INTERVAL": "1",
                 "INGEST_LISTEN_ADDR": f"127.0.0.1:{dsport}",
                 "INGEST_SQLITE_PATH": str(tmp / "dev.sqlite"),
                 # Its own database: the two servers must not share a queue.
@@ -736,13 +741,20 @@ def main() -> int:
             })
             spawn(["node", str(HERE / "app.mjs")], "dev-app", dev_node_env)
             wait_for(lambda: socket.create_connection(("127.0.0.1", daport), 0.2), "dev node app", 10)
-            status, raw = http("PUT", f"http://127.0.0.1:{daport}/api/inngest", key=None)
-            if status != 200:
-                raise RuntimeError(f"dev registration {status} {raw[:200]!r}")
+            dev_db = sqlite3.connect(f"file:{tmp / 'dev.sqlite'}?mode=ro", uri=True, timeout=2)
+
+            def dev_synced():
+                # The URL-only placeholder row is replaced by the named app.
+                apps = dev_db.execute(
+                    "SELECT name, url, error FROM apps WHERE archived_at IS NULL").fetchall()
+                url = f"http://localhost:{daport}/api/inngest"
+                return apps == [("ts-sdk-e2e", url, None)]
+
+            wait_for(dev_synced, "the app to sync without a manual PUT", 30)
+            results["dev-poll-sync"] = "PASS"
             status, raw = http("POST", f"{dev}/e/any-key", {"name": "e2e/multi", "data": {"n": 20}}, key=None)
             if status != 200:
                 raise RuntimeError(f"dev event POST {status} {raw[:200]!r}")
-            dev_db = sqlite3.connect(f"file:{tmp / 'dev.sqlite'}?mode=ro", uri=True, timeout=2)
 
             def dev_done():
                 # The app's cron function may run too; find the multi-step run.

@@ -1,4 +1,4 @@
-use inngest_service::{Config, ServiceSession, ShutdownContext};
+use inngest_service::{Config, PollOptions, ServiceSession, ShutdownContext};
 use sdk_transport::sdk_http::AddressPolicy;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -78,6 +78,7 @@ fn main() -> ExitCode {
 
 async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(), String> {
     let config = Config::from_env()?;
+    let polling = PollOptions::from_env(config.server_kind)?;
     let mut shutdown = Box::pin(shutdown_signal(context.clone())?);
     if !session.initialize(&config, &mut shutdown).await? {
         return Ok(());
@@ -99,6 +100,7 @@ async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(
             result.map_err(|_| "could not bind configured HTTP listener".to_owned())?,
     };
     eprintln!("inngest-service listening on {}", config.listen_addr);
+    session.start_polling(&config, polling);
     let (signal_tx, mut signal_rx) = tokio::sync::oneshot::channel();
     let serving = session
         .serve(listener, async move {

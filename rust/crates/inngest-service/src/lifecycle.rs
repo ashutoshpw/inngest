@@ -1,3 +1,4 @@
+use crate::discovery::{self, PollOptions};
 use crate::pause::Resumer;
 use crate::{
     Config, SHUTDOWN_DRAIN_TIMEOUT, ServiceSession, initialize_resources,
@@ -90,6 +91,7 @@ impl ServiceSession {
             dispatcher: None,
             worker: None,
             cron: None,
+            polling: None,
             retry_backoff_divisor: 1,
             queue_workers: crate::DEFAULT_QUEUE_WORKERS,
             incomplete: false,
@@ -141,6 +143,28 @@ impl ServiceSession {
                 self.shutdown.clone(),
             )));
         }
+    }
+
+    /// Asks SDK apps to sync: Go's devserver service (`pollSDKs` and
+    /// `runDiscovery`). Call once the listener is bound, since a ping makes the
+    /// SDK call back.
+    pub fn start_polling(&mut self, config: &Config, options: PollOptions) {
+        let (Some(state), None) = (&self.state, &self.polling) else {
+            return;
+        };
+        let polling = discovery::run(
+            state.db.clone(),
+            options,
+            config.server_kind,
+            config.signing_key.clone(),
+        );
+        let shutdown = self.shutdown.clone();
+        self.polling = Some(tokio::spawn(async move {
+            tokio::select! {
+                () = shutdown.cancelled() => {}
+                () = polling => {}
+            }
+        }));
     }
 
     /// Shortens the default retry backoff table by `divisor`; for tests only.
@@ -264,7 +288,13 @@ impl ServiceSession {
         let until = self.shutdown.begin_stop();
         let drain = self.drain_before_cutoff().await;
         // Stop the background loops before the pool closes under them.
-        for task in [self.worker.take(), self.dispatcher.take(), self.cron.take()] {
+        let tasks = [
+            self.worker.take(),
+            self.dispatcher.take(),
+            self.cron.take(),
+            self.polling.take(),
+        ];
+        for task in tasks {
             if let Some(mut task) = task
                 && tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut task)
                     .await

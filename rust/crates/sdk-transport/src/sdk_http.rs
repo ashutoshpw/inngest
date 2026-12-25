@@ -702,7 +702,9 @@ fn encode_go_query(encoded: &mut String, value: &[u8]) {
     }
 }
 
-fn sign(key: &[u8], body: &[u8]) -> Result<String, SdkHttpError> {
+/// The `x-inngest-signature` of a request body (Go `inngestgo.Sign`, over an
+/// already canonical body).
+pub fn sign(key: &[u8], body: &[u8]) -> Result<String, SdkHttpError> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| SdkHttpError::InvalidRequest)?

@@ -3,6 +3,7 @@ mod batch;
 mod config;
 mod cron;
 mod debounce;
+mod discovery;
 mod eventstream;
 pub mod executor;
 mod expression;
@@ -33,6 +34,7 @@ mod timeouts;
 mod valkey;
 
 pub use config::{Config, DEFAULT_QUEUE_WORKERS, ServerKind, ValkeyConfig, queue_workers_from_env};
+pub use discovery::PollOptions;
 pub use lifecycle::ShutdownContext;
 
 use axum::{
@@ -134,6 +136,7 @@ pub struct ServiceSession {
     dispatcher: Option<tokio::task::JoinHandle<()>>,
     worker: Option<tokio::task::JoinHandle<()>>,
     cron: Option<tokio::task::JoinHandle<()>>,
+    polling: Option<tokio::task::JoinHandle<()>>,
     retry_backoff_divisor: u32,
     queue_workers: usize,
     incomplete: bool,
