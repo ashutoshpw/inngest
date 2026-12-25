@@ -139,6 +139,7 @@ async fn http_rejects_unpreparable_sources_before_commit_and_prepares_positive_c
     let database = directory.path().join("state.sqlite");
     let state = AppState::open(&Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: inngest_service::ServerKind::Cloud,
         sqlite_path: database.clone(),
         signing_key: "signkey-test-prepare".into(),
         event_keys: vec!["event-key".into()],

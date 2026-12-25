@@ -133,6 +133,7 @@ async fn http_source_preparation_reuses_durable_bytes_and_blocks_wrong_source() 
     let database = directory.path().join("state.sqlite");
     let state = AppState::open(&Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: inngest_service::ServerKind::Cloud,
         sqlite_path: database.clone(),
         signing_key: "signkey-test-prepare".to_owned(),
         event_keys: vec!["event-key".to_owned()],

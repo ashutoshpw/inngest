@@ -258,3 +258,21 @@ endpoint fails at startup. `client_name`, `client_cache`, `max_retries` and
 `protocol` are ignored (RESP2 always). The journaled path keeps its fixed 1s/2s
 command and connect deadlines, which a distant server may need raised (they go
 with R009). `tests/redis_uri.rs` completes a run over `rediss://` on database 3.
+
+## 2026-12-25: R012 HTTP server shell and auth modes
+
+`inngest-service/src/server.rs` ports the shell of `pkg/api`: Go's CORS options
+(tower-http), `X-Inngest-Server-Kind`, the `/health` body, chi's 404,
+`authn.SigningKeyMiddleware` as one router layer and `ReceiveEvent`'s key
+checks with their 401/503 bodies, before the body is read.
+`INGEST_SERVER_KIND=dev` runs keyless (no auth, unsigned SDK requests, any
+event key); the default `cloud` is `inngest start` with `RequireKeys`. It stands
+in for the `dev`/`start` subcommands until R022, which also owns their key
+validation. A bad signing key on `/v1` routes now answers as Go's middleware
+(`Authentication failed`), no longer apiv1's `No auth found`.
+
+Differences: a preflight lists every allowed method (go-chi/cors echoes the
+requested one) and any `OPTIONS` is answered as a preflight; no UI, so unknown
+paths are Go's `--no-ui` 404. Not ported on purpose: Go's middleware accepts an
+empty-normalized token when the configured key is not hex. Other event intake
+errors keep their old shape (R013).

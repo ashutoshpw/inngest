@@ -55,7 +55,12 @@ INGEST_VALKEY_PASSWORD='local-only-secret' \
 cargo run --manifest-path rust/Cargo.toml -p inngest-service
 ```
 
-`INGEST_SQLITE_PATH`, `INGEST_SIGNING_KEY`, and
+`INGEST_SERVER_KIND` selects Go's server kind: `cloud` (default, as `inngest
+start`: keys required) or `dev` (as `inngest dev`: no signing key means nothing
+is authenticated or signed, and no event keys means any key is taken). It is
+sent as `X-Inngest-Server-Kind`.
+
+`INGEST_SQLITE_PATH`, `INGEST_SIGNING_KEY` (in `cloud`), and
 `INGEST_VALKEY_PASSWORD` are required. `INGEST_EVENT_KEYS` is an optional
 comma-separated list for event intake; when empty, authenticated event
 requests return 503 without mutation. Optional settings are

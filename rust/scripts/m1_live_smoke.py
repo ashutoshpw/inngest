@@ -244,7 +244,7 @@ def main() -> None:
         assert status == 503, f"event ingress without an event key returned {status}: {raw!r}"
         error = json.loads(raw)
         assert error["status"] == 503
-        assert error["error"] == "event keys are required to process events securely"
+        assert error["error"] == "Event keys are required to process events securely"
         after = {
             name: db.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
             for name in counts

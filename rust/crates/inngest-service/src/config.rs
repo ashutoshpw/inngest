@@ -9,9 +9,34 @@ use std::{
     time::Duration,
 };
 
+/// Go `config.ServerKind`, sent as `X-Inngest-Server-Kind`. `Dev` is `inngest
+/// dev` (no keys needed); `Cloud` is `inngest start`, which runs with
+/// `RequireKeys`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerKind {
+    Dev,
+    Cloud,
+}
+
+impl ServerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Cloud => "cloud",
+        }
+    }
+
+    pub(crate) fn require_keys(self) -> bool {
+        self == Self::Cloud
+    }
+}
+
 pub struct Config {
     pub listen_addr: SocketAddr,
     pub sqlite_path: PathBuf,
+    /// `INGEST_SERVER_KIND` (`cloud` by default, or `dev`).
+    pub server_kind: ServerKind,
+    /// Empty only in a dev server: nothing is authenticated or signed.
     pub signing_key: String,
     pub event_keys: Vec<String>,
     pub valkey: ValkeyConfig,
@@ -96,6 +121,7 @@ impl Config {
         for name in [
             "INGEST_LISTEN_ADDR",
             "INGEST_SQLITE_PATH",
+            "INGEST_SERVER_KIND",
             "INGEST_SIGNING_KEY",
             "INGEST_EVENT_KEYS",
             "INGEST_REDIS_URI",
@@ -140,8 +166,23 @@ impl Config {
             return Err("INGEST_SQLITE_PATH must name a durable SQLite file".to_owned());
         }
 
-        let signing_key = required(&values, "INGEST_SIGNING_KEY")?;
-        if auth::normalize_key(&signing_key).is_empty() {
+        let server_kind = match values.get("INGEST_SERVER_KIND").map(String::as_str) {
+            None | Some("cloud") => ServerKind::Cloud,
+            Some("dev") => ServerKind::Dev,
+            Some(_) => return Err("INGEST_SERVER_KIND must be dev or cloud".to_owned()),
+        };
+        let signing_key = if server_kind.require_keys() {
+            required(&values, "INGEST_SIGNING_KEY")?
+        } else {
+            values
+                .get("INGEST_SIGNING_KEY")
+                .cloned()
+                .unwrap_or_default()
+        };
+        // A configured key that is only its prefix is a mistake in either mode.
+        if (server_kind.require_keys() || !signing_key.is_empty())
+            && auth::normalize_key(&signing_key).is_empty()
+        {
             return Err("INGEST_SIGNING_KEY must not be empty".to_owned());
         }
 
@@ -186,6 +227,7 @@ impl Config {
         Ok(Self {
             listen_addr,
             sqlite_path: PathBuf::from(sqlite_path),
+            server_kind,
             signing_key,
             event_keys,
             valkey,
@@ -268,7 +310,7 @@ fn timeout(
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, parse_queue_workers};
+    use super::{Config, ServerKind, parse_queue_workers};
     use std::collections::HashMap;
 
     fn valid() -> HashMap<&'static str, &'static str> {
@@ -332,6 +374,29 @@ mod tests {
         values.insert("INGEST_EVENT_KEYS", "first-key, second-key,, ");
         let config = Config::from_pairs(values).unwrap();
         assert_eq!(config.event_keys, vec!["first-key", "second-key"]);
+    }
+
+    #[test]
+    fn only_a_dev_server_starts_without_a_signing_key() {
+        let mut values = valid();
+        assert_eq!(
+            Config::from_pairs(values.clone()).unwrap().server_kind,
+            ServerKind::Cloud
+        );
+        values.remove("INGEST_SIGNING_KEY");
+        assert_eq!(
+            Config::from_pairs(values.clone()).err().unwrap(),
+            "INGEST_SIGNING_KEY is required"
+        );
+        values.insert("INGEST_SERVER_KIND", "dev");
+        let config = Config::from_pairs(values.clone()).unwrap();
+        assert_eq!(config.server_kind, ServerKind::Dev);
+        assert!(config.signing_key.is_empty());
+        values.insert("INGEST_SERVER_KIND", "Dev");
+        assert_eq!(
+            Config::from_pairs(values).err().unwrap(),
+            "INGEST_SERVER_KIND must be dev or cloud"
+        );
     }
 
     #[test]

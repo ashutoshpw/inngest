@@ -26,8 +26,10 @@ pub struct SdkExecutionConfig {
     address_policy: AddressPolicy,
 }
 impl SdkExecutionConfig {
+    /// An empty key leaves requests unsigned, as Go's httpdriver does in a dev
+    /// server.
     pub fn new(signing_key: &[u8], address_policy: AddressPolicy) -> Result<Self, OwnedSdkError> {
-        if signing_key.is_empty() || signing_key.len() > 4096 {
+        if signing_key.len() > 4096 {
             return Err(OwnedSdkError::Configuration);
         }
         Ok(Self {

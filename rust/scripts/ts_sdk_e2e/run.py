@@ -630,6 +630,56 @@ def main() -> int:
             results["rest-api"] = "PASS" if good else f"FAIL {run}"
         except Exception as e:  # noqa: BLE001
             results["rest-api"] = f"FAIL {e}"
+        # The server shell (Go pkg/api): /health and the server kind header.
+        with urllib.request.urlopen(f"{svc}/health", timeout=5) as r:
+            shell = (r.headers["X-Inngest-Server-Kind"], r.read())
+        results["health"] = "PASS" if shell == ("cloud", b'{"status":200,"message":"OK"}\n') else f"FAIL {shell}"
+        # A dev server needs no keys: the SDK registers and runs unsigned, and
+        # any event key is taken.
+        try:
+            dsport, daport = free_port(), free_port()
+            dev = f"http://127.0.0.1:{dsport}"
+            dev_env = {k: v for k, v in env.items()
+                       if k not in ("INGEST_SIGNING_KEY", "INGEST_EVENT_KEYS") and not k.startswith("INGEST_VALKEY_")}
+            dev_env.update({
+                "INGEST_SERVER_KIND": "dev",
+                "INGEST_LISTEN_ADDR": f"127.0.0.1:{dsport}",
+                "INGEST_SQLITE_PATH": str(tmp / "dev.sqlite"),
+                # Its own database: the two servers must not share a queue.
+                "INGEST_REDIS_URI": f"redis://:{VALKEY_PASSWORD}@127.0.0.1:{vport}/1",
+            })
+            spawn([str(service_bin)], "dev-service", dev_env)
+            wait_for(lambda: http("GET", f"{dev}/ready")[0] == 200, "dev service ready", 15)
+            dev_node_env = {k: v for k, v in node_env.items() if not k.startswith("INNGEST_")}
+            dev_node_env.update({
+                "PORT": str(daport),
+                "INNGEST_DEV": dev,
+                "INNGEST_SERVE_ORIGIN": f"http://127.0.0.1:{daport}",
+            })
+            spawn(["node", str(HERE / "app.mjs")], "dev-app", dev_node_env)
+            wait_for(lambda: socket.create_connection(("127.0.0.1", daport), 0.2), "dev node app", 10)
+            status, raw = http("PUT", f"http://127.0.0.1:{daport}/api/inngest", key=None)
+            if status != 200:
+                raise RuntimeError(f"dev registration {status} {raw[:200]!r}")
+            status, raw = http("POST", f"{dev}/e/any-key", {"name": "e2e/multi", "data": {"n": 20}}, key=None)
+            if status != 200:
+                raise RuntimeError(f"dev event POST {status} {raw[:200]!r}")
+            dev_db = sqlite3.connect(f"file:{tmp / 'dev.sqlite'}?mode=ro", uri=True, timeout=2)
+
+            def dev_done():
+                # The app's cron function may run too; find the multi-step run.
+                for (blob,) in dev_db.execute("SELECT run_id FROM native_run_status"):
+                    s, body = http("GET", f"{dev}/native/v1/runs/{ulid(blob)}", key=None)
+                    j = json.loads(body)
+                    if s == 200 and j["status"] == "completed" and "second" in (j.get("output") or {}):
+                        return j
+                return None
+
+            out = wait_for(dev_done, "dev run", 30)["output"]
+            good = out == {"first": {"doubled": 40}, "second": {"total": 41}, "done": True}
+            results["dev-keyless"] = "PASS" if good else f"FAIL {out}"
+        except Exception as e:  # noqa: BLE001
+            results["dev-keyless"] = f"FAIL {e}"
 
         db.close()
         print()

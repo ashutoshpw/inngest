@@ -42,6 +42,7 @@ async fn service_dispatches_accepted_event_and_stops_on_shutdown() {
     let sqlite = dir.path().join("state.sqlite");
     let config = Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: inngest_service::ServerKind::Cloud,
         sqlite_path: sqlite.clone(),
         signing_key: "signkey-test-service".into(),
         event_keys: vec!["event-key".into()],
@@ -173,6 +174,7 @@ async fn stepless_run_completes_through_worker() {
     let sqlite = dir.path().join("state.sqlite");
     let config = Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: inngest_service::ServerKind::Cloud,
         sqlite_path: sqlite.clone(),
         signing_key: "signkey-test-service".into(),
         event_keys: vec!["event-key".into()],
@@ -350,6 +352,7 @@ impl Harness {
         let sqlite = dir.path().join("state.sqlite");
         let config = Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: inngest_service::ServerKind::Cloud,
             sqlite_path: sqlite.clone(),
             signing_key: "signkey-test-service".into(),
             event_keys: vec!["event-key".into()],
@@ -2900,6 +2903,7 @@ async fn due_cron_tick_runs_the_function_once_with_the_timer_event() {
     let sqlite = dir.path().join("state.sqlite");
     let config = Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: inngest_service::ServerKind::Cloud,
         sqlite_path: sqlite.clone(),
         signing_key: "signkey-test-service".into(),
         event_keys: vec!["event-key".into()],

@@ -10,7 +10,8 @@ pub fn authorized(headers: &HeaderMap, configured_key: &str) -> bool {
         return false;
     };
     let bytes = value.as_bytes();
-    if bytes.len() <= 7 || !bytes[..6].eq_ignore_ascii_case(b"BEARER") || bytes[6] != b' ' {
+    // Go authn.TokenFromHeader does not look at the seventh byte.
+    if bytes.len() <= 7 || !bytes[..6].eq_ignore_ascii_case(b"BEARER") {
         return false;
     }
     let Some(token) = value.get(7..) else {

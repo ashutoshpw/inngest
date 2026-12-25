@@ -2,7 +2,7 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use native_step_state::schedule::ScheduleSource;
@@ -33,14 +33,7 @@ struct RunStatus {
     error: Option<serde_json::Value>,
 }
 
-pub(super) async fn read(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(run_id): Path<String>,
-) -> Response {
-    if !state.is_authorized(&headers) {
-        return (StatusCode::UNAUTHORIZED, "Authentication failed\n").into_response();
-    }
+pub(super) async fn read(State(state): State<AppState>, Path(run_id): Path<String>) -> Response {
     let Some(run_bytes) = ulid_bytes(&run_id) else {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid run ID");
     };

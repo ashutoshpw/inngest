@@ -99,6 +99,7 @@ impl Service {
         let sqlite = dir.path().join("state.sqlite");
         let config = Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: inngest_service::ServerKind::Cloud,
             sqlite_path: sqlite.clone(),
             signing_key: SIGNING_KEY.into(),
             event_keys: vec!["event-key".into()],
@@ -204,12 +205,15 @@ async fn events_runs_and_functions_are_readable() {
     let service = Service::start(200, r#"{"hello":"world"}"#).await;
     let addr = service.addr;
 
-    // apiv1 routes sit behind authentication; a publicerr body answers.
+    // apiv1 routes sit behind Go's authn.SigningKeyMiddleware, which answers in
+    // plain text before any apiv1 handler runs.
     let denied = request(addr, "GET", "/v1/events", false, &Value::Null).await;
     assert_eq!(denied.status, 401);
-    assert_eq!(
-        denied.body,
-        json!({"error": "No auth found", "data": null, "status": 401})
+    assert_eq!(denied.body, Value::Null);
+    assert!(
+        denied
+            .headers
+            .contains("content-type: text/plain; charset=utf-8")
     );
 
     let empty = get(addr, "/v1/events").await;

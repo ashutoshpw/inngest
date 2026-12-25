@@ -183,6 +183,7 @@ impl Fixture {
         let db = Database::open(&store).await;
         let app = AppState::open(&Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: inngest_service::ServerKind::Cloud,
             sqlite_path: db.path.clone(),
             signing_key: "signkey-test-control".into(),
             event_keys: vec!["events".into()],
@@ -2147,6 +2148,7 @@ async fn historical_wire_row_remains_readable_but_controller_cannot_send() {
     sqlx::query("INSERT INTO native_operation_intents (operation_id,kind,run_id,source_kind,source_reference,source_outbox_id,schedule_sha256,operation_payload,operation_sha256,send_deadline_ms) VALUES (?,'claim',?,'schedule','1',1,?,?,?,?)").bind(&op.envelope().operation_id).bind(facts.run_id.as_slice()).bind(&facts.schedule_sha256).bind(bytes.as_slice()).bind(sha).bind(op.envelope().send_deadline_ms).execute(&db.pool).await.unwrap();
     let app = AppState::open(&Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: inngest_service::ServerKind::Cloud,
         sqlite_path: db.path.clone(),
         signing_key: "signkey-test-control".into(),
         event_keys: vec!["events".into()],

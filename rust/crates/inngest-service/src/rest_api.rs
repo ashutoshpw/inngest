@@ -11,7 +11,7 @@ use crate::{AppState, intake, signals::public_error};
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
@@ -87,10 +87,6 @@ fn write_response<T: Serialize>(data: &T, cache: Option<Duration>) -> Response {
         response.headers_mut().insert(header::CACHE_CONTROL, value);
     }
     response
-}
-
-fn authorize(state: &AppState, headers: &HeaderMap) -> Option<Response> {
-    (!state.is_authorized(headers)).then(|| public_error(StatusCode::UNAUTHORIZED, "No auth found"))
 }
 
 /// Go `ulid.Parse` (case-insensitive Crockford) into the stored blob.
@@ -188,12 +184,8 @@ fn event_view(row: &SqliteRow) -> Result<EventView, sqlx::Error> {
 /// `GET /v1/events` (Go `getEvents`).
 pub(crate) async fn list_events(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Some(denied) = authorize(&state, &headers) {
-        return denied;
-    }
     // Go: strconv.Atoi error is 0 (the default); util.Bound(limit, 1, MaxEvents).
     let mut limit = params
         .get("limit")
@@ -275,12 +267,8 @@ pub(crate) async fn list_events(
 /// `GET /v1/events/{eventID}` (Go `getEvent`).
 pub(crate) async fn get_event(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(event_id): Path<String>,
 ) -> Response {
-    if let Some(denied) = authorize(&state, &headers) {
-        return denied;
-    }
     let Some(id) = parse_ulid(&event_id) else {
         return public_error(
             StatusCode::BAD_REQUEST,
@@ -402,12 +390,8 @@ fn ensure_json(text: &str) -> Box<RawValue> {
 /// `GET /v1/events/{eventID}/runs` (Go `getEventRuns`).
 pub(crate) async fn event_runs(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(event_id): Path<String>,
 ) -> Response {
-    if let Some(denied) = authorize(&state, &headers) {
-        return denied;
-    }
     let Some(id) = parse_ulid(&event_id) else {
         return public_error(
             StatusCode::BAD_REQUEST,
@@ -447,14 +431,7 @@ async fn load_run(state: &AppState, id: &[u8; 16]) -> Result<RunView, sqlx::Erro
 
 /// `GET /v1/runs/{runID}` (Go `GetFunctionRun`). Go answers 500, not 404, when
 /// the run cannot be loaded.
-pub(crate) async fn get_run(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(run_id): Path<String>,
-) -> Response {
-    if let Some(denied) = authorize(&state, &headers) {
-        return denied;
-    }
+pub(crate) async fn get_run(State(state): State<AppState>, Path(run_id): Path<String>) -> Response {
     let Some(id) = parse_ulid(&run_id) else {
         return public_error(
             StatusCode::BAD_REQUEST,
@@ -561,12 +538,8 @@ async fn run_jobs(
 /// `GET /v1/runs/{runID}/jobs` (Go `GetFunctionRunJobs`).
 pub(crate) async fn get_run_jobs(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(run_id): Path<String>,
 ) -> Response {
-    if let Some(denied) = authorize(&state, &headers) {
-        return denied;
-    }
     let Some(id) = parse_ulid(&run_id) else {
         return public_error(
             StatusCode::BAD_REQUEST,
@@ -634,10 +607,7 @@ fn function_view(row: &SqliteRow) -> Result<FunctionView, sqlx::Error> {
 
 /// `GET /v1/functions`: every active function of an active app (Go sqlc
 /// `GetFunctions`), shaped like Go's per-app `GetAppFunctions` response.
-pub(crate) async fn list_functions(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(denied) = authorize(&state, &headers) {
-        return denied;
-    }
+pub(crate) async fn list_functions(State(state): State<AppState>) -> Response {
     let rows = sqlx::query(
         "SELECT functions.id, functions.app_id, functions.name, functions.slug,
                 functions.config, functions.created_at, functions.archived_at

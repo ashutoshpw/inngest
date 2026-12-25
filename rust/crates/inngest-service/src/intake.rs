@@ -90,20 +90,9 @@ impl FunctionSchedule {
 
 pub async fn accept(
     db: &SqlitePool,
-    event_keys: &[String],
-    event_key: &str,
     seed_header: Option<&str>,
     body: &[u8],
 ) -> Result<Value, IntakeError> {
-    if event_keys.is_empty() {
-        return Err(error(
-            503,
-            "event keys are required to process events securely",
-        ));
-    }
-    if event_key.is_empty() || !event_keys.iter().any(|configured| configured == event_key) {
-        return Err(error(401, "event key not found"));
-    }
     if body.len() > MAX_EVENT_BODY_BYTES {
         return Err(error(413, "event body exceeds the M2 size limit"));
     }

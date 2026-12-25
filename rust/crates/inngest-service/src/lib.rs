@@ -21,22 +21,22 @@ mod rest_api;
 mod run_status;
 pub mod schedule_dispatch;
 pub mod schedule_store;
+mod server;
 mod signals;
 mod singleton;
 mod terminal_retention;
 mod timeouts;
 mod valkey;
 
-pub use config::{Config, DEFAULT_QUEUE_WORKERS, ValkeyConfig, queue_workers_from_env};
+pub use config::{Config, DEFAULT_QUEUE_WORKERS, ServerKind, ValkeyConfig, queue_workers_from_env};
 pub use lifecycle::ShutdownContext;
 
 use axum::{
-    Json, Router,
+    Json,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State, rejection::BytesRejection},
+    extract::{Path, State, rejection::BytesRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -58,6 +58,7 @@ pub struct AppState {
     valkey: Arc<valkey::ValkeyProbe>,
     /// Opens the data connection of the queue reads (`/v1/runs/{id}/jobs`).
     valkey_config: ValkeyConfig,
+    server_kind: ServerKind,
     signing_key: Arc<String>,
     event_keys: Arc<Vec<String>>,
 }
@@ -110,6 +111,7 @@ async fn initialize_resources(
             .expect("startup Valkey connected above")
             .clone(),
         valkey_config: config.valkey.clone(),
+        server_kind: config.server_kind,
         signing_key: Arc::new(config.signing_key.clone()),
         event_keys: Arc::new(config.event_keys.clone()),
     })
@@ -201,41 +203,19 @@ impl AppState {
         Ok(state)
     }
 
-    pub fn router(&self) -> Router {
-        Router::new()
-            .route("/health", get(health))
-            .route("/native/v1/runs/{run_id}", get(run_status::read))
-            .route("/ready", get(readiness))
-            .route("/fn/register", post(register))
-            .route("/v1/signals", post(signals::receive))
-            .route("/v1/events", get(rest_api::list_events))
-            .route("/v1/events/{event_id}", get(rest_api::get_event))
-            .route("/v1/events/{event_id}/runs", get(rest_api::event_runs))
-            .route("/v1/runs/{run_id}", get(rest_api::get_run))
-            .route("/v1/runs/{run_id}/jobs", get(rest_api::get_run_jobs))
-            .route("/v1/functions", get(rest_api::list_functions))
-            .route("/v1/apps/{app_id}/functions", get(readback))
-            .route(
-                "/e/{event_key}",
-                post(accept_event).layer(DefaultBodyLimit::max(intake::MAX_EVENT_BODY_BYTES)),
-            )
-            .layer(DefaultBodyLimit::max(REGISTRATION_BODY_LIMIT))
-            .with_state(self.clone())
-    }
-
     pub async fn close(self) {
         self.valkey.close();
         self.db.close().await;
     }
 
     fn is_authorized(&self, headers: &HeaderMap) -> bool {
+        // Go authn.SigningKeyMiddleware skips when no key is configured, which
+        // only a dev server does.
+        if self.signing_key.is_empty() {
+            return self.server_kind == ServerKind::Dev;
+        }
         auth::authorized(headers, self.signing_key.as_str())
     }
-}
-
-#[derive(Serialize)]
-struct HealthResponse {
-    status: &'static str,
 }
 
 #[derive(Serialize)]
@@ -243,10 +223,6 @@ struct ReadinessResponse {
     status: &'static str,
     sqlite: bool,
     valkey: bool,
-}
-
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse { status: "ok" })
 }
 
 async fn readiness(State(state): State<AppState>) -> Response {
@@ -327,10 +303,7 @@ struct SyncReply {
     app_id: String,
 }
 
-async fn register(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if !state.is_authorized(&headers) {
-        return (StatusCode::UNAUTHORIZED, "Authentication failed\n").into_response();
-    }
+async fn register(State(state): State<AppState>, body: Bytes) -> Response {
     let request: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid JSON"),
@@ -1041,14 +1014,7 @@ struct FunctionReadback {
     executable: bool,
 }
 
-async fn readback(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(app_id): Path<String>,
-) -> Response {
-    if !state.is_authorized(&headers) {
-        return (StatusCode::UNAUTHORIZED, "Authentication failed\n").into_response();
-    }
+async fn readback(State(state): State<AppState>, Path(app_id): Path<String>) -> Response {
     let app = match sqlx::query(
         "SELECT id, name, sdk_language, sdk_version, framework, url, app_version
          FROM apps WHERE id = ? AND archived_at IS NULL LIMIT 1",
@@ -1174,6 +1140,10 @@ async fn accept_event(
     Path(event_key): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    // Go ReceiveEvent checks the keys before it reads the body.
+    if let Some(denied) = server::reject_event_key(&state, &event_key) {
+        return denied;
+    }
     let body = match body {
         Ok(body) => body,
         Err(rejection) => {
@@ -1199,7 +1169,7 @@ async fn accept_event(
     let seed = headers
         .get(intake::EVENT_ID_SEED_HEADER)
         .and_then(|value| value.to_str().ok());
-    match intake::accept(&state.db, &state.event_keys, &event_key, seed, &body).await {
+    match intake::accept(&state.db, seed, &body).await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(error) => {
             let status =
@@ -1290,7 +1260,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{body::to_bytes, http::Request};
     use std::{
@@ -1309,17 +1279,17 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    const SIGNING_KEY: &str = "signkey-test-0123456789abcdef";
-    const VALKEY_PASSWORD: &str = "m1-test-valkey-password";
+    pub(crate) const SIGNING_KEY: &str = "signkey-test-0123456789abcdef";
+    pub(crate) const VALKEY_PASSWORD: &str = "m1-test-valkey-password";
 
-    struct TestValkey {
+    pub(crate) struct TestValkey {
         address: SocketAddr,
         healthy: Arc<AtomicBool>,
         task: JoinHandle<()>,
     }
 
     impl TestValkey {
-        async fn start() -> Self {
+        pub(crate) async fn start() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let healthy = Arc::new(AtomicBool::new(true));
@@ -1340,7 +1310,7 @@ mod tests {
             }
         }
 
-        fn config(&self, password: &str) -> ValkeyConfig {
+        pub(crate) fn config(&self, password: &str) -> ValkeyConfig {
             ValkeyConfig {
                 host: self.address.ip().to_string(),
                 port: self.address.port(),
@@ -1445,6 +1415,7 @@ mod tests {
     ) -> AppState {
         let config = Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: crate::ServerKind::Cloud,
             sqlite_path: directory.path().join("m1.sqlite"),
             signing_key: SIGNING_KEY.to_owned(),
             event_keys,
@@ -2365,6 +2336,7 @@ mod tests {
         let database_path = directory.path().join("must-not-be-created.sqlite");
         let config = Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: crate::ServerKind::Cloud,
             sqlite_path: database_path.clone(),
             signing_key: SIGNING_KEY.to_owned(),
             event_keys: Vec::new(),
@@ -2404,7 +2376,7 @@ mod tests {
         assert_eq!(body["status"], 503);
         assert_eq!(
             body["error"],
-            "event keys are required to process events securely"
+            "Event keys are required to process events securely"
         );
         let after: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM apps), (SELECT COUNT(*) FROM functions),
@@ -3796,7 +3768,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-        assert!(response.contains(r#"{"status":"ok"}"#), "{response}");
+        assert!(
+            response.contains(r#"{"status":200,"message":"OK"}"#),
+            "{response}"
+        );
     }
 
     #[tokio::test]
@@ -4011,6 +3986,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let state = AppState::open(&Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: crate::ServerKind::Cloud,
             sqlite_path: directory.path().join("stalled.sqlite"),
             signing_key: SIGNING_KEY.to_owned(),
             event_keys: Vec::new(),
@@ -4202,6 +4178,7 @@ mod tests {
 
         let config = Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: crate::ServerKind::Cloud,
             sqlite_path: path.clone(),
             signing_key: SIGNING_KEY.to_owned(),
             event_keys: Vec::new(),
@@ -4228,6 +4205,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let config = Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: crate::ServerKind::Cloud,
             sqlite_path: directory.path().join("session.sqlite"),
             signing_key: SIGNING_KEY.to_owned(),
             event_keys: Vec::new(),
@@ -4305,6 +4283,7 @@ mod tests {
         let mut session = ServiceSession::new(stop.clone());
         let config = Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: crate::ServerKind::Cloud,
             sqlite_path: directory.path().join("session-cutoff.sqlite"),
             signing_key: SIGNING_KEY.to_owned(),
             event_keys: Vec::new(),

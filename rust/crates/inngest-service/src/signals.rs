@@ -5,7 +5,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -29,14 +29,7 @@ pub(crate) fn public_error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-pub(crate) async fn receive(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !state.is_authorized(&headers) {
-        return public_error(StatusCode::UNAUTHORIZED, "No auth found");
-    }
+pub(crate) async fn receive(State(state): State<AppState>, body: Bytes) -> Response {
     let request: ReceiveSignalRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => return public_error(StatusCode::BAD_REQUEST, "Invalid signal data"),

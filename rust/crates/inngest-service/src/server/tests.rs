@@ -1,0 +1,277 @@
+//! HTTP table tests of the server shell against Go's `pkg/api` responses.
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{HeaderMap, Method, Request, StatusCode, header},
+};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+use crate::{
+    AppState, Config, ServerKind,
+    tests::{SIGNING_KEY, TestValkey, VALKEY_PASSWORD},
+};
+
+const AUTH_FAILED: &str = "Authentication failed\n";
+const NO_KEYS: &str = concat!(
+    r#"{"status":503,"message":"","error":"Event keys are required to process events securely"}"#,
+    "\n"
+);
+const UNKNOWN_KEY: &str = concat!(
+    r#"{"status":401,"message":"","error":"Event key not found"}"#,
+    "\n"
+);
+const EVENT: &str = r#"{"name":"shell/test","data":{}}"#;
+
+/// Server kind, event keys, sent key, status, Go's error body.
+type KeyCase = (
+    ServerKind,
+    &'static [&'static str],
+    &'static str,
+    StatusCode,
+    Option<&'static str>,
+);
+
+struct Server {
+    state: AppState,
+    _valkey: TestValkey,
+    _directory: TempDir,
+}
+
+impl Server {
+    async fn start(server_kind: ServerKind, signing_key: &str, event_keys: &[&str]) -> Self {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = AppState::open(&Config {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind,
+            sqlite_path: directory.path().join("shell.sqlite"),
+            signing_key: signing_key.to_owned(),
+            event_keys: event_keys.iter().map(|key| (*key).to_owned()).collect(),
+            valkey: valkey.config(VALKEY_PASSWORD),
+        })
+        .await
+        .unwrap();
+        Self {
+            state,
+            _valkey: valkey,
+            _directory: directory,
+        }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::from(body.to_owned())).unwrap();
+        let response = self.state.router().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let body = to_bytes(body, 1 << 20).await.unwrap();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn health_is_gos_api_response_with_the_server_kind() {
+    for (kind, header_value) in [(ServerKind::Cloud, "cloud"), (ServerKind::Dev, "dev")] {
+        let server = Server::start(kind, SIGNING_KEY, &[]).await;
+        let (status, headers, body) = server.call(Method::GET, "/health", &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(headers["x-inngest-server-kind"], header_value);
+        assert_eq!(body, "{\"status\":200,\"message\":\"OK\"}\n");
+        server.state.close().await;
+    }
+}
+
+#[tokio::test]
+async fn unknown_paths_and_methods() {
+    let server = Server::start(ServerKind::Cloud, SIGNING_KEY, &[]).await;
+    for (method, uri, expected, text) in [
+        (
+            Method::GET,
+            "/nope",
+            StatusCode::NOT_FOUND,
+            "404 page not found\n",
+        ),
+        (
+            Method::POST,
+            "/e/",
+            StatusCode::NOT_FOUND,
+            "404 page not found\n",
+        ),
+        (Method::GET, "/e/key", StatusCode::METHOD_NOT_ALLOWED, ""),
+        (Method::POST, "/health", StatusCode::METHOD_NOT_ALLOWED, ""),
+    ] {
+        let (status, headers, body) = server.call(method, uri, &[], "").await;
+        assert_eq!((status, body.as_str()), (expected, text), "{uri}");
+        assert_eq!(headers["x-inngest-server-kind"], "cloud", "{uri}");
+    }
+    server.state.close().await;
+}
+
+#[tokio::test]
+async fn cors_mirrors_the_origin_and_answers_preflights() {
+    let server = Server::start(ServerKind::Cloud, SIGNING_KEY, &["key"]).await;
+    let origin = ("origin", "https://app.example.com");
+
+    // A preflight carries no credentials and never reaches auth or a handler.
+    for uri in ["/fn/register", "/e/key", "/v1/events", "/nope"] {
+        let (status, headers, body) = server
+            .call(
+                Method::OPTIONS,
+                uri,
+                &[
+                    origin,
+                    ("access-control-request-method", "POST"),
+                    ("access-control-request-headers", "authorization,x-custom"),
+                ],
+                "",
+            )
+            .await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""), "{uri}");
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin.1);
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_ALLOW_HEADERS],
+            "authorization,x-custom"
+        );
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_ALLOW_METHODS],
+            "GET,POST,PUT,DELETE,OPTIONS"
+        );
+        assert_eq!(headers[header::ACCESS_CONTROL_MAX_AGE], "3600");
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        // Go's cors handler runs before the server kind middleware.
+        assert!(!headers.contains_key("x-inngest-server-kind"), "{uri}");
+    }
+
+    let (status, headers, _) = server.call(Method::GET, "/health", &[origin], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin.1);
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+        "link,mcp-session-id"
+    );
+    let (_, headers, _) = server.call(Method::GET, "/health", &[], "").await;
+    assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    server.state.close().await;
+}
+
+#[tokio::test]
+async fn signing_key_routes_answer_gos_401() {
+    let server = Server::start(ServerKind::Cloud, SIGNING_KEY, &[]).await;
+    let routes = [
+        (Method::POST, "/fn/register"),
+        (Method::POST, "/v1/signals"),
+        (Method::GET, "/v1/events"),
+        (Method::GET, "/v1/events/x"),
+        (Method::GET, "/v1/events/x/runs"),
+        (Method::GET, "/v1/runs/x"),
+        (Method::GET, "/v1/runs/x/jobs"),
+        (Method::GET, "/v1/functions"),
+        (Method::GET, "/v1/apps/x/functions"),
+        (Method::GET, "/native/v1/runs/x"),
+    ];
+    for (method, uri) in routes {
+        for authorization in [None, Some("Bearer signkey-test-wrong"), Some("Bearer ")] {
+            let headers: Vec<_> = authorization
+                .iter()
+                .map(|value| ("authorization", *value))
+                .collect();
+            let (status, headers, body) = server.call(method.clone(), uri, &headers, "").await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::UNAUTHORIZED, AUTH_FAILED),
+                "{uri} {authorization:?}"
+            );
+            assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(headers["x-inngest-server-kind"], "cloud");
+        }
+    }
+    let bearer = format!("bearer {SIGNING_KEY}");
+    let (status, _, _) = server
+        .call(
+            Method::GET,
+            "/v1/functions",
+            &[("authorization", &bearer)],
+            "",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    server.state.close().await;
+}
+
+#[tokio::test]
+async fn a_dev_server_without_keys_needs_no_auth_and_takes_any_event_key() {
+    let server = Server::start(ServerKind::Dev, "", &[]).await;
+    let (status, _, _) = server.call(Method::GET, "/v1/functions", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = server.call(Method::POST, "/e/anything", &[], EVENT).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    server.state.close().await;
+}
+
+#[tokio::test]
+async fn event_key_errors_follow_require_keys() {
+    let cases: [KeyCase; 6] = [
+        (
+            ServerKind::Cloud,
+            &[],
+            "key",
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(NO_KEYS),
+        ),
+        (
+            ServerKind::Cloud,
+            &["key"],
+            "other",
+            StatusCode::UNAUTHORIZED,
+            Some(UNKNOWN_KEY),
+        ),
+        (
+            ServerKind::Cloud,
+            &["a", "key"],
+            "key",
+            StatusCode::OK,
+            None,
+        ),
+        (ServerKind::Dev, &[], "key", StatusCode::OK, None),
+        (
+            ServerKind::Dev,
+            &["key"],
+            "other",
+            StatusCode::UNAUTHORIZED,
+            Some(UNKNOWN_KEY),
+        ),
+        (ServerKind::Dev, &["key"], "key", StatusCode::OK, None),
+    ];
+    for (kind, keys, key, expected, error) in cases {
+        let server = Server::start(kind, SIGNING_KEY, keys).await;
+        let (status, headers, body) = server
+            .call(Method::POST, &format!("/e/{key}"), &[], EVENT)
+            .await;
+        assert_eq!(status, expected, "{kind:?} {keys:?} {key} {body}");
+        if let Some(error) = error {
+            assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+            assert_eq!(body, error);
+            // Go checks the key before it reads the body.
+            let (status, _, body) = server
+                .call(Method::POST, &format!("/e/{key}"), &[], "not json")
+                .await;
+            assert_eq!((status, body.as_str()), (expected, error));
+        }
+        server.state.close().await;
+    }
+}

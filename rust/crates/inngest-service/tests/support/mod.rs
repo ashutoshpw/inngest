@@ -117,6 +117,7 @@ impl Database {
         let path = dir.path().join("state.sqlite");
         let state = AppState::open(&Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: inngest_service::ServerKind::Cloud,
             sqlite_path: path.clone(),
             signing_key: "signkey-test-dispatch".into(),
             event_keys: vec!["events".into()],
