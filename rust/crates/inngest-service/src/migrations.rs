@@ -338,7 +338,6 @@ async fn migrate_native_locked(
     }
     validate_schema(transaction, 5, Some(latest_native_version())).await?;
     crate::terminal_retention::validate_storage(transaction).await?;
-    crate::runtime_accounting::validate_storage(transaction).await?;
     validate_prepared_witnesses(transaction).await?;
     crate::operation_store::validate_stored_operations(transaction)
         .await

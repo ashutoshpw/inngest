@@ -112,3 +112,9 @@ in a printed map is random, ours is sorted; after the retries of a failed
 interpolation Go leaves the run waiting, here it fails; compile error text is
 not cel-go's; the waitForEvent opts in history are not rewritten; matching is
 one evaluation per pending pause, not Go's aggregate tree.
+
+## 2026-12-25: R004 remove dead runtime_accounting module
+
+`inngest-service/src/runtime_accounting.rs` had no runtime writer, only its own
+tests and a startup check of its (always empty) tables. The module, those tests
+and the check are gone. Migration 6 SQL stays, so the schema is unchanged.

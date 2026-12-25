@@ -16,7 +16,6 @@ mod pause;
 mod registration_url;
 mod rest_api;
 mod run_status;
-mod runtime_accounting;
 pub mod schedule_dispatch;
 pub mod schedule_store;
 mod signals;
