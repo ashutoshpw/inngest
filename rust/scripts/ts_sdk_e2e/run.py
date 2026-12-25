@@ -414,6 +414,47 @@ def main() -> int:
             except Exception as e:  # noqa: BLE001
                 results[name] = f"FAIL {e}"
 
+        # Event API (Go ReceiveEvent): the SDK's send([..]) gets one ID per event
+        # in order, each event runs, and sessions reach the function. In a batch
+        # with a rejected event the others are still handled.
+        def outputs_of(ids: list[str]) -> list[object]:
+            def finished(event_id: str):
+                s, body = http("GET", f"{svc}/v1/events/{event_id}/runs")
+                data = json.loads(body).get("data") if s == 200 else None
+                return data[0] if data and data[0]["status"] == "Completed" else None
+            return [wait_for(lambda: finished(i), f"run of event {i}", 30)["output"] for i in ids]
+
+        try:
+            before = set(run_ids())
+            send("e2e/fan-out", {})
+            rid = wait_for(lambda: min(set(run_ids()) - before, default=None), "run creation", 15)
+
+            def sent():
+                s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
+                j = json.loads(body)
+                return j if s == 200 and j["status"] in ("completed", "failed") else None
+            ids = wait_for(sent, "fan-out terminal", 30)["output"]
+            got = outputs_of(ids)
+            want = [{"i": 0, "sessions": None}, {"i": 1, "sessions": {"conversation": "c-1"}},
+                    {"i": 2, "sessions": None}]
+            results["send-many"] = "PASS" if got == want else f"FAIL {ids} {got}"
+        except Exception as e:  # noqa: BLE001
+            results["send-many"] = f"FAIL {e}"
+        try:
+            status, raw = http("POST", f"{svc}/e/{EVENT_KEY}", [
+                {"name": "e2e/fan-in", "data": {"i": 3}},
+                {"name": "inngest/function.finished", "data": {}},
+                {"name": "e2e/fan-in", "data": {"i": 4}},
+            ], key=None)
+            reply = json.loads(raw)
+            ids = reply["ids"]
+            good = (status == 400 and reply["status"] == 400 and len(ids) == 3 and ids[1] == ""
+                    and reply["error"] == "event name is reserved for internal use: inngest/function.finished"
+                    and [o["i"] for o in outputs_of([ids[0], ids[2]])] == [3, 4])
+            results["send-partial"] = "PASS" if good else f"FAIL {status} {reply}"
+        except Exception as e:  # noqa: BLE001
+            results["send-partial"] = f"FAIL {e}"
+
         def two_runs(name: str, event: str, ok) -> None:
             """Two events at once; both runs complete and `ok(outputs)` holds."""
             try:

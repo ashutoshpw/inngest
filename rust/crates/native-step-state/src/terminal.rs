@@ -562,6 +562,7 @@ impl InternalSourceV2 {
                 ts: e.ts,
                 v: None,
                 user: json!({}),
+                meta: None,
             },
             received_at_ms: self.received_at_ms,
             scheduled_at_ms: self.scheduled_at_ms,

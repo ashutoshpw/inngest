@@ -7,16 +7,20 @@ use native_step_state::{
     schedule::{ScheduleEvent, ScheduleFunction, ScheduleSourceV1},
 };
 use serde::Serialize;
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Number, Value, json};
 use sqlx::{Connection, Row, Sqlite, SqliteConnection, SqlitePool};
 use std::{
-    collections::HashSet,
-    fmt,
+    borrow::Cow,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const MAX_EVENT_BODY_BYTES: usize = 64 * 1024;
+use axum::body::Bytes;
+
+use crate::{eventstream, inbound};
+
+/// Go bounds each event but not the request; the body is buffered here, so it
+/// is bounded too.
+pub const MAX_EVENT_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const EVENT_ID_SEED_HEADER: &str = "x-inngest-event-id-seed";
 const ACCOUNT_ID: &str = "00000000-0000-4000-a000-000000000000";
 pub(crate) const WORKSPACE_ID: &str = "00000000-0000-4000-b000-000000000000";
@@ -31,29 +35,46 @@ const GO_BASE64: GeneralPurpose = GeneralPurpose::new(
 #[derive(Debug)]
 pub struct IntakeError {
     pub status: u16,
-    pub message: &'static str,
+    pub message: Cow<'static, str>,
 }
 
+/// Go `apiutil.EventAPIResponse`.
 #[derive(Serialize)]
-struct EventResponse {
-    ids: [String; 1],
-    status: u16,
+pub struct EventResponse {
+    /// One entry per event, in order; empty for each event that failed.
+    pub ids: Vec<String>,
+    pub status: u16,
+    /// The first failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
-#[derive(Serialize)]
-struct EventErrorResponse {
-    ids: [&'static str; 1],
-    status: u16,
-    error: &'static str,
+impl EventResponse {
+    /// A request refused as a whole.
+    pub fn refused(status: u16, message: &str) -> Self {
+        Self {
+            ids: vec![String::new()],
+            status,
+            error: Some(message.to_owned()),
+        }
+    }
+
+    fn fail(&mut self, status: u16, message: impl Into<String>) {
+        if self.error.is_none() {
+            self.status = status;
+            self.error = Some(message.into());
+        }
+    }
 }
 
-struct EventInput {
-    external_id: String,
-    name: String,
-    data: Value,
-    user: Value,
-    version: Option<String>,
-    timestamp_ms: i64,
+pub(crate) struct EventInput {
+    pub(crate) external_id: String,
+    pub(crate) name: String,
+    pub(crate) data: Value,
+    pub(crate) user: Value,
+    pub(crate) version: Option<String>,
+    pub(crate) timestamp_ms: i64,
+    pub(crate) sessions: inbound::Sessions,
 }
 
 pub(crate) struct FunctionSchedule {
@@ -88,40 +109,74 @@ impl FunctionSchedule {
     }
 }
 
-pub async fn accept(
+/// Go `API.ReceiveEvent` after its key checks: every event is handled, even
+/// when an earlier one fails. A body or event that cannot be decoded ends the
+/// request.
+pub async fn receive(
     db: &SqlitePool,
     seed_header: Option<&str>,
-    body: &[u8],
-) -> Result<Value, IntakeError> {
-    if body.len() > MAX_EVENT_BODY_BYTES {
-        return Err(error(413, "event body exceeds the M2 size limit"));
+    content_type: &str,
+    body: &Bytes,
+) -> EventResponse {
+    let parsed = eventstream::parse(body, content_type, eventstream::MAX_EVENT_SIZE).await;
+    let mut response = EventResponse {
+        ids: Vec::with_capacity(parsed.items.len().max(1)),
+        status: 200,
+        error: None,
+    };
+    let mut decoded_all = true;
+    for (position, item) in parsed.items.iter().enumerate() {
+        response.ids.push(String::new());
+        let event = match inbound::decode(item) {
+            Ok(event) => event,
+            Err(message) => {
+                response.fail(400, message);
+                decoded_all = false;
+                break;
+            }
+        };
+        // Go numbers a request's events from 1 when seeding their IDs.
+        let index = u32::try_from(position + 1).unwrap_or(u32::MAX);
+        let accepted = match inbound::normalize(event) {
+            Ok(event) => accept(db, seed_header, index, event).await,
+            Err(failed) => Err(failed),
+        };
+        match accepted {
+            Ok(id) => response.ids[position] = id,
+            Err(failed) => response.fail(failed.status, failed.message),
+        }
     }
+    if decoded_all && let Some(message) = parsed.error {
+        response.fail(400, message);
+    }
+    if response.ids.is_empty() {
+        response.ids.push(String::new());
+    }
+    response
+}
 
+/// Stores one event and schedules its runs, returning its internal ID.
+async fn accept(
+    db: &SqlitePool,
+    seed_header: Option<&str>,
+    index: u32,
+    mut event: EventInput,
+) -> Result<String, IntakeError> {
     let now_ms = now_millis().ok_or_else(|| error(500, "could not read system clock"))?;
-    let mut event = parse_event(body)?;
-    let seeded_id = seeded_ulid(seed_header);
-    let internal_id = match seeded_id {
+    let internal_id = match seeded_ulid(seed_header, index) {
         Some(id) => id,
         None => random_ulid(now_ms)?,
     };
     let internal_id_text = ulid_string(&internal_id);
-    event.timestamp_ms = if event.timestamp_ms == 0 {
-        now_ms
-    } else {
-        event.timestamp_ms
-    };
+    if event.timestamp_ms == 0 {
+        event.timestamp_ms = now_ms;
+    }
 
     // Go's NewBaseTrackedEvent fills an omitted external event ID with the
     // internal ULID before storing or publishing the tracked event.
     if event.external_id.is_empty() {
         event.external_id = internal_id_text.clone();
     }
-    let response = EventResponse {
-        ids: [internal_id_text.clone()],
-        status: 200,
-    };
-    let response_value = serde_json::to_value(&response)
-        .map_err(|_| error(500, "could not encode event response"))?;
     let mut connection = db
         .acquire()
         .await
@@ -152,7 +207,7 @@ pub async fn accept(
         .commit()
         .await
         .map_err(|_| error(500, "could not commit event transaction"))?;
-    Ok(response_value)
+    Ok(internal_id_text)
 }
 
 /// Stores an accepted event and consumes the pauses it satisfies (Go:
@@ -207,6 +262,9 @@ fn event_map(event: &EventInput) -> Value {
     map.insert("ts".into(), Value::Number(event.timestamp_ms.into()));
     if let Some(version) = &event.version {
         map.insert("v".into(), Value::String(version.clone()));
+    }
+    if let Some(meta) = session_meta(&event.sessions) {
+        map.insert("meta".into(), meta);
     }
     Value::Object(map)
 }
@@ -396,6 +454,7 @@ async fn schedule_runs(
                 ts: event.timestamp_ms,
                 v: event.version.clone(),
                 user: event.user.clone(),
+                meta: session_meta(&event.sessions),
             },
             received_at_ms: now_ms,
             scheduled_at_ms: match origin {
@@ -537,6 +596,7 @@ pub(crate) async fn schedule_cron(
         user: Value::Object(Map::new()),
         version: None,
         timestamp_ms: tick.fire_at_ms,
+        sessions: Default::default(),
     };
     record_event(transaction, &internal_id, &event, now_ms).await?;
     schedule_runs(
@@ -568,7 +628,16 @@ fn event_from_map(event: &Value, now_ms: i64) -> EventInput {
         user: event.get("user").cloned().unwrap_or(Value::Null),
         version: event.get("v").and_then(Value::as_str).map(str::to_owned),
         timestamp_ms: event.get("ts").and_then(Value::as_i64).unwrap_or(now_ms),
+        sessions: event
+            .pointer("/meta/sessions")
+            .and_then(|sessions| serde_json::from_value(sessions.clone()).ok())
+            .unwrap_or_default(),
     }
+}
+
+/// Go `Event.Meta` as expressions and the SDK see it: absent without sessions.
+fn session_meta(sessions: &inbound::Sessions) -> Option<Value> {
+    (!sessions.is_empty()).then(|| json!({"sessions": sessions}))
 }
 
 /// Go `handleDebounce` -> `Schedule` with `PreventDebounce` and
@@ -670,6 +739,7 @@ async fn schedule_batch(
                     ts: event.timestamp_ms,
                     v: event.version,
                     user: event.user,
+                    meta: session_meta(&event.sessions),
                 },
             }
         })
@@ -837,6 +907,7 @@ pub(crate) async fn publish_invoke(
         user,
         version: payload.v.clone(),
         timestamp_ms: payload.ts.unwrap_or(now_ms),
+        sessions: Default::default(),
     };
     record_event(&mut transaction, &internal_id, &event, now_ms).await?;
 
@@ -894,6 +965,7 @@ pub(crate) async fn publish_invoke(
             user: Value::Object(Map::new()),
             version: None,
             timestamp_ms: now_ms,
+            sessions: Default::default(),
         };
         record_event(&mut transaction, &failed_id, &failed, now_ms).await?;
     }
@@ -1243,183 +1315,9 @@ pub(crate) fn wildcard_patterns(event_name: &str) -> Vec<String> {
     patterns
 }
 
-fn parse_event(body: &[u8]) -> Result<EventInput, IntakeError> {
-    reject_duplicate_event_keys(body)?;
-    let raw: Value = serde_json::from_slice(body).map_err(|_| error(400, "invalid event JSON"))?;
-    let object = raw
-        .as_object()
-        .ok_or_else(|| error(400, "event must be a JSON object"))?;
-    let name = event_field(object, "name")?
-        .and_then(Value::as_str)
-        .ok_or_else(|| error(400, "event name is required"))?;
-    if name.is_empty() || name.contains('\0') {
-        return Err(error(406, "event name is invalid"));
-    }
-    if name
-        .chars()
-        .take("inngest/".len())
-        // Go unicode.ToLower maps U+0130 to ASCII i (CaseRanges delta -199).
-        // It is the only non-ASCII source for this prefix's characters; unlike
-        // strings.ToLower, JSON field folding must not admit dotted-I aliases.
-        .map(|character| match character {
-            'İ' => 'i',
-            other => other.to_ascii_lowercase(),
-        })
-        .eq("inngest/".chars())
-    {
-        return Err(error(400, "event name is reserved for internal use"));
-    }
-    let mut data = event_field(object, "data")?
-        .and_then(Value::as_object)
-        .cloned()
-        .ok_or_else(|| error(400, "event data must be a JSON object"))?;
-    data.remove("_inngest");
-    let mut data = Value::Object(data);
-    let mut user = match event_field(object, "user")? {
-        None | Some(Value::Null) => Value::Object(Map::new()),
-        Some(Value::Object(user)) => Value::Object(user.clone()),
-        Some(_) => return Err(error(400, "event user must be a JSON object")),
-    };
-    // Go decodes Event.Data and Event.User into map[string]any, so every JSON
-    // number becomes float64 before the event is stored.
-    normalize_go_numbers(&mut data);
-    normalize_go_numbers(&mut user);
-    let version = match event_field(object, "v")? {
-        None | Some(Value::Null) => None,
-        Some(Value::String(version)) if !version.is_empty() => Some(version.clone()),
-        Some(Value::String(_)) => None,
-        Some(_) => return Err(error(400, "event version must be a string")),
-    };
-    let timestamp_ms = match event_field(object, "ts")? {
-        None | Some(Value::Null) => 0,
-        Some(value) => value
-            .as_i64()
-            .ok_or_else(|| error(400, "event timestamp must be an integer"))?,
-    };
-    if timestamp_ms != 0 && !(315_532_800_000..=4_102_444_800_000).contains(&timestamp_ms) {
-        return Err(error(406, "event timestamp is outside the supported range"));
-    }
-    reject_sessions_metadata(object)?;
-    let external_id = match event_field(object, "id")? {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(id)) => id.clone(),
-        Some(_) => return Err(error(400, "event id must be a string")),
-    };
-
-    Ok(EventInput {
-        external_id,
-        name: name.to_owned(),
-        data,
-        user,
-        version,
-        timestamp_ms,
-    })
-}
-
-fn reject_duplicate_event_keys(body: &[u8]) -> Result<(), IntakeError> {
-    // accept checks the 64 KiB body cap before this preflight. Scan only the
-    // event and direct meta objects before Value discards duplicate keys. Go
-    // decodes repeated schema fields in order (including merges and sticky
-    // type errors), which this bounded M2 profile deliberately does not admit.
-    struct ObjectGuard<'a> {
-        event: bool,
-        duplicate: &'a mut bool,
-    }
-
-    impl<'de> DeserializeSeed<'de> for ObjectGuard<'_> {
-        type Value = ();
-
-        fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-            deserializer.deserialize_any(self)
-        }
-    }
-
-    impl<'de> Visitor<'de> for ObjectGuard<'_> {
-        type Value = ();
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an event or metadata object")
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            let mut keys = HashSet::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if !keys.insert(key.clone()) {
-                    *self.duplicate = true;
-                    return Err(de::Error::custom("duplicate event object key"));
-                }
-                if self.event && go_field_matches(&key, "meta") {
-                    map.next_value_seed(ObjectGuard {
-                        event: false,
-                        duplicate: self.duplicate,
-                    })?;
-                } else {
-                    // Arbitrary user maps retain Go map[string]any's ordinary
-                    // duplicate-key behavior; do not impose a recursive ban.
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-            Ok(())
-        }
-    }
-
-    let mut duplicate = false;
-    let mut deserializer = serde_json::Deserializer::from_slice(body);
-    let result = ObjectGuard {
-        event: true,
-        duplicate: &mut duplicate,
-    }
-    .deserialize(&mut deserializer)
-    .and_then(|()| deserializer.end());
-    result.map_err(|_| {
-        if duplicate {
-            error(
-                400,
-                "duplicate event object keys are outside the M2 profile",
-            )
-        } else {
-            error(400, "invalid event JSON")
-        }
-    })
-}
-
-// All event field tags are ASCII. For an ASCII target, Go's encoding/json
-// foldName (unicode.SimpleFold) adds only long-s and Kelvin sign to ASCII
-// case folding; Unicode lowercasing would admit other, unrelated spellings.
-fn go_field_matches(field: &str, ascii_tag: &str) -> bool {
-    field
-        .chars()
-        .map(|character| match character {
-            'ſ' => 'S',
-            'K' => 'K',
-            other => other.to_ascii_uppercase(),
-        })
-        .eq(ascii_tag
-            .chars()
-            .map(|character| character.to_ascii_uppercase()))
-}
-
-fn event_field<'a>(
-    object: &'a Map<String, Value>,
-    tag: &str,
-) -> Result<Option<&'a Value>, IntakeError> {
-    let mut matches = object
-        .iter()
-        .filter(|(field, _)| go_field_matches(field, tag));
-    let value = matches.next().map(|(_, value)| value);
-    // Preflight already rejected exact duplicates. Value still loses order
-    // between distinct aliases; reject rather than changing Go's result.
-    if matches.next().is_some() {
-        return Err(error(400, "ambiguous event field aliases"));
-    }
-    Ok(value)
-}
-
-fn seeded_ulid(header: Option<&str>) -> Option<[u8; 16]> {
+/// Go `event.SeededIDFromString` and `SeededID.ToULID`: `index` varies the
+/// entropy so one seed header names every event of a request.
+fn seeded_ulid(header: Option<&str>, index: u32) -> Option<[u8; 16]> {
     let header = header?;
     let (millis, encoded_entropy) = header.split_once(',')?;
     if encoded_entropy.contains(',') {
@@ -1437,7 +1335,7 @@ fn seeded_ulid(header: Option<&str>) -> Option<[u8; 16]> {
         return None;
     }
     let tail = u32::from_be_bytes(entropy[6..10].try_into().ok()?);
-    entropy[6..10].copy_from_slice(&tail.wrapping_add(1).to_be_bytes());
+    entropy[6..10].copy_from_slice(&tail.wrapping_add(index).to_be_bytes());
     let mut id = [0_u8; 16];
     id[0] = (millis >> 40) as u8;
     id[1] = (millis >> 32) as u8;
@@ -1449,7 +1347,7 @@ fn seeded_ulid(header: Option<&str>) -> Option<[u8; 16]> {
     Some(id)
 }
 
-fn normalize_go_numbers(value: &mut Value) {
+pub(crate) fn normalize_go_numbers(value: &mut Value) {
     match value {
         Value::Number(number) => {
             if let Some(normalized) = number.as_f64().and_then(Number::from_f64) {
@@ -1468,30 +1366,6 @@ fn normalize_go_numbers(value: &mut Value) {
         }
         Value::Null | Value::Bool(_) | Value::String(_) => {}
     }
-}
-
-fn reject_sessions_metadata(event: &Map<String, Value>) -> Result<(), IntakeError> {
-    for (key, value) in event {
-        if !go_field_matches(key, "meta") || value.is_null() {
-            continue;
-        }
-        let metadata = value
-            .as_object()
-            .ok_or_else(|| error(400, "event metadata must be an object"))?;
-        for (field, sessions) in metadata {
-            if !["sessions", "propagated_sessions"]
-                .iter()
-                .any(|candidate| go_field_matches(field, candidate))
-                || sessions.is_null()
-            {
-                continue;
-            }
-            if sessions.as_object().is_none_or(|map| !map.is_empty()) {
-                return Err(error(406, "event sessions are outside the M2 profile"));
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn random_ulid(now_ms: i64) -> Result<[u8; 16], IntakeError> {
@@ -1587,97 +1461,58 @@ pub(crate) fn now_millis() -> Option<i64> {
     .ok()
 }
 
-fn error(status: u16, message: &'static str) -> IntakeError {
-    IntakeError { status, message }
-}
-
-pub fn error_response(error: &IntakeError) -> Value {
-    serde_json::to_value(EventErrorResponse {
-        ids: [""],
-        status: error.status,
-        error: error.message,
-    })
-    .expect("event error response is serializable")
+pub(crate) fn error(status: u16, message: impl Into<Cow<'static, str>>) -> IntakeError {
+    IntakeError {
+        status,
+        message: message.into(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_event, seeded_ulid, sqlite_timestamp, ulid_string};
+    use super::{seeded_ulid, sqlite_timestamp, ulid_string};
 
     #[test]
     fn seeded_ulid_matches_go_entropy_increment_and_binary_string() {
-        let bytes = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA==")).unwrap();
+        let bytes = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA=="), 1).unwrap();
         assert_eq!(ulid_string(&bytes), "01JQDAE4RQF8MBCR55T5AK4KXS");
+    }
+
+    /// Go `pkg/event/id_test.go`.
+    #[test]
+    fn seeded_ulids_of_one_request_are_unique() {
+        let ids: std::collections::HashSet<_> = (0..5_000)
+            .map(|index| seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA=="), index).unwrap())
+            .collect();
+        assert_eq!(ids.len(), 5_000);
     }
 
     #[test]
     fn invalid_seed_falls_back_to_a_new_internal_id() {
-        assert!(seeded_ulid(Some("0,eii2YKXRVTJPuA==")).is_none());
-        assert!(seeded_ulid(Some("1743130137367,not-base64")).is_none());
+        for seed in [
+            "",
+            "0,eii2YKXRVTJPuA==",
+            "-1,eii2YKXRVTJPuA==",
+            "1743130137367,not-base64",
+            "1743130137367,AAAAAAAAAAAA",
+            "1743130137367,AAAAAAAAAAAAAAA=",
+        ] {
+            assert!(seeded_ulid(Some(seed), 0).is_none(), "{seed}");
+        }
     }
 
     #[test]
     fn seeded_ulid_ignores_base64_line_breaks_like_go() {
-        let plain = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA==")).unwrap();
-        let wrapped = seeded_ulid(Some("1743130137367,eii2\nYKXRVT\rJPuA==")).unwrap();
+        let plain = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA=="), 1).unwrap();
+        let wrapped = seeded_ulid(Some("1743130137367,eii2\nYKXRVT\rJPuA=="), 1).unwrap();
         assert_eq!(wrapped, plain);
     }
 
     #[test]
     fn seeded_ulid_accepts_go_noncanonical_trailing_base64_bits() {
-        let canonical = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA==")).unwrap();
-        let noncanonical = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuB==")).unwrap();
+        let canonical = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA=="), 1).unwrap();
+        let noncanonical = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuB=="), 1).unwrap();
         assert_eq!(noncanonical, canonical);
-    }
-
-    #[test]
-    fn reserved_internal_event_prefix_is_case_insensitive() {
-        let error = parse_event(br#"{"name":"InNgEsT/internal","data":{}}"#)
-            .err()
-            .unwrap();
-        assert_eq!(error.status, 400);
-    }
-
-    #[test]
-    fn event_normalization_ignores_reserved_data_and_applies_go_defaults() {
-        let first =
-            parse_event(br#"{"name":"x","data":{"_inngest":{"internal":true},"b":2,"a":1}}"#)
-                .unwrap();
-        let retry =
-            parse_event(br#"{"data":{"a":1,"b":2},"name":"x","ts":0,"user":null}"#).unwrap();
-        assert_eq!(first.data, retry.data);
-        assert_eq!(first.user, retry.user);
-        assert_eq!(first.timestamp_ms, 0);
-        assert_eq!(retry.timestamp_ms, 0);
-    }
-
-    #[test]
-    fn event_numbers_use_go_float64_semantics() {
-        let integer = parse_event(br#"{"name":"x","data":{"n":1}}"#).unwrap();
-        let decimal = parse_event(br#"{"name":"x","data":{"n":1.0}}"#).unwrap();
-        assert_eq!(integer.data, decimal.data);
-
-        let rounded = parse_event(br#"{"name":"x","data":{"n":9007199254740992}}"#).unwrap();
-        let unrepresentable =
-            parse_event(br#"{"name":"x","data":{"n":9007199254740993}}"#).unwrap();
-        assert_eq!(rounded.data, unrepresentable.data);
-
-        let rounded_decimal =
-            parse_event(br#"{"name":"x","data":{"n":9007199254740993.0}}"#).unwrap();
-        assert_eq!(unrepresentable.data, rounded_decimal.data);
-    }
-
-    #[test]
-    fn rejects_go_case_insensitive_session_metadata_aliases() {
-        for body in [
-            br#"{"name":"x","data":{},"meta":{"Sessions":{"tenant":"s"}}}"#.as_slice(),
-            br#"{"name":"x","data":{},"Meta":{"PROPAGATED_SESSIONS":{"tenant":"s"}}}"#.as_slice(),
-            br#"{"name":"x","data":{},"meta":{"sessions":{},"Sessions":{"tenant":"s"}}}"#
-                .as_slice(),
-        ] {
-            let error = parse_event(body).err().unwrap();
-            assert_eq!(error.status, 406);
-        }
     }
 
     #[test]

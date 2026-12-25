@@ -3,11 +3,13 @@ mod batch;
 mod config;
 mod cron;
 mod debounce;
+mod eventstream;
 pub mod executor;
 mod expression;
 pub mod finalize;
 mod flow;
 pub mod gcra;
+mod inbound;
 mod intake;
 pub mod internal_child;
 mod internal_source;
@@ -1144,39 +1146,27 @@ async fn accept_event(
     if let Some(denied) = server::reject_event_key(&state, &event_key) {
         return denied;
     }
-    let body = match body {
-        Ok(body) => body,
-        Err(rejection) => {
-            let too_large = rejection.into_response().status() == StatusCode::PAYLOAD_TOO_LARGE;
-            let error = if too_large {
-                intake::IntakeError {
-                    status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-                    message: "event body exceeds the M2 size limit",
-                }
-            } else {
-                intake::IntakeError {
-                    status: StatusCode::BAD_REQUEST.as_u16(),
-                    message: "could not read event request body",
-                }
-            };
-            return (
-                StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_REQUEST),
-                Json(intake::error_response(&error)),
+    let reply = match body {
+        Ok(body) => {
+            let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+            intake::receive(
+                &state.db,
+                header(intake::EVENT_ID_SEED_HEADER),
+                header("content-type").unwrap_or_default(),
+                &body,
             )
-                .into_response();
+            .await
+        }
+        Err(rejection) => {
+            if rejection.into_response().status() == StatusCode::PAYLOAD_TOO_LARGE {
+                intake::EventResponse::refused(413, "event request body is too large")
+            } else {
+                intake::EventResponse::refused(400, "could not read event request body")
+            }
         }
     };
-    let seed = headers
-        .get(intake::EVENT_ID_SEED_HEADER)
-        .and_then(|value| value.to_str().ok());
-    match intake::accept(&state.db, seed, &body).await {
-        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-        Err(error) => {
-            let status =
-                StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            (status, Json(intake::error_response(&error))).into_response()
-        }
-    }
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(reply)).into_response()
 }
 
 #[derive(Serialize)]
@@ -2667,32 +2657,30 @@ pub(crate) mod tests {
         );
         assert_eq!(payload["scheduled_at_ms"], 4102444800000_i64);
 
-        // Distinct aliases lose wire order in a serde Value. Admission must
-        // reject them instead of choosing a different value than Go would.
-        for fields in [
-            r#""id":"a","ID":"b""#,
-            r#""ID":"b","id":"a""#,
-            r#""id":"a","Id":"a""#,
-            r#""NAME":"other/event""#,
-            r#""DATA":{}"#,
-            r#""ts":1700000000000,"Tſ":1800000000000"#,
-            r#""v":"v1","V":"v2""#,
-            r#""user":{},"UſER":{"tenant":"other"}"#,
+        // Go decodes repeated and aliased fields in order: the last one wins,
+        // null leaves a string alone and maps merge.
+        for (body, stored) in [
+            (r#""id":"a","ID":"b","data":{}"#, ("b", r#"{}"#)),
+            (
+                r#""id":"stable","\u0069d":null,"data":{}"#,
+                ("stable", r#"{}"#),
+            ),
+            (
+                r#""id":"m","data":{"first":1},"DATA":{"second":2}"#,
+                ("m", r#"{"first":1.0,"second":2.0}"#),
+            ),
         ] {
-            let body = format!(r#"{{"name":"test/event","data":{{}},{fields}}}"#);
+            let body = format!(r#"{{"name":"test/event",{body}}}"#);
             let (status, response) = post(address, &body).await;
-            assert_eq!(status, 400, "{body}: {response}");
-            assert_eq!(response["error"], "ambiguous event field aliases");
+            assert_eq!(status, 200, "{body}: {response}");
+            let row: (String, String) = sqlx::query_as(
+                "SELECT event_id, event_data FROM events ORDER BY rowid DESC LIMIT 1",
+            )
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+            assert_eq!((row.0.as_str(), row.1.as_str()), stored, "{body}");
         }
-        let counts: (i64, i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM function_runs),
-                    (SELECT COUNT(*) FROM native_outbox),
-                    (SELECT COUNT(*) FROM native_function_event_dedupe)",
-        )
-        .fetch_one(&state.db)
-        .await
-        .unwrap();
-        assert_eq!(counts, (6, 1, 1, 1));
 
         // Dotless-i is not in Go's ASCII-I fold set. General Unicode
         // uppercasing would incorrectly turn this unknown field into an alias.
@@ -2710,85 +2698,30 @@ pub(crate) mod tests {
         assert_eq!(unknown_alias_id, "x");
 
         // Go simple lowercasing of event names differs from field-key folding.
-        // Exact duplicate schema keys are outside the bounded M2 admission
-        // profile: Value cannot retain Go's ordered decode/type-error behavior.
-        let mut failures = Vec::new();
-        let storage_counts =
-            "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM function_runs),
-                               (SELECT COUNT(*) FROM native_outbox),
-                               (SELECT COUNT(*) FROM native_function_event_dedupe)";
-        for (label, body, expected_error) in [
-            (
-                "dotted-I reserved name",
-                r#"{"name":"İNNGEST/internal","data":{}}"#,
-                "event name is reserved for internal use",
-            ),
-            (
-                "escaped dotted-I reserved name",
-                r#"{"name":"\u0130nngest/internal","data":{}}"#,
-                "event name is reserved for internal use",
-            ),
-            (
-                "ASCII reserved name",
-                r#"{"name":"InNgEsT/internal","data":{}}"#,
-                "event name is reserved for internal use",
-            ),
-            (
-                "null cannot erase prior ID",
-                r#"{"id":"stable","id":null,"name":"test/event","data":{}}"#,
-                "duplicate event object keys are outside the M2 profile",
-            ),
-            (
-                "data objects would merge in Go",
-                r#"{"name":"test/event","data":{"first":1},"data":{"second":2}}"#,
-                "duplicate event object keys are outside the M2 profile",
-            ),
-            (
-                "earlier wrong ID type remains an error",
-                r#"{"id":42,"id":"stable","name":"test/event","data":{}}"#,
-                "duplicate event object keys are outside the M2 profile",
-            ),
-            (
-                "string overwrite also outside profile",
-                r#"{"ID":"old","ID":"last","name":"test/event","data":{}}"#,
-                "duplicate event object keys are outside the M2 profile",
-            ),
-            (
-                "escaped duplicate ID",
-                r#"{"id":"stable","\u0069d":null,"name":"test/event","data":{}}"#,
-                "duplicate event object keys are outside the M2 profile",
-            ),
-            (
-                "metadata cannot erase sessions",
-                r#"{"name":"test/event","data":{},"meta":{"sessions":{"tenant":"s"},"sessions":{}}}"#,
-                "duplicate event object keys are outside the M2 profile",
-            ),
-            (
-                "repeated metadata object",
-                r#"{"name":"test/event","data":{},"META":{"sessions":{"tenant":"s"}},"META":null}"#,
-                "duplicate event object keys are outside the M2 profile",
-            ),
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        for name in [
+            "İNNGEST/internal",
+            r"\u0130nngest/internal",
+            "InNgEsT/internal",
         ] {
-            let before: (i64, i64, i64, i64) = sqlx::query_as(storage_counts)
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
-            let (status, response) = post(address, body).await;
-            if status != 400 || response["error"] != expected_error {
-                failures.push(format!(
-                    "{label}: expected 400/{expected_error}, got {status}/{response}"
-                ));
-            }
-            let counts: (i64, i64, i64, i64) = sqlx::query_as(storage_counts)
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
-            if counts != before {
-                failures.push(format!(
-                    "{label}: storage mutated from {before:?} to {counts:?}"
-                ));
-            }
+            let (status, response) =
+                post(address, &format!(r#"{{"name":"{name}","data":{{}}}}"#)).await;
+            assert_eq!(status, 400, "{name}: {response}");
+            let error = response["error"].as_str().unwrap();
+            assert!(error.starts_with("event name is reserved for internal use: "));
         }
+        // An earlier value of the wrong type is still an error.
+        let (status, response) =
+            post(address, r#"{"id":42,"id":"stable","name":"test/event"}"#).await;
+        assert_eq!(status, 400, "{response}");
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(after, events);
 
         // Arbitrary nested data remains ordinary map[string]any JSON. Dotted-I
         // is not an id alias, and long-s does not lowercase to ASCII s in names.
@@ -2814,7 +2747,6 @@ pub(crate) mod tests {
         stop_tx.send(()).unwrap();
         server.await.unwrap();
         state.close().await;
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[tokio::test]
@@ -3462,17 +3394,25 @@ pub(crate) mod tests {
         let router = state.router();
         let oversized = format!(
             "{{\"name\":\"x\",\"data\":{{\"v\":\"{}\"}}}}",
-            "a".repeat(intake::MAX_EVENT_BODY_BYTES)
+            "a".repeat(eventstream::MAX_EVENT_SIZE)
         );
         let response = router
             .clone()
             .oneshot(event_request("/e/evt-key", &oversized, None))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let body = response_json(response).await;
-        assert_eq!(body["status"], 413);
-        assert_eq!(body["error"], "event body exceeds the M2 size limit");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response_json(response).await,
+            json!({
+                "ids": [""],
+                "status": 400,
+                "error": format!(
+                    "Event is over the max size: Max 3145728 bytes / Size {} bytes",
+                    oversized.len()
+                ),
+            })
+        );
         let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
             .fetch_one(&state.db)
             .await
@@ -3667,33 +3607,151 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn case_insensitive_session_aliases_are_rejected_without_writes() {
+    async fn sessions_are_merged_and_reach_the_run() {
         let valkey = TestValkey::start().await;
         let directory = TempDir::new().unwrap();
         let state = open_state_with_keys(&valkey, &directory, vec!["evt-key".to_owned()]).await;
         let router = state.router();
-        for body in [
-            r#"{"name":"test/event","data":{},"meta":{"Sessions":{"tenant":"s"}}}"#,
-            r#"{"name":"test/event","data":{},"Meta":{"PROPAGATED_SESSIONS":{"tenant":"s"}}}"#,
-            r#"{"name":"test/event","data":{},"meta":{"ſessions":{"tenant":"s"}}}"#,
-            r#"{"name":"test/event","data":{},"META":{"propagated_ſeſſionſ":{"tenant":"s"}}}"#,
-            r#"{"name":"test/event","data":{},"meta":{"sessions":{},"ſessions":{"tenant":"s"}}}"#,
-        ] {
-            let response = router
-                .clone()
-                .oneshot(event_request("/e/evt-key", body, None))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
-            let counts: (i64, i64, i64) = sqlx::query_as(
-                "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM function_runs),
-                        (SELECT COUNT(*) FROM native_outbox)",
-            )
-            .fetch_one(&state.db)
+        let registered = router
+            .clone()
+            .oneshot(authenticated_request(
+                "POST",
+                "/fn/register",
+                Some(&m2_registration_body()),
+            ))
             .await
             .unwrap();
-            assert_eq!(counts, (0, 0, 0));
+        assert_eq!(registered.status(), StatusCode::OK);
+        let response = router
+            .clone()
+            .oneshot(event_request(
+                "/e/evt-key",
+                r#"{"name":"test/event","Meta":{"ſessions":{"c":"manual","gone":null},"PROPAGATED_SESSIONS":{"c":"x","gone":"x","org":42}}}"#,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: Value = serde_json::from_str(
+            &sqlx::query_scalar::<_, String>("SELECT payload FROM native_outbox")
+                .fetch_one(&state.db)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            payload["event"]["meta"],
+            json!({"sessions": {"c": "manual", "org": "42"}})
+        );
+        state.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_batch_handles_every_event_and_reports_the_first_failure() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state_with_keys(&valkey, &directory, vec!["evt-key".to_owned()]).await;
+        let router = state.router();
+        let post = async |content_type: &str, body: &str, seed: Option<&str>| {
+            let mut request = event_request("/e/evt-key", body, seed);
+            request
+                .headers_mut()
+                .insert("content-type", content_type.parse().unwrap());
+            let response = router.clone().oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let body = response_json(response).await;
+            assert_eq!(body["status"], status);
+            (status, body)
+        };
+        let ids = |body: &Value| -> Vec<bool> {
+            body["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| !id.as_str().unwrap().is_empty())
+                .collect()
+        };
+        let stored = async || -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM events")
+                .fetch_one(&state.db)
+                .await
+                .unwrap()
+        };
+
+        // A rejected event does not stop the ones after it; the first failure
+        // sets the status.
+        let (status, body) = post(
+            "application/json",
+            r#"[{"name":"a"},{"name":"inngest/x"},{"name":""},{"name":"b"}]"#,
+            Some("1743130137367,eii2YKXRVTJPuA=="),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(ids(&body), [true, false, false, true]);
+        assert_eq!(
+            body["error"],
+            "event name is reserved for internal use: inngest/x"
+        );
+        // The seed names the first event of a request 1.
+        assert_eq!(body["ids"][0], "01JQDAE4RQF8MBCR55T5AK4KXS");
+        assert_ne!(body["ids"][3], body["ids"][0]);
+        assert_eq!(stored().await, 2);
+
+        // An event that does not decode, or a broken body, ends the request.
+        let (status, body) = post(
+            "application/json",
+            r#"[{"name":"a"},{"name":1},{"name":"b"}]"#,
+            None,
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(ids(&body), [true, false]);
+        let (status, body) = post("application/json", r#"[{"name":"a"},{bad"#, None).await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(ids(&body), [true]);
+        assert_eq!(stored().await, 4);
+
+        for (content_type, body, expected) in [
+            ("application/json", "", (200, None)),
+            ("application/json", "[]", (200, None)),
+            (
+                "application/json",
+                "name=a",
+                (
+                    400,
+                    Some("Request body must contain an event object or an array of event objects"),
+                ),
+            ),
+            // A form becomes one event of string arrays, which names no event.
+            (
+                "application/x-www-form-urlencoded",
+                "other=a",
+                (406, Some("event name is empty")),
+            ),
+        ] {
+            let (status, reply) = post(content_type, body, None).await;
+            assert_eq!(
+                (status, reply["error"].as_str()),
+                expected,
+                "{content_type} {body}"
+            );
+            assert_eq!(reply["ids"], json!([""]));
         }
+        // curl sends JSON as a form by default.
+        let (status, body) =
+            post("application/x-www-form-urlencoded", r#"{"name":"a"}"#, None).await;
+        assert_eq!((status, ids(&body)), (200, vec![true]));
+
+        let events = format!("[{}]", vec![r#"{"name":"a"}"#; 5_001].join(","));
+        let (status, body) = post("application/json", &events, None).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body["error"],
+            "Cannot have more than 5000 events in a batch"
+        );
+        let ids = ids(&body);
+        assert_eq!((ids.len(), ids.iter().all(|sent| *sent)), (5_000, true));
+        assert_eq!(stored().await, 5_005);
         state.close().await;
     }
 

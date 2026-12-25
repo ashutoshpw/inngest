@@ -638,7 +638,7 @@ async fn fire_one(
             function.app_id.clone(),
             &function.config,
         )
-        .map_err(|failed| failed.message.to_owned());
+        .map_err(|failed| failed.message.into_owned());
         let result = match schedule {
             Ok(schedule) => intake::schedule_cron(
                 &mut transaction,
@@ -651,7 +651,7 @@ async fn fire_one(
                 now_ms,
             )
             .await
-            .map_err(|failed| (failed.status, failed.message.to_owned())),
+            .map_err(|failed| (failed.status, failed.message.into_owned())),
             Err(message) => Err((501, message)),
         };
         match result {

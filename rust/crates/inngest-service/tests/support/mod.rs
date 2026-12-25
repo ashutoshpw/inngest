@@ -212,6 +212,7 @@ pub fn source(now: i64) -> ScheduleSourceV1 {
             ts: now,
             v: None,
             user: json!({}),
+            meta: None,
         },
         received_at_ms: now,
         scheduled_at_ms: now,

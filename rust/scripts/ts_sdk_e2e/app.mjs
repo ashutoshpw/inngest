@@ -507,6 +507,25 @@ export const functions = [
   signalSender,
   scheduled,
 ];
+// inngest.send with an array: one request, one ID per event, in order.
+const fanOut = inngest.createFunction(
+  { id: "fan-out", triggers: [{ event: "e2e/fan-out" }] },
+  async ({ step }) =>
+    step.run("send", async () => {
+      const { ids } = await inngest.send([
+        { name: "e2e/fan-in", data: { i: 0 } },
+        { name: "e2e/fan-in", data: { i: 1 }, meta: { sessions: { conversation: "c-1" } } },
+        { name: "e2e/fan-in", data: { i: 2 } },
+      ]);
+      return ids;
+    }),
+);
+const fanIn = inngest.createFunction(
+  { id: "fan-in", triggers: [{ event: "e2e/fan-in" }] },
+  async ({ event }) => ({ i: event.data.i, sessions: event.meta?.sessions ?? null }),
+);
+functions.push(fanOut, fanIn);
+
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 
 const port = Number(process.env.PORT);

@@ -276,3 +276,21 @@ requested one) and any `OPTIONS` is answered as a preflight; no UI, so unknown
 paths are Go's `--no-ui` 404. Not ported on purpose: Go's middleware accepts an
 empty-normalized token when the configured key is not hex. Other event intake
 errors keep their old shape (R013).
+
+## 2026-12-25: R013 Event API parity
+
+`POST /e/{key}` is Go's `ReceiveEvent`: `eventstream.rs` ports `ParseStream`
+(object, array to 5000, urlencoded and multipart through `multer`, 3 MiB per
+event), `inbound.rs` ports the `Event` decoding (fields in order, any case),
+`NormalizeInbound` and session resolution, and `intake::receive` returns one ID
+per event with the first failure. Merged sessions reach expressions, pauses,
+the SDK payload and the finished event.
+
+Differences: the body is buffered and capped at 64 MiB (Go streams, without a
+total cap); an event over 64 KiB, or with a string over 64 KiB, that matches a
+function fails with 501, and an SDK request is still limited to 1 MiB (both
+belong to the journaled path, R008/R009 and R021); decoding error texts
+approximate Go's; invalid UTF-8 in JSON is rejected where Go replaces it; the
+`step.invoke` payload's sessions are not carried (R020/R037); stored events
+keep no meta, as in Go. The backlog's "NDJSON" does not exist in Go: a
+newline-separated body is one object with trailing data, a 400, here too.

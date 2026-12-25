@@ -45,6 +45,9 @@ pub struct ScheduleEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<String>,
     pub user: Value,
+    /// Go `Event.Meta`: `{"sessions": {..}}`, absent without sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 /// Go `consts.PriorityFactorMin..=PriorityFactorMax`, in seconds.
 pub const PRIORITY_FACTOR_RANGE: std::ops::RangeInclusive<i64> = -43_200..=43_200;
@@ -189,6 +192,7 @@ impl ScheduleSource {
                     ts: v["ts"].as_i64().ok_or(ScheduleError::InvalidSource)?,
                     v: None,
                     user: Value::Null,
+                    meta: None,
                 })
             }
         }
@@ -511,6 +515,9 @@ impl SourceView<'_> {
             && !v.is_empty()
         {
             fields.push(("v", go_json(&Value::String(v.clone()))?));
+        }
+        if let Some(meta) = &e.meta {
+            fields.push(("meta", go_json(meta)?));
         }
         // Go omitempty drops an empty user map.
         if e.user.as_object().is_some_and(|o| !o.is_empty()) {

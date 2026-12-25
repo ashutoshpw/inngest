@@ -149,9 +149,11 @@ by the actual Go SDK parser, function validator and deterministic ID owner.
 They exercise persistence through Axum and SQLite; Rust tests do not generate
 the expected normalized URLs, slugs or IDs.
 
-`POST /e/{event_key}` implements bounded M2 intake. It requires an exact
-configured event key and Go-shaped JSON event, then persists the event,
-matching exact-trigger run/status rows, function-scoped run-dedupe keys, and
+`POST /e/{event_key}` ports Go's `ReceiveEvent`: a JSON event or an array of up
+to 5,000 (or a form), 3 MiB an event, one ID per event with the first failure in
+`error`, the seed header, reserved `inngest/` names and sessions. Each event is
+persisted with its matching exact-trigger run/status rows, function-scoped
+run-dedupe keys and
 versioned scheduling source facts in one transaction. The source pins the
 admitted app/function/step configuration and normalized event. Outbox work is
 eligible immediately even for a future event; its eventual queue score keeps
@@ -159,15 +161,12 @@ the scheduled time. A valid seed supplies a stable
 internal ULID but does not suppress event processing or create a payload
 conflict receipt; accepted retries are stored and matched again. Function runs
 are deduplicated for 24 hours by caller event ID, or by the normalized internal
-ULID when the caller omits an ID. Unsupported wildcard/expression
-triggers, WebSocket step URIs, Connect apps, sessions, unsupported execution
-features, oversized bodies, and missing event-key configuration reject before
-durable event/run writes. 
-The event body limit is 64 KiB. Timestamps admit January 1, 1980 through
-January 1, 2100 inclusive; absent or zero timestamps use receipt time. Field
-aliases follow the bounded Go event profile, while distinct aliases and exact
-duplicate keys in the event or direct metadata object return 400 before writes.
-Arbitrary nested data/user maps retain their existing duplicate-key behavior.
+ULID when the caller omits an ID. An event that would start a run of a
+function with unsupported wildcard triggers, a WebSocket step URI or a Connect
+app fails (its ID is empty) before durable writes, as does one over 64 KiB that
+matches a function: the run engine does not take larger events yet. The request
+body is limited to 64 MiB. Timestamps admit January 1, 1980 through January 1,
+2100 inclusive; absent or zero timestamps use receipt time.
 
 The schedule outbox is claimed with Valkey TIME and persisted as an immutable
 prepared witness under SQL ownership (`schedule_dispatch`); the queue worker

@@ -1260,6 +1260,7 @@ mod tests {
                 ts: NOW,
                 v: None,
                 user: json!({}),
+                meta: None,
             },
             received_at_ms: NOW,
             scheduled_at_ms: NOW,
