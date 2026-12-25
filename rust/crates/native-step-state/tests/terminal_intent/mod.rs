@@ -57,6 +57,7 @@ fn observer(store: &Store) -> ScheduleStoreConfig {
         address: store.config.address,
         password,
         username: Some("terminal-reader".into()),
+        uri: None,
     }
 }
 

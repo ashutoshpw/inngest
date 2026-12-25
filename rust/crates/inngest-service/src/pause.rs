@@ -810,18 +810,9 @@ impl Resumer {
 }
 
 async fn connect(config: &ScheduleStoreConfig) -> Result<MultiplexedConnection, String> {
-    use redis::IntoConnectionInfo;
-    let mut auth = redis::RedisConnectionInfo::default()
-        .set_password(&config.password)
-        .set_protocol(redis::ProtocolVersion::RESP2)
-        .set_skip_set_lib_name();
-    if let Some(username) = &config.username {
-        auth = auth.set_username(username);
-    }
-    let info = (config.address.ip().to_string(), config.address.port())
-        .into_connection_info()
-        .map_err(|error| format!("pause valkey address: {error}"))?
-        .set_redis_settings(auth);
+    let info = config
+        .connection_info()
+        .map_err(|error| format!("pause valkey address: {error}"))?;
     let client = redis::Client::open(info).map_err(|error| format!("pause valkey: {error}"))?;
     let settings = redis::AsyncConnectionConfig::new()
         .set_response_timeout(Some(Duration::from_secs(2)))
@@ -1109,6 +1100,7 @@ mod tests {
             address: "127.0.0.1:1".parse().unwrap(),
             username: None,
             password: String::new(),
+            uri: None,
         };
         let mut resumer = Resumer::new(pool.clone(), config);
         resumer.settle_due().await.unwrap();

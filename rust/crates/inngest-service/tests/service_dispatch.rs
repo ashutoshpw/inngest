@@ -52,6 +52,7 @@ async fn service_dispatches_accepted_event_and_stops_on_shutdown() {
             password: store.config.password.clone(),
             connect_timeout: Duration::from_millis(500),
             command_timeout: Duration::from_millis(500),
+            uri: None,
         },
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -182,6 +183,7 @@ async fn stepless_run_completes_through_worker() {
             password: store.config.password.clone(),
             connect_timeout: Duration::from_millis(500),
             command_timeout: Duration::from_millis(500),
+            uri: None,
         },
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -358,6 +360,7 @@ impl Harness {
                 password: store.config.password.clone(),
                 connect_timeout: Duration::from_millis(500),
                 command_timeout: Duration::from_millis(500),
+                uri: None,
             },
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2907,6 +2910,7 @@ async fn due_cron_tick_runs_the_function_once_with_the_timer_event() {
             password: store.config.password.clone(),
             connect_timeout: Duration::from_millis(500),
             command_timeout: Duration::from_millis(500),
+            uri: None,
         },
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,4 +1,7 @@
-use crate::auth;
+use crate::{auth, redis_uri};
+use redis::{
+    ConnectionInfo, IntoConnectionInfo, ProtocolVersion, RedisConnectionInfo, RedisResult,
+};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -22,7 +25,41 @@ pub struct ValkeyConfig {
     pub password: String,
     pub connect_timeout: Duration,
     pub command_timeout: Duration,
+    /// `INGEST_REDIS_URI` (Go `--redis-uri`), parsed. It replaces the host,
+    /// port and login above, and may be remote, TLS or without a password.
+    pub uri: Option<ConnectionInfo>,
 }
+
+impl ValkeyConfig {
+    pub(crate) fn connection_info(&self) -> Result<ConnectionInfo, String> {
+        if let Some(uri) = &self.uri {
+            return Ok(uri.clone());
+        }
+        self.discrete_connection_info()
+            .map_err(|_| "invalid Valkey host or port".to_owned())
+    }
+
+    fn discrete_connection_info(&self) -> RedisResult<ConnectionInfo> {
+        let mut settings = RedisConnectionInfo::default()
+            .set_password(&self.password)
+            .set_protocol(ProtocolVersion::RESP2)
+            .set_skip_set_lib_name();
+        if let Some(username) = &self.username {
+            settings = settings.set_username(username);
+        }
+        Ok((self.host.clone(), self.port)
+            .into_connection_info()?
+            .set_redis_settings(settings))
+    }
+}
+
+/// Settings that `INGEST_REDIS_URI` replaces.
+const URI_REPLACES: [&str; 4] = [
+    "INGEST_VALKEY_HOST",
+    "INGEST_VALKEY_PORT",
+    "INGEST_VALKEY_USERNAME",
+    "INGEST_VALKEY_PASSWORD",
+];
 
 const MAX_DEPENDENCY_TIMEOUT_MS: u64 = 60_000;
 
@@ -61,6 +98,7 @@ impl Config {
             "INGEST_SQLITE_PATH",
             "INGEST_SIGNING_KEY",
             "INGEST_EVENT_KEYS",
+            "INGEST_REDIS_URI",
             "INGEST_VALKEY_HOST",
             "INGEST_VALKEY_PORT",
             "INGEST_VALKEY_USERNAME",
@@ -116,48 +154,84 @@ impl Config {
             .map(str::to_owned)
             .collect::<Vec<_>>();
 
-        let host = values
-            .get("INGEST_VALKEY_HOST")
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1".to_owned());
-        if host.trim().is_empty() {
-            return Err("INGEST_VALKEY_HOST must not be empty".to_owned());
+        // Go: an empty --redis-uri is an unset one.
+        let uri = match values.get("INGEST_REDIS_URI").filter(|uri| !uri.is_empty()) {
+            Some(uri) => {
+                if let Some(name) = URI_REPLACES.iter().find(|name| values.contains_key(**name)) {
+                    return Err(format!("set either INGEST_REDIS_URI or {name}, not both"));
+                }
+                Some(redis_uri::parse(uri)?)
+            }
+            None => None,
+        };
+        let mut valkey = match &uri {
+            Some(_) => ValkeyConfig {
+                host: String::new(),
+                port: 0,
+                username: None,
+                password: String::new(),
+                connect_timeout: Duration::ZERO,
+                command_timeout: Duration::ZERO,
+                uri: None,
+            },
+            None => loopback_valkey(&values)?,
+        };
+        valkey.connect_timeout = timeout(&values, "INGEST_VALKEY_CONNECT_TIMEOUT_MS", 2_000)?;
+        valkey.command_timeout = timeout(&values, "INGEST_VALKEY_COMMAND_TIMEOUT_MS", 1_000)?;
+        if let Some(uri) = uri {
+            valkey.connect_timeout = uri.connect_timeout.unwrap_or(valkey.connect_timeout);
+            valkey.uri = Some(uri.info);
         }
-        if !is_loopback_host(&host) {
-            return Err("plaintext Valkey connections are limited to loopback hosts".to_owned());
-        }
-        let port = values
-            .get("INGEST_VALKEY_PORT")
-            .map(String::as_str)
-            .unwrap_or("6379")
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port != 0)
-            .ok_or_else(|| "INGEST_VALKEY_PORT must be a port from 1 to 65535".to_owned())?;
-        let password = required(&values, "INGEST_VALKEY_PASSWORD")?;
-        if password.is_empty() {
-            return Err("INGEST_VALKEY_PASSWORD must not be empty".to_owned());
-        }
-        let username = values
-            .get("INGEST_VALKEY_USERNAME")
-            .filter(|value| !value.is_empty())
-            .cloned();
 
         Ok(Self {
             listen_addr,
             sqlite_path: PathBuf::from(sqlite_path),
             signing_key,
             event_keys,
-            valkey: ValkeyConfig {
-                host,
-                port,
-                username,
-                password,
-                connect_timeout: timeout(&values, "INGEST_VALKEY_CONNECT_TIMEOUT_MS", 2_000)?,
-                command_timeout: timeout(&values, "INGEST_VALKEY_COMMAND_TIMEOUT_MS", 1_000)?,
-            },
+            valkey,
         })
     }
+}
+
+/// The INGEST_VALKEY_* settings: an authenticated loopback server. The caller
+/// sets the timeouts.
+fn loopback_valkey(values: &HashMap<String, String>) -> Result<ValkeyConfig, String> {
+    let host = values
+        .get("INGEST_VALKEY_HOST")
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    if host.trim().is_empty() {
+        return Err("INGEST_VALKEY_HOST must not be empty".to_owned());
+    }
+    if !is_loopback_host(&host) {
+        return Err("plaintext Valkey connections are limited to loopback hosts".to_owned());
+    }
+    let port = values
+        .get("INGEST_VALKEY_PORT")
+        .map(String::as_str)
+        .unwrap_or("6379")
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| "INGEST_VALKEY_PORT must be a port from 1 to 65535".to_owned())?;
+    let password = required(values, "INGEST_VALKEY_PASSWORD")?;
+    if password.is_empty() {
+        return Err("INGEST_VALKEY_PASSWORD must not be empty".to_owned());
+    }
+    let username = values
+        .get("INGEST_VALKEY_USERNAME")
+        .filter(|value| !value.is_empty())
+        .cloned();
+
+    Ok(ValkeyConfig {
+        host,
+        port,
+        username,
+        password,
+        connect_timeout: Duration::ZERO,
+        command_timeout: Duration::ZERO,
+        uri: None,
+    })
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -258,6 +332,39 @@ mod tests {
         values.insert("INGEST_EVENT_KEYS", "first-key, second-key,, ");
         let config = Config::from_pairs(values).unwrap();
         assert_eq!(config.event_keys, vec!["first-key", "second-key"]);
+    }
+
+    #[test]
+    fn a_redis_uri_replaces_the_loopback_settings() {
+        let mut values = valid();
+        values.remove("INGEST_VALKEY_PASSWORD");
+        values.insert(
+            "INGEST_REDIS_URI",
+            "rediss://app:secret@cache.example.com:6380/2",
+        );
+        let valkey = Config::from_pairs(values.clone()).unwrap().valkey;
+        let info = valkey.connection_info().unwrap();
+        assert!(matches!(
+            info.addr(),
+            redis::ConnectionAddr::TcpTls { host, port: 6380, insecure: false, .. }
+                if host == "cache.example.com"
+        ));
+        assert_eq!(info.redis_settings().db(), 2);
+        assert_eq!(valkey.connect_timeout.as_millis(), 2_000);
+
+        values.insert("INGEST_REDIS_URI", "redis://cache?dial_timeout=7s");
+        let valkey = Config::from_pairs(values.clone()).unwrap().valkey;
+        assert_eq!(valkey.connect_timeout.as_secs(), 7);
+
+        values.insert("INGEST_VALKEY_PASSWORD", "valkey-secret");
+        assert_eq!(
+            Config::from_pairs(values.clone()).err().unwrap(),
+            "set either INGEST_REDIS_URI or INGEST_VALKEY_PASSWORD, not both"
+        );
+
+        // Empty means unset, as Go's flag.
+        values.insert("INGEST_REDIS_URI", "");
+        assert!(Config::from_pairs(values).unwrap().valkey.uri.is_none());
     }
 
     #[test]

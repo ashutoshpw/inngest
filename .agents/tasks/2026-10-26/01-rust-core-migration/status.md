@@ -241,3 +241,20 @@ The service does not use it yet (R008 step 4), so there is no SDK e2e case.
 The journaled path still reports a batch as `events` of one event, unlike Go;
 the switch fixes that and needs an e2e case for it. Not ported: see R010 in the
 backlog.
+
+## 2026-12-25: R011 Redis URI, TLS and remote servers
+
+`INGEST_REDIS_URI` takes what Go's `--redis-uri` takes, read as rueidis
+`ParseURL` reads it: `redis`/`valkey`, `rediss`/`valkeys` (TLS, system roots or
+`SSL_CERT_FILE`, `skip_verify`) and `unix`; user and password; database from
+the path or `db`; `dial_timeout`/`write_timeout` as the connect deadline. A
+password is not required. It cannot be combined with `INGEST_VALKEY_HOST`,
+`PORT`, `USERNAME` or `PASSWORD`, which keep their authenticated loopback rule;
+the connect and command timeout variables apply to both.
+
+Differences from Go: `addr` (cluster) and `master_set` (Sentinel) are refused,
+and the journaled store still requires a standalone primary, so a cluster
+endpoint fails at startup. `client_name`, `client_cache`, `max_retries` and
+`protocol` are ignored (RESP2 always). The journaled path keeps its fixed 1s/2s
+command and connect deadlines, which a distant server may need raised (they go
+with R009). `tests/redis_uri.rs` completes a run over `rediss://` on database 3.

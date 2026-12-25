@@ -718,6 +718,7 @@ fn retry_readonly_acl_preserves_peek_absolute_expiry_and_inspection() {
             address: store.config.address,
             username: Some("retry-reader".into()),
             password,
+            uri: None,
         };
         let mut denied = store.connection();
         let _: () = redis::cmd("AUTH")

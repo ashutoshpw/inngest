@@ -1,5 +1,5 @@
 use crate::config::ValkeyConfig;
-use redis::{AsyncConnectionConfig, IntoConnectionInfo, ProtocolVersion, RedisConnectionInfo};
+use redis::AsyncConnectionConfig;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
@@ -15,20 +15,9 @@ pub struct ValkeyProbe {
 
 impl ValkeyProbe {
     pub async fn connect(config: &ValkeyConfig) -> Result<Self, String> {
-        let mut redis_settings = RedisConnectionInfo::default()
-            .set_password(config.password.clone())
-            .set_protocol(ProtocolVersion::RESP2)
-            .set_skip_set_lib_name();
-        if let Some(username) = &config.username {
-            redis_settings = redis_settings.set_username(username.clone());
-        }
-
-        let info = (config.host.clone(), config.port)
-            .into_connection_info()
-            .map_err(|_| "invalid Valkey host or port".to_owned())?
-            .set_redis_settings(redis_settings);
+        let info = config.connection_info()?;
         let client = redis::Client::open(info)
-            .map_err(|_| "unable to configure authenticated Valkey client".to_owned())?;
+            .map_err(|_| "unable to configure Valkey client".to_owned())?;
         // The connection deadline covers DNS, TCP and authentication, including a
         // peer that accepts TCP but never answers AUTH.
         let settings = AsyncConnectionConfig::new()
@@ -137,17 +126,7 @@ async fn check(
 pub(crate) async fn data_connection(
     config: &ValkeyConfig,
 ) -> Result<redis::aio::MultiplexedConnection, String> {
-    let mut redis_settings = RedisConnectionInfo::default()
-        .set_password(config.password.clone())
-        .set_protocol(ProtocolVersion::RESP2)
-        .set_skip_set_lib_name();
-    if let Some(username) = &config.username {
-        redis_settings = redis_settings.set_username(username.clone());
-    }
-    let info = (config.host.clone(), config.port)
-        .into_connection_info()
-        .map_err(|_| "invalid Valkey host or port".to_owned())?
-        .set_redis_settings(redis_settings);
+    let info = config.connection_info()?;
     let client = redis::Client::open(info).map_err(|error| format!("valkey client: {error}"))?;
     let settings = AsyncConnectionConfig::new()
         .set_connection_timeout(Some(config.connect_timeout))

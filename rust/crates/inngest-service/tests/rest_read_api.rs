@@ -109,6 +109,7 @@ impl Service {
                 password: store.config.password.clone(),
                 connect_timeout: Duration::from_millis(500),
                 command_timeout: Duration::from_millis(500),
+                uri: None,
             },
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

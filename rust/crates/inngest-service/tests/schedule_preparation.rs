@@ -86,6 +86,7 @@ impl Store {
             address: self.address,
             username: None,
             password: self.password.clone(),
+            uri: None,
         }
     }
     async fn keys(&self) -> i64 {
@@ -142,6 +143,7 @@ async fn http_source_preparation_reuses_durable_bytes_and_blocks_wrong_source() 
             password: store.password.clone(),
             connect_timeout: Duration::from_millis(500),
             command_timeout: Duration::from_millis(500),
+            uri: None,
         },
     })
     .await

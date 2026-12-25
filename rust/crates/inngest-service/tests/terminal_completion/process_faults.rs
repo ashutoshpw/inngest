@@ -97,6 +97,7 @@ fn terminal_commit_child() {
                 .unwrap(),
             username: None,
             password: std::env::var("TERMINAL_COMMIT_PASSWORD").unwrap(),
+            uri: None,
         };
         let d = EffectDispatcher::connect(pool.clone(), &config)
             .await

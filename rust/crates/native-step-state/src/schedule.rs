@@ -846,37 +846,51 @@ pub trait BlockingPolicy: Send {
         reason: UnknownReason,
     ) -> impl std::future::Future<Output = Result<(), ScheduleError>> + Send;
 }
-/// Authenticated loopback, standalone, noncluster only.
+/// Standalone, noncluster only: either an authenticated loopback address, or
+/// the parsed `--redis-uri`, which may be remote, use TLS or omit the password.
 /// Connect/auth and each command have total deadlines (2s / 1s).
-/// No DNS, TLS, failover, transport retries, or worker activation here.
+/// No failover, transport retries, or worker activation here.
 #[derive(Clone)]
 pub struct ScheduleStoreConfig {
     pub address: SocketAddr,
     pub username: Option<String>,
     pub password: String,
+    /// Overrides the three fields above when set.
+    pub uri: Option<redis::ConnectionInfo>,
+}
+impl ScheduleStoreConfig {
+    /// What to open: the URI's settings, else the loopback address and login.
+    pub fn connection_info(&self) -> redis::RedisResult<redis::ConnectionInfo> {
+        if let Some(uri) = &self.uri {
+            return Ok(uri.clone());
+        }
+        let mut settings = redis::RedisConnectionInfo::default()
+            .set_password(&self.password)
+            .set_protocol(redis::ProtocolVersion::RESP2)
+            .set_skip_set_lib_name();
+        if let Some(username) = &self.username {
+            settings = settings.set_username(username);
+        }
+        Ok((self.address.ip().to_string(), self.address.port())
+            .into_connection_info()?
+            .set_redis_settings(settings))
+    }
 }
 pub struct ScheduleClient {
     connection: Option<redis::aio::MultiplexedConnection>,
 }
 impl ScheduleClient {
     pub async fn connect(config: &ScheduleStoreConfig) -> Result<Self, ScheduleError> {
-        if !config.address.ip().is_loopback()
-            || config.password.is_empty()
-            || config.address.port() == 0
+        if config.uri.is_none()
+            && (!config.address.ip().is_loopback()
+                || config.password.is_empty()
+                || config.address.port() == 0)
         {
             return Err(ScheduleError::InvalidTopology);
         }
-        let mut settings = redis::RedisConnectionInfo::default()
-            .set_password(&config.password)
-            .set_protocol(redis::ProtocolVersion::RESP2)
-            .set_skip_set_lib_name();
-        if let Some(username) = &config.username {
-            settings = settings.set_username(username);
-        }
-        let info = (config.address.ip().to_string(), config.address.port())
-            .into_connection_info()
-            .map_err(|_| ScheduleError::InvalidTopology)?
-            .set_redis_settings(settings);
+        let info = config
+            .connection_info()
+            .map_err(|_| ScheduleError::InvalidTopology)?;
         let client = redis::Client::open(info).map_err(|_| ScheduleError::InvalidTopology)?;
         let settings = redis::AsyncConnectionConfig::new()
             .set_connection_timeout(Some(Duration::from_secs(2)))

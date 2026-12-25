@@ -81,6 +81,7 @@ impl Store {
                 address,
                 password,
                 username: None,
+                uri: None,
             },
         };
         let start = Instant::now();
@@ -634,6 +635,7 @@ impl Relay {
             address: self.address,
             username: None,
             password: store.config.password.clone(),
+            uri: None,
         })
         .unwrap()
     }
@@ -793,6 +795,7 @@ fn atomic_visibility_and_command_scoping_use_the_real_store() {
         address: store.config.address,
         username: Some("schedule".into()),
         password,
+        uri: None,
     })
     .unwrap();
     let env = envelope(&mut client);
@@ -903,7 +906,8 @@ fn cluster_and_bad_auth_are_refused_before_effects() {
         ScheduleClient::connect(&ScheduleStoreConfig {
             address: store.config.address,
             username: None,
-            password: "bad-password".into()
+            password: "bad-password".into(),
+            uri: None,
         })
         .is_err()
     );

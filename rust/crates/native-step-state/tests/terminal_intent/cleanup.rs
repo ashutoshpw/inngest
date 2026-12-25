@@ -895,6 +895,7 @@ impl ScanWire {
                 address,
                 password: config.password.clone(),
                 username: config.username.clone(),
+                uri: None,
             },
             replies,
             thread,

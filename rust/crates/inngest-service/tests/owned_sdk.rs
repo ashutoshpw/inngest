@@ -193,6 +193,7 @@ impl Fixture {
                 password: store.config.password.clone(),
                 connect_timeout: Duration::from_millis(500),
                 command_timeout: Duration::from_millis(500),
+                uri: None,
             },
         })
         .await
@@ -2156,6 +2157,7 @@ async fn historical_wire_row_remains_readable_but_controller_cannot_send() {
             password: store.config.password.clone(),
             connect_timeout: Duration::from_millis(500),
             command_timeout: Duration::from_millis(500),
+            uri: None,
         },
     })
     .await

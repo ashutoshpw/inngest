@@ -95,6 +95,7 @@ impl Store {
             address: self.address,
             username: None,
             password: self.password.clone(),
+            uri: None,
         }
     }
 }
@@ -127,6 +128,7 @@ impl Fixture {
                 password: store.password.clone(),
                 connect_timeout: Duration::from_millis(500),
                 command_timeout: Duration::from_millis(500),
+                uri: None,
             },
         })
         .await

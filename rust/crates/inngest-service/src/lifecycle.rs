@@ -317,17 +317,22 @@ impl ServiceSession {
     }
 }
 
-/// The dispatcher accepts only a loopback address; Config already enforces it.
+/// A URI carries its own address; without one the store accepts only a
+/// loopback address, which Config already enforces.
 fn schedule_store_config(config: &Config) -> Option<ScheduleStoreConfig> {
-    let ip = if config.valkey.host.eq_ignore_ascii_case("localhost") {
+    let valkey = &config.valkey;
+    let ip = if valkey.uri.is_some() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else if valkey.host.eq_ignore_ascii_case("localhost") {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     } else {
-        config.valkey.host.parse().ok()?
+        valkey.host.parse().ok()?
     };
     Some(ScheduleStoreConfig {
-        address: SocketAddr::new(ip, config.valkey.port),
-        username: config.valkey.username.clone(),
-        password: config.valkey.password.clone(),
+        address: SocketAddr::new(ip, valkey.port),
+        username: valkey.username.clone(),
+        password: valkey.password.clone(),
+        uri: valkey.uri.clone(),
     })
 }
 

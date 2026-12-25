@@ -1687,18 +1687,9 @@ fn dispatch_request_id(now: i64, job: &str, generation: u64) -> Result<String, O
 pub(super) async fn connect_state_reader(
     config: &ScheduleStoreConfig,
 ) -> Result<redis::aio::MultiplexedConnection, DispatchError> {
-    use redis::IntoConnectionInfo;
-    let mut auth = redis::RedisConnectionInfo::default()
-        .set_password(&config.password)
-        .set_protocol(redis::ProtocolVersion::RESP2)
-        .set_skip_set_lib_name();
-    if let Some(username) = &config.username {
-        auth = auth.set_username(username);
-    }
-    let info = (config.address.ip().to_string(), config.address.port())
-        .into_connection_info()
-        .map_err(|_| DispatchError::Native)?
-        .set_redis_settings(auth);
+    let info = config
+        .connection_info()
+        .map_err(|_| DispatchError::Native)?;
     let client = redis::Client::open(info).map_err(|_| DispatchError::Native)?;
     let settings = redis::AsyncConnectionConfig::new()
         .set_response_timeout(Some(Duration::from_secs(1)))

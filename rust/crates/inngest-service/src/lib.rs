@@ -15,6 +15,7 @@ mod lifecycle;
 mod migrations;
 pub mod operation_store;
 mod pause;
+mod redis_uri;
 mod registration_url;
 mod rest_api;
 mod run_status;
@@ -1347,6 +1348,7 @@ mod tests {
                 password: password.to_owned(),
                 connect_timeout: Duration::from_secs(1),
                 command_timeout: Duration::from_secs(1),
+                uri: None,
             }
         }
     }
@@ -3986,6 +3988,7 @@ mod tests {
                 password: VALKEY_PASSWORD.to_owned(),
                 connect_timeout: Duration::from_secs(60),
                 command_timeout: Duration::from_secs(60),
+                uri: None,
             }
         }
 
@@ -4235,6 +4238,7 @@ mod tests {
                 password: VALKEY_PASSWORD.to_owned(),
                 connect_timeout: Duration::from_secs(2),
                 command_timeout: Duration::from_secs(2),
+                uri: None,
             },
         };
         let stop = ShutdownContext::new();

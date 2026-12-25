@@ -130,6 +130,7 @@ fn sqlite_commit_child() {
                 .unwrap(),
             username: None,
             password: std::env::var("COMMIT_ACK_PASSWORD").unwrap(),
+            uri: None,
         };
         let dispatcher = EffectDispatcher::connect(pool.clone(), &config)
             .await

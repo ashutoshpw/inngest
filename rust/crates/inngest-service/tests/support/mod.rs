@@ -53,6 +53,7 @@ impl Store {
             address,
             username: None,
             password: uuid::Uuid::new_v4().to_string(),
+            uri: None,
         };
         let binary = std::env::var_os("NATIVE_SCHEDULE_VALKEY")
             .map(PathBuf::from)
@@ -126,6 +127,7 @@ impl Database {
                 password: store.config.password.clone(),
                 connect_timeout: Duration::from_millis(500),
                 command_timeout: Duration::from_millis(500),
+                uri: None,
             },
         })
         .await
@@ -451,6 +453,7 @@ impl Proxy {
             address: self.address,
             username: None,
             password: store.config.password.clone(),
+            uri: None,
         }
     }
     pub async fn wait_reached(&self) {
@@ -546,6 +549,7 @@ pub fn process_child() {
                 .unwrap(),
             username: None,
             password: std::env::var("DISPATCH_CHILD_PASSWORD").unwrap(),
+            uri: None,
         };
         let pool = SqlitePoolOptions::new()
             .max_connections(2)

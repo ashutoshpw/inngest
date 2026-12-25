@@ -49,6 +49,7 @@ impl Store {
                 address,
                 password,
                 username: None,
+                uri: None,
             },
         };
         let start = Instant::now();
@@ -525,6 +526,7 @@ impl Relay {
             address: self.address,
             username: None,
             password: store.config.password.clone(),
+            uri: None,
         })
         .await
         .unwrap()
@@ -1825,6 +1827,7 @@ fn native_preparation_and_inspection_work_with_eval_and_writes_denied_by_real_ac
             address: store.config.address,
             password,
             username: Some("observer".into()),
+            uri: None,
         };
         let mut observer = QueueClient::connect(&config).await.unwrap();
         let candidate = observer.scan(ScanMode::Ready).await.unwrap().remove(0);

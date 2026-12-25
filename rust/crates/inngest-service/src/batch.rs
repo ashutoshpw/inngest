@@ -22,7 +22,7 @@ const MAX_FIRES_PER_PASS: usize = 64;
 
 /// Go `time.ParseDuration`, which unlike the SDK duration parser has no day or
 /// week units.
-fn go_duration_ns(text: &str) -> Option<i128> {
+pub(crate) fn go_duration_ns(text: &str) -> Option<i128> {
     if text.contains(['d', 'w']) {
         return None;
     }

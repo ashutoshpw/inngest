@@ -1846,6 +1846,7 @@ fn continuation_prepare_and_historical_inspection_require_only_real_read_acl() {
                 address: store.config.address,
                 username: Some("reader".into()),
                 password,
+                uri: None,
             };
             let mut reader = QueueClient::connect(&config).await.unwrap();
             let before = dumps(&mut c);
