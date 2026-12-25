@@ -279,7 +279,8 @@ fn representation_profile_blocks_before_delivery_without_poisoning_recursion() {
         assert!(project(&i).is_err());
     }
     for event in [
-        r#"{"name":"test","data":{},"meta":{"sessions":{"x":"s"}}}"#,
+        r#"{"name":"test","data":{},"meta":{"sessions":{"x":1}}}"#,
+        r#"{"name":"test","data":{},"meta":{"propagated_sessions":{"x":"s"}}}"#,
         r#"{"name":"test","data":{},"meta":{"sessions":null}}"#,
     ] {
         assert!(ProjectionEventV1::from_json(event).is_err());
@@ -1364,5 +1365,24 @@ fn invoked_run_finish_events_carry_the_correlation_id() {
         !plain.generated_events[0]
             .delivery_event_json
             .contains("correlation_id")
+    );
+}
+
+/// Go Event.Map and the reflected event both carry the merged sessions.
+#[test]
+fn finished_events_keep_the_trigger_events_sessions() {
+    let event = ProjectionEventV1::from_json(
+        r#"{"id":"e","name":"test","data":{},"ts":1700000000000,"meta":{"sessions":{"c":"1"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        event.map_json().unwrap(),
+        r#"{"data":{},"id":"e","meta":{"sessions":{"c":"1"}},"name":"test","ts":1700000000000,"user":{}}"#
+    );
+    assert!(
+        event
+            .reflection_json()
+            .unwrap()
+            .contains(r#""meta":{"sessions":{"c":"1"}}"#)
     );
 }

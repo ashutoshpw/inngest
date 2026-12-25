@@ -36,7 +36,7 @@ impl ProjectionEventV1 {
     pub fn from_json(raw: &str) -> Result<Self, TerminalError> {
         let v = parse_value(raw)?;
         // Go keeps null session tombstones as hidden nonzero reflection state.
-        // Sessions and tombstones are outside this scalar-only profile.
+        // Tombstones and the propagated layer are consumed at intake.
         if v.get("meta").is_some_and(|m| {
             m.is_null()
                 || m.as_object().is_none()
@@ -73,13 +73,16 @@ impl ProjectionEventV1 {
                 return Err(TerminalError::UnsupportedRepresentation);
             }
         }
-        for v in [&self.meta.sessions, &self.meta.propagated_sessions]
-            .into_iter()
-            .flatten()
+        if self.meta.sessions.as_ref().is_some_and(|v| {
+            !v.as_object()
+                .is_some_and(|o| o.values().all(Value::is_string))
+        }) || self
+            .meta
+            .propagated_sessions
+            .as_ref()
+            .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
         {
-            if !v.as_object().is_some_and(|o| o.is_empty()) {
-                return Err(TerminalError::UnsupportedRepresentation);
-            }
+            return Err(TerminalError::UnsupportedRepresentation);
         }
         Ok(())
     }
@@ -94,6 +97,13 @@ impl ProjectionEventV1 {
         ]);
         if !self.v.is_empty() {
             m.insert("v", quote(&self.v)?);
+        }
+        // Go Event.Map has only the merged sessions of meta.
+        if let Some(sessions) = &self.meta.sessions {
+            m.insert(
+                "meta",
+                object(BTreeMap::from([("sessions", encode(sessions)?)])),
+            );
         }
         Ok(object(m))
     }
