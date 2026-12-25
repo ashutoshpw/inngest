@@ -78,7 +78,7 @@ pub fn prepare_internal_child(
         account_id: &identity.account_id,
         function_id: &identity.function_id,
         run_id: &identity.run_id,
-        environment: &identity.env_id,
+        environment: "",
         step_id: &source.function.step_id,
         attempt: 0,
         max_attempts: source.function.retries + 1,

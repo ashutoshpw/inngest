@@ -64,12 +64,19 @@ struct Input {
     request_id: Option<String>,
     job_id: Option<String>,
     generation_id: Option<u64>,
+    defers: BTreeMap<String, Defer>,
+}
+
+#[derive(Deserialize)]
+struct Defer {
+    schedule_status: String,
 }
 
 // Inputs and answers are the independent Go corpus, including its recipes.
 // This adapter never generates an expected wire with the Rust encoder.
 struct ReplaySource {
     input: Input,
+    defers: BTreeMap<String, bool>,
     events: Vec<Vec<u8>>,
     steps: BTreeMap<String, Vec<u8>>,
     stack: Vec<String>,
@@ -108,8 +115,15 @@ impl ReplaySource {
             .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
             .collect();
         let stack = input.stack.clone().unwrap_or_default();
+        // Go MarshalV1: only a defer not yet enqueued can be aborted.
+        let defers = input
+            .defers
+            .iter()
+            .map(|(id, defer)| (id.clone(), defer.schedule_status == "after_run"))
+            .collect();
         Self {
             input,
+            defers,
             events,
             steps,
             stack,
@@ -136,6 +150,7 @@ impl ReplaySource {
             request_version: self.input.request_version,
             disable_immediate_execution: self.input.force_step_plan,
             state_size: self.input.state_size,
+            defers: &self.defers,
         }
     }
 }
@@ -375,55 +390,73 @@ fn malformed_go_corpus_is_rejected_at_source_boundary() {
     }
 }
 
-#[tokio::test]
-async fn inline_limit_is_inclusive_and_api_fallback_rejects_before_network() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/run", listener.local_addr().unwrap());
+// Every wire of the Go corpus. Its two loader errors (defers_unavailable, and
+// the loader never called above the state limit) belong to state loading, not
+// to this encoder; an unimplemented defer loader reads as no defers.
+#[test]
+fn every_go_corpus_case_matches_byte_for_byte() {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../pkg/execution/driver/testdata/sdk-request-v1/"
+    );
+    let corpus: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}cases.json")).unwrap())
+            .unwrap();
+    let mut matched = 0;
+    let mut refused = 0;
+    for case in corpus["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        if name == "defers_unavailable" {
+            continue;
+        }
+        let source = ReplaySource::fixture(name);
+        let body = replay_request_body(source.request());
+        let Some(file) = case["expected_file"].as_str() else {
+            assert!(body.is_err(), "{name}");
+            refused += 1;
+            continue;
+        };
+        let mut wire = std::fs::read_to_string(format!("{dir}{file}")).unwrap();
+        if let Some(recipes) = case["recipes"].as_object() {
+            for (token, recipe) in recipes {
+                let count = recipe["count"].as_u64().unwrap() as usize;
+                wire = wire.replace(token, &recipe["ascii"].as_str().unwrap().repeat(count));
+            }
+        }
+        let body = body.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(body.len(), wire.len(), "{name}");
+        assert!(body == wire.as_bytes(), "{name}");
+        matched += 1;
+    }
+    assert_eq!((matched, refused), (12, 4));
+}
+
+#[test]
+fn size_limit_measures_go_marshal_output() {
     // The independent Go state_inline wire is 455 bytes, with two-byte value 42.
     // Replacing it with a quoted string adds exactly its payload length.
     let mut source = ReplaySource::fixture("state_size_at");
     source.input.state_size = 0;
-    source.steps.insert(
-        "success".into(),
-        format!(
-            r#"{{"data":"{}"}}"#,
-            "x".repeat(MAX_SDK_REQUEST_BODY_SIZE - 455)
-        )
-        .into_bytes(),
-    );
-    let exact = replay_request_body(source.request()).unwrap();
-    assert_eq!(exact.len(), MAX_SDK_REQUEST_BODY_SIZE);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&exact).unwrap()["use_api"],
-        false
-    );
-    source.steps.get_mut("success").unwrap().insert(10, b'x');
-    let client = SdkHttpClient::new(AddressPolicy::AllowLoopback);
-    for state_size in [0, MAX_SDK_REQUEST_BODY_SIZE + 1] {
-        let mut request = source.request();
-        request.state_size = state_size;
-        assert_eq!(
-            client
-                .execute_replay(
-                    ReplaySdkCall {
-                        url: &url,
-                        signing_key: b"secret",
-                        edge_step_id: "$trigger",
-                        request
-                    },
-                    budget(),
-                    pending()
-                )
-                .await
-                .unwrap_err(),
-            SdkHttpError::InvalidRequest
+    let fill = MAX_SDK_REQUEST_BODY_SIZE - 455;
+    for (data, use_api) in [
+        (format!(r#""{}""#, "x".repeat(fill)), false),
+        (format!(r#""{}""#, "x".repeat(fill + 1)), true),
+        // Whitespace is compacted away; U+2028 is a six-byte escape.
+        (format!(r#"  "{}"  "#, "x".repeat(fill)), false),
+        (format!("\"{}\u{2028}\"", "x".repeat(fill - 5)), true),
+    ] {
+        source.steps.insert(
+            "success".into(),
+            format!(r#"{{"data":{data}}}"#).into_bytes(),
         );
+        let body = replay_request_body(source.request()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["use_api"], use_api);
+        assert_eq!(body["ctx"]["use_api"], use_api);
+        assert_eq!(body["steps"].as_object().unwrap().is_empty(), use_api);
+        assert_eq!(body["events"].as_array().unwrap().is_empty(), use_api);
+        assert_eq!(body["event"]["name"], "fixture/empty");
     }
-    assert!(
-        timeout(Duration::from_millis(40), listener.accept())
-            .await
-            .is_err()
-    );
 }
 
 #[tokio::test]

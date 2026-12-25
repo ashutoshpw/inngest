@@ -4,7 +4,11 @@ use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;
 
 const START_REQUEST_VERSION: i64 = -1;
-pub const MAX_SDK_REQUEST_BODY_SIZE: usize = 1024 * 1024;
+/// Go: consts.MaxSDKRequestBodySize. Larger requests are sent with `use_api`,
+/// and the SDK fetches the events and steps from the API.
+pub const MAX_SDK_REQUEST_BODY_SIZE: usize = 4 * 1024 * 1024;
+/// Go MarshalV1: run state above this size is never put in the request.
+const MAX_INLINE_STATE_SIZE: usize = MAX_SDK_REQUEST_BODY_SIZE - 1024;
 
 #[derive(Clone, Copy)]
 pub struct InitialRequest<'a> {
@@ -46,17 +50,25 @@ pub struct ReplayRequest<'a> {
     pub request_version: i64,
     pub disable_immediate_execution: bool,
     pub state_size: usize,
+    /// Registered deferred runs by hashed ID; `true` while the run is not yet
+    /// enqueued, so the SDK may still abort it (Go SDKDeferEntry).
+    pub defers: &'a BTreeMap<String, bool>,
 }
 
 #[derive(Serialize)]
 struct RequestBody {
     ctx: RequestContext,
-    defers: BTreeMap<String, bool>,
+    defers: BTreeMap<String, DeferEntry>,
     event: Value,
     events: Vec<Value>,
     steps: BTreeMap<String, Value>,
     use_api: bool,
     version: i64,
+}
+
+#[derive(Serialize)]
+struct DeferEntry {
+    abortable: bool,
 }
 
 #[derive(Serialize)]
@@ -86,86 +98,38 @@ struct FunctionStack {
 }
 
 pub fn initial_request_body(input: InitialRequest<'_>) -> Result<Vec<u8>, &'static str> {
-    if input.account_id.is_empty()
-        || input.function_id.is_empty()
-        || input.run_id.is_empty()
-        || input.environment.is_empty()
-        || input.step_id.is_empty()
-        || input.queue_item_id.is_empty()
-        || input.max_attempts == 0
-        || input.generation_id == Some(0)
-    {
-        return Err("invalid initial SDK request fields");
-    }
-
-    check_source_budget(
-        input
-            .later_events_json
-            .iter()
-            .try_fold(input.event_json.len(), |sum, raw| {
-                sum.checked_add(raw.len())
-            })
-            .ok_or("SDK source exceeds inline limit")?,
-        &[
-            input.account_id,
-            input.function_id,
-            input.run_id,
-            input.environment,
-            input.step_id,
-            input.queue_item_id,
-            input.job_id.unwrap_or_default(),
-            input.request_id.unwrap_or_default(),
-        ],
-    )?;
-    let mut event: Value =
-        serde_json::from_slice(input.event_json).map_err(|_| "invalid stored event JSON")?;
-    normalize_event(&mut event)?;
-    convert_numbers_to_go_float64(&mut event)?;
-    let mut events = vec![event.clone()];
-    for raw in input.later_events_json {
-        let mut later: Value =
-            serde_json::from_slice(raw).map_err(|_| "invalid stored event JSON")?;
-        normalize_event(&mut later)?;
-        convert_numbers_to_go_float64(&mut later)?;
-        events.push(later);
-    }
-    let body = RequestBody {
-        event,
-        events,
-        steps: BTreeMap::new(),
-        use_api: false,
-        version: START_REQUEST_VERSION,
-        defers: BTreeMap::new(),
-        ctx: RequestContext {
-            attempt: input.attempt,
-            disable_immediate_execution: false,
-            env: input.environment.to_owned(),
-            fn_id: input.function_id.to_owned(),
-            max_attempts: input.max_attempts,
-            qi_id: input.queue_item_id.to_owned(),
-            request_id: input
-                .request_id
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            generation_id: input.generation_id,
-            job_id: input.job_id.filter(|s| !s.is_empty()).map(str::to_owned),
-            run_id: input.run_id.to_owned(),
-            stack: FunctionStack {
-                current: 0,
-                stack: Vec::new(),
-            },
-            step_id: input.step_id.to_owned(),
-            use_api: false,
-        },
-    };
-    canonical_body(&body)
+    let events_json: Vec<Vec<u8>> = std::iter::once(input.event_json.to_vec())
+        .chain(input.later_events_json.iter().cloned())
+        .collect();
+    replay_request_body(ReplayRequest {
+        account_id: input.account_id,
+        function_id: input.function_id,
+        run_id: input.run_id,
+        environment: input.environment,
+        step_id: input.step_id,
+        max_attempts: input.max_attempts,
+        queue_item_id: input.queue_item_id,
+        job_id: input.job_id,
+        request_id: input.request_id,
+        generation_id: input.generation_id,
+        events_json: &events_json,
+        steps_json: &BTreeMap::new(),
+        stack: &[],
+        stack_index: 0,
+        attempt: input.attempt,
+        request_version: START_REQUEST_VERSION,
+        disable_immediate_execution: false,
+        state_size: 0,
+        defers: &BTreeMap::new(),
+    })
 }
 
+/// Go driver.MarshalV1: the canonical (JCS) body of one SDK request. The
+/// environment name is empty in Go's HTTP driver.
 pub fn replay_request_body(input: ReplayRequest<'_>) -> Result<Vec<u8>, &'static str> {
     if input.account_id.is_empty()
         || input.function_id.is_empty()
         || input.run_id.is_empty()
-        || input.environment.is_empty()
         || input.step_id.is_empty()
         || input.queue_item_id.is_empty()
         || input.max_attempts == 0
@@ -176,35 +140,6 @@ pub fn replay_request_body(input: ReplayRequest<'_>) -> Result<Vec<u8>, &'static
         return Err("invalid replay SDK request fields");
     }
 
-    if input.state_size > MAX_SDK_REQUEST_BODY_SIZE {
-        return Err("SDK state API is unsupported in the inline profile");
-    }
-    let raw_size = input
-        .events_json
-        .iter()
-        .map(|e| e.len().saturating_add(1))
-        .chain(
-            input
-                .steps_json
-                .iter()
-                .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(1)),
-        )
-        .chain(input.stack.iter().map(|s| s.len().saturating_add(1)))
-        .try_fold(0usize, |sum, size| sum.checked_add(size))
-        .ok_or("SDK source exceeds inline limit")?;
-    check_source_budget(
-        raw_size,
-        &[
-            input.account_id,
-            input.function_id,
-            input.run_id,
-            input.environment,
-            input.step_id,
-            input.queue_item_id,
-            input.job_id.unwrap_or_default(),
-            input.request_id.unwrap_or_default(),
-        ],
-    )?;
     let mut events = Vec::with_capacity(input.events_json.len());
     for raw in input.events_json {
         let mut event: Value =
@@ -221,23 +156,28 @@ pub fn replay_request_body(input: ReplayRequest<'_>) -> Result<Vec<u8>, &'static
     // Go trusts the persisted stack as the set of completed actions. Missing
     // stack values are unrecoverable; extra outputs are included only when
     // they are saved step inputs, matching MarshalV1's race workaround.
-    let mut steps = BTreeMap::new();
-    {
-        let mut remaining = input.steps_json.clone();
+    let mut raw_steps: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    let use_api = input.state_size > MAX_INLINE_STATE_SIZE;
+    if !use_api {
         for step_id in input.stack {
-            let raw = remaining
-                .remove(step_id)
+            let raw = input
+                .steps_json
+                .get(step_id)
                 .ok_or("run state and stack do not match")?;
-            steps.insert(step_id.clone(), decode_step_value(&raw)?);
+            raw_steps.insert(step_id, raw);
         }
-        for (step_id, raw) in remaining {
+        for (step_id, raw) in input.steps_json {
             if raw.starts_with(br#"{"input""#) {
-                steps.insert(step_id, decode_step_value(&raw)?);
+                raw_steps.insert(step_id, raw);
             }
         }
     }
+    let mut steps = BTreeMap::new();
+    for (step_id, raw) in &raw_steps {
+        steps.insert((*step_id).to_owned(), decode_step_value(raw)?);
+    }
 
-    let body = RequestBody {
+    let mut body = RequestBody {
         ctx: RequestContext {
             attempt: input.attempt,
             disable_immediate_execution: input.disable_immediate_execution,
@@ -257,26 +197,63 @@ pub fn replay_request_body(input: ReplayRequest<'_>) -> Result<Vec<u8>, &'static
                 stack: input.stack.to_vec(),
             },
             step_id: input.step_id.to_owned(),
-            use_api: false,
+            use_api,
         },
-        defers: BTreeMap::new(),
+        defers: input
+            .defers
+            .iter()
+            .map(|(id, &abortable)| (id.clone(), DeferEntry { abortable }))
+            .collect(),
         events,
         event,
-        steps,
-        use_api: false,
+        steps: BTreeMap::new(),
+        use_api,
         version: input.request_version,
     };
+
+    // Go measures its json.Marshal output, before canonicalization. That keeps
+    // step data as stored and escapes HTML characters, so measure the same.
+    let mut size = go_json_len(&canonical_body(&body)?);
+    for (i, (step_id, raw)) in raw_steps.iter().enumerate() {
+        let key = serde_json::to_vec(step_id).map_err(|_| "could not encode SDK step ID")?;
+        size += usize::from(i > 0) + go_json_len(&key) + 1 + go_json_len(raw);
+    }
+    if size > MAX_SDK_REQUEST_BODY_SIZE {
+        // The first event stays; the SDK fetches the rest.
+        body.events = Vec::new();
+        body.use_api = true;
+        body.ctx.use_api = true;
+    } else {
+        body.steps = steps;
+    }
     canonical_body(&body)
 }
 
-fn check_source_budget(raw_size: usize, fields: &[&str]) -> Result<(), &'static str> {
-    let size = fields
-        .iter()
-        .try_fold(raw_size, |sum, s| sum.checked_add(s.len()));
-    if size.is_none_or(|size| size > MAX_SDK_REQUEST_BODY_SIZE) {
-        return Err("SDK source exceeds inline limit");
+/// The length Go's encoding/json gives this valid JSON: insignificant
+/// whitespace removed, and `<`, `>`, `&`, U+2028 and U+2029 in strings written
+/// as six-byte escapes.
+fn go_json_len(json: &[u8]) -> usize {
+    let (mut len, mut in_string, mut escaped) = (0, false, false);
+    for (i, &byte) in json.iter().enumerate() {
+        if !in_string {
+            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                continue;
+            }
+            in_string = byte == b'"';
+        } else if escaped {
+            escaped = false;
+        } else {
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                b'<' | b'>' | b'&' => len += 5,
+                0xe2 if matches!(json.get(i + 1..i + 3), Some([0x80, 0xa8 | 0xa9])) => len += 3,
+                _ => {}
+            }
+        }
+        len += 1;
     }
-    Ok(())
+    len
 }
 
 fn normalize_event(event: &mut Value) -> Result<(), &'static str> {
@@ -298,11 +275,7 @@ fn decode_step_value(raw: &[u8]) -> Result<Value, &'static str> {
 }
 
 fn canonical_body(body: &RequestBody) -> Result<Vec<u8>, &'static str> {
-    let bytes = serde_jcs::to_vec(body).map_err(|_| "could not canonicalize SDK request")?;
-    if bytes.len() > MAX_SDK_REQUEST_BODY_SIZE {
-        return Err("SDK request exceeds inline limit; state API is unsupported");
-    }
-    Ok(bytes)
+    serde_jcs::to_vec(body).map_err(|_| "could not canonicalize SDK request")
 }
 
 fn convert_numbers_to_go_float64(value: &mut Value) -> Result<(), &'static str> {

@@ -787,7 +787,7 @@ impl EffectDispatcher {
                                 account_id: &source.identity().account_id,
                                 function_id: &source.identity().function_id,
                                 run_id: &source.identity().run_id,
-                                environment: &source.identity().env_id,
+                                environment: GO_HTTP_DRIVER_ENV,
                                 step_id: &source.function().step_id,
                                 attempt: snapshot.attempt,
                                 max_attempts: snapshot.max_attempts,
@@ -814,7 +814,7 @@ impl EffectDispatcher {
                                 account_id: &source.identity().account_id,
                                 function_id: &source.identity().function_id,
                                 run_id: &source.identity().run_id,
-                                environment: &source.identity().env_id,
+                                environment: GO_HTTP_DRIVER_ENV,
                                 step_id: &source.function().step_id,
                                 max_attempts: snapshot.max_attempts,
                                 queue_item_id: &queue_item_id,
@@ -829,6 +829,7 @@ impl EffectDispatcher {
                                 request_version: snapshot.rv,
                                 disable_immediate_execution: snapshot.die,
                                 state_size: snapshot.state_size,
+                                defers: &BTreeMap::new(),
                             },
                         },
                         budget,
@@ -1630,7 +1631,7 @@ fn validate_prospective_replay(
         account_id: &source.identity().account_id,
         function_id: &source.identity().function_id,
         run_id: &source.identity().run_id,
-        environment: &source.identity().env_id,
+        environment: GO_HTTP_DRIVER_ENV,
         step_id: &source.function().step_id,
         max_attempts: source
             .function()
@@ -1649,6 +1650,7 @@ fn validate_prospective_replay(
         request_version: effective_rv,
         disable_immediate_execution: next_die,
         state_size: next_state_size,
+        defers: &BTreeMap::new(),
     })
     .map_err(|_| DispatchError::Invariant)?;
     Ok(())
