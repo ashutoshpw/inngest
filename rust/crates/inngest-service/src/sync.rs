@@ -373,7 +373,7 @@ fn blocked_sdk_version(language: &str, version: &str) -> bool {
 }
 
 /// Go `devapi.RemoveApp` (`DELETE /fn/remove?url=`): archives the app synced
-/// from exactly this URL and its functions.
+/// from this URL, compared as registration stores it, and its functions.
 pub(crate) async fn remove_app(
     State(state): State<AppState>,
     Query(query): Query<Vec<(String, String)>>,
@@ -404,7 +404,8 @@ async fn archive_app(db: &SqlitePool, url: &str) -> Result<bool, sqlx::Error> {
     let mut transaction = db.begin().await?;
     let app: Option<String> =
         sqlx::query_scalar("SELECT id FROM apps WHERE url = ? AND archived_at IS NULL LIMIT 1")
-            .bind(url)
+            // Go `GetAppByURL` normalizes the URL it looks up.
+            .bind(normalize_app_url(url))
             .fetch_optional(&mut *transaction)
             .await?;
     let Some(app_id) = app else {

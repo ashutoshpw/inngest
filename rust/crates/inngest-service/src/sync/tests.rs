@@ -422,6 +422,41 @@ async fn removed_apps_are_revived_by_the_next_sync() {
 }
 
 #[tokio::test]
+async fn removal_normalizes_the_url_as_registration_does() {
+    let server = Server::start().await;
+    let mut registration = single();
+    registration["url"] = json!("http://127.0.0.1:3000/api/inngest");
+    // Each spells the stored `http://localhost:3000/api/inngest` differently.
+    for url in [
+        "http://127.0.0.1:3000/api/inngest",
+        "http://0.0.0.0:3000/api/inngest",
+        "http://localhost:3000/api/inngest%3FdeployId%3Dabc%26probe%3Dtrust",
+    ] {
+        assert!(server.synced(&registration).await);
+        let removed = server
+            .call(Method::DELETE, &format!("/fn/remove?url={url}"), None, "")
+            .await;
+        assert_eq!(removed, (StatusCode::OK, String::new()), "{url}");
+        assert!(server.apps().await.is_empty(), "{url}");
+        assert!(server.functions().await.is_empty(), "{url}");
+    }
+
+    registration["url"] = json!("http://example.com/api/inngest");
+    assert!(server.synced(&registration).await);
+    let removed = server
+        .call(
+            Method::DELETE,
+            "/fn/remove?url=http://example.com:80/api/inngest",
+            None,
+            "",
+        )
+        .await;
+    assert_eq!(removed, (StatusCode::OK, String::new()));
+    assert!(server.apps().await.is_empty());
+    server.state.close().await;
+}
+
+#[tokio::test]
 async fn invalid_functions_are_recorded_on_the_app() {
     let server = Server::start().await;
     assert!(server.synced(&single()).await);

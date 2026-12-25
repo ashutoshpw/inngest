@@ -703,7 +703,8 @@ def main() -> int:
                 return json.loads(raw).get("modified")
 
             unchanged = modified()
-            remove = f"{svc}/fn/remove?url=http://localhost:{aport}/api/inngest"
+            # Another spelling of the synced localhost URL, as Go accepts.
+            remove = f"{svc}/fn/remove?url=http://127.0.0.1:{aport}/api/inngest"
             removed = http("DELETE", remove)[0]
             gone = http("DELETE", remove)[0]
             restored = modified()
