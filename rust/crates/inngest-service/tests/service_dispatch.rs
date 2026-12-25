@@ -816,6 +816,36 @@ async fn invalid_sleep_duration_is_a_retryable_request_failure() {
     harness.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_sleep_past_one_year_fails_the_run_at_once() {
+    // Go: ErrTimeoutTooLong is in HandleResponse's shouldFailEarly list.
+    for body in [
+        r#"[{"op":"Sleep","id":"nap","name":"367d"}]"#,
+        r#"[{"op":"StepPlanned","id":"a","name":"a"},{"op":"Sleep","id":"nap","name":"367d"}]"#,
+    ] {
+        let seen: Seen = Default::default();
+        let stub = recording_stub(seen.clone(), move |_| {
+            // Parallel planning needs request version 2.
+            let headers = vec![
+                ("x-inngest-sdk", "js:v3.0.0"),
+                ("x-inngest-req-version", "2"),
+            ];
+            (axum::http::StatusCode::PARTIAL_CONTENT, headers, body)
+        });
+        let harness = Harness::start_with(stub, None, 1000).await;
+        harness.wait_status("failed").await;
+        let output = harness.finish_output().await.to_string();
+        assert!(
+            output.contains("InngestErrTimeoutTooLong")
+                && output.contains("sleeps may last at most one year."),
+            "{output}"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        harness.shutdown().await;
+    }
+}
+
 /// Records each SDK call's wall-clock ms and `ctx.attempt`, then answers with
 /// `respond(call_index)`.
 type Seen = Arc<std::sync::Mutex<Vec<(u128, i64)>>>;

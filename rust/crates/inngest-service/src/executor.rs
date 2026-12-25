@@ -338,7 +338,7 @@ where
             "StepError" => self.step_error(run, op).await,
             "StepFailed" => self.step_failed(run, op).await,
             "StepPlanned" => Ok(self.step_planned(run, op, coalesce).await?),
-            "Sleep" => Ok(self.sleep(run, op).await?),
+            "Sleep" => self.sleep(run, op).await,
             // OpcodeNone ends this branch of a parallel run.
             _ => Ok(()),
         }
@@ -454,11 +454,17 @@ where
     }
 
     /// Go `handleGeneratorSleep`: the item that ends the sleep.
-    async fn sleep(&self, run: &Run, op: &GeneratorOpcode) -> Result<(), RunError> {
+    async fn sleep(&self, run: &Run, op: &GeneratorOpcode) -> Result<(), Abort> {
         let now = now_ms();
-        let duration: Duration = op
-            .sleep_duration(now)
-            .map_err(|error| failed(format!("{error:?}")))?;
+        let duration: Duration =
+            op.sleep_duration(now)
+                .map_err(|error| match error.too_long_message() {
+                    Some(message) => Abort::Fail {
+                        name: "InngestErrTimeoutTooLong",
+                        message,
+                    },
+                    None => Abort::Error(failed(format!("{error:?}"))),
+                })?;
         let identifier = &run.metadata.identifier;
         let item = Item {
             job_id: Some(format!("{}-{}", job_prefix(identifier), op.id)),
@@ -468,7 +474,7 @@ where
             ..next_item(run, edge_from(run, &op.id))?
         };
         let until = now.saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
-        self.enqueue_step(item, until).await
+        Ok(self.enqueue_step(item, until).await?)
     }
 
     async fn enqueue_step(&self, item: Item, at_ms: i64) -> Result<(), RunError> {

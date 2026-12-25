@@ -1,6 +1,7 @@
 //! Pure, inactive M2 response boundary. No checkpoint, queue or terminal effects.
 // Go owners: httpdriver/{parse,httpdriver}.go and state/{opcode,driver_response}.go.
 use crate::sdk_http::{MAX_SDK_RESPONSE_BODY_SIZE, SdkHttpResponse};
+use crate::sleep::SleepError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::collections::BTreeMap;
@@ -616,11 +617,12 @@ fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
             .map_or(0, |d| d.as_millis() as i64)
     };
     match op.op.as_str() {
-        // Go handleGeneratorSleep fails the request on a bad duration.
-        "Sleep" => {
-            op.sleep_duration(now_ms())
-                .map_err(|_| SdkResponseError::InvalidSleep)?;
-        }
+        // Go handleGeneratorSleep fails the request on a bad duration. A sleep
+        // that is too long is admitted: the executor fails the run for it.
+        "Sleep" => match op.sleep_duration(now_ms()) {
+            Ok(_) | Err(SleepError::TooLong(_)) => {}
+            Err(_) => return Err(SdkResponseError::InvalidSleep),
+        },
         // Go handleGeneratorWaitForEvent returns an error (the request is
         // retried) when the opts or timeout do not parse.
         "WaitForEvent" => {

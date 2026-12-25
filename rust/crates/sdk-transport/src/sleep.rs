@@ -16,6 +16,20 @@ pub enum SleepError {
     TooLong(String),
 }
 
+impl SleepError {
+    /// Go: the `InngestErrTimeoutTooLong` message. This is the one sleep error
+    /// that fails the run at once; the others are retried.
+    pub fn too_long_message(&self) -> Option<String> {
+        match self {
+            Self::TooLong(raw) => Some(format!(
+                "The sleep {raw:?} ends more than one year in the future; \
+                 sleeps may last at most one year."
+            )),
+            _ => None,
+        }
+    }
+}
+
 impl GeneratorOpcode {
     /// How long the Sleep opcode asks to sleep, measured from `now_ms` (Unix
     /// milliseconds). The TS SDK sends the duration (`"1w2d3h4m5s"`) or, for

@@ -112,6 +112,14 @@ const invalidWaiter = inngest.createFunction(
   },
 );
 
+// A sleep over one year fails the run at once (Go InngestErrTimeoutTooLong).
+const longSleeper = inngest.createFunction(
+  { id: "long-sleeper", triggers: [{ event: "e2e/long-sleep" }] },
+  async ({ step }) => {
+    await step.sleep("nap", "367d");
+  },
+);
+
 // CEL beyond comparisons: a macro and a string function filter the trigger, and
 // the wait's `if` uses `in` and string concatenation. Both also rely on Go's
 // loose typing: a missing attribute is null, number + string concatenates, and
@@ -470,7 +478,7 @@ export const functions = [
   waiter,
   waiterTimeout,
   frozenWaiter,
-  invalidWaiter,
+  invalidWaiter, longSleeper,
   celWaiter,
   parallel,
   parallelSleep,

@@ -717,6 +717,30 @@ async fn signal_conflicts(
     Ok(false)
 }
 
+/// Go boundedSleepDuration: the message for the first of the response's sleeps
+/// that ends too far in the future.
+fn too_long_sleep(ops: &[GeneratorOpcode]) -> Option<String> {
+    ops.iter()
+        .filter(|op| op.op == "Sleep")
+        .find_map(|op| op.sleep_duration(now_ms()).err()?.too_long_message())
+}
+
+/// Go HandleResponse shouldFailEarly, for ErrTimeoutTooLong.
+async fn refuse_sleep(
+    dispatcher: &Dispatcher,
+    run_id: &str,
+    proposal: OwnedSdkProposal,
+    message: String,
+) -> Result<(), String> {
+    let (_, authority) = proposal.into_authority();
+    eprintln!("inngest-service: run {run_id}: {message}");
+    dispatcher
+        .fail_owned_sdk_opcode(authority, "InngestErrTimeoutTooLong", &message, "")
+        .await
+        .map(|result| eprintln!("inngest-service: run {run_id} failed: {result:?}"))
+        .map_err(|error| format!("finalize run {run_id}: {error}"))
+}
+
 /// Go: executor.Execute -> handleGeneratorResponse. StepRun saves the output
 /// and enqueues the next edge; a final result finalizes the run; retryable
 /// errors requeue the item (queue process.go) until attempts are exhausted.
@@ -769,6 +793,9 @@ async fn handle_outcome(
             // Go: handleGeneratorSleep enqueues the post-sleep edge at now+duration;
             // the queue does not hand it out before then.
             SdkDisposition::Sleep(opcode) => {
+                if let Some(message) = too_long_sleep(std::slice::from_ref(opcode)) {
+                    return refuse_sleep(dispatcher, run_id, *proposal, message).await;
+                }
                 eprintln!("inngest-service: run {run_id} step {} sleeping", opcode.id);
                 dispatcher
                     .continue_owned_sdk(*proposal)
@@ -847,6 +874,9 @@ async fn handle_outcome(
                         "failed",
                         dispatcher.fail_owned_sdk(authority, message).await,
                     );
+                }
+                if let Some(message) = too_long_sleep(ops) {
+                    return refuse_sleep(dispatcher, run_id, *proposal, message).await;
                 }
                 if signal_conflicts(dispatcher, run_id, ops).await? {
                     let (_, authority) = (*proposal).into_authority();

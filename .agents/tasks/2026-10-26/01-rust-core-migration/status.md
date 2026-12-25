@@ -198,3 +198,11 @@ failed run is returned to the caller), run validation, cancellation checks,
 eager timeouts, spans, lifecycles and metadata-size accounting. A batch is
 handled one opcode at a time, where Go runs each priority group concurrently.
 The SDK decoder still refuses race mode and StepRun inside a batch (R041, R042).
+
+## 2026-12-25: a sleep over one year fails the run
+
+Review follow-up to the R008 part. As Go (`ErrTimeoutTooLong` in
+`shouldFailEarly`), such a sleep now fails the run at once with
+`InngestErrTimeoutTooLong`, in the running service and in `executor.rs`; before,
+it was retried. TS e2e case `long-sleep`. Still retried, unlike Go: the same
+limit on waitForEvent, waitForSignal and invoke timeouts. R008 stays open.

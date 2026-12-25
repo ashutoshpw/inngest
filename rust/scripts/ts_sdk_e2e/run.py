@@ -341,6 +341,7 @@ def main() -> int:
              {"timedOut": True}),
             ("frozen-waiter", {"name": "e2e/frozen", "data": {"id": "f-1"}}, "completed",
              {"got": {"id": "f-1"}}, release_frozen_waiter),
+            ("long-sleep", {"name": "e2e/long-sleep", "data": {}}, "failed", None),
             ("invalid-wait", {"name": "e2e/invalid-wait", "data": {"id": "i-1"}}, "failed", None),
             ("cel-waiter", {"name": "e2e/cel", "data": {"id": "cel-1", "tags": ["cel"]}}, "completed",
              {"got": {"kind": "approved", "id": "cel-1-reply", "tag": "GO", "n": 7}},

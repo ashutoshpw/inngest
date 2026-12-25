@@ -429,3 +429,24 @@ async fn limits_and_unsupported_opcodes_change_nothing() {
     ));
     assert_eq!(queue_size(&valkey).await, 0);
 }
+
+/// Go `shouldFailEarly`: `ErrTimeoutTooLong` fails the run without a retry.
+#[tokio::test]
+async fn a_sleep_past_one_year_fails_the_run() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let item = start(&executor).await;
+    let run = prepare(&executor, item).await;
+    let sleep = ops(json!([{"op": "Sleep", "id": "nap", "name": "367d"}]));
+    let handled = executor.handle_response(&run, reply(&sleep)).await.unwrap();
+    assert_eq!(
+        handled,
+        Handled::Failed {
+            name: "InngestErrTimeoutTooLong",
+            message: "The sleep \"367d\" ends more than one year in the future; \
+                      sleeps may last at most one year."
+                .into(),
+        }
+    );
+    assert_eq!(queue_size(&valkey).await, 0);
+}

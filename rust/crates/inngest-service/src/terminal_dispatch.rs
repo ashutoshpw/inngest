@@ -121,16 +121,18 @@ impl EffectDispatcher {
         message: &str,
         stack: &str,
     ) -> Result<TerminalDispatchResult, OwnedSdkError> {
-        let output = GoDriverOutputDataV1::Text(
-            serde_json::json!({"error": {
-                "error": format!("{name}: {message}"),
-                "name": name,
-                "message": message,
-                "stack": stack,
-            }})
-            .to_string(),
-        );
-        let fallback = format!("{name}: {message}: {stack}");
+        let mut error = serde_json::json!({
+            "error": format!("{name}: {message}"),
+            "name": name,
+            "message": message,
+        });
+        let mut fallback = format!("{name}: {message}");
+        // Go StandardError omits an empty stack.
+        if !stack.is_empty() {
+            error["stack"] = stack.into();
+            fallback = format!("{fallback}: {stack}");
+        }
+        let output = GoDriverOutputDataV1::Text(serde_json::json!({ "error": error }).to_string());
         let end = driver_end(name, &output, fallback);
         let (owner, invocation) = authority.into_parts();
         self.finish_owned(owner, invocation, end).await
