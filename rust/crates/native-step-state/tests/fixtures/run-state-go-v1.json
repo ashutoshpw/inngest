@@ -1,0 +1,205 @@
+{
+ "after_create": {
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:actions:22222222-2222-4222-8222-222222222222:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "hash",
+   "value": {
+    "pre": "{\"data\":\"\u003c\u0026\u003e\\/\"}"
+   }
+  },
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:bulk-events:22222222-2222-4222-8222-222222222222:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "string",
+   "value": "[{\"data\":{\"a\":\"\\u003c\\u0026\\u003e é\",\"big\":1e+21,\"z\":1},\"name\":\"a/b\",\"ts\":1735000000000},{\"data\":{},\"name\":\"c\"}]"
+  },
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:inputs:22222222-2222-4222-8222-222222222222:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "hash",
+   "value": {
+    "in": "{\"u\":\"\u003ca\u003e\",\"n\":2}",
+    "only-in": "[1,\"\u003c\"]"
+   }
+  },
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:metadata:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "hash",
+   "value": {
+    "ctx": "{\"nested\":{\"k\":[1,\"x\"]},\"a\\/b\":\"\u003c\u0026\u003e\",\"n\":1.5}",
+    "debugger": "false",
+    "die": "false",
+    "event_size": "113",
+    "hasAI": "false",
+    "id": "{\"wv\":3,\"wID\":\"22222222-2222-4222-8222-222222222222\",\"evtID\":\"01JAAAAAAAAAAAAAAAAAAAAAAD\",\"runID\":\"01JAAAAAAAAAAAAAAAAAAAAAAA\",\"oRunID\":\"01JAAAAAAAAAAAAAAAAAAAAAAC\",\"eventIDs\":[\"01JAAAAAAAAAAAAAAAAAAAAAAD\",\"01JAAAAAAAAAAAAAAAAAAAAAAE\"],\"appID\":\"55555555-5555-4555-8555-555555555555\",\"rID\":\"66666666-6666-4666-8666-666666666666\",\"bID\":\"01JAAAAAAAAAAAAAAAAAAAAAAB\",\"aID\":\"33333333-3333-4333-8333-333333333333\",\"cck\":[{\"h\":\"h1\",\"k\":\"f:22222222-2222-4222-8222-222222222222:abc\",\"l\":2}],\"pf\":-30,\"sem\":[{\"id\":\"fn:22222222-2222-4222-8222-222222222222\",\"w\":1,\"r\":1}],\"wsID\":\"44444444-4444-4444-8444-444444444444\"}",
+    "metadata_size": "0",
+    "runType": "",
+    "rv": "-1",
+    "sat": "0",
+    "schat": "1735000000123",
+    "sid": "span-1",
+    "state_size": "250",
+    "status": "5",
+    "step_count": "1",
+    "version": "1"
+   }
+  },
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:stack:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "list",
+   "value": [
+    "pre"
+   ]
+  },
+  "{estate:33333333-3333-4333-8333-333333333333}:key:1goavs5mxsmbr:3jpeoado9udlu": {
+   "expires": true,
+   "type": "string",
+   "value": "01JAAAAAAAAAAAAAAAAAAAAAAA"
+  }
+ },
+ "after_delete": {
+  "{estate:33333333-3333-4333-8333-333333333333}:key:1goavs5mxsmbr:3jpeoado9udlu": {
+   "expires": true,
+   "type": "string",
+   "value": "-01JAAAAAAAAAAAAAAAAAAAAAAA"
+  }
+ },
+ "after_steps": {
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:actions:22222222-2222-4222-8222-222222222222:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "hash",
+   "value": {
+    "a": "{\"data\":\"\u003c\u0026\u003e\"}",
+    "b": "{\"error\":{\"name\":\"Error\"}}",
+    "in": "{\"data\":1}",
+    "pre": "{\"data\":\"\u003c\u0026\u003e\\/\"}"
+   }
+  },
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:bulk-events:22222222-2222-4222-8222-222222222222:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "string",
+   "value": "[{\"data\":{\"a\":\"\\u003c\\u0026\\u003e é\",\"big\":1e+21,\"z\":1},\"name\":\"a/b\",\"ts\":1735000000000},{\"data\":{},\"name\":\"c\"}]"
+  },
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:inputs:22222222-2222-4222-8222-222222222222:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "hash",
+   "value": {
+    "in": "{\"u\":\"\u003ca\u003e\",\"n\":2}",
+    "only-in": "[1,\"\u003c\"]"
+   }
+  },
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:metadata:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "hash",
+   "value": {
+    "ctx": "{\"nested\":{\"k\":[1,\"x\"]},\"a\\/b\":\"\u003c\u0026\u003e\",\"n\":1.5}",
+    "debugger": "false",
+    "die": "0",
+    "event_size": "113",
+    "hasAI": "1",
+    "id": "{\"wv\":3,\"wID\":\"22222222-2222-4222-8222-222222222222\",\"evtID\":\"01JAAAAAAAAAAAAAAAAAAAAAAD\",\"runID\":\"01JAAAAAAAAAAAAAAAAAAAAAAA\",\"oRunID\":\"01JAAAAAAAAAAAAAAAAAAAAAAC\",\"eventIDs\":[\"01JAAAAAAAAAAAAAAAAAAAAAAD\",\"01JAAAAAAAAAAAAAAAAAAAAAAE\"],\"appID\":\"55555555-5555-4555-8555-555555555555\",\"rID\":\"66666666-6666-4666-8666-666666666666\",\"bID\":\"01JAAAAAAAAAAAAAAAAAAAAAAB\",\"aID\":\"33333333-3333-4333-8333-333333333333\",\"cck\":[{\"h\":\"h1\",\"k\":\"f:22222222-2222-4222-8222-222222222222:abc\",\"l\":2}],\"pf\":-30,\"sem\":[{\"id\":\"fn:22222222-2222-4222-8222-222222222222\",\"w\":1,\"r\":1}],\"wsID\":\"44444444-4444-4444-8444-444444444444\"}",
+    "metadata_size": "7",
+    "runType": "",
+    "rv": "2",
+    "sat": "1735000001000",
+    "schat": "1735000000123",
+    "sid": "span-1",
+    "state_size": "283",
+    "status": "0",
+    "step_count": "4",
+    "version": "1"
+   }
+  },
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:pending:22222222-2222-4222-8222-222222222222:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "set",
+   "value": [
+    "c"
+   ]
+  },
+  "{estate:01JAAAAAAAAAAAAAAAAAAAAAAA}:stack:01JAAAAAAAAAAAAAAAAAAAAAAA": {
+   "expires": false,
+   "type": "list",
+   "value": [
+    "pre",
+    "a",
+    "in",
+    "b"
+   ]
+  },
+  "{estate:33333333-3333-4333-8333-333333333333}:key:1goavs5mxsmbr:3jpeoado9udlu": {
+   "expires": true,
+   "type": "string",
+   "value": "01JAAAAAAAAAAAAAAAAAAAAAAA"
+  }
+ },
+ "loaded_create": {
+  "event_size": 113,
+  "events": [
+   "{\"data\":{\"a\":\"\\u003c\\u0026\\u003e é\",\"big\":1e+21,\"z\":1},\"name\":\"a/b\",\"ts\":1735000000000}",
+   "{\"data\":{},\"name\":\"c\"}"
+  ],
+  "force_step_plan": false,
+  "has_ai": false,
+  "metadata_size": 0,
+  "rv": -1,
+  "stack": [
+   "pre"
+  ],
+  "started_at_ms": -62135596800000,
+  "state_size": 250,
+  "step_count": 1,
+  "steps": {
+   "in": "{\"input\":{\"u\":\"\\u003ca\\u003e\",\"n\":2}}",
+   "only-in": "{\"input\":[1,\"\\u003c\"]}",
+   "pre": "{\"data\":\"\u003c\u0026\u003e\\/\"}"
+  }
+ },
+ "loaded_steps": {
+  "event_size": 113,
+  "events": [
+   "{\"data\":{\"a\":\"\\u003c\\u0026\\u003e é\",\"big\":1e+21,\"z\":1},\"name\":\"a/b\",\"ts\":1735000000000}",
+   "{\"data\":{},\"name\":\"c\"}"
+  ],
+  "force_step_plan": false,
+  "has_ai": true,
+  "metadata_size": 7,
+  "rv": 2,
+  "stack": [
+   "pre",
+   "a",
+   "in",
+   "b"
+  ],
+  "started_at_ms": 1735000001000,
+  "state_size": 283,
+  "step_count": 4,
+  "steps": {
+   "a": "{\"data\":\"\u003c\u0026\u003e\"}",
+   "b": "{\"error\":{\"name\":\"Error\"}}",
+   "in": "{\"data\":1}",
+   "only-in": "{\"input\":[1,\"\\u003c\"]}",
+   "pre": "{\"data\":\"\u003c\u0026\u003e\\/\"}"
+  }
+ },
+ "saves": [
+  [
+   true,
+   ""
+  ],
+  [
+   true,
+   "idempotent response"
+  ],
+  [
+   false,
+   "duplicate response"
+  ],
+  [
+   true,
+   ""
+  ],
+  [
+   false,
+   ""
+  ]
+ ]
+}

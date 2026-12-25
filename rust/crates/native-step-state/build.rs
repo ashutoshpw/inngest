@@ -13,15 +13,24 @@ fn out_dir() -> PathBuf {
 }
 
 fn main() {
-    save_response();
+    // Go loads these as they are: none has an include directive.
+    for name in [
+        "new.lua",
+        "saveResponse.lua",
+        "savePending.lua",
+        "updateMetadata.lua",
+        "setStatus.lua",
+    ] {
+        copy(name);
+    }
     enqueue();
 }
 
-fn save_response() {
-    let source = lua_root().join("saveResponse.lua");
+fn copy(name: &str) {
+    let source = lua_root().join(name);
     println!("cargo:rerun-if-changed={}", source.display());
-    let body = fs::read(&source).expect("saveResponse.lua is required");
-    fs::write(out_dir().join("saveResponse.lua"), body).unwrap();
+    let body = fs::read(source).expect("Go state script is required");
+    fs::write(out_dir().join(name), body).unwrap();
 }
 
 // Go expands each `-- $include(name.lua)` directive in queue/enqueue.lua with the

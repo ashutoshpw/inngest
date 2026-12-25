@@ -118,3 +118,21 @@ one evaluation per pending pause, not Go's aggregate tree.
 `inngest-service/src/runtime_accounting.rs` had no runtime writer, only its own
 tests and a startup check of its (always empty) tables. The module, those tests
 and the check are gone. Migration 6 SQL stays, so the schema is unchanged.
+
+## 2026-12-25: R005 run state on Go's Lua scripts
+
+`native-step-state/src/run_state.rs` adds an async `RunStateStore` that runs
+Go's `new`, `saveResponse`, `savePending`, `updateMetadata` and `setStatus`
+scripts (copied from the Go tree by build.rs) on Go's key layout
+(`{estate:<run>}:...`, idempotency key sharded by account). It ports
+`Create`, the loads, `SaveStep` with its retry and duplicate rules, and the
+delete that leaves the idempotency tombstone.
+
+`tests/fixtures/run-state-go-v1.json` is every key Go 1.26's `redis_state`
+store left in Valkey 8.0.11 for one create/save/delete sequence, recorded with a
+`go test -overlay` oracle kept outside the tree. Rust's keys match it byte for
+byte, except that the cjson-ordered `id` and `ctx` fields compare as JSON.
+
+The service does not use the store yet; that is R008, so there is no SDK e2e
+case. Not ported: defers, `Migrate`, `LookupIdempotency`, the finalization
+claim (R010), pause deletion on delete, and state metrics.
