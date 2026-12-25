@@ -529,7 +529,7 @@ pub(crate) async fn create_cancellations(
             })
         });
         let expires_at_ms = match entry.get("timeout").and_then(Value::as_str) {
-            // Registration admits only parseable timeouts.
+            // Intake refuses to start a run with an unparseable timeout.
             Some(timeout) => sdk_transport::wait_for_event::parse_timeout_ms(timeout, now_ms)
                 .unwrap_or(now_ms.saturating_add(CANCEL_TIMEOUT_MS)),
             None => now_ms.saturating_add(CANCEL_TIMEOUT_MS),

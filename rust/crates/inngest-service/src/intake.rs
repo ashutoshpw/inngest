@@ -395,6 +395,22 @@ async fn schedule_runs(
     let available_at = sqlite_timestamp(now_ms);
     let function_event_id = event.external_id.as_str();
     for schedule in schedules {
+        // Go createCancellationPauses fails the schedule on a `cancel` timeout
+        // it cannot parse, so that function's run never starts.
+        if schedule.cancel.iter().any(|cancel| {
+            cancel
+                .get("timeout")
+                .and_then(Value::as_str)
+                .is_some_and(|timeout| {
+                    sdk_transport::wait_for_event::parse_timeout_ms(timeout, now_ms).is_none()
+                })
+        }) {
+            eprintln!(
+                "inngest-service: function {} not started: unparseable cancel timeout",
+                schedule.function_id
+            );
+            continue;
+        }
         let run_id = random_ulid(now_ms)?;
         let run_id_text = ulid_string(&run_id);
         // Admit before any flow control holds the event: a debounce is deleted
@@ -1170,7 +1186,7 @@ pub(crate) fn select_function_schedule(
     app_id: String,
     function: &Map<String, Value>,
 ) -> Result<FunctionSchedule, IntakeError> {
-    const SUPPORTED_FUNCTION_FIELDS: [&str; 14] = [
+    const SUPPORTED_FUNCTION_FIELDS: [&str; 15] = [
         "id",
         "fv",
         "name",
@@ -1185,6 +1201,8 @@ pub(crate) fn select_function_schedule(
         "singleton",
         "debounce",
         "batchEvents",
+        // Go: an SDK and UI concern, unused by the executor.
+        "checkpoint",
     ];
     if function
         .keys()
@@ -1242,12 +1260,8 @@ pub(crate) fn select_function_schedule(
         ));
     }
     let retries = step.get("retries").and_then(Value::as_i64).unwrap_or(4);
-    if !(0..=10).contains(&retries) {
-        return Err(error(
-            501,
-            "registered retry count is outside the M2 profile",
-        ));
-    }
+    // Go `Step.RetryCount`: a negative count allows no retry.
+    let retries = retries.clamp(0, 20);
     let cancel = match function.get("cancel") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(cancel)) => cancel.clone(),

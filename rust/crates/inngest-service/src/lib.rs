@@ -9,6 +9,7 @@ mod expression;
 pub mod finalize;
 mod flow;
 pub mod gcra;
+mod go_url;
 mod inbound;
 mod intake;
 pub mod internal_child;
@@ -18,7 +19,7 @@ mod migrations;
 pub mod operation_store;
 mod pause;
 mod redis_uri;
-mod registration_url;
+mod registration;
 mod rest_api;
 mod run_status;
 pub mod schedule_dispatch;
@@ -40,9 +41,9 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use registration::ParsedRegistration;
 use serde::Serialize;
-use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::{Value, json};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
@@ -249,54 +250,6 @@ async fn readiness(State(state): State<AppState>) -> Response {
     (status, Json(response)).into_response()
 }
 
-#[derive(Debug)]
-struct ParsedFunction {
-    slug: String,
-    name: String,
-    triggers: Value,
-    step: ParsedStep,
-    idempotency: Option<String>,
-    /// Go inngest.Function.Cancel (`cancelOn`), canonical `[{event, if?, timeout?}]`.
-    cancel: Option<Value>,
-    /// Go inngest.Function.Concurrency, canonical `[{limit, scope, key?, hash?}]`.
-    concurrency: Option<Value>,
-    /// Go inngest.Function.RateLimit, canonical `{limit, period, key?}`.
-    rate_limit: Option<Value>,
-    /// Go inngest.Function.Throttle, canonical `{limit, period, burst, key?}`.
-    throttle: Option<Value>,
-    /// Go inngest.Function.Priority, canonical `{run}`.
-    priority: Option<Value>,
-    /// Go inngest.Function.Timeouts, canonical `{start?, finish?}`.
-    timeouts: Option<Value>,
-    /// Go inngest.Function.Singleton, canonical `{key?, mode}`.
-    singleton: Option<Value>,
-    /// Go inngest.Function.Debounce, canonical `{key?, period, timeout?}`.
-    debounce: Option<Value>,
-    /// Go inngest.Function.EventBatch, canonical `{key?, maxSize, timeout, if?}`.
-    batch_events: Option<Value>,
-}
-
-#[derive(Debug)]
-struct ParsedStep {
-    id: String,
-    name: String,
-    uri: String,
-    retries: Option<i64>,
-}
-
-struct ParsedRegistration {
-    app_name: String,
-    sdk_language: String,
-    sdk_version: String,
-    framework: Option<String>,
-    url: String,
-    app_version: Option<String>,
-    method: &'static str,
-    metadata: Option<String>,
-    checksum: String,
-    functions: Vec<ParsedFunction>,
-}
-
 #[derive(Serialize)]
 struct SyncReply {
     ok: bool,
@@ -306,13 +259,19 @@ struct SyncReply {
 }
 
 async fn register(State(state): State<AppState>, body: Bytes) -> Response {
-    let request: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid JSON"),
-    };
-    let parsed = match parse_registration(&request) {
+    let parsed = match registration::parse(&body) {
         Ok(parsed) => parsed,
-        Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_request", message),
+        Err(rejection) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "code": "invalid_request",
+                    "message": rejection.message,
+                    "errors": rejection.errors,
+                })),
+            )
+                .into_response();
+        }
     };
     match persist_registration(&state.db, parsed).await {
         Ok(reply) => (StatusCode::OK, Json(reply)).into_response(),
@@ -322,474 +281,6 @@ async fn register(State(state): State<AppState>, body: Bytes) -> Response {
             "registration could not be persisted",
         ),
     }
-}
-
-fn parse_registration(request: &Value) -> Result<ParsedRegistration, &'static str> {
-    // Go encoding/json matches field names case-insensitively and in input
-    // order. Value has lost that order, so aliases (including duplicates) must
-    // reject rather than silently dropping options or choosing another value.
-    fn reject_aliases(object: &Map<String, Value>, fields: &[&str]) -> Result<(), &'static str> {
-        if object.keys().any(|key| {
-            fields.iter().any(|field| {
-                // Go's foldName also maps long-s and Kelvin sign into ASCII
-                // field names. General Unicode lowercase has different rules.
-                let matches = key
-                    .chars()
-                    .map(|character| match character {
-                        'ſ' => 'S',
-                        'K' => 'K',
-                        other => other.to_ascii_uppercase(),
-                    })
-                    .eq(field
-                        .chars()
-                        .map(|character| character.to_ascii_uppercase()));
-                matches && key != field
-            })
-        }) {
-            return Err("M1 requires canonical SDK registration field names");
-        }
-        Ok(())
-    }
-
-    let object = request.as_object().ok_or("request must be a JSON object")?;
-    reject_aliases(
-        object,
-        &[
-            "v",
-            "appName",
-            "url",
-            "sdk",
-            "framework",
-            "appVersion",
-            "functions",
-            "deployType",
-            "capabilities",
-            "headers",
-            "idempotencyKey",
-            "featureObservations",
-        ],
-    )?;
-    let app_name = required_string(object, "appName")?;
-    if app_name.is_empty() {
-        return Err("appName is required");
-    }
-    let url = match object.get("url") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(url)) if url.is_empty() => String::new(),
-        Some(Value::String(url)) => normalize_app_url(url)?,
-        Some(_) => return Err("app URL must be a string"),
-    };
-    let sdk = optional_string(object, "sdk").unwrap_or_default();
-    let mut sdk_parts = sdk.split(':');
-    let sdk_language = sdk_parts.next().unwrap_or_default();
-    let sdk_version = sdk_parts.next().unwrap_or_default();
-    let empty_functions = Vec::new();
-    let function_values = match object.get("functions") {
-        None | Some(Value::Null) => &empty_functions,
-        Some(Value::Array(functions)) => functions,
-        Some(_) => return Err("functions must be an array"),
-    };
-    let mut slugs = HashSet::with_capacity(function_values.len());
-    let mut functions = Vec::with_capacity(function_values.len());
-    for value in function_values {
-        let function = value.as_object().ok_or("each function must be an object")?;
-        reject_aliases(
-            function,
-            &[
-                "name",
-                "id",
-                "steps",
-                "triggers",
-                "retries",
-                "idempotency",
-                "priority",
-                "timeouts",
-                "concurrency",
-                "debounce",
-                "checkpoint",
-                "batchEvents",
-                "rateLimit",
-                "throttle",
-                "cancel",
-                "singleton",
-            ],
-        )?;
-        for field in ["checkpoint"] {
-            if function.get(field).is_some_and(|value| !value.is_null()) {
-                return Err("M1 does not support function execution options");
-            }
-        }
-        let name = required_string(function, "name")?;
-        if name.is_empty() {
-            return Err("each function requires a nonempty name");
-        }
-        let slug = match function.get("id") {
-            None | Some(Value::Null) => slug_from_name(name)?,
-            Some(Value::String(slug)) if slug.is_empty() => slug_from_name(name)?,
-            Some(Value::String(slug)) => slug.to_owned(),
-            Some(_) => return Err("function id must be a string"),
-        };
-        if !slugs.insert(slug.to_owned()) {
-            return Err("function ids must be unique within an app");
-        }
-        let steps = function
-            .get("steps")
-            .and_then(Value::as_object)
-            .ok_or("each function must contain the Go SDK steps object")?;
-        if steps.len() != 1 {
-            return Err("M1 registration supports one SDK HTTP step per function");
-        }
-        let (_, step_value) = steps.iter().next().expect("one SDK step was checked");
-        let step = step_value
-            .as_object()
-            .ok_or("each SDK step must be an object")?;
-        reject_aliases(step, &["id", "name", "runtime", "retries"])?;
-        let step_id = optional_string(step, "id").unwrap_or_default();
-        let step_name = required_string(step, "name")?;
-        if step_name.is_empty() {
-            return Err("each SDK step requires a nonempty name");
-        }
-        let runtime = step
-            .get("runtime")
-            .and_then(Value::as_object)
-            .ok_or("each SDK step requires a runtime object")?;
-        reject_aliases(runtime, &["url"])?;
-        let raw_uri = runtime
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or("each SDK step requires runtime.url")?;
-        // Go normalizes both the app endpoint and SDK step URLs when it parses
-        // RegisterRequest. This normalized URI also feeds Function.URI and its
-        // deterministic identity.
-        let uri = normalize_app_url(raw_uri)?;
-        // Decode both retry fields before applying precedence, as Go would.
-        let function_retries = match function.get("retries") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(
-                value
-                    .as_i64()
-                    .ok_or("function retries must be an integer")?,
-            ),
-        };
-        let retries = match step.get("retries") {
-            Some(Value::Null) | None => function_retries,
-            Some(value) => {
-                let retries = value
-                    .as_object()
-                    .ok_or("SDK step retries must use the Go attempts object")?;
-                reject_aliases(retries, &["attempts"])?;
-                Some(match retries.get("attempts") {
-                    None | Some(Value::Null) => 0,
-                    Some(value) => value
-                        .as_i64()
-                        .ok_or("SDK retry attempts must be an integer")?,
-                })
-            }
-        }
-        .map(|attempts| attempts.min(20));
-
-        let idempotency = match function.get("idempotency") {
-            None | Some(Value::Null) => None,
-            // Go SDKFunction.Idempotency is a string whose CEL expression
-            // becomes the rate limit key (RateLimit.IsValid validates it).
-            Some(Value::String(key)) => {
-                flow::validate_key(key, "idempotency expression is not supported")?;
-                Some(key.to_owned())
-            }
-            Some(_) => return Err("idempotency must be a string"),
-        };
-        let triggers = parse_event_triggers(function.get("triggers"))?;
-        let cancel = parse_cancellations(function.get("cancel"))?;
-        let concurrency = flow::parse_concurrency(function.get("concurrency"), |fields| {
-            reject_aliases(fields, &["limit", "key", "scope"])
-        })?;
-        let rate_limit = flow::parse_rate_limit(function.get("rateLimit"), |fields| {
-            reject_aliases(fields, &["limit", "period", "key"])
-        })?;
-        let throttle = flow::parse_throttle(function.get("throttle"), |fields| {
-            reject_aliases(fields, &["limit", "period", "burst", "key"])
-        })?;
-        let priority = flow::parse_priority(function.get("priority"), |fields| {
-            reject_aliases(fields, &["run"])
-        })?;
-        let timeouts = timeouts::parse(function.get("timeouts"), |fields| {
-            reject_aliases(fields, &["start", "finish"])
-        })?;
-        let singleton = singleton::parse(function.get("singleton"), |fields| {
-            reject_aliases(fields, &["key", "mode"])
-        })?;
-        let debounce = debounce::parse(function.get("debounce"), |fields| {
-            reject_aliases(fields, &["key", "period", "timeout"])
-        })?;
-        let batch_events = batch::parse(function.get("batchEvents"), |fields| {
-            reject_aliases(fields, &["key", "maxSize", "timeout", "if"])
-        })?;
-        // Go Function.Validate: batching excludes these options.
-        if batch_events.is_some() {
-            if cancel.is_some() {
-                return Err("Batching and cancellation are mutually exclusive");
-            }
-            if debounce.is_some() {
-                return Err("Batching and debouncing are mutually exclusive");
-            }
-            if singleton.is_some() {
-                return Err("Batching and singletons are mutually exclusive");
-            }
-            if priority
-                .as_ref()
-                .is_some_and(|priority| priority.get("run").is_some())
-            {
-                return Err("A function cannot specify Priority.Run and Batch together");
-            }
-        }
-        functions.push(ParsedFunction {
-            slug: slug.to_owned(),
-            name: name.to_owned(),
-            triggers,
-            step: ParsedStep {
-                id: step_id,
-                name: step_name.to_owned(),
-                uri,
-                retries,
-            },
-            idempotency,
-            cancel,
-            concurrency,
-            rate_limit,
-            throttle,
-            priority,
-            timeouts,
-            singleton,
-            debounce,
-            batch_events,
-        });
-    }
-
-    let mut checksum_request = request.clone();
-    let checksum_object = checksum_request
-        .as_object_mut()
-        .expect("request object was checked above");
-    checksum_object.remove("featureObservations");
-    let checksum_bytes =
-        serde_json::to_vec(&checksum_request).map_err(|_| "request JSON is invalid")?;
-    let checksum = Sha256::digest(checksum_bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-
-    let feature_observations = object.get("featureObservations");
-    let metadata = match feature_observations.filter(|value| {
-        !value.is_null() && value.as_object().is_some_and(|object| !object.is_empty())
-    }) {
-        Some(value) => {
-            let serialized =
-                serde_json::to_string(value).map_err(|_| "invalid featureObservations")?;
-            Some(
-                serde_json::to_string(&json!({ "featureObservations": serialized }))
-                    .map_err(|_| "invalid featureObservations")?,
-            )
-        }
-        None => None,
-    };
-    let method = if object.get("deployType").and_then(Value::as_str) == Some("connect")
-        && object
-            .get("capabilities")
-            .and_then(Value::as_object)
-            .and_then(|capabilities| capabilities.get("connect"))
-            .and_then(Value::as_str)
-            == Some("v1")
-    {
-        "connect"
-    } else {
-        "serve"
-    };
-
-    Ok(ParsedRegistration {
-        app_name: app_name.to_owned(),
-        sdk_language: sdk_language.to_owned(),
-        sdk_version: sdk_version.to_owned(),
-        framework: optional_string(object, "framework"),
-        url: url.to_owned(),
-        app_version: optional_string(object, "appVersion"),
-        method,
-        metadata,
-        checksum,
-        functions,
-    })
-}
-
-/// Go `MultipleTriggers.Validate`: up to 10 triggers, each an event name with
-/// an optional filter expression (`{event, expression?}`) or a cron schedule
-/// (`{cron, jitter?}`), none repeated.
-fn parse_event_triggers(value: Option<&Value>) -> Result<Value, &'static str> {
-    let triggers = value
-        .and_then(Value::as_array)
-        .filter(|triggers| !triggers.is_empty())
-        .ok_or("M1 requires one or more event or cron triggers")?;
-    if triggers.len() > 10 {
-        return Err("a function may have at most 10 triggers");
-    }
-    let mut names = HashSet::with_capacity(triggers.len());
-    let mut crons = HashSet::new();
-    for trigger in triggers {
-        let trigger = trigger.as_object().ok_or("a trigger must be an object")?;
-        if trigger.contains_key("cron") {
-            if trigger.contains_key("event") {
-                return Err("a trigger cannot have both an event and a cron trigger");
-            }
-            let cron = cron::validate_trigger(trigger)?;
-            if !crons.insert(cron.expression) {
-                return Err("duplicate cron expression");
-            }
-            continue;
-        }
-        if !trigger.contains_key("event")
-            || trigger
-                .keys()
-                .any(|key| key != "event" && key != "expression")
-        {
-            return Err("M1 supports event (with optional expression) and cron triggers only");
-        }
-        // Go EventTrigger.Validate: the expression must compile.
-        match trigger.get("expression") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(expression)) => {
-                expression::validate(expression, None)
-                    .map_err(|_| "trigger expression is invalid or not supported")?;
-            }
-            Some(_) => return Err("trigger expression must be a string"),
-        }
-        let event = trigger
-            .get("event")
-            .and_then(Value::as_str)
-            .filter(|event| !event.is_empty() && event.len() <= 255 && !event.contains('\0'))
-            .ok_or("event trigger name is invalid")?;
-        // Go hashes the whole trigger: one event may repeat with different
-        // expressions.
-        let expression = trigger.get("expression").and_then(Value::as_str);
-        if !names.insert((event, expression)) {
-            return Err("event triggers must be unique");
-        }
-    }
-    Ok(Value::Array(triggers.clone()))
-}
-
-/// Go inngest.Function.Cancel: `[{event, if?, timeout?}]`. Function.Validate
-/// allows at most consts.MaxCancellations (5) entries. Go parses the timeout
-/// (strtimeout.ParseTimeout) only when a run is scheduled and then fails the
-/// schedule; it is checked here instead so that no accepted event can fail.
-/// Other fields are ignored, as Go's JSON decoding does.
-fn parse_cancellations(value: Option<&Value>) -> Result<Option<Value>, &'static str> {
-    const MAX_CANCELLATIONS: usize = 5;
-    let entries = match value {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Array(entries)) => entries,
-        Some(_) => return Err("function cancel must be an array"),
-    };
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    if entries.len() > MAX_CANCELLATIONS {
-        return Err("This function exceeds the max number of cancellation events: 5");
-    }
-    let mut canonical = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let entry = entry
-            .as_object()
-            .ok_or("each cancellation must be an object")?;
-        let event = entry
-            .get("event")
-            .and_then(Value::as_str)
-            .filter(|event| !event.is_empty() && event.len() <= 255 && !event.contains('\0'))
-            .ok_or("cancellation event name is invalid")?;
-        let mut cancel = Map::new();
-        cancel.insert("event".to_owned(), json!(event));
-        match entry.get("if") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(expression)) if !expression.trim().is_empty() => {
-                // Go Function.Validate refuses macros and non-logic calls here.
-                expression::validate(expression, Some(&expression::Policy::RESTRICTIVE))
-                    .map_err(|_| "Cancellation expression is invalid")?;
-                cancel.insert("if".to_owned(), json!(expression));
-            }
-            Some(_) => return Err("Cancellation expression is invalid"),
-        }
-        match entry.get("timeout") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(timeout))
-                if sdk_transport::wait_for_event::parse_timeout_ms(timeout, 0).is_some() =>
-            {
-                cancel.insert("timeout".to_owned(), json!(timeout));
-            }
-            Some(_) => return Err("cancellation timeout is invalid"),
-        }
-        canonical.push(Value::Object(cancel));
-    }
-    Ok(Some(Value::Array(canonical)))
-}
-
-fn normalize_app_url(input: &str) -> Result<String, &'static str> {
-    registration_url::normalize(input)
-}
-
-fn slug_from_name(name: &str) -> Result<String, &'static str> {
-    if !name.is_ascii() {
-        return Err("M1 requires an explicit function id for non-ASCII names");
-    }
-    let mut slug = String::new();
-    for character in name.trim().chars() {
-        match character {
-            '&' => slug.push_str("and"),
-            '@' => slug.push_str("at"),
-            '\'' | '"' => {}
-            character if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') => {
-                slug.push(character.to_ascii_lowercase());
-            }
-            _ => slug.push('-'),
-        }
-    }
-    let mut collapsed = String::with_capacity(slug.len());
-    for character in slug.chars() {
-        if character != '-' || !collapsed.ends_with('-') {
-            collapsed.push(character);
-        }
-    }
-    let mut slug = collapsed;
-    while slug.ends_with(['-', '_']) {
-        slug.pop();
-    }
-    while slug.starts_with(['-', '_']) {
-        slug.remove(0);
-    }
-    if slug.is_empty() {
-        return Err("function name cannot produce a Go-compatible function id");
-    }
-    Ok(slug)
-}
-
-fn required_string<'a>(
-    object: &'a Map<String, Value>,
-    field: &str,
-) -> Result<&'a str, &'static str> {
-    object
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or(match field {
-            "appName" => "appName is required",
-            "url" => "url is required",
-            "sdk" => "sdk is required",
-            "id" => "function id is required",
-            "name" => "function name is required",
-            _ => "required string field is missing",
-        })
-}
-
-fn optional_string(object: &Map<String, Value>, field: &str) -> Option<String> {
-    object
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
 }
 
 async fn persist_registration(
@@ -884,7 +375,7 @@ async fn persist_registration(
         .await?;
         let function_id = match active_row {
             Some(row) => row.try_get::<String, _>("id")?,
-            None => deterministic_go_uuid(&format!("{}{}", function.name, function.step.uri)),
+            None => function.id.clone(),
         };
         let previous_config: Option<String> =
             sqlx::query_scalar("SELECT config FROM functions WHERE id = ? LIMIT 1")
@@ -897,7 +388,7 @@ async fn persist_registration(
             .and_then(|previous| previous.get("fv").and_then(Value::as_i64))
             .unwrap_or(0)
             + 1;
-        let config = canonical_function(&function, &function_id, function_version);
+        let config = function.config(&function_id, function_version);
         sqlx::query(
             "INSERT INTO functions (id, app_id, name, slug, config, archived_at)
              VALUES (?, ?, ?, ?, ?, NULL)
@@ -930,57 +421,6 @@ async fn persist_registration(
         sync_id: Uuid::new_v4().to_string(),
         app_id,
     })
-}
-
-fn canonical_function(function: &ParsedFunction, id: &str, version: i64) -> String {
-    let mut config = Map::new();
-    config.insert("id".to_owned(), json!(id));
-    config.insert("fv".to_owned(), json!(version));
-    config.insert("name".to_owned(), json!(function.name));
-    config.insert("slug".to_owned(), json!(function.slug));
-    config.insert("triggers".to_owned(), function.triggers.clone());
-    if let Some(cancel) = &function.cancel {
-        config.insert("cancel".to_owned(), cancel.clone());
-    }
-    if let Some(concurrency) = &function.concurrency {
-        config.insert("concurrency".to_owned(), concurrency.clone());
-    }
-    // Go SDKFunction.Function: `idempotency` replaces the rate limit.
-    if let Some(key) = &function.idempotency {
-        config.insert(
-            "rateLimit".to_owned(),
-            json!({ "limit": 1, "period": "24h0m0s", "key": key }),
-        );
-    } else if let Some(rate_limit) = &function.rate_limit {
-        config.insert("rateLimit".to_owned(), rate_limit.clone());
-    }
-    if let Some(throttle) = &function.throttle {
-        config.insert("throttle".to_owned(), throttle.clone());
-    }
-    if let Some(priority) = &function.priority {
-        config.insert("priority".to_owned(), priority.clone());
-    }
-    if let Some(timeouts) = &function.timeouts {
-        config.insert("timeouts".to_owned(), timeouts.clone());
-    }
-    if let Some(singleton) = &function.singleton {
-        config.insert("singleton".to_owned(), singleton.clone());
-    }
-    if let Some(debounce) = &function.debounce {
-        config.insert("debounce".to_owned(), debounce.clone());
-    }
-    if let Some(batch_events) = &function.batch_events {
-        config.insert("batchEvents".to_owned(), batch_events.clone());
-    }
-    let mut step = Map::new();
-    step.insert("id".to_owned(), json!(function.step.id));
-    step.insert("name".to_owned(), json!(function.step.name));
-    step.insert("uri".to_owned(), json!(function.step.uri));
-    if let Some(retries) = function.step.retries {
-        step.insert("retries".to_owned(), json!(retries));
-    }
-    config.insert("steps".to_owned(), Value::Array(vec![Value::Object(step)]));
-    serde_json::to_string(&Value::Object(config)).expect("function config is JSON-serializable")
 }
 
 fn deterministic_go_uuid(name: &str) -> String {
@@ -1458,8 +898,11 @@ pub(crate) mod tests {
         .to_string()
     }
 
+    /// Every fixture Go accepts is persisted with Go's app URL and function
+    /// identity; every one it refuses changes nothing. The decoded configs are
+    /// compared in `registration::tests`.
     #[tokio::test]
-    async fn registration_persists_go_oracle_normalization_and_identity() {
+    async fn registration_persists_the_go_fixtures() {
         let fixtures: Value = serde_json::from_str(include_str!(
             "../../../scripts/registration_compat/fixtures.json"
         ))
@@ -1468,14 +911,21 @@ pub(crate) mod tests {
         let directory = TempDir::new().unwrap();
         let state = open_state(&valkey, &directory).await;
         let router = state.router();
+        let snapshot = "SELECT json_group_array(json_object('id', a.id, 'checksum', a.checksum, 'config', f.config, 'archived_at', f.archived_at)) FROM apps a LEFT JOIN functions f ON f.app_id = a.id";
         for case in fixtures.as_array().unwrap() {
-            if case.get("rejection").is_some() {
-                continue;
-            }
             let label = case["label"].as_str().unwrap();
             let mut request = case["request"].clone();
+            if case.get("body").is_some() {
+                continue;
+            }
             // Each case is a new app: updates intentionally preserve active function IDs.
-            request["appName"] = json!(label);
+            if case.get("go_error").is_none() {
+                request["appName"] = json!(label);
+            }
+            let before: String = sqlx::query_scalar(snapshot)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
             let response = router
                 .clone()
                 .oneshot(authenticated_request(
@@ -1485,6 +935,15 @@ pub(crate) mod tests {
                 ))
                 .await
                 .unwrap();
+            if case.get("go_error").is_some() {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
+                let after: String = sqlx::query_scalar(snapshot)
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+                assert_eq!(after, before, "{label}: nothing may change");
+                continue;
+            }
             assert_eq!(response.status(), StatusCode::OK, "{label}");
             let reply = response_json(response).await;
             let app_url: String = sqlx::query_scalar("SELECT url FROM apps WHERE id = ?")
@@ -1492,109 +951,55 @@ pub(crate) mod tests {
                 .fetch_one(&state.db)
                 .await
                 .unwrap();
-            assert_eq!(
-                app_url,
-                case["app_url"].as_str().unwrap(),
-                "{label}: app URL"
-            );
-            let (id, slug, config): (String, String, String) = sqlx::query_as(
-                "SELECT id, slug, config FROM functions WHERE app_id = ? AND archived_at IS NULL",
+            assert_eq!(app_url, case["app_url"].as_str().unwrap_or(""), "{label}");
+            let functions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM functions WHERE app_id = ? AND archived_at IS NULL",
             )
             .bind(reply["app_id"].as_str().unwrap())
             .fetch_one(&state.db)
             .await
             .unwrap();
-            let expected = &case["function"];
-            let config: Value = serde_json::from_str(&config).unwrap();
-            assert_eq!(id, expected["id"].as_str().unwrap(), "{label}: identity");
-            assert_eq!(slug, expected["slug"].as_str().unwrap(), "{label}: slug");
-            assert_eq!(config["name"], expected["name"], "{label}: name");
-            assert_eq!(
-                config["steps"][0]["uri"], expected["uri"],
-                "{label}: step URL"
-            );
-            assert_eq!(
-                config["steps"][0]["retries"], expected["retries"],
-                "{label}: retries"
-            );
-            assert_eq!(
-                config["triggers"].as_array().unwrap().len() as u64,
-                expected["triggers"].as_u64().unwrap(),
-                "{label}: triggers"
-            );
+            let expected = case["functions"].as_array().map_or(0, Vec::len);
+            assert_eq!(functions, expected as i64, "{label}: functions");
         }
         state.close().await;
     }
 
+    /// Go registers and calls step URLs with userinfo (basic auth) or a
+    /// fragment, so an event for such a function starts its run.
     #[tokio::test]
-    async fn registration_rejects_outside_profile_without_changing_sqlite() {
-        let fixtures: Value = serde_json::from_str(include_str!(
-            "../../../scripts/registration_compat/fixtures.json"
-        ))
-        .unwrap();
+    async fn userinfo_and_fragment_step_urls_schedule_runs() {
         let valkey = TestValkey::start().await;
         let directory = TempDir::new().unwrap();
-        let state = open_state(&valkey, &directory).await;
+        let state = open_state_with_keys(&valkey, &directory, vec!["evt-key".to_owned()]).await;
         let router = state.router();
+        let mut request: Value = serde_json::from_str(&registration_body()).unwrap();
+        request["functions"][0]["steps"]["step-one"]["runtime"]["url"] =
+            json!("http://user:pw@127.0.0.1:3000/api/inngest#part");
         let response = router
             .clone()
             .oneshot(authenticated_request(
                 "POST",
                 "/fn/register",
-                Some(&registration_body()),
+                Some(&request.to_string()),
             ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let app_snapshot = "SELECT json_group_array(json_object('id', id, 'name', name, 'url', url, 'checksum', checksum, 'metadata', metadata, 'app_version', app_version, 'archived_at', archived_at)) FROM apps";
-        let function_snapshot = "SELECT json_group_array(json_object('id', id, 'app_id', app_id, 'name', name, 'slug', slug, 'config', config, 'archived_at', archived_at)) FROM functions";
-        let before_apps: String = sqlx::query_scalar(app_snapshot)
+        let response = router
+            .oneshot(event_request(
+                "/e/evt-key",
+                r#"{"name":"test/event","data":{"id":"1"}}"#,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_runs")
             .fetch_one(&state.db)
             .await
             .unwrap();
-        let before_functions: String = sqlx::query_scalar(function_snapshot)
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
-        for case in fixtures.as_array().unwrap() {
-            if case.get("rejection").is_none() {
-                continue;
-            }
-            let label = case["label"].as_str().unwrap();
-            let mut request = case["request"].clone();
-            request["appName"] = json!("m1-test-app");
-            request["appVersion"] = json!("must-not-persist");
-            let mut first: Value = serde_json::from_str(&registration_body()).unwrap();
-            first["functions"][0]["id"] = json!("validated-first");
-            first["functions"][0]["name"] = json!("A valid earlier function");
-            request["functions"]
-                .as_array_mut()
-                .unwrap()
-                .insert(0, first["functions"][0].clone());
-            let response = router
-                .clone()
-                .oneshot(authenticated_request(
-                    "POST",
-                    "/fn/register",
-                    Some(&request.to_string()),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
-            let after_apps: String = sqlx::query_scalar(app_snapshot)
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
-            let after_functions: String = sqlx::query_scalar(function_snapshot)
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
-            assert_eq!(after_apps, before_apps, "{label}: apps must not change");
-            assert_eq!(
-                after_functions, before_functions,
-                "{label}: functions must not change"
-            );
-        }
+        assert_eq!(runs, 1);
         state.close().await;
     }
 
@@ -1704,9 +1109,9 @@ pub(crate) mod tests {
                     .status()
             }
         };
-        // Go Timeouts has string fields only; an alias of a field name is
-        // not silently dropped.
-        for rejected in [json!({"start": 10}), json!("10s"), json!({"Start": "10s"})] {
+        // Go Timeouts has string fields only, named in any case.
+        assert_eq!(register(json!({"Start": "10s"})).await, StatusCode::OK);
+        for rejected in [json!({"start": 10}), json!("10s")] {
             assert_eq!(
                 register(rejected.clone()).await,
                 StatusCode::BAD_REQUEST,
@@ -1753,8 +1158,6 @@ pub(crate) mod tests {
             json!({"mode": "replace"}),
             json!({"mode": 1}),
             json!({"key": 5}),
-            json!({"key": "event.data."}),
-            json!({"Mode": "skip"}),
             json!("skip"),
         ] {
             assert_eq!(
@@ -1763,6 +1166,12 @@ pub(crate) mod tests {
                 "{rejected}"
             );
         }
+        // Go never checks the key and matches field names in any case.
+        assert_eq!(
+            register(json!({"key": "event.data."})).await,
+            StatusCode::OK
+        );
+        assert_eq!(register(json!({"Mode": "skip"})).await, StatusCode::OK);
         // Go's mode defaults to skip; the canonical config is stored.
         assert_eq!(register(json!({})).await, StatusCode::OK);
         let config = |state: &AppState| {
@@ -1813,7 +1222,6 @@ pub(crate) mod tests {
             json!({"period": "5s", "key": 1}),
             json!({"period": "5s", "key": "event.data."}),
             json!({"period": "5s", "timeout": 3}),
-            json!({"Period": "5s"}),
             json!("5s"),
         ] {
             assert_eq!(
@@ -1822,6 +1230,7 @@ pub(crate) mod tests {
                 "{rejected}"
             );
         }
+        assert_eq!(register(json!({"Period": "5s"})).await, StatusCode::OK);
         let accepted = json!({"key": "event.data.user", "period": "5s", "timeout": "1m"});
         assert_eq!(register(accepted.clone()).await, StatusCode::OK);
         let config: String = sqlx::query_scalar("SELECT config FROM functions")
@@ -1864,7 +1273,6 @@ pub(crate) mod tests {
             json!({"batchEvents": {"maxSize": 5, "timeout": "500ms"}}),
             json!({"batchEvents": {"maxSize": 5, "timeout": "soon"}}),
             json!({"batchEvents": {"maxSize": 5, "timeout": "10s", "key": "event.data."}}),
-            json!({"batchEvents": {"MaxSize": 5, "timeout": "10s"}}),
             json!({"batchEvents": "10s"}),
             // Batching excludes cancellation, debounce, singleton and priority.run.
             json!({"batchEvents": batch, "cancel": [{"event": "x/cancel"}]}),
@@ -1878,6 +1286,10 @@ pub(crate) mod tests {
                 "{rejected}"
             );
         }
+        assert_eq!(
+            register(json!({"batchEvents": {"MaxSize": 5, "timeout": "10s"}})).await,
+            StatusCode::OK
+        );
         let accepted = json!({"key": "event.data.user", "maxSize": 5, "timeout": "10s", "if": "event.data.n > 1"});
         assert_eq!(
             register(json!({"batchEvents": accepted})).await,
@@ -1920,12 +1332,11 @@ pub(crate) mod tests {
                     .status()
             }
         };
-        // Go EventTrigger.Validate: the expression must compile; unknown
-        // trigger fields and an identical repeated trigger are refused.
+        // Go EventTrigger.Validate: the expression must compile; an identical
+        // repeated trigger is refused.
         for rejected in [
             json!([{"event": "a/b", "expression": "event.data.x =="}]),
             json!([{"event": "a/b", "expression": 5}]),
-            json!([{"event": "a/b", "unknown": 1}]),
             json!([
                 {"event": "a/b", "expression": "event.data.x == 1"},
                 {"event": "a/b", "expression": "event.data.x == 1"}
@@ -1937,6 +1348,11 @@ pub(crate) mod tests {
                 "{rejected}"
             );
         }
+        // Go's decoder ignores unknown trigger fields.
+        assert_eq!(
+            register(json!([{"event": "a/b", "unknown": 1}])).await,
+            StatusCode::OK
+        );
         // The same event may repeat with different expressions.
         let accepted = json!([
             {"event": "a/b", "expression": "event.data.x == 1"},

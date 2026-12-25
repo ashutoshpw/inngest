@@ -28,38 +28,45 @@ const MAX_FIRES_PER_PASS: usize = 64;
 /// none) and `timeout` an optional duration (Go never validates it: one that
 /// does not parse is no timeout). Returns the canonical `{key?, period,
 /// timeout?}`.
-pub(crate) fn parse(
-    value: Option<&Value>,
-    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
-) -> Result<Option<Value>, &'static str> {
+pub(crate) fn parse(value: Option<&Value>) -> Result<Option<Value>, Vec<&'static str>> {
     let fields = match value {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Object(fields)) => fields,
-        Some(_) => return Err("debounce must be an object"),
+        Some(_) => return Err(vec!["debounce must be an object"]),
     };
-    reject_aliases(fields)?;
+    // Go reports every failing check.
+    let mut errors = Vec::new();
     let mut canonical = Map::new();
     match fields.get("key") {
         None | Some(Value::Null) => {}
         Some(Value::String(key)) if key.is_empty() => {}
         Some(Value::String(key)) => {
-            validate(key, None).map_err(|_| "Debounce expression is invalid")?;
+            if validate(key, None).is_err() {
+                errors.push("Debounce expression is invalid");
+            }
             canonical.insert("key".to_owned(), json!(key));
         }
-        Some(_) => return Err("debounce key must be a string"),
+        Some(_) => errors.push("debounce key must be a string"),
     }
     let period = match fields.get("period") {
         None | Some(Value::Null) => "",
         Some(Value::String(period)) => period,
-        Some(_) => return Err("debounce period must be a string"),
+        Some(_) => {
+            errors.push("debounce period must be a string");
+            ""
+        }
     };
-    let nanoseconds =
-        sdk_transport::sleep::parse_duration_ns(period).ok_or("The debounce period is invalid")?;
+    let parsed = sdk_transport::sleep::parse_duration_ns(period);
+    if parsed.is_none() {
+        errors.push("The debounce period is invalid");
+    }
+    // Go compares a period it could not parse (zero) with the bounds too.
+    let nanoseconds = parsed.unwrap_or(0);
     if nanoseconds < MIN_PERIOD_NS {
-        return Err("The debounce period is less than the min of: 1s");
+        errors.push("The debounce period is less than the min of: 1s");
     }
     if nanoseconds > MAX_PERIOD_NS {
-        return Err("The debounce period is greater than the max of: 168h0m0s");
+        errors.push("The debounce period is greater than the max of: 168h0m0s");
     }
     canonical.insert("period".to_owned(), json!(period));
     match fields.get("timeout") {
@@ -67,9 +74,13 @@ pub(crate) fn parse(
         Some(Value::String(timeout)) => {
             canonical.insert("timeout".to_owned(), json!(timeout));
         }
-        Some(_) => return Err("debounce timeout must be a string"),
+        Some(_) => errors.push("debounce timeout must be a string"),
     }
-    Ok(Some(Value::Object(canonical)))
+    if errors.is_empty() {
+        Ok(Some(Value::Object(canonical)))
+    } else {
+        Err(errors)
+    }
 }
 
 /// A registered function's debounce.
@@ -379,28 +390,23 @@ mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
-    fn no_aliases(_: &Map<String, Value>) -> Result<(), &'static str> {
-        Ok(())
-    }
-
     #[test]
     fn registration_follows_go_function_validate() {
-        assert_eq!(parse(None, no_aliases), Ok(None));
+        assert_eq!(parse(None), Ok(None));
         assert_eq!(
-            parse(
-                Some(&json!({"key": "event.data.user", "period": "5s", "timeout": "1m"})),
-                no_aliases
-            ),
+            parse(Some(
+                &json!({"key": "event.data.user", "period": "5s", "timeout": "1m"})
+            )),
             Ok(Some(
                 json!({"key": "event.data.user", "period": "5s", "timeout": "1m"})
             ))
         );
         // An empty key is none.
         assert_eq!(
-            parse(Some(&json!({"key": "", "period": "1s"})), no_aliases),
+            parse(Some(&json!({"key": "", "period": "1s"}))),
             Ok(Some(json!({"period": "1s"})))
         );
-        let rejected = |value: Value| parse(Some(&value), no_aliases).unwrap_err();
+        let rejected = |value: Value| parse(Some(&value)).unwrap_err();
         // The period must parse and lie within 1s..=7d.
         rejected(json!({}));
         rejected(json!({"period": ""}));
@@ -412,10 +418,10 @@ mod tests {
         rejected(json!({"period": "5s", "key": 1}));
         rejected(json!({"period": "5s", "timeout": 1}));
         rejected(json!("5s"));
-        assert!(parse(Some(&json!({"period": "168h"})), no_aliases).is_ok());
-        assert!(parse(Some(&json!({"period": "1w"})), no_aliases).is_ok());
+        assert!(parse(Some(&json!({"period": "168h"}))).is_ok());
+        assert!(parse(Some(&json!({"period": "1w"}))).is_ok());
         // Go never validates the timeout: one that does not parse is none.
-        let config = parse(Some(&json!({"period": "5s", "timeout": "x"})), no_aliases)
+        let config = parse(Some(&json!({"period": "5s", "timeout": "x"})))
             .unwrap()
             .unwrap();
         assert_eq!(Debounce::from_config(&config).unwrap().timeout_ms, None);

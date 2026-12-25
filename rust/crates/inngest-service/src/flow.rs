@@ -75,10 +75,7 @@ impl Scope {
 /// an array of them. Returns the canonical array stored in the function
 /// config: `[{limit, scope, key?, hash?}]`, sorted by limit. The newer
 /// `{fn: [...], step: [...]}` format (semaphores) is not ported.
-pub(crate) fn parse_concurrency(
-    value: Option<&Value>,
-    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
-) -> Result<Option<Value>, &'static str> {
+pub(crate) fn parse_concurrency(value: Option<&Value>) -> Result<Option<Value>, &'static str> {
     let entries: Vec<&Value> = match value {
         None | Some(Value::Null) => return Ok(None),
         Some(number @ Value::Number(_)) => vec![number],
@@ -105,7 +102,6 @@ pub(crate) fn parse_concurrency(
                 Scope::Fn,
             ),
             Value::Object(fields) => {
-                reject_aliases(fields)?;
                 let limit = match fields.get("limit") {
                     None | Some(Value::Null) => 0,
                     Some(value) => value
@@ -140,7 +136,13 @@ pub(crate) fn parse_concurrency(
             // subset can be evaluated here.
             Expression::parse(key).map_err(|_| "concurrency key expression is not supported")?;
             canonical.insert("key".to_owned(), json!(key));
-            canonical.insert("hash".to_owned(), json!(xxhash36(key)));
+            // Go keeps a hash the SDK sends.
+            let hash = entry
+                .get("hash")
+                .and_then(Value::as_str)
+                .filter(|hash| !hash.is_empty())
+                .map_or_else(|| xxhash36(key), str::to_owned);
+            canonical.insert("hash".to_owned(), json!(hash));
         }
         limits.push(Value::Object(canonical));
     }
@@ -186,16 +188,12 @@ fn expression_key(
 /// Registration: Go `inngest.RateLimit` and `RateLimit.IsValid`. A hard limit:
 /// `limit` runs per `period` (at most a day), optionally per evaluated `key`.
 /// Returns the canonical `{limit, period, key?}`.
-pub(crate) fn parse_rate_limit(
-    value: Option<&Value>,
-    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
-) -> Result<Option<Value>, &'static str> {
+pub(crate) fn parse_rate_limit(value: Option<&Value>) -> Result<Option<Value>, &'static str> {
     let fields = match value {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Object(fields)) => fields,
         Some(_) => return Err("rateLimit must be an object"),
     };
-    reject_aliases(fields)?;
     let limit = unsigned(
         fields,
         "limit",
@@ -217,57 +215,9 @@ pub(crate) fn parse_rate_limit(
     if nanoseconds > MAX_RATE_LIMIT_PERIOD_NS {
         return Err("period must be less than 24h0m0s");
     }
-    if nanoseconds <= 0 {
-        return Err("period must be positive");
-    }
     let mut canonical = Map::new();
     canonical.insert("limit".to_owned(), json!(limit));
     canonical.insert("period".to_owned(), json!(period));
-    if let Some(key) = key {
-        canonical.insert("key".to_owned(), json!(key));
-    }
-    Ok(Some(Value::Object(canonical)))
-}
-
-/// Registration: Go `inngest.Throttle` (`UnmarshalJSON`): `limit` function
-/// starts per `period` with `burst` extra, optionally per evaluated `key`. A
-/// limit of zero is one. Returns the canonical `{limit, period, burst, key?}`.
-pub(crate) fn parse_throttle(
-    value: Option<&Value>,
-    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
-) -> Result<Option<Value>, &'static str> {
-    let fields = match value {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Object(fields)) => fields,
-        Some(_) => return Err("throttle must be an object"),
-    };
-    reject_aliases(fields)?;
-    let limit = unsigned(
-        fields,
-        "limit",
-        "throttle limit must be a non-negative integer",
-    )?
-    .max(1);
-    let burst = unsigned(
-        fields,
-        "burst",
-        "throttle burst must be a non-negative integer",
-    )?;
-    let key = expression_key(fields, "throttle key expression is not supported")?;
-    let period = match fields.get("period") {
-        Some(Value::String(period)) => period,
-        _ => return Err("throttle period must be a duration string"),
-    };
-    let nanoseconds =
-        sdk_transport::sleep::parse_duration_ns(period).ok_or("failed to parse time duration")?;
-    // The minimum granularity is a single second (Go: `Period` in seconds).
-    if nanoseconds < 1_000_000_000 {
-        return Err("throttle period must be at least one second");
-    }
-    let mut canonical = Map::new();
-    canonical.insert("limit".to_owned(), json!(limit));
-    canonical.insert("period".to_owned(), json!(period));
-    canonical.insert("burst".to_owned(), json!(burst));
     if let Some(key) = key {
         canonical.insert("key".to_owned(), json!(key));
     }
@@ -354,16 +304,12 @@ const PRIORITY_FACTOR_MAX: i64 = 12 * 60 * 60;
 /// Registration: Go `inngest.Priority` (`Run` is a CEL expression over the
 /// event whose integer result is the run's priority factor in seconds; `{}`
 /// means none). Returns the canonical `{run}` or None.
-pub(crate) fn parse_priority(
-    value: Option<&Value>,
-    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
-) -> Result<Option<Value>, &'static str> {
+pub(crate) fn parse_priority(value: Option<&Value>) -> Result<Option<Value>, &'static str> {
     let fields = match value {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Object(fields)) => fields,
         Some(_) => return Err("priority must be an object"),
     };
-    reject_aliases(fields)?;
     match fields.get("run") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(run)) => {
@@ -405,7 +351,8 @@ struct Throttle {
     limit: u64,
     burst: u64,
     period_ms: f64,
-    key: Option<Expression>,
+    /// `Some(None)` is a key Go cannot compile: its value is always nil.
+    key: Option<Option<Expression>>,
 }
 
 impl Throttle {
@@ -417,10 +364,11 @@ impl Throttle {
             burst: value.get("burst").and_then(Value::as_u64).unwrap_or(0),
             // Go: `Period: int(throttle.Period.Seconds())`, then seconds*1000.
             period_ms: seconds as f64 * 1_000.0,
-            key: match value.get("key").and_then(Value::as_str) {
-                None => None,
-                Some(key) => Some(Expression::parse(key).ok()?),
-            },
+            // Go registration never compiles a throttle key.
+            key: value
+                .get("key")
+                .and_then(Value::as_str)
+                .map(|key| Expression::parse(key).ok()),
         })
     }
 
@@ -429,8 +377,10 @@ impl Throttle {
     fn key(&self, function_id: &str, event: Option<&Value>) -> String {
         let mut key = xxhash36(function_id);
         if let Some(expression) = &self.key {
-            let evaluated = event
-                .and_then(|event| expression.value(event).ok())
+            let evaluated = expression
+                .as_ref()
+                .zip(event)
+                .and_then(|(expression, event)| expression.value(event).ok())
                 .map_or_else(|| "<nil>".to_owned(), |value| display_value(&value));
             key = format!("{key}-{}", xxhash36(&evaluated));
         }
@@ -739,10 +689,6 @@ impl ClaimGate for FlowGate {
 mod tests {
     use super::*;
 
-    fn aliases(_: &Map<String, Value>) -> Result<(), &'static str> {
-        Ok(())
-    }
-
     #[test]
     fn xxhash36_matches_go_format_uint_of_xxhash_sum64_string() {
         // Go: strconv.FormatUint(xxhash.Sum64String(""), 36)
@@ -752,20 +698,16 @@ mod tests {
 
     #[test]
     fn priority_registration_validates_the_run_expression() {
-        assert_eq!(parse_priority(None, aliases).unwrap(), None);
-        assert_eq!(parse_priority(Some(&json!({})), aliases).unwrap(), None);
+        assert_eq!(parse_priority(None).unwrap(), None);
+        assert_eq!(parse_priority(Some(&json!({}))).unwrap(), None);
         assert_eq!(
-            parse_priority(
-                Some(&json!({"run": "event.data.plan == 'pro' ? 60 : 0"})),
-                aliases
-            )
-            .unwrap(),
+            parse_priority(Some(&json!({"run": "event.data.plan == 'pro' ? 60 : 0"}))).unwrap(),
             Some(json!({"run": "event.data.plan == 'pro' ? 60 : 0"}))
         );
-        assert!(parse_priority(Some(&json!({"run": "event.data.id +"})), aliases).is_err());
-        assert!(parse_priority(Some(&json!({"run": ""})), aliases).is_err());
-        assert!(parse_priority(Some(&json!({"run": 5})), aliases).is_err());
-        assert!(parse_priority(Some(&json!("5")), aliases).is_err());
+        assert!(parse_priority(Some(&json!({"run": "event.data.id +"}))).is_err());
+        assert!(parse_priority(Some(&json!({"run": ""}))).is_err());
+        assert!(parse_priority(Some(&json!({"run": 5}))).is_err());
+        assert!(parse_priority(Some(&json!("5"))).is_err());
     }
 
     #[test]
@@ -789,25 +731,21 @@ mod tests {
     #[test]
     fn concurrency_accepts_number_object_and_array_forms() {
         assert_eq!(
-            parse_concurrency(Some(&json!(5)), aliases).unwrap(),
+            parse_concurrency(Some(&json!(5))).unwrap(),
             Some(json!([{"limit": 5, "scope": "fn"}]))
         );
-        let keyed = parse_concurrency(
-            Some(&json!({"limit": 2, "key": "event.data.user", "scope": "Env"})),
-            aliases,
-        )
+        let keyed = parse_concurrency(Some(
+            &json!({"limit": 2, "key": "event.data.user", "scope": "Env"}),
+        ))
         .unwrap()
         .unwrap();
         assert_eq!(keyed[0]["scope"], "env");
         assert_eq!(keyed[0]["hash"], xxhash36("event.data.user"));
         // Sorted by increasing limit, as Go does.
-        let both = parse_concurrency(
-            Some(&json!([
-                {"limit": 9},
-                {"limit": 1, "key": "event.data.a", "scope": "account"}
-            ])),
-            aliases,
-        )
+        let both = parse_concurrency(Some(&json!([
+            {"limit": 9},
+            {"limit": 1, "key": "event.data.a", "scope": "account"}
+        ])))
         .unwrap()
         .unwrap();
         assert_eq!(both[0]["limit"], 1);
@@ -816,7 +754,7 @@ mod tests {
 
     #[test]
     fn concurrency_validation_follows_go() {
-        let rejected = |value: Value| parse_concurrency(Some(&value), aliases).unwrap_err();
+        let rejected = |value: Value| parse_concurrency(Some(&value)).unwrap_err();
         // More than consts.MaxConcurrencyLimits.
         rejected(json!([{"limit": 1}, {"limit": 2}, {"limit": 3}]));
         // env and account scopes need a key.
@@ -827,21 +765,20 @@ mod tests {
         rejected(json!({"limit": "1"}));
         rejected(json!({"limit": 1, "key": "event.data.a +"}));
         rejected(json!({"fn": [{"limit": 1}]}));
-        assert_eq!(parse_concurrency(Some(&Value::Null), aliases), Ok(None));
+        assert_eq!(parse_concurrency(Some(&Value::Null)), Ok(None));
     }
 
     #[test]
     fn rate_limit_registration_follows_go_is_valid() {
-        let ok = parse_rate_limit(
-            Some(&json!({"limit": 3, "period": "1m", "key": "event.data.user"})),
-            aliases,
-        )
+        let ok = parse_rate_limit(Some(
+            &json!({"limit": 3, "period": "1m", "key": "event.data.user"}),
+        ))
         .unwrap();
         assert_eq!(
             ok,
             Some(json!({"limit": 3, "period": "1m", "key": "event.data.user"}))
         );
-        let rejected = |value: Value| parse_rate_limit(Some(&value), aliases).unwrap_err();
+        let rejected = |value: Value| parse_rate_limit(Some(&value)).unwrap_err();
         rejected(json!({}));
         rejected(json!({"limit": 0, "period": "1m"}));
         rejected(json!({"limit": -1, "period": "1m"}));
@@ -850,21 +787,7 @@ mod tests {
         // More than consts.FunctionIdempotencyPeriod.
         rejected(json!({"limit": 1, "period": "25h"}));
         rejected(json!({"limit": 1, "period": "1m", "key": "nope(event.data.a)"}));
-        assert!(parse_rate_limit(Some(&json!({"limit": 1, "period": "24h"})), aliases).is_ok());
-    }
-
-    #[test]
-    fn throttle_registration_follows_go_unmarshal() {
-        // A limit of zero is one; the minimum period is one second.
-        assert_eq!(
-            parse_throttle(Some(&json!({"limit": 0, "period": "10s"})), aliases).unwrap(),
-            Some(json!({"limit": 1, "period": "10s", "burst": 0}))
-        );
-        let rejected = |value: Value| parse_throttle(Some(&value), aliases).unwrap_err();
-        rejected(json!({}));
-        rejected(json!({"limit": 1, "period": "500ms"}));
-        rejected(json!({"limit": 1, "period": "x"}));
-        rejected(json!({"limit": 1, "period": "1s", "burst": -1}));
+        assert!(parse_rate_limit(Some(&json!({"limit": 1, "period": "24h"}))).is_ok());
     }
 
     #[test]

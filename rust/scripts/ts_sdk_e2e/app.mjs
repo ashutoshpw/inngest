@@ -307,6 +307,18 @@ const invoker = inngest.createFunction(
   },
 );
 
+// Registration as Go validates it: a function without triggers can only be
+// invoked, and retries above 10 (at most 20) are kept.
+const invokeOnly = inngest.createFunction(
+  { id: "invoke-only", retries: 15, triggers: [] },
+  async ({ event, maxAttempts }) => ({ n: event.data.n, maxAttempts }),
+);
+const invokeOnlyParent = inngest.createFunction(
+  { id: "invoke-only-parent", triggers: [{ event: "e2e/invoke-only" }] },
+  async ({ step }) =>
+    step.invoke("call", { function: invokeOnly, data: { n: 5 }, timeout: "30s" }),
+);
+
 const failingChild = inngest.createFunction(
   { id: "failing-child", retries: 0, triggers: [{ event: "e2e/failing-child" }] },
   async () => {
@@ -492,6 +504,8 @@ export const functions = [
   parallelSlow,
   invokedChild,
   invoker,
+  invokeOnly,
+  invokeOnlyParent,
   failingChild,
   invokerCatch,
   sleepyChild,

@@ -18,35 +18,8 @@
 //! is the eager job, run by the worker's pause settling. A timed-out run is
 //! cancelled through the same path as a `cancelOn` match: a consumed cancel
 //! pause that the worker turns into a Cancelled finalization.
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
-
-/// Registration: Go `inngest.Timeouts` (`{start?, finish?}` duration
-/// strings). Go never validates the strings: one that does not parse is no
-/// timeout (`StartDuration` returns nil), so the same is accepted here.
-/// Returns the canonical config or None when neither is set.
-pub(crate) fn parse(
-    value: Option<&Value>,
-    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
-) -> Result<Option<Value>, &'static str> {
-    let fields = match value {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Object(fields)) => fields,
-        Some(_) => return Err("timeouts must be an object"),
-    };
-    reject_aliases(fields)?;
-    let mut canonical = Map::new();
-    for name in ["start", "finish"] {
-        match fields.get(name) {
-            None | Some(Value::Null) => {}
-            Some(Value::String(duration)) => {
-                canonical.insert(name.to_owned(), json!(duration));
-            }
-            Some(_) => return Err("timeouts must be duration strings"),
-        }
-    }
-    Ok((!canonical.is_empty()).then_some(Value::Object(canonical)))
-}
 
 /// Go `Timeouts.StartDuration` / `FinishDuration`: a positive parsed duration.
 fn duration_ms(timeouts: &Value, name: &str) -> Option<i64> {
@@ -230,34 +203,18 @@ pub(crate) async fn remove_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use sqlx::sqlite::SqlitePoolOptions;
 
-    fn no_aliases(_: &Map<String, Value>) -> Result<(), &'static str> {
-        Ok(())
-    }
-
     #[test]
-    fn registration_keeps_duration_strings_and_ignores_none() {
-        assert_eq!(parse(None, no_aliases), Ok(None));
-        assert_eq!(parse(Some(&json!({})), no_aliases), Ok(None));
-        assert_eq!(
-            parse(Some(&json!({"start":"10s","finish":null})), no_aliases),
-            Ok(Some(json!({"start":"10s"})))
-        );
+    fn only_a_positive_parsed_duration_is_a_timeout() {
         // Go never validates the strings; an unparseable one is no timeout.
-        let unparseable = json!({"finish":"soon"});
-        assert_eq!(
-            parse(Some(&unparseable), no_aliases),
-            Ok(Some(unparseable.clone()))
-        );
-        assert_eq!(duration_ms(&unparseable, "finish"), None);
+        assert_eq!(duration_ms(&json!({"finish":"soon"}), "finish"), None);
         assert_eq!(
             duration_ms(&json!({"start":"1m30s"}), "start"),
             Some(90_000)
         );
         assert_eq!(duration_ms(&json!({"start":"0s"}), "start"), None);
-        assert!(parse(Some(&json!({"start":10})), no_aliases).is_err());
-        assert!(parse(Some(&json!("10s")), no_aliases).is_err());
     }
 
     async fn pool() -> SqlitePool {

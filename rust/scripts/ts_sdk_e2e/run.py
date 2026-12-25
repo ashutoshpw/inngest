@@ -365,6 +365,8 @@ def main() -> int:
              steps_overlapped),
             ("invoke", {"name": "e2e/invoke", "data": {"n": 21}}, "completed",
              {"res": {"doubled": 42, "invoked": "inngest/function.invoked"}}),
+            ("invoke-only", {"name": "e2e/invoke-only", "data": {}}, "completed",
+             {"n": 5, "maxAttempts": 16}),
             ("invoke-catch", {"name": "e2e/invoke-catch", "data": {}}, "completed",
              caught_child_failure),
             ("invoke-timeout", {"name": "e2e/invoke-timeout", "data": {}}, "completed",

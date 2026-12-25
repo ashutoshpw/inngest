@@ -33,6 +33,7 @@ icu_casemap = "2.4.0"
 percent-encoding = "2.3"
 unicode-general-category = "1.1.0"
 multer = "3"
+unidecode = "0.3"
 
 [dev-dependencies]
 rcgen = "0.14"

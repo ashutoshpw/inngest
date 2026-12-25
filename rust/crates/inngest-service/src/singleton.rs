@@ -12,7 +12,7 @@
 //! transaction (so the lookup and the take are atomic, as the Lua script is)
 //! and released when the run finalizes (`pause::remove_run`).
 use crate::expression::Expression;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use sqlx::SqliteConnection;
 
 /// Go `enums.SingletonMode`.
@@ -20,43 +20,6 @@ use sqlx::SqliteConnection;
 enum Mode {
     Skip,
     Cancel,
-}
-
-/// Registration: Go `inngest.Singleton`. `key` is an optional expression over
-/// the event; `mode` is `skip` (the default when absent) or `cancel`. Returns
-/// the canonical `{key?, mode}`. As Go, a key that is not usable is not
-/// refused: the singleton is ignored for events it cannot be evaluated for.
-pub(crate) fn parse(
-    value: Option<&Value>,
-    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
-) -> Result<Option<Value>, &'static str> {
-    let fields = match value {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Object(fields)) => fields,
-        Some(_) => return Err("singleton must be an object"),
-    };
-    reject_aliases(fields)?;
-    let mut canonical = Map::new();
-    match fields.get("key") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(key)) => {
-            // The expression language here is a subset of CEL: refuse a key
-            // that would never evaluate rather than ignore the singleton.
-            if !key.is_empty() {
-                Expression::parse(key).map_err(|_| "singleton key expression is not supported")?;
-            }
-            canonical.insert("key".to_owned(), json!(key));
-        }
-        Some(_) => return Err("singleton key must be a string"),
-    }
-    let mode = match fields.get("mode") {
-        None | Some(Value::Null) => "skip",
-        Some(Value::String(mode)) if mode == "skip" => "skip",
-        Some(Value::String(mode)) if mode == "cancel" => "cancel",
-        Some(_) => return Err("singleton mode must be skip or cancel"),
-    };
-    canonical.insert("mode".to_owned(), json!(mode));
-    Ok(Some(Value::Object(canonical)))
 }
 
 /// A registered function's singleton.
@@ -179,32 +142,8 @@ pub(crate) async fn release(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use sqlx::sqlite::SqlitePoolOptions;
-
-    fn no_aliases(_: &Map<String, Value>) -> Result<(), &'static str> {
-        Ok(())
-    }
-
-    #[test]
-    fn registration_follows_go_singleton() {
-        assert_eq!(parse(None, no_aliases), Ok(None));
-        assert_eq!(
-            parse(Some(&json!({})), no_aliases),
-            Ok(Some(json!({"mode": "skip"})))
-        );
-        assert_eq!(
-            parse(
-                Some(&json!({"key": "event.data.user", "mode": "cancel"})),
-                no_aliases
-            ),
-            Ok(Some(json!({"key": "event.data.user", "mode": "cancel"})))
-        );
-        assert!(parse(Some(&json!({"mode": "replace"})), no_aliases).is_err());
-        assert!(parse(Some(&json!({"mode": 1})), no_aliases).is_err());
-        assert!(parse(Some(&json!({"key": 5})), no_aliases).is_err());
-        assert!(parse(Some(&json!({"key": "event.data."})), no_aliases).is_err());
-        assert!(parse(Some(&json!("skip")), no_aliases).is_err());
-    }
 
     #[test]
     fn key_is_the_function_or_a_hash_of_the_evaluated_key() {

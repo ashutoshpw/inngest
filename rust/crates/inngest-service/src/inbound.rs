@@ -46,7 +46,7 @@ struct Meta {
 
 /// The members of a JSON object in order, repeated keys included, so that each
 /// is applied as Go's decoder applies it.
-fn members(raw: &str, target: &str) -> Result<Vec<(String, Box<RawValue>)>, String> {
+pub(crate) fn members(raw: &str, target: &str) -> Result<Vec<(String, Box<RawValue>)>, String> {
     struct Members;
     impl<'de> Visitor<'de> for Members {
         type Value = Vec<(String, Box<RawValue>)>;
@@ -76,7 +76,7 @@ fn members(raw: &str, target: &str) -> Result<Vec<(String, Box<RawValue>)>, Stri
 }
 
 /// Go `json.UnmarshalTypeError`.
-fn type_error(raw: &str, place: &str, target: &str) -> String {
+pub(crate) fn type_error(raw: &str, place: &str, target: &str) -> String {
     let kind = match raw.bytes().next() {
         Some(b'{') => "object",
         Some(b'[') => "array",
@@ -95,7 +95,7 @@ fn field<T: serde::de::DeserializeOwned>(raw: &str, name: &str, target: &str) ->
 // All event field tags are ASCII. For an ASCII target, Go's encoding/json
 // foldName (unicode.SimpleFold) adds only long-s and Kelvin sign to ASCII
 // case folding; Unicode lowercasing would admit other, unrelated spellings.
-fn go_field_matches(field: &str, ascii_tag: &str) -> bool {
+pub(crate) fn go_field_matches(field: &str, ascii_tag: &str) -> bool {
     field
         .chars()
         .map(|character| match character {

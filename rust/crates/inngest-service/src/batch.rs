@@ -33,16 +33,12 @@ pub(crate) fn go_duration_ns(text: &str) -> Option<i128> {
 
 /// Registration: Go `EventBatchConfig.IsValid`. Returns the canonical
 /// `{key?, maxSize, timeout, if?}`.
-pub(crate) fn parse(
-    value: Option<&Value>,
-    reject_aliases: impl Fn(&Map<String, Value>) -> Result<(), &'static str>,
-) -> Result<Option<Value>, &'static str> {
+pub(crate) fn parse(value: Option<&Value>) -> Result<Option<Value>, &'static str> {
     let fields = match value {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Object(fields)) => fields,
         Some(_) => return Err("batchEvents must be an object"),
     };
-    reject_aliases(fields)?;
     let mut canonical = Map::new();
     let max_size = match fields.get("maxSize") {
         None | Some(Value::Null) => 0,
@@ -59,9 +55,6 @@ pub(crate) fn parse(
     };
     if max_size < 2 {
         return Err("batch size cannot be smaller than 2");
-    }
-    if max_size >= crate::batch::MAX_SIZE {
-        return Err("batch size is too large");
     }
     let timeout = match fields.get("timeout") {
         None | Some(Value::Null) => "",
@@ -113,7 +106,8 @@ impl Batch {
         };
         Some(Self {
             key: expression("key").ok()?,
-            max_size: value.get("maxSize")?.as_i64()?,
+            // Go bounds a batch by deployment configuration, not registration.
+            max_size: value.get("maxSize")?.as_i64()?.min(MAX_SIZE - 1),
             timeout_ms: i64::try_from(go_duration_ns(value.get("timeout")?.as_str()?)? / 1_000_000)
                 .ok()?,
             condition: expression("if").ok()?,
@@ -354,23 +348,16 @@ mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
-    fn no_aliases(_: &Map<String, Value>) -> Result<(), &'static str> {
-        Ok(())
-    }
-
     #[test]
     fn registration_follows_go_event_batch_config() {
-        assert_eq!(parse(None, no_aliases), Ok(None));
+        assert_eq!(parse(None), Ok(None));
         let accepted = json!({"key": "event.data.user", "maxSize": 10, "timeout": "5s", "if": "event.data.n > 1"});
+        assert_eq!(parse(Some(&accepted)), Ok(Some(accepted.clone())));
         assert_eq!(
-            parse(Some(&accepted), no_aliases),
-            Ok(Some(accepted.clone()))
-        );
-        assert_eq!(
-            parse(Some(&json!({"maxSize": 2.0, "timeout": "1s"})), no_aliases),
+            parse(Some(&json!({"maxSize": 2.0, "timeout": "1s"}))),
             Ok(Some(json!({"maxSize": 2, "timeout": "1s"})))
         );
-        let rejected = |value: Value| parse(Some(&value), no_aliases).unwrap_err();
+        let rejected = |value: Value| parse(Some(&value)).unwrap_err();
         rejected(json!({}));
         rejected(json!({"maxSize": 1, "timeout": "5s"}));
         rejected(json!({"maxSize": 2.5, "timeout": "5s"}));
@@ -384,8 +371,13 @@ mod tests {
         rejected(json!({"maxSize": 5, "timeout": "5s", "key": 1}));
         rejected(json!({"maxSize": 5, "timeout": "5s", "key": "event.data."}));
         rejected(json!({"maxSize": 5, "timeout": "5s", "if": ""}));
-        rejected(json!({"maxSize": 100_000, "timeout": "5s"}));
         rejected(json!("5s"));
+        // Go bounds no batch at registration; the run is capped here instead.
+        let huge = parse(Some(&json!({"maxSize": 100_000, "timeout": "5s"}))).unwrap();
+        assert_eq!(
+            Batch::from_config(&huge.unwrap()).unwrap().max_size,
+            MAX_SIZE - 1
+        );
     }
 
     async fn pool() -> SqlitePool {

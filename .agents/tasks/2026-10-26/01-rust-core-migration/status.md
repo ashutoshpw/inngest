@@ -297,3 +297,29 @@ approximate Go's; invalid UTF-8 in JSON is rejected where Go replaces it; the
 `step.invoke` payload's sessions are not carried (R020/R037); stored events
 keep no meta, as in Go. The backlog's "NDJSON" does not exist in Go: a
 newline-separated body is one object with trailing data, a 400, here too.
+
+## 2026-12-25: R014 Registration validation parity
+
+`registration/decode.rs` decodes `RegisterRequest` as Go's `encoding/json` and
+custom unmarshalers do (any-case fields, repeated objects merge, only the first
+JSON value of the body), `registration/mod.rs` is `SDKFunction.Function` plus
+`Function.Validate` with every failure reported, `go_url.rs` ports `net/url`
+and `NormalizeAppURL`, and unnamed IDs use `slug.Make` (`unidecode` crate).
+The M1 refusals are gone. `registration_compat` now stores Go's whole
+`inngest.Function` for 330 cases, compared with the stored config.
+
+Behaviour that follows Go and may surprise: a function without triggers, an
+unchecked singleton or throttle key, and a throttle period under a second (its
+runs never start) all register; a `cancel` timeout Go cannot parse registers
+and the function's runs do not start. `batchEvents.maxSize` above the run
+limit is capped at 999 events. Step URLs with userinfo or a fragment are now
+called (they were refused by the transport).
+
+Differences: the refusal reply is `{code, message, errors}` and messages of
+expression and decode errors are shorter than Go's (R015); two functions with
+one ID in a request are a 400 (Go: a 500 from its unique index); where Go
+panics on an unparseable step URL it is a 400 here; invalid UTF-8 is rejected;
+`featureObservations` is only checked to be an object; a few rare Unicode
+blocks transliterate differently from Go's slug. Not scheduled yet:
+`concurrency.fn` semaphores (refused), an empty slug or step ID and names over
+1024 bytes (accepted, the event then fails).
