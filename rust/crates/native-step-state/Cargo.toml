@@ -17,6 +17,7 @@ serde_json = { version = "=1.0.154", features = ["raw_value"] }
 sha2 = "=0.10.9"
 sha1_smol = "=1.0.1"
 uuid = { version = "1", features = ["v4"] }
+ulid = "1"
 url = "=2.5.8"
 xxhash-rust = { version = "=0.8.15", features = ["xxh64"] }
 

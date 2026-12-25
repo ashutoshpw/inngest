@@ -171,7 +171,7 @@ impl Identifier {
         ))
     }
 }
-fn base36(mut value: u64) -> String {
+pub(crate) fn base36(mut value: u64) -> String {
     let mut digits = Vec::new();
     loop {
         digits.push(char::from_digit((value % 36) as u32, 36).expect("digit below radix"));

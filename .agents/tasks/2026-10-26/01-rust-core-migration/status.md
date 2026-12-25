@@ -136,3 +136,21 @@ byte, except that the cjson-ordered `id` and `ctx` fields compare as JSON.
 The service does not use the store yet; that is R008, so there is no SDK e2e
 case. Not ported: defers, `Migrate`, `LookupIdempotency`, the finalization
 claim (R010), pause deletion on delete, and state metrics.
+
+## 2026-12-25: R006 queue item operations on Go's Lua scripts
+
+`native-step-state/src/queue_store.rs` adds an async `QueueStore` over Go's
+`enqueue`, `lease`, `extendLease`, `requeue`, `requeueByID`, `dequeue` and
+`removeItem` scripts on Go's `{queue}:...` keys, with the producer's scoring and
+priority factor, hashed job IDs, run/status indexes, singleton locks and
+idempotency reservations. `queue_item.rs` is Go's `QueueItem`/`Item` encoding.
+
+`tests/fixtures/queue-go-v1.json` is the keys and errors Go 1.26's queue shard
+left in Valkey 8.0.11 for one enqueue/lease/extend/requeue/dequeue/remove
+sequence on a fake clock, recorded with a `go test -overlay` oracle kept outside
+the tree. Lease IDs compare by their time part (the rest is random).
+
+The service does not use the store yet; that is R008, so there is no SDK e2e
+case. Not ported: key queues and throttle refresh (R040), partition peek/lease
+and scavenging (R007), job promotion and the earliest peek time side key (R039),
+the kind-to-queue mapping (empty in the dev server) and queue metrics.

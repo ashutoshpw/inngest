@@ -11,6 +11,8 @@ mod json;
 pub mod operation;
 pub mod operation_inspect;
 pub mod queue;
+pub mod queue_item;
+pub mod queue_store;
 #[cfg(feature = "test-helper")]
 pub mod response;
 pub mod retry;

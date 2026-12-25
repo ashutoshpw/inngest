@@ -23,7 +23,17 @@ fn main() {
     ] {
         copy(name);
     }
-    enqueue();
+    for name in [
+        "enqueue",
+        "lease",
+        "extendLease",
+        "requeue",
+        "requeueByID",
+        "dequeue",
+        "removeItem",
+    ] {
+        queue(name);
+    }
 }
 
 fn copy(name: &str) {
@@ -33,26 +43,22 @@ fn copy(name: &str) {
     fs::write(out_dir().join(name), body).unwrap();
 }
 
-// Go expands each `-- $include(name.lua)` directive in queue/enqueue.lua with the
+// Go expands each `-- $include(name.lua)` directive of a queue script with the
 // contents of includes/name.lua (every occurrence, single pass) before loading
-// the script into Redis. Do the same here.
-fn enqueue() {
+// the script into Redis (redis_state.go readRedisScripts). Do the same here.
+fn queue(name: &str) {
+    const OPEN: &str = "-- $include(";
     let root = lua_root();
-    let path = root.join("queue/enqueue.lua");
+    let path = root.join(format!("queue/{name}.lua"));
     println!("cargo:rerun-if-changed={}", path.display());
-    let mut expanded = fs::read_to_string(path).expect("queue/enqueue.lua is required");
-    for name in [
-        "update_pointer_score.lua",
-        "ends_with.lua",
-        "update_account_queues.lua",
-        "get_partition_item.lua",
-        "enqueue_to_partition.lua",
-        "update_backlog_pointer.lua",
-    ] {
-        let path = root.join("includes").join(name);
+    let source = fs::read_to_string(path).expect("Go queue script is required");
+    let mut expanded = source.clone();
+    for directive in source.split(OPEN).skip(1) {
+        let include = &directive[..directive.find(')').expect("unclosed include")];
+        let path = root.join("includes").join(include);
         println!("cargo:rerun-if-changed={}", path.display());
-        let body = fs::read_to_string(path).expect("enqueue include is required");
-        expanded = expanded.replace(&format!("-- $include({name})"), &body);
+        let body = fs::read_to_string(path).expect("queue include is required");
+        expanded = expanded.replace(&format!("{OPEN}{include})"), &body);
     }
-    fs::write(out_dir().join("enqueue.lua"), expanded).unwrap();
+    fs::write(out_dir().join(format!("{name}.lua")), expanded).unwrap();
 }
