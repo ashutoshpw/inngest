@@ -5,7 +5,7 @@ pub mod continuation;
 mod enqueue;
 pub mod error_continuation;
 pub mod finalizing;
-mod go_json;
+pub mod go_json;
 mod json;
 pub mod operation;
 pub mod operation_inspect;

@@ -467,6 +467,37 @@ where
         crate::queue_partition::decode_item(&stored.ok_or(QueueError::ItemNotFound)?)
     }
 
+    /// Go `RunJobs`: the queued items of a run in this environment. One scan of
+    /// the run index, as Go; an item leaves the index when it is dequeued.
+    pub async fn run_jobs(&self, run: &str, env_id: &str) -> Result<Vec<QueueItem>, QueueError> {
+        let mut connection = self.connection.clone();
+        let (_, scored): (u64, Vec<String>) = redis::cmd("ZSCAN")
+            .arg(self.keys.run_index(run))
+            .arg(0)
+            .arg("COUNT")
+            .arg(1000)
+            .query_async(&mut connection)
+            .await?;
+        // Members alternate with their scores.
+        let ids: Vec<&String> = scored.iter().step_by(2).collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stored: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg(self.keys.queue_item())
+            .arg(&ids)
+            .query_async(&mut connection)
+            .await?;
+        let mut items = Vec::new();
+        for stored in stored.into_iter().flatten() {
+            let item = crate::queue_partition::decode_item(&stored)?;
+            if item.data.identifier.env_id == env_id {
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+
     /// Go `Lease`: takes the item off its ready queue until the returned lease
     /// ID's time. An expired lease may be taken over. A non-zero generation
     /// older than the stored one is refused as not found.

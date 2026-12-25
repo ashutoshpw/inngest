@@ -4,7 +4,12 @@ use serde_json::Value;
 fn invalid<T>(_: T) -> ScheduleError {
     ScheduleError::InvalidSource
 }
-pub(crate) fn go_json(value: &Value) -> Result<String, ScheduleError> {
+/// Go `json.Marshal` of a `json.RawMessage`: the same tokens, compacted and
+/// HTML-escaped.
+pub fn go_raw(raw: &str) -> Result<String, ScheduleError> {
+    String::from_utf8(crate::json::compact(raw.as_bytes()).map_err(invalid)?).map_err(invalid)
+}
+pub fn go_json(value: &Value) -> Result<String, ScheduleError> {
     Ok(match value {
         Value::Number(n) => {
             let n = n.as_f64().ok_or(ScheduleError::InvalidSource)?;

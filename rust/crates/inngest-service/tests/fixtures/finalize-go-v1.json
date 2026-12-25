@@ -1,0 +1,200 @@
+[
+ {
+  "name": "completed",
+  "events": [
+   "{\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"data\":{\"n\":1.0,\"big\":12345678901234567890,\"html\":\"\u003ca\u0026b\u003e\",\"z\":{\"b\":1e21,\"a\":[1.50,null]}},\"ts\":1700000000000}"
+  ],
+  "cancel": false,
+  "err": null,
+  "kind": "map",
+  "output": "{\"z\":1.0,\"a\":\"\u003cx\u003e\"}",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":{\"a\":\"\\u003cx\\u003e\",\"z\":1},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "completed raw batch",
+  "events": [
+   "{\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"data\":{\"n\":1.0,\"big\":12345678901234567890,\"html\":\"\u003ca\u0026b\u003e\",\"z\":{\"b\":1e21,\"a\":[1.50,null]}},\"ts\":1700000000000}",
+   "{\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"data\":{\"_inngest\":{\"correlation_id\":\"run.step\",\"source_fn_id\":\"f\"},\"x\":2},\"ts\":1700000000001}",
+   "{\"name\":\"test/bare\"}",
+   "{\"id\":\"evt\",\"name\":\"test/full\",\"data\":{},\"user\":{},\"v\":\"2024-01-01\",\"ts\":5,\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"extra\":true}"
+  ],
+  "cancel": false,
+  "err": null,
+  "kind": "raw",
+  "output": "{ \"z\": 1.50, \"a\": \"\u003cx\u003e\" }",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000},{\"data\":{\"_inngest\":{\"correlation_id\":\"run.step\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":null,\"name\":\"test/bare\"},{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"}],\"function_id\":\"app-fn\",\"result\":{\"z\":1.50,\"a\":\"\\u003cx\\u003e\"},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"correlation_id\":\"run.step\",\"event\":{\"data\":{\"_inngest\":{\"correlation_id\":\"run.step\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000},{\"data\":{\"_inngest\":{\"correlation_id\":\"run.step\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":null,\"name\":\"test/bare\"},{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"}],\"function_id\":\"app-fn\",\"result\":{\"z\":1.50,\"a\":\"\\u003cx\\u003e\"},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "run complete",
+  "events": [
+   "{\"name\":\"test/bare\"}",
+   "{\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"data\":{\"n\":1.0,\"big\":12345678901234567890,\"html\":\"\u003ca\u0026b\u003e\",\"z\":{\"b\":1e21,\"a\":[1.50,null]}},\"ts\":1700000000000}"
+  ],
+  "cancel": false,
+  "err": null,
+  "kind": "complete",
+  "output": "[3, {\"y\":1,\"x\":2}]",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{},\"id\":\"\",\"name\":\"test/bare\",\"ts\":0,\"user\":{}},\"events\":[{\"data\":null,\"name\":\"test/bare\"},{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":[3,{\"y\":1,\"x\":2}],\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "run complete without data",
+  "events": [
+   "{\"name\":\"test/bare\"}"
+  ],
+  "cancel": false,
+  "err": null,
+  "kind": "complete",
+  "output": "",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"event\":{\"data\":{},\"id\":\"\",\"name\":\"test/bare\",\"ts\":0,\"user\":{}},\"events\":[{\"data\":null,\"name\":\"test/bare\"}],\"function_id\":\"app-fn\",\"result\":null,\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "failed with error body",
+  "events": [
+   "{\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"data\":{\"_inngest\":{\"correlation_id\":\"a.b\",\"source_fn_id\":\"f\"},\"x\":2},\"ts\":1700000000001}",
+   "{\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"data\":{\"_inngest\":{\"correlation_id\":\"c.d\",\"source_fn_id\":\"f\"},\"x\":2},\"ts\":1700000000001}",
+   "{\"id\":\"evt\",\"name\":\"test/full\",\"data\":{},\"user\":{},\"v\":\"2024-01-01\",\"ts\":5,\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"extra\":true}"
+  ],
+  "cancel": false,
+  "err": "invalid status code: 500",
+  "kind": "raw",
+  "output": "{\"error\":{\"name\":\"TypeError\",\"message\":\"boom \u003c1\u003e\",\"stack\":\"at x\",\"cause\":{\"b\":1,\"a\":2}}}",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"correlation_id\":\"a.b\",\"error\":{\"cause\":{\"a\":2,\"b\":1},\"error\":\"invalid status code: 500\",\"message\":\"boom \\u003c1\\u003e\",\"name\":\"TypeError\",\"stack\":\"at x\"},\"event\":{\"data\":{\"_inngest\":{\"correlation_id\":\"a.b\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001,\"user\":{}},\"events\":[{\"data\":{\"_inngest\":{\"correlation_id\":\"a.b\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":{\"_inngest\":{\"correlation_id\":\"c.d\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"}],\"function_id\":\"app-fn\",\"result\":{\"error\":{\"name\":\"TypeError\",\"message\":\"boom \\u003c1\\u003e\",\"stack\":\"at x\",\"cause\":{\"b\":1,\"a\":2}}},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JTESTRVN0000000000000000\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"correlation_id\":\"a.b\",\"error\":{\"cause\":{\"a\":2,\"b\":1},\"error\":\"invalid status code: 500\",\"message\":\"boom \\u003c1\\u003e\",\"name\":\"TypeError\",\"stack\":\"at x\"},\"event\":{\"data\":{\"_inngest\":{\"correlation_id\":\"a.b\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001,\"user\":{}},\"events\":[{\"data\":{\"_inngest\":{\"correlation_id\":\"a.b\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":{\"_inngest\":{\"correlation_id\":\"c.d\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"}],\"function_id\":\"app-fn\",\"result\":{\"error\":{\"name\":\"TypeError\",\"message\":\"boom \\u003c1\\u003e\",\"stack\":\"at x\",\"cause\":{\"b\":1,\"a\":2}}},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"correlation_id\":\"c.d\",\"error\":{\"cause\":{\"a\":2,\"b\":1},\"error\":\"invalid status code: 500\",\"message\":\"boom \\u003c1\\u003e\",\"name\":\"TypeError\",\"stack\":\"at x\"},\"event\":{\"data\":{\"_inngest\":{\"correlation_id\":\"c.d\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001,\"user\":{}},\"events\":[{\"data\":{\"_inngest\":{\"correlation_id\":\"a.b\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":{\"_inngest\":{\"correlation_id\":\"c.d\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"}],\"function_id\":\"app-fn\",\"result\":{\"error\":{\"name\":\"TypeError\",\"message\":\"boom \\u003c1\\u003e\",\"stack\":\"at x\",\"cause\":{\"b\":1,\"a\":2}}},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JTESTRVN0000000000000000\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"correlation_id\":\"c.d\",\"error\":{\"cause\":{\"a\":2,\"b\":1},\"error\":\"invalid status code: 500\",\"message\":\"boom \\u003c1\\u003e\",\"name\":\"TypeError\",\"stack\":\"at x\"},\"event\":{\"data\":{\"_inngest\":{\"correlation_id\":\"c.d\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001,\"user\":{}},\"events\":[{\"data\":{\"_inngest\":{\"correlation_id\":\"a.b\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":{\"_inngest\":{\"correlation_id\":\"c.d\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"}],\"function_id\":\"app-fn\",\"result\":{\"error\":{\"name\":\"TypeError\",\"message\":\"boom \\u003c1\\u003e\",\"stack\":\"at x\",\"cause\":{\"b\":1,\"a\":2}}},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "failed with string error field",
+  "events": [
+   "{\"id\":\"evt\",\"name\":\"test/full\",\"data\":{},\"user\":{},\"v\":\"2024-01-01\",\"ts\":5,\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"extra\":true}"
+  ],
+  "cancel": false,
+  "err": "NonRetriableError",
+  "kind": "map",
+  "output": "{\"error\":\"{\\\"name\\\":\\\"Quoted\\\",\\\"message\\\":\\\"m\\\"}\"}",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"NonRetriableError\",\"message\":\"m\",\"name\":\"Quoted\"},\"event\":{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"},\"events\":[{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"}],\"function_id\":\"app-fn\",\"result\":{\"error\":\"{\\\"name\\\":\\\"Quoted\\\",\\\"message\\\":\\\"m\\\"}\"},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000,\"meta\":{\"sessions\":{\"thread\":\"t1\"}}}",
+   "{\"id\":\"01JTESTRVN0000000000000000\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"NonRetriableError\",\"message\":\"m\",\"name\":\"Quoted\"},\"event\":{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"},\"events\":[{\"data\":{},\"id\":\"evt\",\"meta\":{\"sessions\":{\"thread\":\"t1\"}},\"name\":\"test/full\",\"ts\":5,\"user\":{},\"v\":\"2024-01-01\"}],\"function_id\":\"app-fn\",\"result\":{\"error\":\"{\\\"name\\\":\\\"Quoted\\\",\\\"message\\\":\\\"m\\\"}\"},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000,\"meta\":{\"sessions\":{\"thread\":\"t1\"}}}"
+  ]
+ },
+ {
+  "name": "failed with text",
+  "events": [
+   "{\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"data\":{\"n\":1.0,\"big\":12345678901234567890,\"html\":\"\u003ca\u0026b\u003e\",\"z\":{\"b\":1e21,\"a\":[1.50,null]}},\"ts\":1700000000000}"
+  ],
+  "cancel": false,
+  "err": "invalid status code: 502",
+  "kind": "text",
+  "output": "bad gateway",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"invalid status code: 502\",\"message\":\"bad gateway\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":\"bad gateway\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JTESTRVN0000000000000000\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"invalid status code: 502\",\"message\":\"bad gateway\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":\"bad gateway\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "failed with empty text",
+  "events": [
+   "{\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"data\":{\"n\":1.0,\"big\":12345678901234567890,\"html\":\"\u003ca\u0026b\u003e\",\"z\":{\"b\":1e21,\"a\":[1.50,null]}},\"ts\":1700000000000}"
+  ],
+  "cancel": false,
+  "err": "oops",
+  "kind": "text",
+  "output": "",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"oops\",\"message\":\"oops\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":\"\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JTESTRVN0000000000000000\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"oops\",\"message\":\"oops\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":\"\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "failed with no output",
+  "events": [
+   "{\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"data\":{\"n\":1.0,\"big\":12345678901234567890,\"html\":\"\u003ca\u0026b\u003e\",\"z\":{\"b\":1e21,\"a\":[1.50,null]}},\"ts\":1700000000000}"
+  ],
+  "cancel": false,
+  "err": "oops",
+  "kind": "",
+  "output": "",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"oops\",\"message\":\"oops\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JTESTRVN0000000000000000\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"oops\",\"message\":\"oops\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "failed with array body",
+  "events": [
+   "{\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"data\":{\"n\":1.0,\"big\":12345678901234567890,\"html\":\"\u003ca\u0026b\u003e\",\"z\":{\"b\":1e21,\"a\":[1.50,null]}},\"ts\":1700000000000}"
+  ],
+  "cancel": false,
+  "err": "oops",
+  "kind": "raw",
+  "output": "[1,2]",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"oops\",\"message\":\"oops\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":[1,2],\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JTESTRVN0000000000000000\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"oops\",\"message\":\"oops\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":[1,2],\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "permanently failed",
+  "events": [
+   "{\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"data\":{\"n\":1.0,\"big\":12345678901234567890,\"html\":\"\u003ca\u0026b\u003e\",\"z\":{\"b\":1e21,\"a\":[1.50,null]}},\"ts\":1700000000000}"
+  ],
+  "cancel": false,
+  "err": "InngestErrInternal",
+  "kind": "text",
+  "output": "{\"error\":{\"error\":\"InngestErrInternal: The function run failed due to an internal error and could not continue.\",\"name\":\"InngestErrInternal\",\"message\":\"The function run failed due to an internal error and could not continue.\"}}",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"InngestErrInternal\",\"message\":\"{\\\"error\\\":{\\\"error\\\":\\\"InngestErrInternal: The function run failed due to an internal error and could not continue.\\\",\\\"name\\\":\\\"InngestErrInternal\\\",\\\"message\\\":\\\"The function run failed due to an internal error and could not continue.\\\"}}\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":\"{\\\"error\\\":{\\\"error\\\":\\\"InngestErrInternal: The function run failed due to an internal error and could not continue.\\\",\\\"name\\\":\\\"InngestErrInternal\\\",\\\"message\\\":\\\"The function run failed due to an internal error and could not continue.\\\"}}\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JTESTRVN0000000000000000\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"status\":\"Failed\"},\"error\":{\"error\":\"InngestErrInternal\",\"message\":\"{\\\"error\\\":{\\\"error\\\":\\\"InngestErrInternal: The function run failed due to an internal error and could not continue.\\\",\\\"name\\\":\\\"InngestErrInternal\\\",\\\"message\\\":\\\"The function run failed due to an internal error and could not continue.\\\"}}\",\"name\":\"Error\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000}],\"function_id\":\"app-fn\",\"result\":\"{\\\"error\\\":{\\\"error\\\":\\\"InngestErrInternal: The function run failed due to an internal error and could not continue.\\\",\\\"name\\\":\\\"InngestErrInternal\\\",\\\"message\\\":\\\"The function run failed due to an internal error and could not continue.\\\"}}\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "cancelled",
+  "events": [
+   "{\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"data\":{\"n\":1.0,\"big\":12345678901234567890,\"html\":\"\u003ca\u0026b\u003e\",\"z\":{\"b\":1e21,\"a\":[1.50,null]}},\"ts\":1700000000000}",
+   "{\"name\":\"test/bare\"}"
+  ],
+  "cancel": true,
+  "err": null,
+  "kind": "",
+  "output": "",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Cancelled\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000},{\"data\":null,\"name\":\"test/bare\"}],\"function_id\":\"app-fn\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}",
+   "{\"id\":\"01JTESTRVN0000000000000000\",\"name\":\"inngest/function.cancelled\",\"data\":{\"_inngest\":{\"status\":\"Cancelled\"},\"event\":{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000,\"user\":{}},\"events\":[{\"data\":{\"big\":12345678901234567000,\"html\":\"\\u003ca\\u0026b\\u003e\",\"n\":1,\"z\":{\"a\":[1.5,null],\"b\":1e+21}},\"id\":\"01JEVENT00000000000000000A\",\"name\":\"test/run\",\"ts\":1700000000000},{\"data\":null,\"name\":\"test/bare\"}],\"function_id\":\"app-fn\",\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "lifecycle trigger is not reported",
+  "events": [
+   "{\"name\":\"inngest/function.failed\",\"data\":{}}",
+   "{\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"data\":{\"_inngest\":{\"correlation_id\":\"e.f\",\"source_fn_id\":\"f\"},\"x\":2},\"ts\":1700000000001}",
+   "{\"name\":\"inngest/function.finished\",\"data\":{}}"
+  ],
+  "cancel": false,
+  "err": null,
+  "kind": "map",
+  "output": "{}",
+  "want": [
+   "{\"id\":\"01JGENERATED00000000000000\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"status\":\"Completed\"},\"correlation_id\":\"e.f\",\"event\":{\"data\":{\"_inngest\":{\"correlation_id\":\"e.f\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001,\"user\":{}},\"events\":[{\"data\":{},\"name\":\"inngest/function.failed\"},{\"data\":{\"_inngest\":{\"correlation_id\":\"e.f\",\"source_fn_id\":\"f\"},\"x\":2},\"id\":\"01JEVENT00000000000000000B\",\"name\":\"inngest/function.invoked\",\"ts\":1700000000001},{\"data\":{},\"name\":\"inngest/function.finished\"}],\"function_id\":\"app-fn\",\"result\":{},\"run_id\":\"01JTESTRVN0000000000000000\"},\"ts\":1800000000000}"
+  ]
+ },
+ {
+  "name": "no events",
+  "events": [],
+  "cancel": false,
+  "err": null,
+  "kind": "map",
+  "output": "{}",
+  "want": []
+ }
+]

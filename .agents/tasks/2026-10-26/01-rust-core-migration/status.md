@@ -216,3 +216,24 @@ standalone discovery encoder. The service never used them, so there is no SDK
 behaviour change. Their tests went with them; the Go output-preparation fixture
 and size and scanner cases now run against `prepare_step_run_output`. The rest
 of R009 waits for R008 to move the service off the journaled path.
+
+## 2026-12-25: R010 finalization over Go's state and queue
+
+`inngest-service/src/finalize.rs` ports `Finalize`, `finalizeEvents`,
+`finalizeRemoveJobs` and `FinalizePermanentlyFailedRun`: one path for
+completed, failed and cancelled runs, the finalization claim, state delete,
+`RunJobs` removal and the `function.finished/failed/cancelled` events.
+`tests/fixtures/finalize-go-v1.json` is the events Go 1.26's `finalizeEvents`
+published for 14 cases (batches, correlation IDs, error shapes), recorded with a
+`go test -overlay` oracle kept outside the tree; Rust's bytes are identical
+apart from fresh event IDs. Valkey tests inject publish, `DEL` and `HGETALL`
+failures.
+
+As Go, state is deleted before publishing: a failed publish releases the claim
+and returns the error, but a retried queue item no longer finds the run, so the
+events are published only if the caller still holds them.
+
+The service does not use it yet (R008 step 4), so there is no SDK e2e case.
+The journaled path still reports a batch as `events` of one event, unlike Go;
+the switch fixes that and needs an e2e case for it. Not ported: see R010 in the
+backlog.

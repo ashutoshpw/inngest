@@ -5,6 +5,7 @@ mod cron;
 mod debounce;
 pub mod executor;
 mod expression;
+pub mod finalize;
 mod flow;
 pub mod gcra;
 mod intake;

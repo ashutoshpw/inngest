@@ -3,8 +3,8 @@
 //! `new`, `saveResponse`, `savePending`, `updateMetadata` and `setStatus` are
 //! the Go scripts themselves (copied by build.rs).
 //!
-//! Not ported here: defers, `Migrate`, `LookupIdempotency`, the finalization
-//! claim, pause deletion and state metrics.
+//! Not ported here: defers, `Migrate`, `LookupIdempotency`, pause deletion and
+//! state metrics.
 
 use crate::go_json::go_json;
 use redis::{Script, aio::ConnectionLike};
@@ -38,6 +38,15 @@ go_script!(SAVE_RESPONSE, "saveResponse.lua");
 go_script!(SAVE_PENDING, "savePending.lua");
 go_script!(UPDATE_METADATA, "updateMetadata.lua");
 go_script!(SET_STATUS, "setStatus.lua");
+/// Go `releaseFinalizationClaimLua`, which is a constant in `v2_adapter.go`.
+static RELEASE_FINALIZATION: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r#"if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0"#,
+    )
+});
 
 #[derive(Debug)]
 pub enum RunStateError {
@@ -769,6 +778,45 @@ where
             .query_async(&mut connection)
             .await?;
         Ok(())
+    }
+
+    /// Go `v2.ClaimFinalization`: one caller may publish a run's finish
+    /// events. Returns the token that releases the claim, `None` when it is
+    /// already taken.
+    pub async fn claim_finalization(
+        &self,
+        id: &Identifier,
+    ) -> Result<Option<String>, RunStateError> {
+        let token = Uuid::new_v4().to_string();
+        let mut connection = self.connection.clone();
+        let set: Option<String> = redis::cmd("SET")
+            .arg(self.finalization_claim_key(id)?)
+            .arg(&token)
+            .arg("NX")
+            .arg("EX")
+            .arg(IDEMPOTENCY_SECONDS)
+            .query_async(&mut connection)
+            .await?;
+        Ok(set.map(|_| token))
+    }
+
+    /// Releases a claim after a failed publish, unless another took it since.
+    pub async fn release_finalization(
+        &self,
+        id: &Identifier,
+        token: &str,
+    ) -> Result<(), RunStateError> {
+        let mut connection = self.connection.clone();
+        let _: i64 = RELEASE_FINALIZATION
+            .key(self.finalization_claim_key(id)?)
+            .arg(token)
+            .invoke_async(&mut connection)
+            .await?;
+        Ok(())
+    }
+
+    fn finalization_claim_key(&self, id: &Identifier) -> Result<String, RunStateError> {
+        Ok(format!("{}:finalize", self.keys.idempotency(id)?))
     }
 
     /// Go `shardedMgr.delete`: tombstone the idempotency key, keeping its TTL,

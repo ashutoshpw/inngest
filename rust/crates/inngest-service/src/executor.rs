@@ -4,9 +4,9 @@
 //! `HandleGeneratorResponse`, `maybeEnqueueDiscoveryStep` and their job IDs).
 //!
 //! The worker does not run on this yet (backlog R008). Not ported here: pause
-//! opcodes (waitForEvent, waitForSignal, invoke; R037), finalization (R010), so
-//! a failed or completed run is returned to the caller, and lifecycles, spans,
-//! run validation, cancellation checks and eager timeouts.
+//! opcodes (waitForEvent, waitForSignal, invoke; R037), lifecycles, spans, run
+//! validation, cancellation checks and eager timeouts. A failed or completed
+//! run is returned to the caller, which ends it with `finalize`.
 
 use native_step_state::queue_consumer::{Retry, RunError};
 use native_step_state::queue_item::{Edge, Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_SLEEP};
@@ -59,7 +59,7 @@ pub struct Reply<'a> {
 pub enum Handled {
     Continued,
     /// Go `shouldFailEarly`: the caller must finalize the run as failed with
-    /// this error.
+    /// this error (`finalize::Response::failed_early`).
     Failed {
         name: &'static str,
         message: String,
