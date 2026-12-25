@@ -455,6 +455,19 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             results["send-partial"] = f"FAIL {e}"
 
+        # An event the run engine cannot take is refused at once, also when a
+        # debounce or batch would only have scheduled it later.
+        try:
+            refused = []
+            for name in ("e2e/fan-in", "e2e/debounce", "e2e/batch"):
+                status, raw = http("POST", f"{svc}/e/{EVENT_KEY}",
+                                   {"name": name, "data": {"user": "big", "v": "a" * (70 * 1024)}}, key=None)
+                refused.append((status, json.loads(raw)["ids"]))
+            good = refused == [(501, [""])] * 3
+            results["send-too-large"] = "PASS" if good else f"FAIL {refused}"
+        except Exception as e:  # noqa: BLE001
+            results["send-too-large"] = f"FAIL {e}"
+
         def two_runs(name: str, event: str, ok) -> None:
             """Two events at once; both runs complete and `ok(outputs)` holds."""
             try:

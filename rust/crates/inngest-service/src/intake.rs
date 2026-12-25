@@ -192,7 +192,13 @@ async fn accept(
     prune_expired_function_event_keys(&mut transaction, idempotency_now_ms).await?;
 
     let schedules = matching_functions(&mut transaction, &event.name, &event_map(&event)).await?;
-    record_event(&mut transaction, &internal_id, &event, now_ms).await?;
+    if record_event(&mut transaction, &internal_id, &event, now_ms).await? {
+        // Acknowledging it would leave the waiting run to time out.
+        return Err(error(
+            501,
+            "event is too large to resume a run that is waiting for it",
+        ));
+    }
     schedule_published(
         &mut transaction,
         schedules,
@@ -211,13 +217,14 @@ async fn accept(
 }
 
 /// Stores an accepted event and consumes the pauses it satisfies (Go:
-/// executor.HandlePauses), in the caller's transaction.
+/// executor.HandlePauses), in the caller's transaction. True when the event
+/// satisfies a wait whose step cannot take it.
 async fn record_event(
     transaction: &mut SqliteConnection,
     internal_id: &[u8; 16],
     event: &EventInput,
     now_ms: i64,
-) -> Result<(), IntakeError> {
+) -> Result<bool, IntakeError> {
     let data_json = serde_json::to_string(&event.data)
         .map_err(|_| error(500, "could not encode normalized event data"))?;
     let user_json = serde_json::to_string(&event.user)
@@ -240,7 +247,7 @@ async fn record_event(
 
     // Go: executor.HandlePauses. Resume step.waitForEvent pauses this event
     // satisfies, in the transaction that accepts it.
-    crate::pause::match_event(
+    let matched = crate::pause::match_incoming(
         &mut *transaction,
         &event_map(event),
         &ulid_string(internal_id),
@@ -249,7 +256,7 @@ async fn record_event(
     .await
     .map_err(|_| error(500, "could not match event against waiting runs"))?;
 
-    Ok(())
+    Ok(matched.too_large)
 }
 
 /// Go `Event.Map()`: the `event` / `async` value of pause expressions.
@@ -299,6 +306,78 @@ pub(crate) struct BatchRun {
     pub(crate) rest: Vec<native_step_state::schedule::ScheduleBatchEvent>,
 }
 
+/// The schedule source of one run of `schedule`. Its validator is the run
+/// engine's admission boundary (size limits included), so an event is refused
+/// here, before its transaction commits, or not at all.
+fn schedule_payload(
+    schedule: &FunctionSchedule,
+    internal_id: &[u8; 16],
+    run_id: [u8; 16],
+    event: &EventInput,
+    now_ms: i64,
+    origin: RunOrigin<'_>,
+) -> Result<String, IntakeError> {
+    // Go executor.schedule: the factor is computed once from the trigger event.
+    let priority_factor =
+        Some(schedule.priority_factor(&event_map(event))).filter(|factor| *factor != 0);
+    let source = ScheduleSourceV1 {
+        v: 1,
+        identity: RunIdentity {
+            run_id: ulid_string(&run_id),
+            function_id: schedule.function_id.clone(),
+            account_id: ACCOUNT_ID.to_owned(),
+            env_id: WORKSPACE_ID.to_owned(),
+            app_id: schedule.app_id.clone(),
+        },
+        internal_event_id: ulid_string(internal_id),
+        function: ScheduleFunction {
+            version: u32::try_from(schedule.function_version)
+                .map_err(|_| error(501, "function version is outside the M2 profile"))?,
+            name: schedule.name.clone(),
+            slug: schedule.slug.clone(),
+            step_id: schedule.step_id.clone(),
+            step_name: schedule.step_name.clone(),
+            step_uri: schedule.step_uri.clone(),
+            retries: u32::try_from(schedule.retries)
+                .map_err(|_| error(501, "retry count is outside the M2 profile"))?,
+            priority_factor,
+        },
+        event: ScheduleEvent {
+            id: event.external_id.clone(),
+            name: event.name.clone(),
+            data: event.data.clone(),
+            ts: event.timestamp_ms,
+            v: event.version.clone(),
+            user: event.user.clone(),
+            meta: session_meta(&event.sessions),
+        },
+        received_at_ms: now_ms,
+        scheduled_at_ms: match origin {
+            RunOrigin::Batch(run) => run
+                .rest
+                .iter()
+                .map(|extra| extra.event.ts)
+                .fold(event.timestamp_ms, i64::max)
+                .max(now_ms),
+            _ => event.timestamp_ms.max(now_ms),
+        },
+        batch: match origin {
+            RunOrigin::Batch(run) => Some(native_step_state::schedule::ScheduleBatch {
+                id: run.id.clone(),
+                events: run.rest.clone(),
+            }),
+            _ => None,
+        },
+    };
+    String::from_utf8(source.to_bytes().map_err(|_| {
+        error(
+            501,
+            "event or registered function is outside the M2 schedule profile",
+        )
+    })?)
+    .map_err(|_| error(500, "could not encode schedule source"))
+}
+
 /// Creates a run, its status and its schedule outbox row for each function,
 /// skipping a function that already ran for this event ID (Go: the
 /// function-scoped 24-hour event idempotency key).
@@ -311,7 +390,6 @@ async fn schedule_runs(
     idempotency_now_ms: i64,
     origin: RunOrigin<'_>,
 ) -> Result<(), IntakeError> {
-    let internal_id_text = ulid_string(internal_id);
     // An outbox becomes eligible at receipt time. The immutable source keeps
     // future scheduling separately, so state can exist before its queue is due.
     let available_at = sqlite_timestamp(now_ms);
@@ -319,6 +397,9 @@ async fn schedule_runs(
     for schedule in schedules {
         let run_id = random_ulid(now_ms)?;
         let run_id_text = ulid_string(&run_id);
+        // Admit before any flow control holds the event: a debounce is deleted
+        // when it fires, so it must not hold an event no run can start with.
+        let payload = schedule_payload(&schedule, internal_id, run_id, event, now_ms, origin)?;
         // Go executor.schedule: a debounced function's event only creates or
         // updates its debounce (after the rate limit, which judges every
         // event). The run is scheduled when the debounce fires (`debounced`:
@@ -422,67 +503,6 @@ async fn schedule_runs(
                 .await?;
             continue;
         }
-        // Go executor.schedule: the factor is computed once from the trigger event.
-        let priority_factor =
-            Some(schedule.priority_factor(&event_map(event))).filter(|factor| *factor != 0);
-        let source = ScheduleSourceV1 {
-            v: 1,
-            identity: RunIdentity {
-                run_id: run_id_text.clone(),
-                function_id: schedule.function_id.clone(),
-                account_id: ACCOUNT_ID.to_owned(),
-                env_id: WORKSPACE_ID.to_owned(),
-                app_id: schedule.app_id,
-            },
-            internal_event_id: internal_id_text.clone(),
-            function: ScheduleFunction {
-                version: u32::try_from(schedule.function_version)
-                    .map_err(|_| error(501, "function version is outside the M2 profile"))?,
-                name: schedule.name,
-                slug: schedule.slug,
-                step_id: schedule.step_id,
-                step_name: schedule.step_name,
-                step_uri: schedule.step_uri,
-                retries: u32::try_from(schedule.retries)
-                    .map_err(|_| error(501, "retry count is outside the M2 profile"))?,
-                priority_factor,
-            },
-            event: ScheduleEvent {
-                id: event.external_id.clone(),
-                name: event.name.clone(),
-                data: event.data.clone(),
-                ts: event.timestamp_ms,
-                v: event.version.clone(),
-                user: event.user.clone(),
-                meta: session_meta(&event.sessions),
-            },
-            received_at_ms: now_ms,
-            scheduled_at_ms: match origin {
-                RunOrigin::Batch(run) => run
-                    .rest
-                    .iter()
-                    .map(|extra| extra.event.ts)
-                    .fold(event.timestamp_ms, i64::max)
-                    .max(now_ms),
-                _ => event.timestamp_ms.max(now_ms),
-            },
-            batch: match origin {
-                RunOrigin::Batch(run) => Some(native_step_state::schedule::ScheduleBatch {
-                    id: run.id.clone(),
-                    events: run.rest.clone(),
-                }),
-                _ => None,
-            },
-        };
-        // This shared source validator pins the runtime's admission boundary.
-        // Returning before commit also rolls back the event and dedupe writes.
-        let payload = String::from_utf8(source.to_bytes().map_err(|_| {
-            error(
-                501,
-                "event or registered function is outside the M2 schedule profile",
-            )
-        })?)
-        .map_err(|_| error(500, "could not encode schedule source"))?;
         sqlx::query(
             "INSERT INTO function_runs
              (run_id, function_id, function_version, trigger_type, event_id, workspace_id, cron)
@@ -683,6 +703,16 @@ async fn schedule_published(
             direct.push(schedule);
             continue;
         };
+        // A held event is scheduled after its request was answered, so it is
+        // admitted on its own first.
+        schedule_payload(
+            &schedule,
+            internal_id,
+            random_ulid(now_ms)?,
+            event,
+            now_ms,
+            RunOrigin::Event,
+        )?;
         match crate::batch::append(
             &mut *transaction,
             &schedule.function_id,

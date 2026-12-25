@@ -383,8 +383,32 @@ pub(crate) async fn match_event(
     event_internal_id: &str,
     now_ms: i64,
 ) -> Result<usize, sqlx::Error> {
+    Ok(
+        match_incoming(connection, incoming, event_internal_id, now_ms)
+            .await?
+            .consumed,
+    )
+}
+
+/// What [`match_incoming`] did with an event.
+#[derive(Default)]
+pub(crate) struct Matches {
+    pub consumed: usize,
+    /// A wait matched whose step output cannot hold the event.
+    pub too_large: bool,
+}
+
+/// [`match_event`], also reporting a wait the event is too large to resume so
+/// that intake can refuse it.
+pub(crate) async fn match_incoming(
+    connection: &mut SqliteConnection,
+    incoming: &Value,
+    event_internal_id: &str,
+    now_ms: i64,
+) -> Result<Matches, sqlx::Error> {
+    let mut matches = Matches::default();
     let Some(name) = incoming.get("name").and_then(Value::as_str) else {
-        return Ok(0);
+        return Ok(matches);
     };
     let rows = sqlx::query(
         "SELECT run_id, step_id, expression, opcode, cancel FROM native_pauses
@@ -396,9 +420,8 @@ pub(crate) async fn match_event(
     .fetch_all(&mut *connection)
     .await?;
     if rows.is_empty() {
-        return Ok(0);
+        return Ok(matches);
     }
-    let mut consumed = 0;
     for row in rows {
         let run_id: String = row.try_get("run_id")?;
         let step_id: String = row.try_get("step_id")?;
@@ -437,7 +460,7 @@ pub(crate) async fn match_event(
             if cancelled > 0 {
                 eprintln!("inngest-service: run {run_id} cancellation requested by {name}");
             }
-            consumed += cancelled;
+            matches.consumed += cancelled;
             continue;
         }
         let resume_data = resume_data(&opcode, incoming).to_string();
@@ -446,9 +469,10 @@ pub(crate) async fn match_event(
                 "inngest-service: run {run_id} step {step_id}: matched event is {} bytes, over the {MAX_RESUME_DATA} byte step limit; not resuming",
                 resume_data.len()
             );
+            matches.too_large = true;
             continue;
         }
-        consumed += sqlx::query(
+        matches.consumed += sqlx::query(
             "UPDATE native_pauses SET state = 'consumed', resume_data = ?
              WHERE run_id = ? AND step_id = ? AND state = 'pending'",
         )
@@ -459,7 +483,7 @@ pub(crate) async fn match_event(
         .await?
         .rows_affected() as usize;
     }
-    Ok(consumed)
+    Ok(matches)
 }
 
 /// What a function's `cancel` configuration needs at schedule time.

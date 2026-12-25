@@ -287,9 +287,12 @@ per event with the first failure. Merged sessions reach expressions, pauses,
 the SDK payload and the finished event.
 
 Differences: the body is buffered and capped at 64 MiB (Go streams, without a
-total cap); an event over 64 KiB, or with a string over 64 KiB, that matches a
-function fails with 501, and an SDK request is still limited to 1 MiB (both
-belong to the journaled path, R008/R009 and R021); decoding error texts
+total cap); an event over 64 KiB, or with a string over 64 KiB, that would
+start, debounce or batch a run fails with 501, as does one that satisfies a
+wait whose step output (65,000 bytes) cannot hold it, and an SDK request is
+still limited to 1 MiB (all belong to the journaled path, R008/R009 and R021),
+so R013 stays open; a batch also starts early when Go's encoding of its events
+would pass 96 KiB; decoding error texts
 approximate Go's; invalid UTF-8 in JSON is rejected where Go replaces it; the
 `step.invoke` payload's sessions are not carried (R020/R037); stored events
 keep no meta, as in Go. The backlog's "NDJSON" does not exist in Go: a

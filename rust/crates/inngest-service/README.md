@@ -164,7 +164,9 @@ are deduplicated for 24 hours by caller event ID, or by the normalized internal
 ULID when the caller omits an ID. An event that would start a run of a
 function with unsupported wildcard triggers, a WebSocket step URI or a Connect
 app fails (its ID is empty) before durable writes, as does one over 64 KiB that
-matches a function: the run engine does not take larger events yet. The request
+matches a function (debounced and batched ones included) and one too large to
+resume a run waiting for it: the run engine does not take larger events yet. The
+event key is checked before the body is read. The request
 body is limited to 64 MiB. Timestamps admit January 1, 1980 through January 1,
 2100 inclusive; absent or zero timestamps use receipt time.
 

@@ -18,6 +18,8 @@ const MIN_TIMEOUT_NS: i128 = 1_000_000_000;
 /// run's schedule source stays inside the admission limits (Go: the batch
 /// `sizeLimit`, which also starts the batch).
 const MAX_BATCH_EVENT_BYTES: i64 = 96 * 1024;
+/// What the schedule source and run context add per event beside the event.
+const BATCH_ITEM_OVERHEAD: usize = 128;
 const MAX_FIRES_PER_PASS: usize = 64;
 
 /// Go `time.ParseDuration`, which unlike the SDK duration parser has no day or
@@ -187,7 +189,12 @@ pub(crate) async fn append(
     .bind(&key)
     .fetch_optional(&mut *connection)
     .await?;
-    let size = i64::try_from(event_text.len()).unwrap_or(i64::MAX);
+    // The limits apply both to this encoding and to Go's, which escapes `<`,
+    // `>` and `&` but writes whole numbers shorter: count the longer one.
+    let escaped = native_step_state::go_json::go_json(event)
+        .map_err(|_| sqlx::Error::Protocol("could not encode a batch event".into()))?;
+    let size = i64::try_from(event_text.len().max(escaped.len()) + BATCH_ITEM_OVERHEAD)
+        .unwrap_or(i64::MAX);
     let mut started = None;
     let mut target = None;
     if let Some((batch_id, bytes)) = open {

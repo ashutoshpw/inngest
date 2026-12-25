@@ -3602,6 +3602,110 @@ pub(crate) mod tests {
         state.close().await;
     }
 
+    /// Every way an accepted event is consumed later must refuse one it could
+    /// not take then, or the event is acknowledged and silently lost.
+    #[tokio::test]
+    async fn an_event_no_run_can_take_is_refused_rather_than_held() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state_with_keys(&valkey, &directory, vec!["evt-key".to_owned()]).await;
+        let router = state.router();
+        let register = async |flow: Value| {
+            let mut request: Value = serde_json::from_str(&m2_registration_body()).unwrap();
+            for (name, value) in flow.as_object().unwrap() {
+                request["functions"][0][name] = value.clone();
+            }
+            let response = router
+                .clone()
+                .oneshot(authenticated_request(
+                    "POST",
+                    "/fn/register",
+                    Some(&request.to_string()),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{flow}");
+        };
+        let send = async |name: &str, value: &str| {
+            let body = json!({"name": name, "data": {"v": value}}).to_string();
+            let response = router
+                .clone()
+                .oneshot(event_request("/e/evt-key", &body, None))
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response_json(response).await)
+        };
+        let count = async |table: &str| -> i64 {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(&state.db)
+                .await
+                .unwrap()
+        };
+        let big = "a".repeat(70 * 1024);
+
+        for flow in [
+            json!({}),
+            json!({"debounce": {"period": "1s"}}),
+            json!({"batchEvents": {"maxSize": 3, "timeout": "10s"}}),
+        ] {
+            register(flow.clone()).await;
+            let (status, reply) = send("test/event", &big).await;
+            assert_eq!((status, &reply["ids"]), (501, &json!([""])), "{flow}");
+            for table in ["events", "native_debounces", "native_batch_items"] {
+                assert_eq!(count(table).await, 0, "{flow} {table}");
+            }
+        }
+
+        // Still the batching function. Go's encoding of these is six times as
+        // long, so the second one starts the first's batch instead of joining
+        // it and making a run no schedule source can hold.
+        let angles = "<".repeat(30 * 1024);
+        for _ in 0..2 {
+            let (status, reply) = send("test/event", &angles).await;
+            assert_eq!(status, 200, "{reply}");
+        }
+        assert_eq!(count("function_runs").await, 1);
+        assert_eq!(count("native_batch_items").await, 1);
+        let later = intake::now_millis().unwrap() + 20_000;
+        assert_eq!(batch::fire_due(&state.db, later).await.unwrap(), 1);
+        assert_eq!(count("function_runs").await, 2);
+
+        // A run waiting for the event: refused, and the wait stays open.
+        pause::create(
+            &state.db,
+            &pause::NewPause {
+                run_id: "01J00000000000000000000000",
+                step_id: "wait",
+                function_id: "fn",
+                account_id: "acct",
+                event_name: Some("wait/for"),
+                expression: None,
+                trigger_event: "{}",
+                expires_at_ms: i64::MAX,
+                opcode: pause::PauseOpcode::WaitForEvent,
+                signal_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let events = count("events").await;
+        let (status, reply) = send("wait/for", &big).await;
+        assert_eq!(status, 501, "{reply}");
+        assert_eq!(
+            reply["error"],
+            "event is too large to resume a run that is waiting for it"
+        );
+        assert_eq!(count("events").await, events);
+        let pending = "native_pauses WHERE state = 'pending'";
+        assert_eq!(count(pending).await, 1);
+        // With nothing to consume it, a large event is still stored.
+        assert_eq!(send("other/name", &big).await.0, 200);
+        assert_eq!(send("wait/for", "small").await.0, 200);
+        assert_eq!(count(pending).await, 0);
+        state.close().await;
+    }
+
     #[tokio::test]
     async fn sessions_are_merged_and_reach_the_run() {
         let valkey = TestValkey::start().await;
