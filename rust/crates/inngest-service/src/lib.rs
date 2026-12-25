@@ -2915,6 +2915,67 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_unschedulable_function_does_not_block_the_others_on_its_event() {
+        let valkey = TestValkey::start().await;
+        let directory = TempDir::new().unwrap();
+        let state = open_state_with_keys(&valkey, &directory, vec!["evt-key".to_owned()]).await;
+        let router = state.router();
+
+        let mut request: Value = serde_json::from_str(&m2_registration_body()).unwrap();
+        let healthy = request["functions"][0].clone();
+        let function = |name: &str, pointer: &str, value: Value| {
+            let mut function = healthy.clone();
+            function["name"] = json!(name);
+            function["id"] = json!(name);
+            *function.pointer_mut(pointer).unwrap() = value;
+            function
+        };
+        // Go accepts every one of these.
+        let mut unnamed = function("!!!", "/id", json!(""));
+        unnamed.as_object_mut().unwrap().remove("id");
+        let long = "n".repeat(1025);
+        let url = "/steps/step-one/runtime/url";
+        request["functions"] = json!([
+            unnamed,
+            function("empty-step-id", "/steps/step-one/id", json!("")),
+            function(&long, "/id", json!("long-name")),
+            function("no-host", url, json!("http://")),
+            function("big-port", url, json!("http://127.0.0.1:99999/sdk")),
+            function("wildcard", "/triggers", json!([{"event": "test/*"}])),
+            healthy,
+        ]);
+        let registered = router
+            .clone()
+            .oneshot(authenticated_request(
+                "POST",
+                "/fn/register",
+                Some(&request.to_string()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(registered.status(), StatusCode::OK);
+
+        let sent = router
+            .oneshot(event_request(
+                "/e/evt-key",
+                r#"{"name":"test/event","data":{}}"#,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sent.status(), StatusCode::OK);
+        let started: Vec<String> = sqlx::query_scalar(
+            "SELECT functions.slug FROM function_runs
+             JOIN functions ON functions.id = function_runs.function_id",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(started, [healthy["id"].as_str().unwrap()]);
+        state.close().await;
+    }
+
+    #[tokio::test]
     async fn wildcard_and_non_http_step_admission_stop_before_event_writes() {
         let valkey = TestValkey::start().await;
         let directory = TempDir::new().unwrap();

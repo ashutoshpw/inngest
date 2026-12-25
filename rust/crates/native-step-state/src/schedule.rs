@@ -71,6 +71,22 @@ impl ScheduleFunction {
     pub fn priority(&self) -> i64 {
         self.priority_factor.unwrap_or(0)
     }
+    /// Whether a run of this function can be admitted at all, whatever its
+    /// event: the function half of the source validator. Intake checks it per
+    /// function so that one outside it does not fail the event for the others.
+    pub fn is_admissible(&self) -> bool {
+        self.step_uri.len() <= 4096
+            && url::Url::parse(&self.step_uri).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+            })
+            && self.version != 0
+            && self.version <= i32::MAX as u32
+            && self.retries <= 20
+            && PRIORITY_FACTOR_RANGE.contains(&self.priority())
+            && [&self.name, &self.slug, &self.step_id, &self.step_name]
+                .iter()
+                .all(|value| !value.is_empty() && value.len() <= 1024)
+    }
 }
 /// Intake-owned source facts, separate from effect bytes. Public deserialization
 /// does not grant admission: prepare/load always validates the complete schema.
@@ -328,11 +344,9 @@ impl ScheduleSourceV1 {
         {
             return Err(ScheduleError::InvalidSource);
         }
-        let f = &self.function;
-        if f.step_uri.len() > 4096 {
+        if !self.function.is_admissible() {
             return Err(ScheduleError::InvalidSource);
         }
-        let url = url::Url::parse(&f.step_uri).map_err(invalid)?;
         let event_size = serde_json::to_vec(&self.event).map_err(invalid)?.len();
         if self.v != 1
             || !self.identity.valid()
@@ -346,20 +360,6 @@ impl ScheduleSourceV1 {
                     .received_at_ms
                     .max(self.event.ts)
                     .max(enqueue::ulid_time(&self.identity.run_id).unwrap_or(0))
-            || f.version == 0
-            || f.version > i32::MAX as u32
-            || f.retries > 20
-            || !PRIORITY_FACTOR_RANGE.contains(&f.priority())
-            || [
-                f.name.as_str(),
-                f.slug.as_str(),
-                f.step_id.as_str(),
-                f.step_name.as_str(),
-            ]
-            .iter()
-            .any(|v| v.is_empty() || v.len() > 1024)
-            || !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
             || self.event.id.is_empty()
             || self.event.name.is_empty()
             || (self.event.name.to_ascii_lowercase().starts_with("inngest/")

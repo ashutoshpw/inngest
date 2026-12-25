@@ -367,6 +367,8 @@ def main() -> int:
              {"res": {"doubled": 42, "invoked": "inngest/function.invoked"}}),
             ("invoke-only", {"name": "e2e/invoke-only", "data": {}}, "completed",
              {"n": 5, "maxAttempts": 16}),
+            ("wildcard-neighbour", {"name": "e2e/wildcard/neighbour", "data": {}}, "completed",
+             {"name": "e2e/wildcard/neighbour"}),
             ("invoke-catch", {"name": "e2e/invoke-catch", "data": {}}, "completed",
              caught_child_failure),
             ("invoke-timeout", {"name": "e2e/invoke-timeout", "data": {}}, "completed",

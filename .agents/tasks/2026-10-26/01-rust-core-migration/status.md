@@ -321,5 +321,9 @@ one ID in a request are a 400 (Go: a 500 from its unique index); where Go
 panics on an unparseable step URL it is a 400 here; invalid UTF-8 is rejected;
 `featureObservations` is only checked to be an object; a few rare Unicode
 blocks transliterate differently from Go's slug. Not scheduled yet:
-`concurrency.fn` semaphores (refused), an empty slug or step ID and names over
-1024 bytes (accepted, the event then fails).
+`concurrency.fn` semaphores (refused). Not run yet, though accepted: a function
+with an empty slug or step ID, a name over 1024 bytes, a step URL without a
+usable HTTP host, a wildcard trigger or a Connect app. It is skipped with a log
+line and the event still reaches the other functions and waiting runs; the event
+is refused (501) only when nothing else takes it. Go instead creates a run,
+which for a bad step URL fails.

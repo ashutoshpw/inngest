@@ -540,6 +540,18 @@ const fanIn = inngest.createFunction(
 );
 functions.push(fanOut, fanIn);
 
+// The service cannot schedule wildcard triggers yet. That must not stop the
+// other functions on the same event.
+const wildcard = inngest.createFunction(
+  { id: "wildcard", triggers: [{ event: "e2e/wildcard/*" }] },
+  async () => null,
+);
+const wildcardNeighbour = inngest.createFunction(
+  { id: "wildcard-neighbour", triggers: [{ event: "e2e/wildcard/neighbour" }] },
+  async ({ event }) => ({ name: event.name }),
+);
+functions.push(wildcard, wildcardNeighbour);
+
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 
 const port = Number(process.env.PORT);

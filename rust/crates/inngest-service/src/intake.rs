@@ -191,8 +191,17 @@ async fn accept(
     // pruning and conflict replacement use a strict comparison.
     prune_expired_function_event_keys(&mut transaction, idempotency_now_ms).await?;
 
-    let schedules = matching_functions(&mut transaction, &event.name, &event_map(&event)).await?;
-    if record_event(&mut transaction, &internal_id, &event, now_ms).await? {
+    let (schedules, unschedulable) =
+        matching_functions(&mut transaction, &event.name, &event_map(&event)).await?;
+    let waiting = record_event(&mut transaction, &internal_id, &event, now_ms).await?;
+    // With nothing else to take it, acknowledging the event would lose it.
+    if let Some(failed) = unschedulable
+        && schedules.is_empty()
+        && waiting.consumed == 0
+    {
+        return Err(failed);
+    }
+    if waiting.too_large {
         // Acknowledging it would leave the waiting run to time out.
         return Err(error(
             501,
@@ -217,14 +226,13 @@ async fn accept(
 }
 
 /// Stores an accepted event and consumes the pauses it satisfies (Go:
-/// executor.HandlePauses), in the caller's transaction. True when the event
-/// satisfies a wait whose step cannot take it.
+/// executor.HandlePauses), in the caller's transaction.
 async fn record_event(
     transaction: &mut SqliteConnection,
     internal_id: &[u8; 16],
     event: &EventInput,
     now_ms: i64,
-) -> Result<bool, IntakeError> {
+) -> Result<crate::pause::Matches, IntakeError> {
     let data_json = serde_json::to_string(&event.data)
         .map_err(|_| error(500, "could not encode normalized event data"))?;
     let user_json = serde_json::to_string(&event.user)
@@ -256,7 +264,7 @@ async fn record_event(
     .await
     .map_err(|_| error(500, "could not match event against waiting runs"))?;
 
-    Ok(matched.too_large)
+    Ok(matched)
 }
 
 /// Go `Event.Map()`: the `event` / `async` value of pause expressions.
@@ -306,6 +314,25 @@ pub(crate) struct BatchRun {
     pub(crate) rest: Vec<native_step_state::schedule::ScheduleBatchEvent>,
 }
 
+/// The function facts of `schedule`'s runs.
+fn schedule_function(
+    schedule: &FunctionSchedule,
+    priority_factor: Option<i64>,
+) -> Result<ScheduleFunction, IntakeError> {
+    Ok(ScheduleFunction {
+        version: u32::try_from(schedule.function_version)
+            .map_err(|_| error(501, "function version is outside the M2 profile"))?,
+        name: schedule.name.clone(),
+        slug: schedule.slug.clone(),
+        step_id: schedule.step_id.clone(),
+        step_name: schedule.step_name.clone(),
+        step_uri: schedule.step_uri.clone(),
+        retries: u32::try_from(schedule.retries)
+            .map_err(|_| error(501, "retry count is outside the M2 profile"))?,
+        priority_factor,
+    })
+}
+
 /// The schedule source of one run of `schedule`. Its validator is the run
 /// engine's admission boundary (size limits included), so an event is refused
 /// here, before its transaction commits, or not at all.
@@ -330,18 +357,7 @@ fn schedule_payload(
             app_id: schedule.app_id.clone(),
         },
         internal_event_id: ulid_string(internal_id),
-        function: ScheduleFunction {
-            version: u32::try_from(schedule.function_version)
-                .map_err(|_| error(501, "function version is outside the M2 profile"))?,
-            name: schedule.name.clone(),
-            slug: schedule.slug.clone(),
-            step_id: schedule.step_id.clone(),
-            step_name: schedule.step_name.clone(),
-            step_uri: schedule.step_uri.clone(),
-            retries: u32::try_from(schedule.retries)
-                .map_err(|_| error(501, "retry count is outside the M2 profile"))?,
-            priority_factor,
-        },
+        function: schedule_function(schedule, priority_factor)?,
         event: ScheduleEvent {
             id: event.external_id.clone(),
             name: event.name.clone(),
@@ -1090,12 +1106,13 @@ pub(crate) async fn prune_expired_function_event_keys(
     Ok(())
 }
 
+/// The functions an event starts, and why the first matching one that cannot
+/// be scheduled cannot: that one is skipped so the others still run.
 async fn matching_functions(
     transaction: &mut sqlx::Transaction<'_, Sqlite>,
     event_name: &str,
     event: &Value,
-) -> Result<Vec<FunctionSchedule>, IntakeError> {
-    let wildcard_matches = wildcard_patterns(event_name);
+) -> Result<(Vec<FunctionSchedule>, Option<IntakeError>), IntakeError> {
     let rows = sqlx::query(
         "SELECT functions.id, functions.app_id, functions.config, apps.method
          FROM functions JOIN apps ON apps.id = functions.app_id
@@ -1105,6 +1122,7 @@ async fn matching_functions(
     .await
     .map_err(|_| error(500, "could not read registered functions"))?;
     let mut schedules = Vec::new();
+    let mut unschedulable = None;
     for row in rows {
         let id: String = row
             .try_get("id")
@@ -1115,70 +1133,98 @@ async fn matching_functions(
         let app_method: String = row
             .try_get("method")
             .map_err(|_| error(500, "invalid registered app method"))?;
-        let config: Value = serde_json::from_str(&config_text)
-            .map_err(|_| error(500, "invalid registered function configuration"))?;
-        let function = config
-            .as_object()
-            .ok_or_else(|| error(500, "invalid registered function configuration"))?;
-        let Some(triggers) = function.get("triggers").and_then(Value::as_array) else {
-            continue;
-        };
-        let mut matched = false;
-        for trigger in triggers {
-            let trigger = trigger.as_object().ok_or_else(|| {
-                error(
-                    501,
-                    "registered trigger configuration is outside the M2 profile",
-                )
-            })?;
-            let Some(name) = trigger.get("event").and_then(Value::as_str) else {
-                // Cron triggers and empty trigger arrays cannot match public
-                // event intake. Unknown trigger shapes fail closed.
-                if trigger.contains_key("cron") {
-                    continue;
-                }
-                return Err(error(
-                    501,
-                    "registered trigger configuration is outside the M2 profile",
-                ));
-            };
-            if name != event_name && wildcard_matches.iter().any(|pattern| pattern == name) {
-                return Err(error(
-                    501,
-                    "wildcard event triggers are outside the M2 profile",
-                ));
+        let app_id: String = row
+            .try_get("app_id")
+            .map_err(|_| error(500, "invalid registered app identity"))?;
+        match match_function(&id, app_id, &app_method, &config_text, event_name, event) {
+            Ok(schedule) => schedules.extend(schedule),
+            Err(failed) => {
+                eprintln!(
+                    "inngest-service: event {event_name}: function {id} skipped: {}",
+                    failed.message
+                );
+                unschedulable.get_or_insert(failed);
             }
-            if name == event_name
-                && trigger
-                    .keys()
-                    .any(|key| key != "event" && key != "expression")
-            {
-                return Err(error(
-                    501,
-                    "registered trigger configuration is outside the M2 profile",
-                ));
+        }
+    }
+    Ok((schedules, unschedulable))
+}
+
+/// One registered function's schedule, if the event triggers it.
+fn match_function(
+    id: &str,
+    app_id: String,
+    app_method: &str,
+    config_text: &str,
+    event_name: &str,
+    event: &Value,
+) -> Result<Option<FunctionSchedule>, IntakeError> {
+    let wildcard_matches = wildcard_patterns(event_name);
+    let config: Value = serde_json::from_str(config_text)
+        .map_err(|_| error(500, "invalid registered function configuration"))?;
+    let function = config
+        .as_object()
+        .ok_or_else(|| error(500, "invalid registered function configuration"))?;
+    let Some(triggers) = function.get("triggers").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let mut matched = false;
+    for trigger in triggers {
+        let trigger = trigger.as_object().ok_or_else(|| {
+            error(
+                501,
+                "registered trigger configuration is outside the M2 profile",
+            )
+        })?;
+        let Some(name) = trigger.get("event").and_then(Value::as_str) else {
+            // Cron triggers and empty trigger arrays cannot match public
+            // event intake. Unknown trigger shapes fail closed.
+            if trigger.contains_key("cron") {
+                continue;
             }
-            matched |= name == event_name
-                && trigger_expression_passes(trigger.get("expression"), event, &id);
-        }
-        if !matched {
-            continue;
-        }
-        if app_method == "connect" {
             return Err(error(
                 501,
-                "Connect functions are outside the M2 execution profile",
+                "registered trigger configuration is outside the M2 profile",
+            ));
+        };
+        if name != event_name && wildcard_matches.iter().any(|pattern| pattern == name) {
+            return Err(error(
+                501,
+                "wildcard event triggers are outside the M2 profile",
             ));
         }
-
-        schedules.push(select_function_schedule(
-            id,
-            row.try_get("app_id")
-                .map_err(|_| error(500, "invalid registered app identity"))?,
-            function,
-        )?);
+        if name == event_name
+            && trigger
+                .keys()
+                .any(|key| key != "event" && key != "expression")
+        {
+            return Err(error(
+                501,
+                "registered trigger configuration is outside the M2 profile",
+            ));
+        }
+        matched |=
+            name == event_name && trigger_expression_passes(trigger.get("expression"), event, id);
     }
-    Ok(schedules)
+    if !matched {
+        return Ok(None);
+    }
+    if app_method == "connect" {
+        return Err(error(
+            501,
+            "Connect functions are outside the M2 execution profile",
+        ));
+    }
+    let schedule = select_function_schedule(id.to_owned(), app_id, function)?;
+    // Checked here, per function: the schedule source would fail the whole
+    // event.
+    if !schedule_function(&schedule, None)?.is_admissible() {
+        return Err(error(
+            501,
+            "registered function is outside the M2 schedule profile",
+        ));
+    }
+    Ok(Some(schedule))
 }
 
 pub(crate) fn select_function_schedule(
