@@ -82,6 +82,12 @@ pub enum StepErrorAction {
     DiscoverError,
 }
 impl GeneratorOpcode {
+    /// Go `GeneratorOpcode.Output`: the bytes stored as the step's state, an
+    /// error wrapped as `{"error":..}` and a StepRun result as `{"data":..}`.
+    pub fn output(&self) -> Vec<u8> {
+        opcode_output(self)
+    }
+
     /// Classify using the real queue attempt/effective max attempts. No effect
     /// recipe, IDs, timestamps or caller-provided outcome is accepted here.
     pub fn step_error_action(&self, attempt: u32, max_attempts: u32) -> Option<StepErrorAction> {

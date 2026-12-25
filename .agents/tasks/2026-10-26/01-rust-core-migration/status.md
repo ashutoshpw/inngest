@@ -180,3 +180,21 @@ deny lists, or partition and account priorities (all default, so the weighted
 sample is a uniform shuffle); no peek EWMA, shard leases, deleted-account
 parking or queue metrics. A scan waits for its partition tasks even when the
 workers run out, where Go returns and leaves them running.
+
+## 2026-12-25: R008 (part) executor over Go's state and queue
+
+`inngest-service/src/executor.rs` ports `Execute` up to the SDK request (sleep
+completion, trigger edge, request version, stack index, events) and
+`HandleGeneratorResponse` for Step, StepRun, StepError, StepFailed, StepPlanned,
+Sleep and None, with `maybeEnqueueDiscoveryStep`, the pending set, coalesce key,
+`ForceStepPlan` and Go's job IDs, over `RunStateStore` and `QueueStore`.
+
+The running service does not use it, so there is no SDK e2e case; R008 stays
+open with the remaining order in the backlog. Tests run a function through
+steps, a sleep and two parallel steps on a real Valkey with the R007 consumer.
+
+Not ported there: pause opcodes (refused before any write), finalization (a
+failed run is returned to the caller), run validation, cancellation checks,
+eager timeouts, spans, lifecycles and metadata-size accounting. A batch is
+handled one opcode at a time, where Go runs each priority group concurrently.
+The SDK decoder still refuses race mode and StepRun inside a batch (R041, R042).

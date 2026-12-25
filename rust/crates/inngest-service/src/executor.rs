@@ -1,0 +1,612 @@
+//! Go's executor over Go's run state and queue: what one queue item does before
+//! the SDK is called and after it answers, ported from
+//! `pkg/execution/executor/{executor,util,force_step_plan}.go` (`Execute`,
+//! `HandleGeneratorResponse`, `maybeEnqueueDiscoveryStep` and their job IDs).
+//!
+//! The worker does not run on this yet (backlog R008). Not ported here: pause
+//! opcodes (waitForEvent, waitForSignal, invoke; R037), finalization (R010), so
+//! a failed or completed run is returned to the caller, and lifecycles, spans,
+//! run validation, cancellation checks and eager timeouts.
+
+use native_step_state::queue_consumer::{Retry, RunError};
+use native_step_state::queue_item::{Edge, Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_SLEEP};
+use native_step_state::queue_item::{ParallelMode, PayloadEdge};
+use native_step_state::queue_store::{QueueError, QueueStore};
+use native_step_state::run_state::{
+    Identifier, MetadataUpdate, REQUEST_VERSION_UNKNOWN, RunMetadata, RunStateError, RunStateStore,
+    SavedStep,
+};
+use redis::aio::ConnectionLike;
+use sdk_transport::sdk_response::GeneratorOpcode;
+use serde_json::Value;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+use xxhash_rust::xxh64::Xxh64;
+
+/// Go `inngest.TriggerName`.
+const TRIGGER: &str = "$trigger";
+/// Go `consts.DefaultRetryCount`.
+const DEFAULT_MAX_ATTEMPTS: i64 = 4;
+/// Go `consts.DefaultMaxStepLimit`.
+const MAX_STEPS: usize = 1_000;
+/// Go `consts.DefaultMaxStateSizeLimit`.
+const MAX_STATE_SIZE: usize = native_step_state::DEFAULT_MAX_STATE;
+/// Go `constraintapi.SemaphoreReleaseAuto`.
+const SEMAPHORE_RELEASE_AUTO: i64 = 0;
+
+/// Go `runInstance`: what the SDK request and its response need.
+#[derive(Debug)]
+pub struct Run {
+    pub metadata: RunMetadata,
+    pub item: Item,
+    pub edge: Edge,
+    /// The position after `edge.outgoing` in the stack, 0 when absent.
+    pub stack_index: usize,
+    /// The triggering events, as stored.
+    pub events: Vec<String>,
+}
+
+/// The parts of a `206` SDK response the executor reads.
+#[derive(Debug, Clone, Copy)]
+pub struct Reply<'a> {
+    pub ops: &'a [GeneratorOpcode],
+    pub request_version: i64,
+    pub no_retry: bool,
+    pub retry_at_ms: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Handled {
+    Continued,
+    /// Go `shouldFailEarly`: the caller must finalize the run as failed with
+    /// this error.
+    Failed {
+        name: &'static str,
+        message: String,
+    },
+}
+
+/// Why a response was not fully handled.
+enum Abort {
+    Fail { name: &'static str, message: String },
+    Error(RunError),
+}
+impl From<RunStateError> for Abort {
+    fn from(error: RunStateError) -> Self {
+        Self::Error(failed(error))
+    }
+}
+impl From<RunError> for Abort {
+    fn from(error: RunError) -> Self {
+        Self::Error(error)
+    }
+}
+
+/// An error that is retried while attempts remain.
+fn failed(error: impl std::fmt::Display) -> RunError {
+    RunError::new(Retry::Attempts, error.to_string())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+/// Go `Metadata.IdempotencyKey`, the prefix of step job IDs.
+fn job_prefix(identifier: &Identifier) -> String {
+    let key = match identifier.key.as_str() {
+        "" => &identifier.run_id,
+        key => key,
+    };
+    format!("{}:{key}", identifier.function_id)
+}
+
+/// Go `computeParallelCoalesceKey`.
+fn coalesce_key(run_id: &str, step_ids: &[&str]) -> String {
+    let mut sorted = step_ids.to_vec();
+    sorted.sort_unstable();
+    let mut hash = Xxh64::new(0);
+    hash.update(run_id.as_bytes());
+    for id in sorted {
+        hash.update(&[0]);
+        hash.update(id.as_bytes());
+    }
+    format!("{:016x}", hash.digest())
+}
+
+/// Go `GeneratorOpcode.ParallelMode`.
+fn parallel_mode(op: &GeneratorOpcode) -> ParallelMode {
+    let mode = op
+        .opts
+        .as_ref()
+        .and_then(|opts| serde_json::from_str::<Value>(opts.get()).ok())
+        .and_then(|opts| Some(opts.get("parallelMode")?.as_str()?.to_ascii_lowercase()));
+    match mode.as_deref() {
+        Some("wait") => ParallelMode::Wait,
+        Some("race") => ParallelMode::Race,
+        _ => ParallelMode::None,
+    }
+}
+
+/// Go `shouldEnqueueDiscovery`.
+fn should_enqueue_discovery(has_pending: bool, mode: ParallelMode) -> bool {
+    !has_pending || mode == ParallelMode::Race
+}
+
+/// Go `Item.GetMaxAttempts`.
+fn max_attempts(item: &Item) -> i64 {
+    item.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS)
+}
+
+pub struct Executor<C> {
+    pub state: RunStateStore<C>,
+    pub queue: QueueStore<C>,
+}
+
+impl<C> Executor<C>
+where
+    C: ConnectionLike + Clone + Send + Sync,
+{
+    /// Go `Execute` up to the SDK request, for start, edge, sleep and
+    /// edge-error items. `step_id` and `step_attempts` are the function's step
+    /// and its retries plus one. `None` means the item is done without a
+    /// request: a sleep that ended while other parallel steps are pending.
+    pub async fn prepare(
+        &self,
+        mut item: Item,
+        step_id: &str,
+        step_attempts: i64,
+    ) -> Result<Option<Run>, RunError> {
+        let payload = item
+            .payload
+            .as_ref()
+            .ok_or_else(|| failed("queue item has no edge"))?;
+        let mut edge = serde_json::from_str::<PayloadEdge>(payload.get())
+            .map_err(failed)?
+            .edge;
+        let function = item.identifier.function_id.clone();
+        let run_id = item.identifier.run_id.clone();
+
+        // Saved on every attempt: a retry that skipped it could re-emit the same
+        // sleep, deduplicated against this very item, leaving nothing queued.
+        let sleep = item.kind == KIND_SLEEP;
+        if sleep {
+            let has_pending = match self
+                .state
+                .save_step(&function, &run_id, &edge.outgoing, b"null", 0)
+                .await
+            {
+                Ok(SavedStep::New { has_pending } | SavedStep::Idempotent { has_pending }) => {
+                    has_pending
+                }
+                Err(RunStateError::DuplicateResponse) => false,
+                Err(error) => return Err(failed(error)),
+            };
+            if !should_enqueue_discovery(has_pending, item.parallel_mode) {
+                return Ok(None);
+            }
+        }
+
+        let mut metadata = self.state.load_metadata(&run_id).await.map_err(failed)?;
+        if sleep {
+            self.reset_force_step_plan(&metadata)
+                .await
+                .map_err(failed)?;
+        }
+        let stack_index = metadata
+            .stack
+            .iter()
+            .position(|id| *id == edge.outgoing)
+            .map_or(0, |position| position + 1);
+        let events = self
+            .state
+            .load_events(&function, &run_id)
+            .await
+            .map_err(failed)?;
+        if metadata.started_at_ms == 0 {
+            metadata.started_at_ms = now_ms();
+        }
+        if edge.incoming == TRIGGER {
+            edge.outgoing = TRIGGER.into();
+            edge.incoming = step_id.into();
+            item.max_attempts = Some(step_attempts);
+            // An SDK that sees version 0 on the first request keeps it forever.
+            if metadata.request_version == 0 {
+                metadata.request_version = REQUEST_VERSION_UNKNOWN;
+            }
+            if item.attempt == 0 {
+                // Go only reports a failure here.
+                if let Err(error) = self
+                    .state
+                    .update_metadata(&run_id, unchanged(&metadata))
+                    .await
+                {
+                    eprintln!("error updating metadata on function start: {error}");
+                }
+            }
+        }
+        Ok(Some(Run {
+            metadata,
+            item,
+            edge,
+            stack_index,
+            events,
+        }))
+    }
+
+    /// Go `HandleGeneratorResponse`: saves results and enqueues what follows.
+    /// An `Err` goes back to the queue, which retries the item as it says.
+    pub async fn handle_response(&self, run: &Run, reply: Reply<'_>) -> Result<Handled, RunError> {
+        match self.handle_ops(run, reply).await {
+            Ok(()) => Ok(Handled::Continued),
+            Err(Abort::Fail { name, message }) => Ok(Handled::Failed { name, message }),
+            Err(Abort::Error(error)) => Err(error),
+        }
+    }
+
+    async fn handle_ops(&self, run: &Run, reply: Reply<'_>) -> Result<(), Abort> {
+        let ops = reply.ops;
+        // Checked before any write, so an unsupported batch changes nothing.
+        if let Some(op) = ops.iter().find(|op| {
+            !matches!(
+                op.op.as_str(),
+                "None" | "Step" | "StepRun" | "StepError" | "StepFailed" | "StepPlanned" | "Sleep"
+            )
+        }) {
+            return Err(failed(format!("unsupported opcode: {}", op.op)).into());
+        }
+        // A response of empty no-ops can neither advance nor complete the run.
+        if !ops.is_empty() && ops.iter().all(|op| op.op == "None" && op.id.is_empty()) {
+            return self.restart_discovery(run).await.map_err(Into::into);
+        }
+
+        let metadata = &run.metadata;
+        let run_id = &metadata.identifier.run_id;
+        let parallel = ops.len() > 1;
+        let unknown_version = metadata.request_version == REQUEST_VERSION_UNKNOWN;
+        let force_step_plan = parallel && !metadata.force_step_plan;
+        if unknown_version || force_step_plan {
+            let update = MetadataUpdate {
+                force_step_plan: metadata.force_step_plan || force_step_plan,
+                request_version: reply.request_version,
+                ..unchanged(metadata)
+            };
+            self.state.update_metadata(run_id, update).await?;
+        }
+        if ops.len() > MAX_STEPS {
+            return Err(Abort::Fail {
+                name: "InngestErrFunctionOverflowed",
+                message: format!("The function run exceeded the step limit of {MAX_STEPS} steps."),
+            });
+        }
+
+        // The key lets every completion of this batch derive one discovery job
+        // ID. It needs the pending set: without it each completion would enqueue
+        // that job at once, and the first would run against incomplete state.
+        let version = if unknown_version {
+            reply.request_version
+        } else {
+            metadata.request_version
+        };
+        let mut coalesce = None;
+        if parallel
+            && version >= 2
+            && ops
+                .iter()
+                .any(|op| matches!(op.op.as_str(), "StepPlanned" | "Sleep"))
+        {
+            let ids: Vec<&str> = ops.iter().map(|op| op.id.as_str()).collect();
+            coalesce = Some(coalesce_key(run_id, &ids));
+            let ids: Vec<String> = ids.into_iter().map(Into::into).collect();
+            self.state
+                .save_pending(&metadata.identifier.function_id, run_id, &ids)
+                .await?;
+        }
+
+        // Go runs a batch concurrently and reports its first error.
+        let mut first = None;
+        for op in ops {
+            if let Err(error) = self.handle_op(run, op, coalesce.as_deref()).await {
+                first.get_or_insert(error);
+            }
+        }
+        match first {
+            // The SDK's retry preferences must not turn a system failure into
+            // a permanent one.
+            Some(Abort::Error(mut error)) if error.retry != Retry::Always => {
+                if reply.no_retry {
+                    error.retry = Retry::Never;
+                } else if reply.retry_at_ms.is_some() {
+                    error.retry_at_ms = reply.retry_at_ms;
+                }
+                Err(Abort::Error(error))
+            }
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn handle_op(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+        coalesce: Option<&str>,
+    ) -> Result<(), Abort> {
+        match op.op.as_str() {
+            "Step" | "StepRun" => self.step(run, op).await,
+            "StepError" => self.step_error(run, op).await,
+            "StepFailed" => self.step_failed(run, op).await,
+            "StepPlanned" => Ok(self.step_planned(run, op, coalesce).await?),
+            "Sleep" => Ok(self.sleep(run, op).await?),
+            // OpcodeNone ends this branch of a parallel run.
+            _ => Ok(()),
+        }
+    }
+
+    /// Go `handleGeneratorStep`.
+    async fn step(&self, run: &Run, op: &GeneratorOpcode) -> Result<(), Abort> {
+        let output = op.output();
+        let size = output.len() + usize::try_from(run.metadata.state_size).unwrap_or(0);
+        if size > MAX_STATE_SIZE {
+            return Err(Abort::Fail {
+                name: "InngestErrStateOverflowed",
+                message: format!(
+                    "The function run exceeded the state size limit of {MAX_STATE_SIZE} bytes."
+                ),
+            });
+        }
+        let identifier = &run.metadata.identifier;
+        let has_pending = match self
+            .state
+            .save_step(
+                &identifier.function_id,
+                &identifier.run_id,
+                &op.id,
+                &output,
+                0,
+            )
+            .await
+        {
+            Ok(SavedStep::New { has_pending } | SavedStep::Idempotent { has_pending }) => {
+                has_pending
+            }
+            // An earlier attempt can save and then fail to enqueue discovery, so
+            // keep going; the job ID bounds duplicate work.
+            Err(RunStateError::DuplicateResponse) => false,
+            Err(error) => return Err(error.into()),
+        };
+        let coalesce = run.item.parallel_coalesce_key.as_deref();
+        Ok(self
+            .enqueue_discovery(run, &op.id, parallel_mode(op), has_pending, coalesce)
+            .await?)
+    }
+
+    /// Go `handleStepError`: retried by the queue while attempts remain.
+    async fn step_error(&self, run: &Run, op: &GeneratorOpcode) -> Result<(), Abort> {
+        let error = op
+            .error
+            .as_ref()
+            .ok_or_else(|| failed("no user error defined in OpcodeStepError"))?;
+        if !error.no_retry && run.item.attempt + 1 < max_attempts(&run.item) {
+            return Err(failed("handled step error").into());
+        }
+        self.step_failed(run, op).await
+    }
+
+    /// Go `handleStepFailed`: saves the error and lets the SDK catch it.
+    async fn step_failed(&self, run: &Run, op: &GeneratorOpcode) -> Result<(), Abort> {
+        let identifier = &run.metadata.identifier;
+        let has_pending = match self
+            .state
+            .save_step(
+                &identifier.function_id,
+                &identifier.run_id,
+                &op.id,
+                &op.output(),
+                0,
+            )
+            .await?
+        {
+            SavedStep::New { has_pending } | SavedStep::Idempotent { has_pending } => has_pending,
+        };
+        if !should_enqueue_discovery(has_pending, run.item.parallel_mode) {
+            return Ok(());
+        }
+        self.reset_force_step_plan(&run.metadata).await?;
+        let item = Item {
+            job_id: Some(format!("{}-{}-failure", job_prefix(identifier), op.id)),
+            kind: KIND_EDGE_ERROR.into(),
+            semaphores: step_semaphores(identifier),
+            parallel_mode: parallel_mode(op),
+            ..next_item(run, edge_from(run, &op.id))?
+        };
+        match self.queue.enqueue(item, now_ms(), now_ms(), None).await {
+            Ok(_) | Err(QueueError::ItemExists { .. }) => Ok(()),
+            Err(error) => Err(retry_always(error).into()),
+        }
+    }
+
+    /// Go `handleGeneratorStepPlanned`.
+    async fn step_planned(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+        coalesce: Option<&str>,
+    ) -> Result<(), RunError> {
+        let edge = Edge {
+            generator_step: op.id.clone(),
+            generator_step_name: op.display_name.clone().unwrap_or_else(|| op.name.clone()),
+            ..run.edge.clone()
+        };
+        let item = Item {
+            job_id: Some(format!(
+                "{}-{}-plan",
+                job_prefix(&run.metadata.identifier),
+                op.id
+            )),
+            parallel_mode: parallel_mode(op),
+            parallel_coalesce_key: coalesce.map(Into::into),
+            ..next_item(run, edge)?
+        };
+        // Slightly in the past, so a fast step does not share its timestamp.
+        self.enqueue_step(item, now_ms() - 1).await
+    }
+
+    /// Go `handleGeneratorSleep`: the item that ends the sleep.
+    async fn sleep(&self, run: &Run, op: &GeneratorOpcode) -> Result<(), RunError> {
+        let now = now_ms();
+        let duration: Duration = op
+            .sleep_duration(now)
+            .map_err(|error| failed(format!("{error:?}")))?;
+        let identifier = &run.metadata.identifier;
+        let item = Item {
+            job_id: Some(format!("{}-{}", job_prefix(identifier), op.id)),
+            kind: KIND_SLEEP.into(),
+            semaphores: step_semaphores(identifier),
+            parallel_mode: parallel_mode(op),
+            ..next_item(run, edge_from(run, &op.id))?
+        };
+        let until = now.saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
+        self.enqueue_step(item, until).await
+    }
+
+    async fn enqueue_step(&self, item: Item, at_ms: i64) -> Result<(), RunError> {
+        match self.queue.enqueue(item, at_ms, now_ms(), None).await {
+            Ok(_) | Err(QueueError::ItemExists { .. }) => Ok(()),
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    /// Go `maybeEnqueueDiscoveryStep`: calls the SDK again after `outgoing`.
+    async fn enqueue_discovery(
+        &self,
+        run: &Run,
+        outgoing: &str,
+        mode: ParallelMode,
+        has_pending: bool,
+        coalesce: Option<&str>,
+    ) -> Result<(), RunError> {
+        if !should_enqueue_discovery(has_pending, mode) {
+            return Ok(());
+        }
+        let identifier = &run.metadata.identifier;
+        // In race mode every completion discovers, so no coalescing.
+        let job_id = match coalesce {
+            Some(key) if !key.is_empty() && mode != ParallelMode::Race => {
+                format!("{}-{key}-discover", identifier.run_id)
+            }
+            _ => format!("{}-{outgoing}", job_prefix(identifier)),
+        };
+        let item = Item {
+            job_id: Some(job_id),
+            semaphores: step_semaphores(identifier),
+            parallel_mode: mode,
+            ..next_item(run, edge_from(run, outgoing))?
+        };
+        self.reset_force_step_plan(&run.metadata)
+            .await
+            .map_err(failed)?;
+        // The step is already saved, so a failure here is ours and must not use
+        // up the function's retries, which would strand the run.
+        match self.queue.enqueue(item, now_ms(), now_ms(), None).await {
+            Ok(_) | Err(QueueError::ItemExists { .. }) => Ok(()),
+            Err(error) => Err(retry_always(error)),
+        }
+    }
+
+    /// Go `restartDiscovery`.
+    async fn restart_discovery(&self, run: &Run) -> Result<(), RunError> {
+        let run_id = &run.metadata.identifier.run_id;
+        let outgoing = match self.state.load_stack(run_id).await {
+            Ok(mut stack) => stack.pop(),
+            Err(_) => None,
+        }
+        .unwrap_or_else(|| format!("redrive-{}", Uuid::new_v4()));
+        let coalesce = run.item.parallel_coalesce_key.as_deref();
+        self.enqueue_discovery(run, &outgoing, ParallelMode::None, false, coalesce)
+            .await
+    }
+
+    /// Go `maybeResetForceStepPlan`: parallelism ended, so the SDK may run
+    /// steps immediately again.
+    async fn reset_force_step_plan(&self, metadata: &RunMetadata) -> Result<(), RunStateError> {
+        if metadata.request_version < 2 || !metadata.force_step_plan {
+            return Ok(());
+        }
+        let update = MetadataUpdate {
+            force_step_plan: false,
+            ..unchanged(metadata)
+        };
+        self.state
+            .update_metadata(&metadata.identifier.run_id, update)
+            .await
+    }
+}
+
+fn unchanged(metadata: &RunMetadata) -> MetadataUpdate {
+    MetadataUpdate {
+        force_step_plan: metadata.force_step_plan,
+        request_version: metadata.request_version,
+        started_at_ms: metadata.started_at_ms,
+        has_ai: metadata.has_ai,
+    }
+}
+
+fn retry_always(error: QueueError) -> RunError {
+    RunError::new(
+        Retry::Always,
+        format!("error enqueueing discovery step: {error}"),
+    )
+}
+
+/// The edge that calls the same function step again, after `outgoing`.
+fn edge_from(run: &Run, outgoing: &str) -> Edge {
+    Edge {
+        incoming: run.edge.incoming.clone(),
+        outgoing: outgoing.into(),
+        ..Edge::default()
+    }
+}
+
+/// Go `stepSemaphores`.
+fn step_semaphores(identifier: &Identifier) -> Vec<native_step_state::run_state::Semaphore> {
+    identifier
+        .semaphores
+        .iter()
+        .filter(|semaphore| semaphore.release == SEMAPHORE_RELEASE_AUTO)
+        .cloned()
+        .collect()
+}
+
+/// A fresh `edge` item of this run. Its identifier is Go's `V1FromMetadata`,
+/// which carries neither the idempotency key nor the replay ID.
+fn next_item(run: &Run, edge: Edge) -> Result<Item, RunError> {
+    let mut identifier = run.metadata.identifier.clone();
+    identifier.key.clear();
+    identifier.replay_id = None;
+    identifier.event_id = identifier.event_ids.first().cloned().unwrap_or_default();
+    Ok(Item {
+        group_id: Uuid::new_v4().to_string(),
+        env_id: identifier.env_id.clone(),
+        kind: KIND_EDGE.into(),
+        identifier,
+        priority_factor: run.item.priority_factor,
+        concurrency_keys: run.item.concurrency_keys.clone(),
+        max_attempts: Some(max_attempts(&run.item)),
+        payload: Some(serde_json::value::to_raw_value(&PayloadEdge { edge }).map_err(failed)?),
+        ..Item::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn coalesce_key_is_gos_and_ignores_order() {
+        // Recorded from Go's computeParallelCoalesceKey.
+        for ids in [["a", "b"], ["b", "a"]] {
+            let key = super::coalesce_key("01JTESTRUN0000000000000000", &ids);
+            assert_eq!(key, "7cbf804eea09617b");
+        }
+    }
+}

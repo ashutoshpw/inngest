@@ -3,6 +3,7 @@ mod batch;
 mod config;
 mod cron;
 mod debounce;
+pub mod executor;
 mod expression;
 mod flow;
 pub mod gcra;

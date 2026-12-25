@@ -19,7 +19,7 @@ cron = "=0.16.0"
 getrandom = "=0.4.3"
 redis = { version = "=1.8.0", default-features = false, features = ["script", "tokio-comp"] }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value"] }
 sha2 = "=0.10.9"
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "sqlite"] }
 subtle = "=2.6.1"
@@ -34,3 +34,4 @@ unicode-general-category = "1.1.0"
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+ulid = "1"
