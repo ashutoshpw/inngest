@@ -544,9 +544,8 @@ impl SdkHttpClient {
         url: &'u Url,
     ) -> Result<(url::Host<&'u str>, u16), SdkHttpError> {
         let host = url.host().ok_or(SdkHttpError::InvalidRequest)?;
-        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-            return Err(SdkHttpError::InvalidRequest);
-        }
+        // As Go's client: userinfo is sent as basic auth (reqwest moves it to
+        // the Authorization header) and a fragment is not transmitted.
         let port = url
             .port_or_known_default()
             .ok_or(SdkHttpError::InvalidRequest)?;
