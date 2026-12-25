@@ -14,7 +14,12 @@ use sdk_transport::{
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
-const HTTP_BUDGET: Duration = Duration::from_secs(20);
+/// Go httpdriver: `MarshalV1(ctx, sl, s, step, idx, "", ...)`.
+const GO_HTTP_DRIVER_ENV: &str = "";
+/// Go: consts.MaxFunctionTimeout. Lease loss still ends the call sooner.
+const HTTP_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
+/// Go: exechttp.Transport TLSHandshakeTimeout; also bounds DNS and connect.
+const CONNECT_BUDGET: Duration = Duration::from_secs(15);
 const RENEW_INTERVAL: Duration = Duration::from_secs(8);
 const OWNER_MARGIN_MS: i64 = 5000;
 const MAX_STATE: usize = 1024 * 1024;
@@ -765,9 +770,8 @@ impl EffectDispatcher {
             snapshot.generation,
         )?;
         let client = SdkHttpClient::new(config.address_policy);
-        let end = (Instant::now() + HTTP_BUDGET).min(authority.cutoff);
-        let budget =
-            CallBudget::new(end, Duration::from_secs(2)).map_err(OwnedSdkError::Transport)?;
+        let end = Instant::now() + HTTP_BUDGET;
+        let budget = CallBudget::new(end, CONNECT_BUDGET).map_err(OwnedSdkError::Transport)?;
         // The transport itself bounds DNS, construction, connect, send and body
         // and drops its reqwest request/socket when this structured future drops.
         // Native fresh-store profile has no shard identifier; preserve its

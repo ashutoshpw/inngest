@@ -558,11 +558,35 @@ const wildcardNeighbour = inngest.createFunction(
 );
 functions.push(wildcard, wildcardNeighbour);
 
+// Outbound request parity: a step longer than any short client timeout, and an
+// SDK URL that redirects (Go follows it, resending the signed body).
+const slowStep = inngest.createFunction(
+  { id: "slow-step", triggers: [{ event: "e2e/slow-step" }] },
+  async ({ step }) =>
+    step.run("slow", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25_000));
+      return { slept: true };
+    }),
+);
+let redirected = 0;
+const moved = inngest.createFunction(
+  { id: "moved", triggers: [{ event: "e2e/moved" }] },
+  async ({ step }) => step.run("here", () => ({ redirected })),
+);
+functions.push(slowStep, moved);
+
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 
 const port = Number(process.env.PORT);
 createServer((req, res) => {
   if (req.url.startsWith("/api/inngest")) {
+    // The `moved` function's calls are redirected once; the request's own
+    // query survives the hop, the added `moved` marks the second one.
+    if (req.method === "POST" && req.url.includes("fnId=ts-sdk-e2e-moved") && !req.url.includes("moved=1")) {
+      redirected += 1;
+      res.writeHead(308, { location: `${req.url}&moved=1` });
+      return res.end();
+    }
     // Only the sleeper's own requests count: another run's call (the cron
     // function ticks every minute) would otherwise look like the wake-up.
     const isSleeper = req.url.includes("sleeper");

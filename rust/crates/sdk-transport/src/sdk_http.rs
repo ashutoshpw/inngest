@@ -4,7 +4,7 @@ use crate::sdk_request::{
     InitialRequest, ReplayRequest, initial_request_body, replay_request_body,
 };
 use hmac::{Hmac, Mac};
-use reqwest::{Client, StatusCode, Url, header};
+use reqwest::{Client, Method, StatusCode, Url, header};
 use semver::Version;
 use sha2::Sha256;
 use std::future::Future;
@@ -19,16 +19,23 @@ pub use diagnostics::*;
 use diagnostics::{CaptureMode, DetailedProgress, InternalFailure};
 
 pub const MAX_SDK_RESPONSE_BODY_SIZE: usize = 1024 * 1024;
-const MAX_EXCHANGE: Duration = Duration::from_secs(20);
-const MAX_DEPENDENCY: Duration = Duration::from_secs(2);
+/// Go: consts.MaxFunctionTimeout.
+const MAX_EXCHANGE: Duration = Duration::from_secs(2 * 60 * 60);
+/// Go: exechttp.Transport TLSHandshakeTimeout.
+const MAX_DEPENDENCY: Duration = Duration::from_secs(15);
+/// Go: exechttp.MaxRedirects.
+const MAX_REDIRECTS: usize = 60;
 const MAX_DNS_ADDRESSES: usize = 64;
 
-/// M2 policy: public egress by default. Loopback requires an explicit local
-/// development/test admission; this never grants access to other private ranges.
+/// Which SDK addresses may be called (Go exechttp.SecureDialerOpts).
 #[derive(Clone, Copy)]
 pub enum AddressPolicy {
+    /// Go's zero options: no private, NAT64 or Docker host addresses.
     PublicOnly,
+    /// Public addresses and loopback only.
     AllowLoopback,
+    /// Go's dev and self-hosted server (devserver.New): every address.
+    AllowPrivate,
 }
 
 /// Absolute caller deadline includes construction, DNS, connect and body read.
@@ -345,65 +352,104 @@ impl SdkHttpClient {
             job_id,
             body,
         } = request;
-        let builder = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(budget.dependency_timeout)
-            .timeout(budget.deadline.saturating_duration_since(Instant::now()))
-            .pool_max_idle_per_host(0)
-            .gzip(true)
-            .brotli(true);
-        let mut builder = gate.configure_builder(builder);
-        if let Some((host, addresses)) = resolved {
-            builder = builder.resolve_to_addrs(&host, &addresses);
-        }
-        let client = builder
-            .build()
-            .map_err(|_| SdkHttpError::ClientConfiguration)?;
-
         let signature = if signing_key.is_empty() {
             None
         } else {
             Some(sign(signing_key, &body)?)
         };
-        let mut request = client
-            .post(url.clone())
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("account-id", account_id)
-            .header("x-run-id", run_id)
-            .header("x-inngest-req-version", request_version.to_string())
-            .header("x-inngest-step-id", edge_step_id)
-            .header(header::CONNECTION, "close")
-            .body(body);
-        if let Some(signature) = signature {
-            request = request.header("x-inngest-signature", signature);
+        // Built once: a redirect resends every header, signature included.
+        let request_version = request_version.to_string();
+        let generation_id = generation_id
+            .filter(|value| *value > 0)
+            .map(|value| value.to_string());
+        let mut outgoing = header::HeaderMap::new();
+        for (name, value) in [
+            ("content-type", Some("application/json")),
+            ("user-agent", Some("Inngest")),
+            // Go's transport asks for gzip only; brotli is still decoded.
+            ("accept-encoding", Some("gzip")),
+            ("account-id", Some(account_id)),
+            ("x-run-id", Some(run_id)),
+            ("x-inngest-req-version", Some(request_version.as_str())),
+            ("x-inngest-step-id", Some(edge_step_id)),
+            ("connection", Some("close")),
+            ("x-inngest-signature", signature.as_deref()),
+            ("x-request-id", request_id.filter(|value| !value.is_empty())),
+            ("x-inngest-generation-id", generation_id.as_deref()),
+            ("x-inngest-job-id", job_id.filter(|value| !value.is_empty())),
+        ] {
+            if let Some(value) = value {
+                let value = header::HeaderValue::from_bytes(value.as_bytes())
+                    .map_err(|_| SdkHttpError::ClientConfiguration)?;
+                outgoing.insert(name, value);
+            }
         }
-        if let Some(request_id) = request_id.filter(|value| !value.is_empty()) {
-            request = request.header("x-request-id", request_id);
-        }
-        if let Some(generation_id) = generation_id.filter(|value| *value > 0) {
-            request = request.header("x-inngest-generation-id", generation_id.to_string());
-        }
-        if let Some(job_id) = job_id.filter(|value| !value.is_empty()) {
-            request = request.header("x-inngest-job-id", job_id);
-        }
+        let body = bytes::Bytes::from(body);
 
-        std::future::poll_fn(|cx| std::task::Poll::Ready(gate.check(cx)))
-            .await
-            .map_err(gate_failure)?;
-        let response = request.send().await;
-        std::future::poll_fn(|cx| std::task::Poll::Ready(gate.check(cx)))
-            .await
-            .map_err(gate_failure)?;
-        let mut response = response.map_err(|error| {
-            InternalFailure::engine(
-                progress,
-                SdkHttpError::RequestFailed,
-                ErrorSite::SendAwait,
-                error,
-            )
-        })?;
+        let mut target = url.clone();
+        let mut resolved = resolved;
+        let mut method = Method::POST;
+        let mut redirects = 0;
+        let mut response = loop {
+            let builder = Client::builder()
+                .no_proxy()
+                // Followed below: Go rewrites each redirected request.
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(budget.dependency_timeout)
+                .timeout(budget.deadline.saturating_duration_since(Instant::now()))
+                .pool_max_idle_per_host(0)
+                .gzip(true)
+                .brotli(true);
+            let mut builder = gate.configure_builder(builder);
+            if let Some((host, addresses)) = resolved.take() {
+                builder = builder.resolve_to_addrs(&host, &addresses);
+            }
+            let client = builder
+                .build()
+                .map_err(|_| SdkHttpError::ClientConfiguration)?;
+
+            std::future::poll_fn(|cx| std::task::Poll::Ready(gate.check(cx)))
+                .await
+                .map_err(gate_failure)?;
+            let response = client
+                .request(method.clone(), target.clone())
+                .headers(outgoing.clone())
+                .body(body.clone())
+                .send()
+                .await;
+            std::future::poll_fn(|cx| std::task::Poll::Ready(gate.check(cx)))
+                .await
+                .map_err(gate_failure)?;
+            let response = response.map_err(|error| {
+                InternalFailure::engine(
+                    progress,
+                    SdkHttpError::RequestFailed,
+                    ErrorSite::SendAwait,
+                    error,
+                )
+            })?;
+            let Some((next, next_method)) = redirect(&url, &target, &method, &response)? else {
+                break response;
+            };
+            if redirects == MAX_REDIRECTS {
+                return Err(SdkHttpError::RequestFailed.into());
+            }
+            redirects += 1;
+            // Every hop passes the same address policy (Go: SecureDialer).
+            resolved = self.resolve_and_validate(&next, budget).await?;
+            // Go: refererForURL.
+            outgoing.remove(header::REFERER);
+            if !(target.scheme() == "https" && next.scheme() == "http") {
+                let mut referer = target.clone();
+                let _ = referer.set_username("");
+                let _ = referer.set_password(None);
+                if let Ok(value) = header::HeaderValue::from_str(referer.as_str()) {
+                    outgoing.insert(header::REFERER, value);
+                }
+            }
+            (target, method) = (next, next_method);
+        };
         if let Some(p) = progress.as_deref_mut() {
             p.head(&response);
         }
@@ -550,7 +596,8 @@ impl SdkHttpClient {
             .port_or_known_default()
             .ok_or(SdkHttpError::InvalidRequest)?;
         if let url::Host::Domain(host) = host
-            && (host.eq_ignore_ascii_case("host.docker.internal")
+            && ((host.eq_ignore_ascii_case("host.docker.internal")
+                && !matches!(self.address_policy, AddressPolicy::AllowPrivate))
                 || (matches!(self.address_policy, AddressPolicy::PublicOnly)
                     && matches!(
                         host.trim_end_matches('.'),
@@ -602,8 +649,11 @@ impl SdkHttpClient {
                     ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
                 }
             };
-            is_private_ip(ip)
-                && !(loopback && matches!(self.address_policy, AddressPolicy::AllowLoopback))
+            match self.address_policy {
+                AddressPolicy::AllowPrivate => false,
+                AddressPolicy::AllowLoopback => is_private_ip(ip) && !loopback,
+                AddressPolicy::PublicOnly => is_private_ip(ip),
+            }
         }) {
             return Err(SdkHttpError::PrivateAddress);
         }
@@ -640,10 +690,19 @@ fn prepare_url(raw: &str, step_id: &str) -> Result<Url, SdkHttpError> {
     if step_id.is_empty() {
         return Err(SdkHttpError::InvalidRequest);
     }
-    // Go's driver ignores ParseQuery errors but retains valid fields. Work on
-    // bytes: Go strings can hold invalid UTF-8, unlike query_pairs' lossy decoder.
-    let mut pairs = std::collections::BTreeMap::<Vec<u8>, Vec<Vec<u8>>>::new();
-    for field in url.query().unwrap_or_default().split('&') {
+    let mut pairs = parse_go_query(url.query());
+    pairs.insert(b"stepId".to_vec(), vec![step_id.as_bytes().to_vec()]);
+    set_go_query(&mut url, pairs);
+    Ok(url)
+}
+
+type QueryPairs = std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+
+/// Go's driver ignores ParseQuery errors but retains valid fields. Work on
+/// bytes: Go strings can hold invalid UTF-8, unlike query_pairs' lossy decoder.
+fn parse_go_query(query: Option<&str>) -> QueryPairs {
+    let mut pairs = QueryPairs::new();
+    for field in query.unwrap_or_default().split('&') {
         if field.is_empty() || field.contains(';') {
             continue;
         }
@@ -652,7 +711,11 @@ fn prepare_url(raw: &str, step_id: &str) -> Result<Url, SdkHttpError> {
             pairs.entry(key).or_default().push(value);
         }
     }
-    pairs.insert(b"stepId".to_vec(), vec![step_id.as_bytes().to_vec()]);
+    pairs
+}
+
+/// Go: url.Values.Encode.
+fn set_go_query(url: &mut Url, pairs: QueryPairs) {
     let mut query = String::new();
     for (key, values) in pairs {
         for value in values {
@@ -664,8 +727,51 @@ fn prepare_url(raw: &str, step_id: &str) -> Result<Url, SdkHttpError> {
             encode_go_query(&mut query, &value);
         }
     }
-    url.set_query(Some(&query));
-    Ok(url)
+    url.set_query(Some(query.as_str()).filter(|query| !query.is_empty()));
+}
+
+/// The request Go's client and exechttp.CheckRedirect send next: the original
+/// query parameters override the target's, 301, 302 and 303 become a GET, and
+/// the body is sent again either way.
+fn redirect(
+    original: &Url,
+    current: &Url,
+    method: &Method,
+    response: &reqwest::Response,
+) -> Result<Option<(Url, Method)>, SdkHttpError> {
+    let status = response.status().as_u16();
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let Some(location) = response
+        .headers()
+        .get(header::LOCATION)
+        .filter(|value| !value.is_empty())
+    else {
+        // Go returns a 307 or 308 without a Location as the response.
+        return match status {
+            307 | 308 => Ok(None),
+            _ => Err(SdkHttpError::RequestFailed),
+        };
+    };
+    let mut next = location
+        .to_str()
+        .ok()
+        .and_then(|location| current.join(location).ok())
+        .filter(|next| matches!(next.scheme(), "http" | "https"))
+        .ok_or(SdkHttpError::RequestFailed)?;
+    let mut pairs = parse_go_query(next.query());
+    for (key, mut values) in parse_go_query(original.query()) {
+        values.truncate(1);
+        pairs.insert(key, values);
+    }
+    set_go_query(&mut next, pairs);
+    let method = if status < 307 && *method != Method::HEAD {
+        Method::GET
+    } else {
+        method.clone()
+    };
+    Ok(Some((next, method)))
 }
 
 fn decode_go_query(value: &str) -> Option<Vec<u8>> {

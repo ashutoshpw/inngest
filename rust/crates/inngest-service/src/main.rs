@@ -85,11 +85,12 @@ async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(
     }
     session.start_dispatcher();
     session.start_cron_scheduler();
-    // Go dev server allows private/loopback SDK URLs; set INGEST_SDK_PUBLIC_ONLY=1 to refuse them.
+    // Go's dev and self-hosted servers call SDK URLs on any address
+    // (devserver.New); set INGEST_SDK_PUBLIC_ONLY=1 to refuse non-public ones.
     let policy = if std::env::var_os("INGEST_SDK_PUBLIC_ONLY").is_some() {
         AddressPolicy::PublicOnly
     } else {
-        AddressPolicy::AllowLoopback
+        AddressPolicy::AllowPrivate
     };
     session.set_queue_workers(inngest_service::queue_workers_from_env()?);
     session.start_worker(&config, policy)?;

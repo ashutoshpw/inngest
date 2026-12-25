@@ -1758,29 +1758,32 @@ async fn sql_read_failure_during_real_sdk_io_cancels_without_result_authority() 
     fixture.app.close().await;
 }
 
+// Go bounds a call by consts.MaxFunctionTimeout (2h) and keeps the queue lease
+// while it runs: a silent peer is still being waited on after 20 seconds.
 #[tokio::test]
-async fn no_response_transport_is_capped_at_twenty_seconds_despite_confirmed_renewals() {
+async fn a_long_call_outlives_twenty_seconds_on_confirmed_renewals() {
     let mut fixture = Fixture::start("no-response").await;
     let dispatcher = fixture.dispatcher().await;
     let owner = fixture.claim(&dispatcher).await;
-    let started = tokio::time::Instant::now();
-    let result = dispatcher
-        .execute_owned_sdk(&owner, &fixture.config())
-        .await;
-    let elapsed = started.elapsed();
-    assert!(result.is_err());
-    assert!(elapsed >= Duration::from_secs(19) && elapsed < Duration::from_secs(23));
-    fixture
-        .sdk
-        .wait("socket-closed", Duration::from_secs(2))
-        .await;
+    let sending = dispatcher.clone();
+    let config = fixture.config();
+    let call = tokio::spawn(async move { sending.execute_owned_sdk(&owner, &config).await });
+    tokio::time::sleep(Duration::from_secs(26)).await;
+    assert!(!call.is_finished());
     let renewals: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM native_operation_intents WHERE kind='renew' AND state='proven'",
     )
     .fetch_one(&fixture.db.pool)
     .await
     .unwrap();
-    assert_eq!(renewals, 2);
+    assert_eq!(renewals, 3);
+    // Shutdown drops the call, and with it the connection.
+    call.abort();
+    assert!(call.await.is_err());
+    fixture
+        .sdk
+        .wait("socket-closed", Duration::from_secs(2))
+        .await;
     // This peer deliberately executes no SDK user code. Real SDK execution is
     // separately proven by the actual SDK response tests above.
     assert_eq!(fixture.sdk.post_count(), 0);

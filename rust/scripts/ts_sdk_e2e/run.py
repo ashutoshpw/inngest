@@ -381,6 +381,10 @@ def main() -> int:
             ("cancel-on-non-matching", {"name": "e2e/cancellable", "data": {"id": "c-2", "sleep": "3s"}},
              "completed", {"a": {"ran": True}, "late": True}, cancel_during_sleep(False)),
             ("finish-timeout", {"name": "e2e/finish-timeout", "data": {}}, "cancelled", None),
+            # A call over 20 s keeps its lease; a redirected SDK URL still runs.
+            ("slow-step", {"name": "e2e/slow-step", "data": {}}, "completed", {"slept": True}),
+            ("redirect", {"name": "e2e/moved", "data": {}}, "completed",
+             lambda out: isinstance(out, dict) and out.get("redirected", 0) >= 1),
         ]
         if args.with_retry:
             cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",
@@ -398,7 +402,7 @@ def main() -> int:
                 rid = wait_for(lambda: min(set(run_ids()) - before, default=None), "run creation", 15)
                 for step in follow:
                     step(rid)
-                timeout = 90 if name == "retry-then-ok" else 30
+                timeout = 90 if name == "retry-then-ok" else 60 if name == "slow-step" else 30
 
                 def terminal():
                     s, body = http("GET", f"{svc}/native/v1/runs/{rid}")

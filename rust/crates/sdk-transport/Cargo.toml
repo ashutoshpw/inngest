@@ -7,6 +7,7 @@ publish = false
 autotests = false
 
 [dependencies]
+bytes = "1"
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 hmac = "=0.12.1"
 hyper = { version = "=1.12.0", default-features = false }

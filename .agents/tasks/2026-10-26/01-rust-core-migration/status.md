@@ -388,3 +388,28 @@ TS e2e, three runs with this change: `wildcard-slash`, `wildcard-dot` and
 cases `throttle` (step starts 1815 ms and 2101 ms apart, 2500 needed; 4041 ms
 in the other run) and `priority` (once) failed intermittently. Every other case
 passed. The two were not compared against the base commit.
+
+## 2026-12-25: R018 Outbound SDK request parity (partial)
+
+`sdk_request` is Go `driver.MarshalV1`: every case of
+`driver/testdata/sdk-request-v1` matches byte for byte. The limit is Go's 4 MiB
+(measured on Go's pre-JCS encoding); above it, or with state over the limit, the
+request carries `use_api`. `env` is empty as in `httpdriver`. `sdk_http` sends
+`User-Agent: Inngest` and `Accept-Encoding: gzip`, follows redirects as Go's
+client plus `exechttp.CheckRedirect` (60 hops, body and headers resent,
+original query wins, 301-303 become GET) and checks the address of every hop.
+A call may last `MaxFunctionTimeout` (2 h) while its lease is renewed; it was
+cut off at 20 s before. The service now calls any SDK address, as Go's dev and
+self-hosted servers do (`devserver.New`); `INGEST_SDK_PUBLIC_ONLY=1` refuses
+non-public ones.
+
+Differences: `use_api` requests have no API to fetch from until R019; the
+response limit is still 1 MiB; no trace headers; no httpv2 sync driver, so no
+`X-Inngest-Force-Step-Plan` header. Go sends `X-Inngest-Server-Kind` only on
+its own responses, not on SDK calls.
+
+TS e2e `--with-retry`: every case passed, including the new `slow-step` (25 s
+step) and `redirect` (308). In two full `cargo test` runs, at a machine load
+above 35, `internal_sources::complete_sql_evidence_utf8_...` answered 503 (the
+read has a 500 ms deadline, `run_status::READ_TIMEOUT`, not changed here); it
+passed in the other full runs, alone, and in the whole `owned_sdk` target.

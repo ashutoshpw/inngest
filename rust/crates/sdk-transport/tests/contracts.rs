@@ -716,25 +716,116 @@ async fn streamed_go_status_headers_and_raw_body_are_normalized_before_retry_pol
     }
 }
 
+// Go: http.Client with exechttp.CheckRedirect.
 #[tokio::test]
-async fn redirect_has_no_second_post_and_connection_failure_has_no_hidden_retry() {
-    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let response = call_once(
-        307,
-        &format!(
-            "Location: http://{}/other\r\n",
-            target.local_addr().unwrap()
-        ),
-        b"",
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.status, 307);
-    assert!(
-        timeout(Duration::from_millis(30), target.accept())
+async fn redirects_resend_the_body_headers_and_original_query_as_go() {
+    for (status, method) in [
+        (301, "GET"),
+        (302, "GET"),
+        (303, "GET"),
+        (307, "POST"),
+        (308, "POST"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://user:pw@{address}/run?token=a&stepId=old");
+        let peer = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for location in [Some("/moved?token=b&extra=1&stepId=x"), None] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (stream, received) = receive(stream).await;
+                requests.push(received);
+                match location {
+                    Some(to) => reply(stream, status, &format!("Location: {to}\r\n"), b"").await,
+                    None => reply(stream, 200, "", b"moved").await,
+                }
+            }
+            requests
+        });
+        let response = SdkHttpClient::new(AddressPolicy::AllowLoopback)
+            .execute_initial(
+                InitialSdkCall {
+                    url: &url,
+                    signing_key: b"signing-secret",
+                    edge_step_id: "$trigger",
+                    request: initial(br#"{"name":"e"}"#),
+                },
+                budget(),
+                pending(),
+            )
             .await
-            .is_err()
+            .unwrap();
+        assert_eq!(response.body, b"moved", "{status}");
+        let requests = timeout(Duration::from_secs(2), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            requests[1].line,
+            format!("{method} /moved?extra=1&stepId=%24trigger&token=a HTTP/1.1\r\n")
+        );
+        assert_eq!(requests[1].body, requests[0].body);
+        verify_signature(&requests[1]);
+        for name in ["user-agent", "accept-encoding", "x-run-id", "authorization"] {
+            assert_eq!(requests[1].headers[name], requests[0].headers[name]);
+        }
+        assert_eq!(requests[0].headers["user-agent"], "Inngest");
+        assert_eq!(requests[0].headers["accept-encoding"], "gzip");
+        assert!(!requests[0].headers.contains_key("referer"));
+        assert_eq!(
+            requests[1].headers["referer"],
+            format!("http://{address}/run?stepId=%24trigger&token=a")
+        );
+    }
+}
+
+#[tokio::test]
+async fn redirects_stop_after_sixty_and_stay_inside_the_address_policy() {
+    // Without a Location, Go returns a 307 as it is and refuses a 302.
+    let response = call_once(307, "", b"").await.unwrap();
+    assert_eq!(response.status, 307);
+    assert_eq!(
+        call_once(302, "", b"").await.unwrap_err(),
+        SdkHttpError::RequestFailed
     );
+    assert_eq!(
+        call_once(307, "Location: http://10.1.2.3/run\r\n", b"")
+            .await
+            .unwrap_err(),
+        SdkHttpError::PrivateAddress
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/run", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        for _ in 0..61 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, _) = receive(stream).await;
+            reply(stream, 308, "Location: /run\r\n", b"").await;
+        }
+        assert!(
+            timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let result = SdkHttpClient::new(AddressPolicy::AllowLoopback)
+        .execute_initial(
+            InitialSdkCall {
+                url: &url,
+                signing_key: b"secret",
+                edge_step_id: "$trigger",
+                request: initial(br#"{"name":"e"}"#),
+            },
+            budget(),
+            pending(),
+        )
+        .await;
+    assert_eq!(result.unwrap_err(), SdkHttpError::RequestFailed);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn connection_failure_has_no_hidden_retry() {
     for truncated_body in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/run", listener.local_addr().unwrap());
@@ -782,7 +873,7 @@ async fn redirect_has_no_second_post_and_connection_failure_has_no_hidden_retry(
 async fn caller_deadline_and_lease_cancellation_end_stalled_body_reads() {
     assert!(matches!(
         CallBudget::new(
-            Instant::now() + Duration::from_secs(21),
+            Instant::now() + Duration::from_secs(2 * 60 * 60 + 1),
             Duration::from_secs(2)
         ),
         Err(SdkHttpError::InvalidBudget)
@@ -790,7 +881,7 @@ async fn caller_deadline_and_lease_cancellation_end_stalled_body_reads() {
     assert!(matches!(
         CallBudget::new(
             Instant::now() + Duration::from_secs(5),
-            Duration::from_secs(3)
+            Duration::from_secs(16)
         ),
         Err(SdkHttpError::InvalidBudget)
     ));
