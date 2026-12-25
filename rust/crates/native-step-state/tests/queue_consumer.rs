@@ -4,11 +4,15 @@ use native_step_state::queue_consumer::{ConsumerOptions, Retry, RunError, RunInf
 use native_step_state::queue_item::Item;
 use native_step_state::queue_store::{QueueKeys, QueueStore};
 use native_step_state::run_state::Identifier;
-use redis::aio::MultiplexedConnection;
+use redis::aio::{ConnectionLike, MultiplexedConnection};
+use redis::{Cmd, Pipeline, RedisFuture, Value};
 use std::{
     collections::BTreeMap,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -63,8 +67,9 @@ struct Consumer {
     task: JoinHandle<()>,
 }
 impl Consumer {
-    fn start<F, R>(store: &Store, options: ConsumerOptions, run: F) -> Self
+    fn start<C, F, R>(store: &QueueStore<C>, options: ConsumerOptions, run: F) -> Self
     where
+        C: ConnectionLike + Clone + Send + Sync + 'static,
         F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
         R: Future<Output = Result<(), RunError>> + Send + 'static,
     {
@@ -299,6 +304,104 @@ async fn shutdown_waits_for_running_items() {
     until("the item starts", || !log.lock().unwrap().is_empty()).await;
     consumer.stop().await;
     assert_eq!(queued(&mut valkey.connection).await, 0);
+}
+
+#[tokio::test]
+async fn a_job_outliving_its_lease_during_shutdown_keeps_it() {
+    let mut valkey = valkey().await;
+    let store = QueueStore::new(valkey.connection.clone(), QueueKeys::default());
+    enqueue(&store, &function(1), "draining", None).await;
+
+    let log = Log::default();
+    let short = ConsumerOptions {
+        lease_duration: Duration::from_millis(1_000),
+        ..options()
+    };
+    let takes = Duration::from_millis(2_500);
+    let one = Consumer::start(&store, short.clone(), recorder(&log, "one", takes));
+    until("the item starts", || log.lock().unwrap().len() == 1).await;
+    let two = Consumer::start(
+        &store,
+        ConsumerOptions {
+            scavenger: true,
+            scavenge_interval: Duration::from_millis(50),
+            ..short
+        },
+        recorder(&log, "two", takes),
+    );
+    one.stop().await;
+    drained(&mut valkey.connection).await;
+    two.stop().await;
+    let runs: Vec<_> = log.lock().unwrap().iter().map(|(who, ..)| *who).collect();
+    assert_eq!(runs, ["one"]);
+}
+
+/// Holds back the first command naming `key` for `delay`.
+#[derive(Clone)]
+struct SlowOnce {
+    inner: MultiplexedConnection,
+    key: &'static str,
+    delay: Duration,
+    slowed: Arc<AtomicBool>,
+}
+impl ConnectionLike for SlowOnce {
+    fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+        Box::pin(async move {
+            let named = cmd
+                .get_packed_command()
+                .windows(self.key.len())
+                .any(|part| part == self.key.as_bytes());
+            if named && !self.slowed.swap(true, Ordering::SeqCst) {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.inner.req_packed_command(cmd).await
+        })
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisFuture<'a, Vec<Value>> {
+        self.inner.req_packed_commands(cmd, offset, count)
+    }
+
+    fn get_db(&self) -> i64 {
+        self.inner.get_db()
+    }
+}
+
+#[tokio::test]
+async fn a_peek_outlasting_the_partition_lease_does_not_stop_the_consumer() {
+    let mut valkey = valkey().await;
+    let store = QueueStore::new(valkey.connection.clone(), QueueKeys::default());
+    enqueue(&store, &function(1), "slow-peek", None).await;
+
+    let slowed = Arc::new(AtomicBool::new(false));
+    // The consumer's first use of the ready queue is its peek.
+    let slow = QueueStore::new(
+        SlowOnce {
+            inner: valkey.connection.clone(),
+            key: "{queue}:queue:sorted:",
+            delay: Duration::from_millis(600),
+            slowed: slowed.clone(),
+        },
+        QueueKeys::default(),
+    );
+    let log = Log::default();
+    let consumer = Consumer::start(
+        &slow,
+        ConsumerOptions {
+            partition_lease_duration: Duration::from_millis(200),
+            ..options()
+        },
+        recorder(&log, "one", Duration::ZERO),
+    );
+    drained(&mut valkey.connection).await;
+    consumer.stop().await;
+    assert!(slowed.load(Ordering::SeqCst));
+    assert_eq!(log.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

@@ -162,6 +162,14 @@ fn lease_active(lease: Option<&str>) -> bool {
     lease.is_some_and(|lease| crate::queue_item::ulid_ms(lease) > now_ms())
 }
 
+fn deadline_exceeded(error: &QueueError) -> bool {
+    match error {
+        QueueError::PeekTimeout => true,
+        QueueError::Redis(error) => error.is_timeout(),
+        _ => false,
+    }
+}
+
 fn ticker(period: Duration) -> tokio::time::Interval {
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -169,9 +177,9 @@ fn ticker(period: Duration) -> tokio::time::Interval {
 }
 
 /// Runs queue items with `run` until `shutdown` resolves, then waits for the
-/// items already leased. As in Go, their leases are no longer extended during
-/// that wait. Dropping the returned future abandons the running items, whose
-/// leases then expire and are scavenged.
+/// items already leased. As in Go, their leases are still extended during that
+/// wait, so no other consumer scavenges them. Dropping the returned future
+/// abandons the running items, whose leases then expire and are scavenged.
 pub async fn consume<C, F, R>(
     store: QueueStore<C>,
     options: ConsumerOptions,
@@ -195,7 +203,7 @@ where
     let (dispatch, mut leased) = mpsc::channel(workers);
     let (stop, stopped) = watch::channel(false);
     let mut jobs = JoinSet::new();
-    let scanner = inner.clone().scan_loop(dispatch, stopped.clone());
+    let scanner = inner.clone().scan_loop(dispatch, stopped);
     let sequential = inner.sequential_role();
     let scavenger = inner.scavenger_role();
     tokio::pin!(shutdown, scanner, sequential, scavenger);
@@ -211,13 +219,13 @@ where
             result = &mut sequential, if !stopping => result?,
             result = &mut scavenger, if !stopping => result?,
             Some(job) = leased.recv() => {
-                jobs.spawn(inner.clone().process(job, stopped.clone()));
+                jobs.spawn(inner.clone().process(job));
             }
             Some(_) = jobs.join_next() => {}
         }
     };
     while let Some(job) = leased.recv().await {
-        jobs.spawn(inner.clone().process(job, stopped.clone()));
+        jobs.spawn(inner.clone().process(job));
     }
     while jobs.join_next().await.is_some() {}
     outcome
@@ -317,8 +325,9 @@ where
             }
             match self.scan(&dispatch).await {
                 Ok(()) => backoff = Duration::from_millis(250),
-                Err(QueueError::Redis(error)) if error.is_timeout() => {
-                    eprintln!("queue: deadline exceeded scanning partitions");
+                // Go backs off on `context.DeadlineExceeded` and carries on.
+                Err(error) if deadline_exceeded(&error) => {
+                    eprintln!("queue: deadline exceeded scanning partitions: {error}");
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(5));
                 }
@@ -436,7 +445,7 @@ where
             self.store.peek(&partition, until, size, false, now),
         )
         .await
-        .map_err(|_| QueueError::Invalid("peek outlasted the partition lease".into()))??;
+        .map_err(|_| QueueError::PeekTimeout)??;
 
         // Batch and cron queues give up FIFO order for throughput.
         let queue = partition.queue();
@@ -494,7 +503,7 @@ where
     }
 
     /// Go `ProcessItem`.
-    async fn process(self: Arc<Self>, job: Leased, stopped: watch::Receiver<bool>) {
+    async fn process(self: Arc<Self>, job: Leased) {
         let Leased { mut item, permit } = job;
         let _permit = permit;
         let info = RunInfo {
@@ -519,8 +528,7 @@ where
                     });
                 }
                 _ = extend.tick() => {
-                    let Some(lease) = item.lease_id.as_deref().filter(|_| !*stopped.borrow())
-                    else {
+                    let Some(lease) = item.lease_id.as_deref() else {
                         continue;
                     };
                     let extended = self

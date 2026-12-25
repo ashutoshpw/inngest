@@ -67,6 +67,8 @@ pub enum QueueError {
     PartitionGarbageCollected,
     /// Go `queue.ErrRoleAlreadyLeased`.
     RoleAlreadyLeased,
+    /// A peek outlasted its partition lease (Go's `peekCtx` deadline).
+    PeekTimeout,
     /// Stored or supplied data that cannot be encoded or decoded.
     Invalid(String),
 }
@@ -84,6 +86,7 @@ impl std::fmt::Display for QueueError {
             Self::PartitionAlreadyLeased => f.write_str("partition already leased"),
             Self::PartitionGarbageCollected => f.write_str("partition garbage collected"),
             Self::RoleAlreadyLeased => f.write_str("role already leased"),
+            Self::PeekTimeout => f.write_str("peek outlasted the partition lease"),
             Self::Invalid(detail) => write!(f, "invalid queue data: {detail}"),
         }
     }
