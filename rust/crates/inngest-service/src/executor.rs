@@ -139,6 +139,7 @@ fn max_attempts(item: &Item) -> i64 {
     item.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS)
 }
 
+#[derive(Clone)]
 pub struct Executor<C> {
     pub state: RunStateStore<C>,
     pub queue: QueueStore<C>,

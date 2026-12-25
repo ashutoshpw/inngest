@@ -229,6 +229,10 @@ published for 14 cases (batches, correlation IDs, error shapes), recorded with a
 apart from fresh event IDs. Valkey tests inject publish, `DEL` and `HGETALL`
 failures.
 
+As Go's `context.WithoutCancel`, `Executor::finalize` runs in a spawned task, so
+a caller dropped mid-publish (a job whose lease was lost) does not lose the
+events or keep the claim.
+
 As Go, state is deleted before publishing: a failed publish releases the claim
 and returns the error, but a retried queue item no longer finds the run, so the
 events are published only if the caller still holds them.

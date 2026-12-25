@@ -487,11 +487,51 @@ fn gone(error: &RunStateError) -> bool {
 
 impl<C> Executor<C>
 where
-    C: ConnectionLike + Clone + Send + Sync,
+    C: ConnectionLike + Clone + Send + Sync + 'static,
 {
     /// Go `Finalize`: deletes the run's state and queued jobs, then publishes
     /// its lifecycle events once. An `Err` is a failed publish.
+    ///
+    /// Go runs it on `context.WithoutCancel`: it is spawned, so a dropped
+    /// caller (a job whose lease was lost) cannot stop it between the state
+    /// delete and the publish.
     pub async fn finalize<P, Fut>(
+        &self,
+        finalization: Finalization<'_>,
+        publish: P,
+    ) -> Result<(), RunError>
+    where
+        P: FnOnce(Vec<LifecycleEvent>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), RunError>> + Send + 'static,
+    {
+        let executor = self.clone();
+        let metadata = finalization.metadata.clone();
+        let response = finalization.response;
+        let function_slug = finalization.function_slug.to_owned();
+        let events = finalization.events.to_vec();
+        let cancel = finalization.cancel;
+        let current_job = finalization.current_job.map(str::to_owned);
+        let task = tokio::spawn(async move {
+            let finalization = Finalization {
+                metadata: &metadata,
+                response,
+                function_slug: &function_slug,
+                events: &events,
+                cancel,
+                current_job: current_job.as_deref(),
+            };
+            executor.run_finalization(finalization, publish).await
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(error) => Err(invalid(error)),
+            },
+        }
+    }
+
+    async fn run_finalization<P, Fut>(
         &self,
         finalization: Finalization<'_>,
         publish: P,
@@ -601,8 +641,8 @@ where
         publish: P,
     ) -> Result<(), RunError>
     where
-        P: FnOnce(Vec<LifecycleEvent>) -> Fut,
-        Fut: Future<Output = Result<(), RunError>>,
+        P: FnOnce(Vec<LifecycleEvent>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), RunError>> + Send + 'static,
     {
         let run_id = &identifier.run_id;
         let load_failed = |error: RunStateError| {

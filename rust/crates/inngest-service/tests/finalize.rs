@@ -12,7 +12,8 @@ use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::{Arg, Cmd, Pipeline, RedisFuture, Value as Reply};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::oneshot;
 use ulid::Ulid;
 
 #[path = "../../native-step-state/tests/common/mod.rs"]
@@ -156,7 +157,7 @@ async fn queued_jobs(executor: &Exec, metadata: &RunMetadata) -> Vec<String> {
 /// Publishes into `sent`.
 fn record(
     sent: &Arc<Mutex<Vec<LifecycleEvent>>>,
-) -> impl FnOnce(Vec<LifecycleEvent>) -> std::future::Ready<Result<(), RunError>> {
+) -> impl FnOnce(Vec<LifecycleEvent>) -> std::future::Ready<Result<(), RunError>> + use<> {
     let sent = sent.clone();
     move |events| {
         sent.lock().unwrap().extend(events);
@@ -277,6 +278,69 @@ async fn cancel_still_publishes_when_the_state_delete_fails() {
             .await
             .unwrap()
     );
+}
+
+/// Go finalizes on `context.WithoutCancel`: a caller dropped mid-publish (the
+/// consumer aborts a job whose lease it lost) must not lose the events.
+#[tokio::test]
+async fn dropping_the_caller_does_not_cancel_the_publish_or_the_claim_release() {
+    for fail in [false, true] {
+        let valkey = valkey().await;
+        let (executor, _) = executor(&valkey);
+        let metadata = run(&executor).await;
+        let current = current_job(&metadata);
+        let events = [EVENT.to_owned()];
+        let (started, publishing) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel::<()>();
+        let (done, published) = oneshot::channel();
+
+        let caller = tokio::spawn({
+            let executor = executor.clone();
+            let metadata = metadata.clone();
+            let current = current.clone();
+            let events = events.clone();
+            async move {
+                let finalization = Finalization {
+                    events: &events,
+                    ..completed(&metadata, &current)
+                };
+                executor
+                    .finalize(finalization, move |_| async move {
+                        started.send(()).unwrap();
+                        resumed.await.unwrap();
+                        done.send(()).unwrap();
+                        match fail {
+                            true => Err(RunError::new(Retry::Attempts, "publish failed")),
+                            false => Ok(()),
+                        }
+                    })
+                    .await
+            }
+        });
+        publishing.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        resume.send(()).expect("the publish was cancelled");
+        published.await.unwrap();
+
+        // A failed publish still releases the claim for another attempt.
+        let sent = Arc::default();
+        let deadline = now_ms() + 5_000;
+        loop {
+            let again = Finalization {
+                events: &events,
+                ..completed(&metadata, &current)
+            };
+            executor.finalize(again, record(&sent)).await.unwrap();
+            if !fail || !names(&sent).is_empty() {
+                break;
+            }
+            assert!(now_ms() < deadline, "the claim was not released");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(names(&sent).len(), usize::from(fail));
+    }
 }
 
 #[tokio::test]
