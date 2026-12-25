@@ -692,6 +692,25 @@ def main() -> int:
         with urllib.request.urlopen(f"{svc}/health", timeout=5) as r:
             shell = (r.headers["X-Inngest-Server-Kind"], r.read())
         results["health"] = "PASS" if shell == ("cloud", b'{"status":200,"message":"OK"}\n') else f"FAIL {shell}"
+        # App sync (Go devapi.register, RemoveApp): an unchanged app is not
+        # rewritten, the SDK's expected server kind is checked, and a removed
+        # app is synced again from scratch.
+        try:
+            def modified():
+                status, raw = http("PUT", app, key=None)
+                if status != 200:
+                    raise RuntimeError(f"sync {status} {raw[:200]!r}")
+                return json.loads(raw).get("modified")
+
+            unchanged = modified()
+            remove = f"{svc}/fn/remove?url=http://localhost:{aport}/api/inngest"
+            removed = http("DELETE", remove)[0]
+            gone = http("DELETE", remove)[0]
+            restored = modified()
+            got = (unchanged, removed, gone, restored)
+            results["app-sync"] = "PASS" if got == (False, 200, 404, True) else f"FAIL {got}"
+        except Exception as e:  # noqa: BLE001
+            results["app-sync"] = f"FAIL {e}"
         # A dev server needs no keys: the SDK registers and runs unsigned, and
         # any event key is taken.
         try:

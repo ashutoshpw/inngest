@@ -9,14 +9,14 @@ use axum::{
     http::{HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Serialize;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::{
-    AppState, REGISTRATION_BODY_LIMIT, accept_event, intake, readback, readiness, register,
-    rest_api, run_status, signals,
+    AppState, REGISTRATION_BODY_LIMIT, accept_event, intake, readback, readiness, rest_api,
+    run_status, signals, sync,
 };
 
 /// Go `headers.HeaderKeyServerKind`.
@@ -28,7 +28,8 @@ impl AppState {
     pub fn router(&self) -> Router {
         // Routes behind Go's authn.SigningKeyMiddleware.
         let signed = Router::new()
-            .route("/fn/register", post(register))
+            .route("/fn/register", post(sync::register))
+            .route("/fn/remove", delete(sync::remove_app))
             .route("/native/v1/runs/{run_id}", get(run_status::read))
             .route("/v1/signals", post(signals::receive))
             .route("/v1/events", get(rest_api::list_events))

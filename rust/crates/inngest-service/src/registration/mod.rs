@@ -20,12 +20,12 @@ const MAX_CANCELLATIONS: usize = 5;
 /// Go inngest.MaxEventNameLength, in bytes.
 const MAX_EVENT_NAME_LENGTH: usize = 255;
 
-/// Why a registration is refused: the reply's message and, when functions are
-/// invalid, every failure found (Go `syscode.DataMultiErr`).
+/// Why a request is refused before anything is synced.
 #[derive(Debug)]
-pub(crate) struct Rejection {
-    pub(crate) message: String,
-    pub(crate) errors: Vec<String>,
+pub(crate) enum Rejection {
+    /// Go `sdk.FromReadCloser` failed.
+    Decode(String),
+    AppIdRequired,
 }
 
 #[derive(Debug)]
@@ -39,11 +39,13 @@ pub(crate) struct ParsedRegistration {
     pub(crate) method: &'static str,
     pub(crate) metadata: Option<String>,
     pub(crate) checksum: String,
-    pub(crate) functions: Vec<ParsedFunction>,
+    /// The validated functions, or every failure found (Go
+    /// `syscode.DataMultiErr`). The app is synced either way.
+    pub(crate) functions: Result<Vec<ParsedFunction>, Vec<String>>,
 }
 
 /// One validated function: Go `inngest.Function` as it is stored.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ParsedFunction {
     pub(crate) slug: String,
     pub(crate) name: String,
@@ -154,17 +156,10 @@ fn text<'a>(object: &'a Map<String, Value>, field: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-fn refused(message: impl Into<String>) -> Rejection {
-    Rejection {
-        message: message.into(),
-        errors: Vec::new(),
-    }
-}
-
 /// Decodes and validates a registration request body.
 pub(crate) fn parse(body: &[u8]) -> Result<ParsedRegistration, Rejection> {
     // As Go's decoder, only the first JSON value of the body is read.
-    let invalid = |error: String| refused(format!("Invalid request: {error}"));
+    let invalid = Rejection::Decode;
     let raw: Box<RawValue> = serde_json::Deserializer::from_slice(body)
         .into_iter()
         .next()
@@ -177,7 +172,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<ParsedRegistration, Rejection> {
 
     let app_name = text(&request, "appName");
     if app_name.is_empty() {
-        return Err(refused("App ID required"));
+        return Err(Rejection::AppIdRequired);
     }
     let url = match text(&request, "url") {
         "" => String::new(),
@@ -208,25 +203,28 @@ pub(crate) fn parse(body: &[u8]) -> Result<ParsedRegistration, Rejection> {
             Err(found) => errors.extend(found),
         }
     }
-    if !errors.is_empty() {
-        return Err(Rejection {
-            message: "At least one function is invalid".to_owned(),
-            errors,
-        });
-    }
+    let functions = if errors.is_empty() {
+        Ok(functions)
+    } else {
+        Err(errors)
+    };
 
-    let mut checksum_request: Value =
-        serde_json::from_str(raw.get()).map_err(|error| invalid(error.to_string()))?;
-    if let Some(object) = checksum_request.as_object_mut() {
-        object.retain(|key, _| !crate::inbound::go_field_matches(key, "featureObservations"));
-    }
-    let checksum = Sha256::digest(checksum_request.to_string().as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let checksum = checksum(&request, &url);
+    // Go `FeatureObservations.HasAny`, in either protojson spelling.
     let metadata = request
         .get("featureObservations")
-        .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
+        .filter(|value| {
+            [
+                "aiMetadataExtraction",
+                "ai_metadata_extraction",
+                "extendedTraces",
+                "extended_traces",
+                "sendEvents",
+                "send_events",
+            ]
+            .iter()
+            .any(|field| value.get(field).is_some_and(|value| !value.is_null()))
+        })
         .map(|value| json!({ "featureObservations": value.to_string() }).to_string());
     let connect = request
         .get("capabilities")
@@ -248,6 +246,33 @@ pub(crate) fn parse(body: &[u8]) -> Result<ParsedRegistration, Rejection> {
         checksum,
         functions,
     })
+}
+
+/// Go `RegisterRequest.Checksum`: a digest of the decoded and normalized
+/// request without the feature observations. Only known fields count, as in
+/// Go's re-encoded struct; the bytes, and so the digest, differ from Go's.
+fn checksum(request: &Map<String, Value>, url: &str) -> String {
+    let mut request = request.clone();
+    // `sdk.FromReadCloser` replaces the body's headers.
+    request.remove("headers");
+    request.remove("featureObservations");
+    request.insert("url".to_owned(), json!(url));
+    let functions = request.get_mut("functions").and_then(Value::as_array_mut);
+    for function in functions.into_iter().flatten() {
+        let steps = function.get_mut("steps").and_then(Value::as_object_mut);
+        for step in steps.into_iter().flat_map(|steps| steps.values_mut()) {
+            if let Some(url) = step.pointer_mut("/runtime/url")
+                && let Some(normalized) = url.as_str().map(normalize_app_url)
+            {
+                *url = json!(normalized);
+            }
+        }
+    }
+    // serde_json keeps object keys sorted.
+    Sha256::digest(Value::Object(request).to_string().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Go `NewEventBatchConfig`: the `batchEvents` map re-encoded (keys sorted,

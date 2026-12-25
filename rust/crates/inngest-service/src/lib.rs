@@ -27,6 +27,7 @@ pub mod schedule_store;
 mod server;
 mod signals;
 mod singleton;
+mod sync;
 mod terminal_retention;
 mod timeouts;
 mod valkey;
@@ -41,15 +42,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use registration::ParsedRegistration;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
 };
-use std::{collections::HashSet, sync::Arc, time::Duration};
-use uuid::Uuid;
+use std::{sync::Arc, time::Duration};
 
 const REGISTRATION_BODY_LIMIT: usize = 1_048_576;
 const READINESS_SQLITE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -248,185 +247,6 @@ async fn readiness(State(state): State<AppState>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     };
     (status, Json(response)).into_response()
-}
-
-#[derive(Serialize)]
-struct SyncReply {
-    ok: bool,
-    modified: bool,
-    sync_id: String,
-    app_id: String,
-}
-
-async fn register(State(state): State<AppState>, body: Bytes) -> Response {
-    let parsed = match registration::parse(&body) {
-        Ok(parsed) => parsed,
-        Err(rejection) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "code": "invalid_request",
-                    "message": rejection.message,
-                    "errors": rejection.errors,
-                })),
-            )
-                .into_response();
-        }
-    };
-    match persist_registration(&state.db, parsed).await {
-        Ok(reply) => (StatusCode::OK, Json(reply)).into_response(),
-        Err(_) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "registration_failed",
-            "registration could not be persisted",
-        ),
-    }
-}
-
-async fn persist_registration(
-    db: &SqlitePool,
-    registration: ParsedRegistration,
-) -> Result<SyncReply, sqlx::Error> {
-    let mut transaction = db.begin().await?;
-    let existing: Option<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT id, checksum, error FROM apps WHERE name = ? LIMIT 1")
-            .bind(&registration.app_name)
-            .fetch_optional(&mut *transaction)
-            .await?;
-    let app_id = existing
-        .as_ref()
-        .map(|(id, _, _)| id.clone())
-        .unwrap_or_else(|| deterministic_go_uuid(&registration.app_name));
-    let modified = existing
-        .as_ref()
-        .is_none_or(|(_, checksum, error)| checksum != &registration.checksum || error.is_some());
-
-    let app_row = sqlx::query(
-        "INSERT INTO apps (id, name, sdk_language, sdk_version, framework, metadata, status, error, checksum, url, method, app_version, archived_at)
-         VALUES (?, ?, ?, ?, ?, COALESCE(?, '{}'), '', NULL, ?, ?, ?, ?, NULL)
-         ON CONFLICT(name) WHERE name <> '' DO UPDATE SET
-            sdk_language = excluded.sdk_language,
-            sdk_version = excluded.sdk_version,
-            framework = excluded.framework,
-            metadata = CASE WHEN ? IS NULL THEN apps.metadata ELSE excluded.metadata END,
-            status = excluded.status,
-            error = NULL,
-            checksum = excluded.checksum,
-            url = excluded.url,
-            method = excluded.method,
-            app_version = excluded.app_version,
-            archived_at = NULL
-         RETURNING id",
-    )
-    .bind(&app_id)
-    .bind(&registration.app_name)
-    .bind(&registration.sdk_language)
-    .bind(&registration.sdk_version)
-    .bind(&registration.framework)
-    .bind(&registration.metadata)
-    .bind(&registration.checksum)
-    .bind(&registration.url)
-    .bind(registration.method)
-    .bind(&registration.app_version)
-    .bind(&registration.metadata)
-    .fetch_one(&mut *transaction)
-    .await?;
-    let app_id: String = app_row.try_get("id")?;
-
-    if !modified {
-        transaction.commit().await?;
-        return Ok(SyncReply {
-            ok: true,
-            modified: false,
-            sync_id: Uuid::new_v4().to_string(),
-            app_id,
-        });
-    }
-
-    let active =
-        sqlx::query("SELECT id, slug FROM functions WHERE app_id = ? AND archived_at IS NULL")
-            .bind(&app_id)
-            .fetch_all(&mut *transaction)
-            .await?;
-    let registered_slugs: HashSet<&str> = registration
-        .functions
-        .iter()
-        .map(|function| function.slug.as_str())
-        .collect();
-    for row in active {
-        let id: String = row.try_get("id")?;
-        let slug: String = row.try_get("slug")?;
-        if !registered_slugs.contains(slug.as_str()) {
-            sqlx::query("UPDATE functions SET archived_at = CURRENT_TIMESTAMP WHERE id = ?")
-                .bind(id)
-                .execute(&mut *transaction)
-                .await?;
-        }
-    }
-
-    for function in registration.functions {
-        let active_row = sqlx::query(
-            "SELECT id FROM functions
-             WHERE app_id = ? AND slug = ? AND archived_at IS NULL LIMIT 1",
-        )
-        .bind(&app_id)
-        .bind(&function.slug)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let function_id = match active_row {
-            Some(row) => row.try_get::<String, _>("id")?,
-            None => function.id.clone(),
-        };
-        let previous_config: Option<String> =
-            sqlx::query_scalar("SELECT config FROM functions WHERE id = ? LIMIT 1")
-                .bind(&function_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-        let function_version = previous_config
-            .as_deref()
-            .and_then(|config| serde_json::from_str::<Value>(config).ok())
-            .and_then(|previous| previous.get("fv").and_then(Value::as_i64))
-            .unwrap_or(0)
-            + 1;
-        let config = function.config(&function_id, function_version);
-        sqlx::query(
-            "INSERT INTO functions (id, app_id, name, slug, config, archived_at)
-             VALUES (?, ?, ?, ?, ?, NULL)
-             ON CONFLICT(id) DO UPDATE SET
-                app_id = excluded.app_id,
-                name = excluded.name,
-                slug = excluded.slug,
-                config = excluded.config,
-                archived_at = NULL",
-        )
-        .bind(function_id)
-        .bind(&app_id)
-        .bind(function.name)
-        .bind(function.slug)
-        .bind(config)
-        .execute(&mut *transaction)
-        .await?;
-    }
-
-    // Go: registration syncs the cron schedules of the functions it changed.
-    cron::sync(
-        &mut transaction,
-        intake::now_millis().ok_or_else(|| sqlx::Error::Protocol("system clock".into()))?,
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok(SyncReply {
-        ok: true,
-        modified,
-        sync_id: Uuid::new_v4().to_string(),
-        app_id,
-    })
-}
-
-fn deterministic_go_uuid(name: &str) -> String {
-    // Go's util.DeterministicUUID calls google/uuid.NewSHA1 with NameSpaceOID.
-    // The Go helper comment says "V3", but NewSHA1 produces UUID v5 bits.
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()).to_string()
 }
 
 #[derive(Serialize)]
@@ -689,6 +509,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use axum::{body::to_bytes, http::Request};
+    use serde_json::json;
     use std::{
         net::SocketAddr,
         sync::{
@@ -912,6 +733,13 @@ pub(crate) mod tests {
         let state = open_state(&valkey, &directory).await;
         let router = state.router();
         let snapshot = "SELECT json_group_array(json_object('id', a.id, 'checksum', a.checksum, 'config', f.config, 'archived_at', f.archived_at)) FROM apps a LEFT JOIN functions f ON f.app_id = a.id";
+        let configs = |snapshot: &str| -> Vec<Value> {
+            let rows: Vec<Value> = serde_json::from_str(snapshot).unwrap();
+            rows.iter()
+                .filter(|row| !row["config"].is_null())
+                .map(|row| row["config"].clone())
+                .collect()
+        };
         for case in fixtures.as_array().unwrap() {
             let label = case["label"].as_str().unwrap();
             let mut request = case["request"].clone();
@@ -937,11 +765,23 @@ pub(crate) mod tests {
                 .unwrap();
             if case.get("go_error").is_some() {
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
+                // Go records an invalid function on the app, so only a
+                // request it cannot read at all leaves no trace.
+                let invalid_function =
+                    response_json(response).await["error"] == "At least one function is invalid";
                 let after: String = sqlx::query_scalar(snapshot)
                     .fetch_one(&state.db)
                     .await
                     .unwrap();
-                assert_eq!(after, before, "{label}: nothing may change");
+                if invalid_function {
+                    assert_eq!(
+                        configs(&after),
+                        configs(&before),
+                        "{label}: no function may change"
+                    );
+                } else {
+                    assert_eq!(after, before, "{label}: nothing may change");
+                }
                 continue;
             }
             assert_eq!(response.status(), StatusCode::OK, "{label}");

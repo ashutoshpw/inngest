@@ -26,6 +26,7 @@ subtle = "=2.6.1"
 tower-http = { version = "=0.6.11", features = ["cors"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4", "v5"] }
+semver = "1"
 url = "=2.5.8"
 xxhash-rust = { version = "=0.8.15", features = ["xxh64"] }
 stacker = "0.1.25"

@@ -1225,6 +1225,7 @@ dependencies = [
  "rcgen",
  "redis",
  "sdk-transport",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

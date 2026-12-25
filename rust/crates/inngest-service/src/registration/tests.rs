@@ -51,29 +51,37 @@ fn registration_matches_the_go_fixtures() {
                 failures.push(format!("{label}: {what}: {ours} != Go {go}"));
             }
         };
+        // A request that decodes but has an invalid function is refused too.
+        let parsed = match parsed {
+            Ok(parsed) => match parsed.functions {
+                Ok(ref functions) => Ok((parsed.app_name, parsed.url, functions.clone())),
+                Err(errors) => Err((errors.len(), format!("{errors:?}"))),
+            },
+            Err(rejection) => Err((0, format!("{rejection:?}"))),
+        };
         match (parsed, case["go_error"].as_str()) {
-            (Ok(parsed), None) => {
-                check("app name", json!(parsed.app_name), case["app_name"].clone());
+            (Ok((app_name, url, functions)), None) => {
+                check("app name", json!(app_name), case["app_name"].clone());
                 check(
                     "app URL",
-                    json!(parsed.url),
+                    json!(url),
                     case.get("app_url").cloned().unwrap_or_else(|| json!("")),
                 );
                 let go = case["functions"].as_array().cloned().unwrap_or_default();
-                check("functions", json!(parsed.functions.len()), json!(go.len()));
-                for (function, go) in parsed.functions.iter().zip(go) {
+                check("functions", json!(functions.len()), json!(go.len()));
+                for (function, go) in functions.iter().zip(go) {
                     check("id", json!(function.id), go["id"].clone());
                     check("config", Value::Object(function.config.clone()), stored(go));
                 }
             }
-            (Err(rejection), Some(_)) => {
+            (Err((count, _)), Some(_)) => {
                 if let Some(errors) = case["errors"].as_u64() {
-                    check("error count", json!(rejection.errors.len()), json!(errors));
+                    check("error count", json!(count), json!(errors));
                 }
             }
             (Ok(_), Some(error)) => failures.push(format!("{label}: accepted; Go: {error}")),
-            (Err(rejection), None) => {
-                failures.push(format!("{label}: refused: {rejection:?}; Go accepts"));
+            (Err((_, rejection)), None) => {
+                failures.push(format!("{label}: refused: {rejection}; Go accepts"));
             }
         }
     }

@@ -327,3 +327,29 @@ usable HTTP host, a wildcard trigger or a Connect app. It is skipped with a log
 line and the event still reaches the other functions and waiting runs; the event
 is refused (501) only when nothing else takes it. Go instead creates a run,
 which for a bad step URL fails.
+
+## 2026-12-25: R015 Registration sync behaviour
+
+`sync.rs` is Go `devapi.register` and `RemoveApp`: expected server kind,
+placeholder removal or adoption, blocked JavaScript SDK versions
+(v3.22.0-v3.53.1), the unchanged-checksum short circuit (only feature
+observations are rewritten), the app `error` column, Go's reply and error
+shapes, `DELETE /fn/remove?url=` and cron sync. Go quirks kept: an invalid
+function is recorded on the app (which keeps the new URL and checksum) while
+its functions stay as they were, and a sync with no functions and nothing to
+archive sets "No functions registered within your app" but replies ok.
+
+Differences: the checksum digests the decoded, normalized request, so it
+ignores what Go ignores but its bytes differ from Go's (a database written by
+Go is synced once more); stored error texts use this port's shorter validation
+messages; two functions with one ID are a 400 (Go: 500); a storage failure
+replies "Error saving registration" whatever the step; JSON replies carry
+`Content-Type: application/json`; the whole sync is one transaction. Left to
+their items: placeholder rows are only created by Go's URL polling (R016),
+semaphore capacity (R030), connect apps (R017 and later).
+
+
+The TS e2e is flaky on the journaled path, also without this change (seen on
+f25b361b1): finalizing a run can fail with "owned SDK dispatch", after which
+the schedule dispatcher stays closed and every later case times out. R008/R009
+replace that path.
