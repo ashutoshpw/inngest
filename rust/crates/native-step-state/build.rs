@@ -31,6 +31,14 @@ fn main() {
         "requeueByID",
         "dequeue",
         "removeItem",
+        "partitionPeek",
+        "partitionLease",
+        "partitionRequeue",
+        "peek",
+        "accountPeek",
+        "cleanupEmptyAccount",
+        "dropPartitionPointerIfEmpty",
+        "configLease",
     ] {
         queue(name);
     }

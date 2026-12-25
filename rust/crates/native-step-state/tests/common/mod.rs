@@ -60,6 +60,7 @@ pub async fn valkey() -> Valkey {
 }
 
 /// Every key in Valkey, shaped like the fixture's dumps.
+#[allow(dead_code)] // Not every test binary that starts a Valkey dumps it.
 pub async fn dump(connection: &mut MultiplexedConnection) -> Value {
     let keys: Vec<String> = redis::cmd("KEYS")
         .arg("*")

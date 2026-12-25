@@ -5,6 +5,9 @@
 //! `removeItem` are the Go scripts themselves (expanded by build.rs).
 //!
 //! Callers pass the current time in Unix milliseconds (Go's injected clock).
+//! Partition and account scanning, leasing and scavenging are in
+//! `queue_partition`.
+//!
 //! Not ported here: key queues (backlogs and throttle refresh), backlog
 //! normalization, the kind-to-queue mapping, job promotion, the earliest peek
 //! time side key and queue metrics.
@@ -56,6 +59,14 @@ pub enum QueueError {
     NotLeased,
     /// Go `queue.ErrQueueItemLeaseMismatch`.
     LeaseMismatch,
+    /// Go `queue.ErrPartitionNotFound`.
+    PartitionNotFound,
+    /// Go `queue.ErrPartitionAlreadyLeased`.
+    PartitionAlreadyLeased,
+    /// Go `queue.ErrPartitionGarbageCollected`.
+    PartitionGarbageCollected,
+    /// Go `queue.ErrRoleAlreadyLeased`.
+    RoleAlreadyLeased,
     /// Stored or supplied data that cannot be encoded or decoded.
     Invalid(String),
 }
@@ -69,6 +80,10 @@ impl std::fmt::Display for QueueError {
             Self::AlreadyLeased => f.write_str("queue item already leased"),
             Self::NotLeased => f.write_str("queue item is not leased"),
             Self::LeaseMismatch => f.write_str("item lease does not match"),
+            Self::PartitionNotFound => f.write_str("partition not found"),
+            Self::PartitionAlreadyLeased => f.write_str("partition already leased"),
+            Self::PartitionGarbageCollected => f.write_str("partition garbage collected"),
+            Self::RoleAlreadyLeased => f.write_str("role already leased"),
             Self::Invalid(detail) => write!(f, "invalid queue data: {detail}"),
         }
     }
@@ -86,7 +101,7 @@ impl From<redis::RedisError> for QueueError {
         Self::Redis(error)
     }
 }
-fn unknown(operation: &str, status: i64) -> QueueError {
+pub(crate) fn unknown(operation: &str, status: i64) -> QueueError {
     QueueError::Invalid(format!("unknown response {operation}: {status}"))
 }
 /// Go `json.Marshal`: compact, with HTML characters escaped.
@@ -151,7 +166,7 @@ impl Default for QueueKeys {
     }
 }
 impl QueueKeys {
-    fn key(&self, rest: &str) -> String {
+    pub(crate) fn key(&self, rest: &str) -> String {
         format!("{{{}}}:{rest}", self.prefix)
     }
     pub fn queue_item(&self) -> String {
@@ -214,7 +229,7 @@ impl QueueKeys {
     fn global_shadow_partitions(&self) -> String {
         self.key("shadow:sorted")
     }
-    fn shadow_partition_set(&self, partition: &str) -> String {
+    pub(crate) fn shadow_partition_set(&self, partition: &str) -> String {
         self.key(&format!("shadow:sorted:{partition}"))
     }
     fn shadow_partition_meta(&self) -> String {
@@ -261,7 +276,7 @@ impl QueueKeys {
     }
 }
 
-fn keyed<'a>(script: &'a Script, keys: &[String]) -> ScriptInvocation<'a> {
+pub(crate) fn keyed<'a>(script: &'a Script, keys: &[String]) -> ScriptInvocation<'a> {
     let mut invocation = script.prepare_invoke();
     for key in keys {
         invocation.key(key);
@@ -270,7 +285,7 @@ fn keyed<'a>(script: &'a Script, keys: &[String]) -> ScriptInvocation<'a> {
 }
 
 /// Go `ulid.New(now+duration, rnd)`: the lease ID carries its expiry.
-fn new_lease(now_ms: i64, duration: Duration) -> String {
+pub(crate) fn new_lease(now_ms: i64, duration: Duration) -> String {
     let expiry = u64::try_from(now_ms).unwrap_or(0) + duration.as_millis() as u64;
     let random = Ulid::new().random();
     Ulid::from_parts(expiry, random).to_string()
@@ -278,8 +293,8 @@ fn new_lease(now_ms: i64, duration: Duration) -> String {
 
 #[derive(Clone)]
 pub struct QueueStore<C> {
-    connection: C,
-    keys: QueueKeys,
+    pub(crate) connection: C,
+    pub(crate) keys: QueueKeys,
     idempotency_ttl: Duration,
 }
 
@@ -446,12 +461,7 @@ where
             .arg(item_id)
             .query_async(&mut connection)
             .await?;
-        let stored = stored.ok_or(QueueError::ItemNotFound)?;
-        let invalid = |error| QueueError::Invalid(format!("stored queue item: {error}"));
-        let mut item: QueueItem = serde_json::from_str(&stored).map_err(invalid)?;
-        item.data.normalize_payload().map_err(invalid)?;
-        item.data.job_id = Some(item.id.clone());
-        Ok(item)
+        crate::queue_partition::decode_item(&stored.ok_or(QueueError::ItemNotFound)?)
     }
 
     /// Go `Lease`: takes the item off its ready queue until the returned lease

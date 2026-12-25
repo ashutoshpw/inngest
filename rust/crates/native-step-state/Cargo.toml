@@ -10,7 +10,8 @@ publish = false
 test-helper = []
 
 [dependencies]
-tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+rand = "0.9"
 redis = { version = "=1.8.0", default-features = false, features = ["script", "tokio-comp"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
