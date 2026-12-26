@@ -132,8 +132,33 @@ impl EffectDispatcher {
             error["stack"] = stack.into();
             fallback = format!("{fallback}: {stack}");
         }
-        let output = GoDriverOutputDataV1::Text(serde_json::json!({ "error": error }).to_string());
+        let output =
+            GoDriverOutputDataV1::RawJson(serde_json::json!({ "error": error }).to_string());
         let end = driver_end(name, &output, fallback);
+        let (owner, invocation) = authority.into_parts();
+        self.finish_owned(owner, invocation, end).await
+    }
+
+    /// Finalizes a run with an executor-generated Go StandardError whose
+    /// `error`, `name`, and `message` fields are already known.
+    pub async fn fail_owned_sdk_standard(
+        &self,
+        authority: OwnedSdkAuthority,
+        name: &str,
+        error: &str,
+        message: &str,
+    ) -> Result<TerminalDispatchResult, OwnedSdkError> {
+        let output = GoDriverOutputDataV1::RawJson(
+            serde_json::json!({
+                "error": {
+                    "error": error,
+                    "name": name,
+                    "message": message,
+                }
+            })
+            .to_string(),
+        );
+        let end = driver_end(name, &output, error.to_owned());
         let (owner, invocation) = authority.into_parts();
         self.finish_owned(owner, invocation, end).await
     }
@@ -889,6 +914,42 @@ mod tests {
             ),
         ] {
             assert_eq!(terminal_output(input).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn generated_limit_errors_keep_go_standard_error_fields() {
+        for (error, name, message) in [
+            (
+                "function has too many steps",
+                "InngestErrFunctionOverflowed",
+                "The function run exceeded the step limit of 1 steps.",
+            ),
+            (
+                "InngestErrStateOverflowed: The function run exceeded the state size limit of 17 bytes.",
+                "InngestErrStateOverflowed",
+                "The function run exceeded the state size limit of 17 bytes.",
+            ),
+        ] {
+            let output = GoDriverOutputDataV1::RawJson(
+                serde_json::json!({
+                    "error": {
+                        "error": error,
+                        "name": name,
+                        "message": message,
+                    }
+                })
+                .to_string(),
+            );
+            let RunEnd::DriverFailed { error_json, .. } =
+                driver_end(name, &output, error.to_owned())
+            else {
+                panic!("Go StandardError must remain a driver failure");
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&error_json).unwrap(),
+                serde_json::json!({"error": error, "name": name, "message": message})
+            );
         }
     }
 }

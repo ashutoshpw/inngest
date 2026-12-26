@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const INPUT: usize = 1024 * 1024;
+// Go accepts a full 4 MiB step result. Leave room for the error fields and
+// wrapper metadata that accompany that result in the terminal projection.
+const INPUT: usize = crate::MAX_STEP_OUTPUT + 1024 * 1024;
 const STRING: usize = 65536;
 const NODES: usize = 32768;
 const DEFAULT: &str = "Function execution error";
@@ -146,8 +148,11 @@ impl Budget {
         )
     }
     fn string(&mut self, s: &str) -> Result<(), ErrorDataError> {
+        self.string_with_limit(s, STRING)
+    }
+    fn string_with_limit(&mut self, s: &str, max_string: usize) -> Result<(), ErrorDataError> {
         self.bytes(s.len())?;
-        if s.len() > STRING {
+        if s.len() > max_string {
             return Err(ErrorDataError::StringLimit);
         }
         Ok(())
@@ -160,6 +165,14 @@ impl Budget {
         Ok(())
     }
     fn value(&mut self, v: &Value, depth: usize) -> Result<(), ErrorDataError> {
+        self.value_with_string_limit(v, depth, STRING)
+    }
+    fn value_with_string_limit(
+        &mut self,
+        v: &Value,
+        depth: usize,
+        max_string: usize,
+    ) -> Result<(), ErrorDataError> {
         let mut pending = vec![(v, depth)];
         while let Some((v, d)) = pending.pop() {
             if d > 64 {
@@ -167,7 +180,7 @@ impl Budget {
             }
             self.nodes(1)?;
             match v {
-                Value::String(s) => self.string(s)?,
+                Value::String(s) => self.string_with_limit(s, max_string)?,
                 Value::Number(n) if !n.as_f64().is_some_and(f64::is_finite) => {
                     return Err(ErrorDataError::UnsupportedGoValue);
                 }
@@ -184,7 +197,7 @@ impl Budget {
                         return Err(ErrorDataError::NodeLimit);
                     }
                     for (k, v) in o {
-                        self.string(k)?;
+                        self.string_with_limit(k, max_string)?;
                         pending.push((v, d + 1));
                     }
                 }
@@ -199,8 +212,17 @@ impl Budget {
         depth: usize,
         tolerate_syntax: bool,
     ) -> Result<(), ErrorDataError> {
+        self.raw_with_string_limit(raw, depth, tolerate_syntax, STRING)
+    }
+    fn raw_with_string_limit(
+        &mut self,
+        raw: &str,
+        depth: usize,
+        tolerate_syntax: bool,
+        max_string: usize,
+    ) -> Result<(), ErrorDataError> {
         self.bytes(raw.len())?;
-        match raw_profile(raw, depth) {
+        match raw_profile_with_string_limit(raw, depth, max_string) {
             Ok(n) => self.nodes(n),
             Err(ErrorDataError::InvalidErrorRaw) if tolerate_syntax => Ok(()),
             Err(e) => Err(e),
@@ -217,6 +239,9 @@ fn hex4(b: &[u8]) -> Option<u16> {
 }
 // Measure decoded JSON strings BEFORE allocating them; this is not a formatter.
 fn string_len(raw: &str) -> Result<usize, ErrorDataError> {
+    string_len_with_limit(raw, STRING)
+}
+fn string_len_with_limit(raw: &str, max_string: usize) -> Result<usize, ErrorDataError> {
     let b = raw.as_bytes();
     let mut i = 1;
     let mut n = 0_usize;
@@ -259,7 +284,7 @@ fn string_len(raw: &str) -> Result<usize, ErrorDataError> {
             }
         };
         n = n.checked_add(width).ok_or(ErrorDataError::StringLimit)?;
-        if n > STRING {
+        if n > max_string {
             return Err(ErrorDataError::StringLimit);
         }
     }
@@ -302,6 +327,13 @@ fn fields(raw: &str) -> Result<BTreeMap<String, &str>, ErrorDataError> {
 }
 // Iterative structural/profile pass before serde Value allocation. Raw numbers stay tokens.
 fn raw_profile(raw: &str, base: usize) -> Result<usize, ErrorDataError> {
+    raw_profile_with_string_limit(raw, base, STRING)
+}
+fn raw_profile_with_string_limit(
+    raw: &str,
+    base: usize,
+    max_string: usize,
+) -> Result<usize, ErrorDataError> {
     if raw.len() > INPUT {
         return Err(ErrorDataError::InputOversize);
     }
@@ -323,7 +355,7 @@ fn raw_profile(raw: &str, base: usize) -> Result<usize, ErrorDataError> {
         }
         match b[a] {
             b'"' => {
-                string_len(&raw[a..z])?;
+                string_len_with_limit(&raw[a..z], max_string)?;
             }
             b'{' | b'[' => {
                 let object = b[a] == b'{';
@@ -386,24 +418,26 @@ fn preflight(output: &GoDriverOutputDataV1, err: Option<&str>) -> Result<(), Err
     bytes_preflight(output, err)?;
     let mut b = Budget::default();
     if let Some(s) = err {
-        b.string(s)?;
+        b.string_with_limit(s, MAX_FINISH_BYTES)?;
     }
     match output {
         GoDriverOutputDataV1::Nil => b.nodes(1)?,
         GoDriverOutputDataV1::Text(s) => {
             b.nodes(1)?;
-            b.string(s)?;
+            b.string_with_limit(s, MAX_FINISH_BYTES)?;
         }
         GoDriverOutputDataV1::Bytes(s) => {
             b.nodes(1)?;
             b.bytes(s.len())?;
         }
-        GoDriverOutputDataV1::RawJson(s) => b.raw(s, 0, true)?,
+        GoDriverOutputDataV1::RawJson(s) => {
+            b.raw_with_string_limit(s, 0, true, MAX_FINISH_BYTES)?
+        }
         GoDriverOutputDataV1::OtherJson(v) => {
             if v.is_null() || v.is_string() || v.is_object() {
                 return Err(ErrorDataError::UnsupportedGoValue);
             }
-            b.value(v, 0)?;
+            b.value_with_string_limit(v, 0, MAX_FINISH_BYTES)?;
         }
         GoDriverOutputDataV1::TypedStandard(s) => standard_budget(s, &mut b, true)?,
         GoDriverOutputDataV1::Map(m) => {
@@ -411,12 +445,16 @@ fn preflight(output: &GoDriverOutputDataV1, err: Option<&str>) -> Result<(), Err
             for (k, v) in m {
                 b.string(k)?;
                 match v {
-                    GoErrorFieldDataV1::Json(v) => b.value(v, 1)?,
+                    GoErrorFieldDataV1::Json(v) => {
+                        b.value_with_string_limit(v, 1, MAX_FINISH_BYTES)?
+                    }
                     GoErrorFieldDataV1::Bytes(v) => {
                         b.nodes(1)?;
                         b.bytes(v.len())?;
                     }
-                    GoErrorFieldDataV1::RawJson(s) => b.raw(s, 1, true)?,
+                    GoErrorFieldDataV1::RawJson(s) => {
+                        b.raw_with_string_limit(s, 1, true, MAX_FINISH_BYTES)?
+                    }
                 }
             }
         }
@@ -520,7 +558,10 @@ impl Wire {
         self.put(&go_json(v).map_err(|_| ErrorDataError::UnsupportedGoValue)?)
     }
     fn raw(&mut self, s: &str) -> Result<(), ErrorDataError> {
-        raw_profile(s, 0)?;
+        self.raw_with_string_limit(s, STRING)
+    }
+    fn raw_with_string_limit(&mut self, s: &str, max_string: usize) -> Result<(), ErrorDataError> {
+        raw_profile_with_string_limit(s, 0, max_string)?;
         let c = json::compact_bounded(s.as_bytes(), self.limit - self.text.len())
             .map_err(|_| ErrorDataError::InvalidErrorRaw)?;
         if c.oversized {
@@ -943,7 +984,7 @@ pub fn history_result_output_from_driver_data(
     let encode = || -> Result<String, ErrorDataError> {
         let mut w = Wire::new(MAX_FINISH_BYTES);
         match output {
-            GoDriverOutputDataV1::RawJson(s) => w.raw(s)?,
+            GoDriverOutputDataV1::RawJson(s) => w.raw_with_string_limit(s, MAX_FINISH_BYTES)?,
             GoDriverOutputDataV1::Bytes(b) => marshal_field(&mut w, Field::Bytes(b))?,
             GoDriverOutputDataV1::OtherJson(v) => w.value(v)?,
             GoDriverOutputDataV1::TypedStandard(s) => {

@@ -221,6 +221,84 @@ async fn signing_key_routes_answer_gos_401() {
 }
 
 #[tokio::test]
+async fn run_limit_controls_are_dev_only_signed_and_keep_go_errors() {
+    let dev = Server::start(ServerKind::Dev, SIGNING_KEY, &[]).await;
+    let bearer = format!("Bearer {SIGNING_KEY}");
+    let signed = [("authorization", bearer.as_str())];
+
+    let (status, _, body) = dev
+        .call(
+            Method::POST,
+            "/fn/step-limit?functionId=fn-a&limit=1",
+            &[],
+            "",
+        )
+        .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::UNAUTHORIZED, AUTH_FAILED)
+    );
+
+    let (status, _, body) = dev
+        .call(Method::POST, "/fn/step-limit?functionId=fn-a", &signed, "")
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        "{\"error\":\"Invalid limit: \",\"data\":null,\"status\":400}\n"
+    );
+    let (status, _, body) = dev
+        .call(
+            Method::POST,
+            "/fn/state-size-limit?functionId=fn-a&limit=not-an-integer",
+            &signed,
+            "",
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        "{\"error\":\"Invalid limit: not-an-integer\",\"data\":null,\"status\":400}\n"
+    );
+
+    for (path, remove_path, not_found) in [
+        (
+            "/fn/step-limit?functionId=fn-a&limit=1",
+            "/fn/step-limit?functionId=fn-a",
+            "{\"error\":\"No step limit set for function: fn-a\",\"data\":null,\"status\":404}\n",
+        ),
+        (
+            "/fn/state-size-limit?functionId=fn-a&limit=17",
+            "/fn/state-size-limit?functionId=fn-a",
+            "{\"error\":\"No state size limit set for function: fn-a\",\"data\":null,\"status\":404}\n",
+        ),
+    ] {
+        let (status, _, body) = dev.call(Method::POST, path, &signed, "").await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+        let (status, _, body) = dev.call(Method::DELETE, remove_path, &signed, "").await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+        let (status, _, body) = dev.call(Method::DELETE, remove_path, &signed, "").await;
+        assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, not_found));
+    }
+    dev.state.close().await;
+
+    let cloud = Server::start(ServerKind::Cloud, SIGNING_KEY, &[]).await;
+    let (status, _, body) = cloud
+        .call(
+            Method::POST,
+            "/fn/step-limit?functionId=fn-a&limit=1",
+            &signed,
+            "",
+        )
+        .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::NOT_FOUND, "404 page not found\n")
+    );
+    cloud.state.close().await;
+}
+
+#[tokio::test]
 async fn a_dev_server_without_keys_needs_no_auth_and_takes_any_event_key() {
     let server = Server::start(ServerKind::Dev, "", &[]).await;
     let (status, _, _) = server.call(Method::GET, "/v1/functions", &[], "").await;

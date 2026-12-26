@@ -11,10 +11,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MAX_ORDINARY_OUTPUT_BYTES: usize = 64 * 1024;
+pub const MAX_ORDINARY_OUTPUT_BYTES: usize = crate::MAX_STEP_OUTPUT;
 /// Largest parallel batch one plan operation admits. Go allows up to
 /// consts.DefaultMaxStepLimit; this keeps the journaled operation bounded.
-pub const MAX_PARALLEL_STEPS: usize = 100;
+pub const MAX_PARALLEL_STEPS: usize = 1_000;
 /// How a member of a parallel batch gets its result.
 #[derive(Clone, Copy)]
 pub enum PlanWake {
@@ -1019,7 +1019,7 @@ pub(crate) fn valid_result(
         && x.get("action_len")
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|n| n <= 65536);
+            .is_some_and(|n| n <= MAX_ORDINARY_OUTPUT_BYTES as u64);
     let pending_known = p
         .get(1)
         .and_then(Value::as_array)
@@ -1290,7 +1290,14 @@ pub(crate) fn validate_capture(p: &[Value], version: u32) -> bool {
         || !decimal(&x["stack"], i32::MAX as u64)
         || !["action", "input", "seen", "peek", "predecessor_seen"]
             .iter()
-            .all(|n| observed(&x[*n], 65536))
+            .all(|n| {
+                let limit = if matches!(*n, "action" | "input") {
+                    MAX_ORDINARY_OUTPUT_BYTES
+                } else {
+                    65536
+                };
+                observed(&x[*n], limit)
+            })
         || !observed(&x["successor"], 262144)
         || !observed(&x["refusal"], 128)
     {
@@ -1324,7 +1331,10 @@ pub(crate) fn validate_capture(p: &[Value], version: u32) -> bool {
             return false;
         }
     }
-    for (name, max, limit) in [("stack_rows", 1000, 1024), ("run_members", 6, 128)] {
+    for (name, max, limit) in [
+        ("stack_rows", crate::MAX_STEP_COUNT as u64, 1024),
+        ("run_members", 6, 128),
+    ] {
         let Some(rows) = x[name].as_array().filter(|a| a.len() == 2) else {
             return false;
         };

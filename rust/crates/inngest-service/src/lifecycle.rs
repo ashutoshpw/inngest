@@ -109,8 +109,13 @@ impl ServiceSession {
         };
         match result {
             Ok(state) => {
-                self.schedule = schedule_store_config(config)
-                    .map(|store| Arc::new(SharedDispatcher::new(state.db.clone(), store)));
+                self.schedule = schedule_store_config(config).map(|store| {
+                    Arc::new(SharedDispatcher::new(
+                        state.db.clone(),
+                        store,
+                        state.run_limits.clone(),
+                    ))
+                });
                 self.state = Some(state);
                 Ok(true)
             }
@@ -373,14 +378,20 @@ fn schedule_store_config(config: &Config) -> Option<ScheduleStoreConfig> {
 pub(crate) struct SharedDispatcher {
     pool: SqlitePool,
     config: ScheduleStoreConfig,
+    run_limits: crate::run_limits::SharedRunLimitOverrides,
     slot: tokio::sync::Mutex<(u64, Option<Dispatcher>)>,
 }
 
 impl SharedDispatcher {
-    fn new(pool: SqlitePool, config: ScheduleStoreConfig) -> Self {
+    fn new(
+        pool: SqlitePool,
+        config: ScheduleStoreConfig,
+        run_limits: crate::run_limits::SharedRunLimitOverrides,
+    ) -> Self {
         Self {
             pool,
             config,
+            run_limits,
             slot: tokio::sync::Mutex::new((0, None)),
         }
     }
@@ -389,7 +400,14 @@ impl SharedDispatcher {
         let mut slot = self.slot.lock().await;
         if slot.1.is_none() {
             slot.0 += 1;
-            slot.1 = Some(Dispatcher::connect(self.pool.clone(), &self.config).await?);
+            slot.1 = Some(
+                Dispatcher::connect_with_limits(
+                    self.pool.clone(),
+                    &self.config,
+                    self.run_limits.clone(),
+                )
+                .await?,
+            );
         }
         Ok((slot.0, slot.1.clone().expect("connected above")))
     }
@@ -812,6 +830,20 @@ async fn handle_outcome(
                 .await
                 .map(|_| ())
                 .map_err(|error| format!("continue run {run_id}: {error}"))
+        }
+        OwnedSdkOutcome::LimitExceeded {
+            authority,
+            error,
+            name,
+            message,
+        } => {
+            eprintln!("inngest-service: run {run_id}: {message}");
+            finalize(
+                "failed",
+                dispatcher
+                    .fail_owned_sdk_standard(authority, name, &error, &message)
+                    .await,
+            )
         }
         OwnedSdkOutcome::Response(proposal) => match &proposal.response().disposition {
             SdkDisposition::RunComplete(_) => {

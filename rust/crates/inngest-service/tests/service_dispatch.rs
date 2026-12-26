@@ -344,6 +344,44 @@ impl Harness {
         trigger_data: serde_json::Value,
         extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
     ) -> Self {
+        Self::start_custom_kind(
+            stub,
+            retries,
+            backoff_divisor,
+            workers,
+            options,
+            trigger_data,
+            inngest_service::ServerKind::Cloud,
+            extra,
+        )
+        .await
+    }
+
+    async fn start_dev(stub: Router) -> Self {
+        Self::start_custom_kind(
+            stub,
+            None,
+            1,
+            inngest_service::DEFAULT_QUEUE_WORKERS,
+            json!({}),
+            serde_json::Value::Null,
+            inngest_service::ServerKind::Dev,
+            |_| vec![],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_custom_kind(
+        stub: Router,
+        retries: Option<i64>,
+        backoff_divisor: u32,
+        workers: usize,
+        options: serde_json::Value,
+        trigger_data: serde_json::Value,
+        server_kind: inngest_service::ServerKind,
+        extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
+    ) -> Self {
         let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sdk_addr = sdk_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
@@ -352,7 +390,7 @@ impl Harness {
         let sqlite = dir.path().join("state.sqlite");
         let config = Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
-            server_kind: inngest_service::ServerKind::Cloud,
+            server_kind,
             sqlite_path: sqlite.clone(),
             signing_key: "signkey-test-service".into(),
             event_keys: vec!["event-key".into()],
@@ -485,6 +523,32 @@ impl Harness {
             .unwrap()
     }
 
+    async fn function_id(&self) -> String {
+        sqlx::query_scalar("SELECT id FROM functions WHERE slug = 'svc-function'")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn trigger(&self, id: &str) -> String {
+        http_post(
+            self.addr,
+            "/e/event-key",
+            json!({"id":id, "name":"svc/event", "data":{}}),
+        )
+        .await;
+        let payload: String = sqlx::query_scalar(
+            "SELECT payload FROM native_outbox WHERE kind = 'schedule_run' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        ScheduleSourceV1::from_bytes(payload.as_bytes())
+            .unwrap()
+            .identity
+            .run_id
+    }
+
     async fn valkey(&self) -> redis::aio::MultiplexedConnection {
         let config = &self._store.config;
         redis::Client::open(format!("redis://:{}@{}/", config.password, config.address))
@@ -508,6 +572,93 @@ const SDK_HEADERS: [(&str, &str); 2] = [
     ("x-inngest-sdk", "js:v3.0.0"),
     ("x-inngest-req-version", "1"),
 ];
+
+#[tokio::test]
+async fn dev_step_limit_override_fails_before_the_next_sdk_call() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move || {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        SDK_HEADERS,
+                        r#"[{"op":"StepRun","id":"a","name":"a","data":{"x":1}}]"#,
+                    )
+                } else {
+                    (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"done":true}"#)
+                }
+            }
+        }),
+    );
+    let harness = Harness::start_dev(stub).await;
+    let function_id = harness.function_id().await;
+    http_post(
+        harness.addr,
+        &format!("/fn/step-limit?functionId={function_id}&limit=1"),
+        json!({}),
+    )
+    .await;
+    let run_id = harness.trigger("evt-step-limit").await;
+    let body = harness.wait_run_status(&run_id, "failed").await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    assert_eq!(
+        body["error"],
+        json!({
+            "error":"function has too many steps",
+            "name":"InngestErrFunctionOverflowed",
+            "message":"The function run exceeded the step limit of 1 steps."
+        }),
+        "{body}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dev_state_size_limit_override_fails_before_checkpointing_output() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::PARTIAL_CONTENT,
+                    SDK_HEADERS,
+                    r#"[{"op":"StepRun","id":"a","name":"a","data":{"x":1}}]"#,
+                )
+            }
+        }),
+    );
+    let harness = Harness::start_dev(stub).await;
+    let function_id = harness.function_id().await;
+    http_post(
+        harness.addr,
+        &format!("/fn/state-size-limit?functionId={function_id}&limit=1"),
+        json!({}),
+    )
+    .await;
+    let run_id = harness.trigger("evt-state-size-limit").await;
+    let body = harness.wait_run_status(&run_id, "failed").await;
+    assert_eq!(harness.finish_status().await, "Failed");
+    assert_eq!(
+        body["error"],
+        json!({
+            "error":"InngestErrStateOverflowed: The function run exceeded the state size limit of 1 bytes.",
+            "name":"InngestErrStateOverflowed",
+            "message":"The function run exceeded the state size limit of 1 bytes."
+        }),
+        "{body}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
 
 #[tokio::test]
 async fn step_run_output_is_replayed_then_run_completes() {

@@ -24,6 +24,8 @@ pub use enqueue::{EnqueueRequest, QueueConfig, QueueMode};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_STEP_OUTPUT: usize = 4 * 1024 * 1024;
+/// Go `consts.AbsoluteMaxStepLimit`; default admission remains 1,000.
+pub const MAX_STEP_COUNT: usize = 10_000;
 pub const DEFAULT_MAX_STATE: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

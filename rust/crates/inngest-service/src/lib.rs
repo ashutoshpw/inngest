@@ -23,6 +23,8 @@ mod pause;
 mod redis_uri;
 mod registration;
 mod rest_api;
+mod run_limit_api;
+mod run_limits;
 mod run_status;
 pub mod schedule_dispatch;
 pub mod schedule_store;
@@ -67,6 +69,7 @@ pub struct AppState {
     server_kind: ServerKind,
     signing_key: Arc<String>,
     event_keys: Arc<Vec<String>>,
+    run_limits: run_limits::SharedRunLimitOverrides,
 }
 
 async fn initialize_resources(
@@ -120,6 +123,7 @@ async fn initialize_resources(
         server_kind: config.server_kind,
         signing_key: Arc::new(config.signing_key.clone()),
         event_keys: Arc::new(config.event_keys.clone()),
+        run_limits: Arc::new(run_limits::RunLimitOverrides::default()),
     })
 }
 

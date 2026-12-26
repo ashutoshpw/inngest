@@ -1026,7 +1026,7 @@ fn raw_go_output_tokens_use_one_native_sql_codec_and_real_store_without_number_d
         .iter()
         .map(|case| {
             let name = case["name"].as_str().unwrap().to_owned();
-            let admitted = !matches!(name.as_str(), "depth10000" | "output64kplus1");
+            let admitted = !matches!(name.as_str(), "depth10000");
             (
                 name,
                 "raw".into(),
@@ -1307,7 +1307,7 @@ fn unsupported_topology_blocks_only_native_lineage_and_preserves_actual_go_pendi
                     }
                     "stack_capacity" => {
                         let mut pipeline = redis::pipe();
-                        for n in 0..1000 {
+                        for n in 0..native_step_state::MAX_STEP_COUNT {
                             pipeline
                                 .cmd("EVAL")
                                 .arg(SAVE_LUA)
@@ -1323,11 +1323,14 @@ fn unsupported_topology_blocks_only_native_lineage_and_preserves_actual_go_pendi
                                 .ignore();
                         }
                         pipeline.query::<()>(&mut c).unwrap();
-                        assert_eq!(c.llen::<_, usize>(state_key("stack")).unwrap(), 1000);
+                        assert_eq!(
+                            c.llen::<_, usize>(state_key("stack")).unwrap(),
+                            native_step_state::MAX_STEP_COUNT
+                        );
                         assert_eq!(
                             c.hget::<_, _, usize>(key("metadata"), "step_count")
                                 .unwrap(),
-                            1000
+                            native_step_state::MAX_STEP_COUNT
                         );
                     }
                     "ai_profile" => {

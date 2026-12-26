@@ -59,7 +59,7 @@ try {
   proxy = http.createServer({requestTimeout: 3000, headersTimeout: 3000}, (req,res) => {
     let body = Buffer.alloc(0);
     req.on('data', chunk => {
-      if (body.length + chunk.length > 1048576) { req.destroy(); return; }
+      if (body.length + chunk.length > 4194304) { req.destroy(); return; }
       body = Buffer.concat([body,chunk]);
     });
     req.on('end', () => {
@@ -69,14 +69,15 @@ try {
         res.on('close', () => fs.writeFileSync(path.join(root,'socket-closed'),'closed'));
       }
       if (req.method === 'POST' && mode === 'no-response') return;
-      if (req.method === 'POST' && mode === 'huge-response') { res.end(Buffer.alloc(1048577, 'x')); return; }
+      if (req.method === 'POST' && mode === 'huge-response') { res.end(Buffer.alloc(8388609, 'x')); return; }
+      if (req.method === 'POST' && mode === 'max-response') { res.end(Buffer.alloc(8388608, 'x')); return; }
       if (req.method === 'POST' && mode === 'non-sdk') { res.end('{"complete":true}'); return; }
       // Synthetic responses above never reach or wait for the SDK backend.
       const journalTarget = req.method === 'POST' ? postBaseline + ++forwardedPosts : 0;
       const upstream = http.request({host:'127.0.0.1',port:backend,path:req.url,method:req.method,
         headers:{...req.headers,host:`127.0.0.1:${backend}`}}, result => {
         const chunks=[]; let size=0;
-        result.on('data', chunk => { size += chunk.length; if(size>1048576) upstream.destroy(); else chunks.push(chunk); });
+        result.on('data', chunk => { size += chunk.length; if(size>8388608) upstream.destroy(); else chunks.push(chunk); });
         result.on('end', async () => {
           if (req.method === 'POST') {
             // The SDK's res.finish journal callback can run after its bytes

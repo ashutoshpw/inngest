@@ -263,7 +263,7 @@ if not global or not acctpart or not acct or not runscore or not statusscore or 
 -- (the items of one parallel batch plus the predecessor).
 if kind~='continue' then
   local count=redis.call('ZCARD',KEYS[10])
-  if count>101 then return reply('INVARIANT') end
+  if count>1000 then return reply('INVARIANT') end
   if count~=1 then
     for _,member in ipairs(redis.call('ZRANGE',KEYS[10],0,-1)) do
       if member~=itemid then

@@ -71,7 +71,7 @@ local function load_catalog()
   if type(s.authority)~='table' or s.authority.kind~='schedule' or not integer(s.authority.outbox_id,1,MAX) or not hex(s.source_sha256,64) or not hex(s.schedule_sha256,64) or not str(s.source_payload,1048576) then return nil end
   local source=decode(s.source_payload,1048576)
   if not source or (source.v~=1 and source.v~=2) or (source.v==1 and (#s.source_payload>131072 or #e.semantic.predecessor_lineage>2097152)) then return nil end
-  local m=decode(e.semantic.mutation,(e.kind=='terminal_intent' or e.kind=='finalize_cleanup') and 4194304 or 1048576)
+  local m=decode(e.semantic.mutation,e.kind=='terminal_intent' and 168820736 or ((e.kind=='finalize_cleanup' or e.kind=='continue') and 4194304 or 1048576))
   local lineage=decode(e.semantic.predecessor_lineage,4194304)
   if not source or not m or not lineage or not str(lineage.schedule_witness,2097152) then return nil end
   local ok,sw=pcall(cjson.decode,lineage.schedule_witness)
@@ -226,7 +226,7 @@ local function snapshot(w)
     if types then for _,t in ipairs(types) do kt[#kt+1]=t end end
   end
   local encoded=cjson.encode(s)
-  if #encoded>(w.finalizing and 77594624 or 1048576) then return nil end
+  if #encoded>(w.finalizing and 77594624 or (w.kind=='continue' and 10485760 or 1048576)) then return nil end
   return encoded
 end
 
@@ -247,7 +247,7 @@ local function operation_result_matches(e,w,result)
     if not witness or (witness.v~=1 and witness.v~=2) or (witness.v==1 and (#l.schedule_witness>524288 or #e.semantic.predecessor_lineage>2097152)) then return false end
     return retry_matches(e,w,witness,result)
   end
-  local p=decode(e.prestate,w.finalizing and 77594624 or 1048576)
+  local p=decode(e.prestate,w.finalizing and 77594624 or (w.kind=='continue' and 10485760 or 1048576))
   local original=decode(w.raw)
   if not p or type(p[7])~='table' or not original or not integer(original.genID,1,COUNTER) or not validresult(result) then return false end
   local started=started_ms(p[7][2])

@@ -1490,7 +1490,7 @@ async fn stale_owner_missing_sql_association_lifecycle_and_actual_state_mismatch
 
 #[tokio::test]
 async fn real_non_sdk_success_and_transport_body_cap_never_become_completion() {
-    for mode in ["non-sdk", "huge-response"] {
+    for mode in ["non-sdk", "max-response", "huge-response"] {
         let fixture = Fixture::start(mode).await;
         let dispatcher = fixture.dispatcher().await;
         let owner = fixture.claim(&dispatcher).await;
@@ -1507,6 +1507,14 @@ async fn real_non_sdk_success_and_transport_body_cap_never_become_completion() {
                 sdk_transport::sdk_response::SdkResponseError::NotSdk
             );
             assert_eq!(failure.source.status, 200);
+        } else if mode == "max-response" {
+            let OwnedSdkError::Request(failure) = failure else {
+                panic!("an 8 MiB SDK response must reach the decoder")
+            };
+            assert_eq!(
+                failure.error,
+                sdk_transport::sdk_response::SdkResponseError::NotSdk
+            );
         } else {
             assert!(matches!(
                 failure,

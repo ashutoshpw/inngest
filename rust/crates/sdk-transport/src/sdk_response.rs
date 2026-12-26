@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::collections::BTreeMap;
 
-pub const MAX_M2_OUTPUT_SIZE: usize = 64 * 1024;
+/// Go `consts.MaxStepOutputSize`.
+pub const MAX_M2_OUTPUT_SIZE: usize = 4 * 1024 * 1024;
 /// Largest admitted parallel batch (Go: consts.DefaultMaxStepLimit, 1000).
-pub const MAX_PARALLEL_OPS: usize = 100;
+pub const MAX_PARALLEL_OPS: usize = 1_000;
 
 #[derive(Debug)]
 pub struct DecodedSdkResponse {
@@ -559,7 +560,7 @@ fn parse_generator(body: &[u8], no_retry: bool) -> Result<Vec<GeneratorOpcode>, 
         // Go Validate limits are 4MiB. The HTTP source cap already bounds
         // input; enforce output after escaping too, before M2 profile admission.
         if opcode_output(&opcode).len() > 4 * 1024 * 1024 {
-            return Err(SdkResponseError::InvalidGenerator);
+            return Err(SdkResponseError::ProfileSizeLimit);
         }
         ops.push(opcode);
     }

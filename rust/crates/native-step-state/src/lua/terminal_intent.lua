@@ -2,8 +2,8 @@
 -- T3 must independently prove full bounded cleanup representability next increment.
 terminal_catalog=function(e,m,w,sw)
   local t=m.terminal
-  if w.expected.phase~='scheduled' or w.expected.exp==0 or type(t)~='table' or t.v~=1 or not str(t.payload,2097152) or not hex(t.sha256,64) or not integer(t.finished_at_ms,315532800000,TIME_MAX) then return false end
-  local p=decode(t.payload,2097152)
+  if w.expected.phase~='scheduled' or w.expected.exp==0 or type(t)~='table' or t.v~=1 or not str(t.payload,83886080) or not hex(t.sha256,64) or not integer(t.finished_at_ms,315532800000,TIME_MAX) then return false end
+  local p=decode(t.payload,83886080)
   if not p or p.v~=1 or p.finished_at_ms~=t.finished_at_ms or p.metadata_identifier~=sw.metadata.id or type(p.source)~='table' then return false end
   for _,f in ipairs({'source_payload','source_sha256','schedule_sha256'}) do if p.source[f]~=e.source[f] then return false end end
   if type(p.source.authority)~='table' or p.source.authority.kind~='schedule' or p.source.authority.outbox_id~=e.source.authority.outbox_id then return false end
@@ -15,7 +15,7 @@ terminal_snapshot=function(w)
   for i,f in ipairs({'term','term_sha','fin_at','op:'..w.id}) do
     -- T1 writes only absent fields. Existing payload/receipt content cannot be
     -- overwritten, and no complete permanent hash enumeration is needed.
-    local limit=({2097152,64,16,65536})[i]
+    local limit=({83886080,64,16,65536})[i]
     fields[i]=bounded_hget(KEYS[1],f,limit)
     if fields[i]==nil or fields[i]~=false then return nil end
   end
@@ -59,5 +59,5 @@ end
 terminal_record_matches=function(w)
   local t=w.terminal
   if not t then return false end
-  return bounded_hget(KEYS[1],'term',2097152)==t.payload and bounded_hget(KEYS[1],'term_sha',64)==t.sha256 and bounded_hget(KEYS[1],'fin_at',16)==decimal(t.finished_at_ms)
+  return bounded_hget(KEYS[1],'term',83886080)==t.payload and bounded_hget(KEYS[1],'term_sha',64)==t.sha256 and bounded_hget(KEYS[1],'fin_at',16)==decimal(t.finished_at_ms)
 end

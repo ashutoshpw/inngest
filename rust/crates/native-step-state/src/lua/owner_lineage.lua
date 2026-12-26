@@ -101,7 +101,7 @@ local function ol_record(key,initial,state,lastid)
   if not last or not ol_same(last.result.state,state) then return nil end
   if state.phase=='finalizing' or state.phase=='finished' then
     local t=last.result.terminal
-    if not t or redis.call('HSTRLEN',key,'term')>2097152 or redis.call('HSTRLEN',key,'term_sha')~=64 or redis.call('HSTRLEN',key,'fin_at')>16 then return nil end
+    if not t or redis.call('HSTRLEN',key,'term')>83886080 or redis.call('HSTRLEN',key,'term_sha')~=64 or redis.call('HSTRLEN',key,'fin_at')>16 then return nil end
     local term=redis.call('HGET',key,'term')
     if not term or redis.sha1hex(term)~=t.sha1 or redis.call('HGET',key,'term_sha')~=t.sha256 or redis.call('HGET',key,'fin_at')~=string.format('%.0f',t.finished_at_ms) then return nil end
   end

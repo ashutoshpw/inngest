@@ -34,7 +34,7 @@ pub struct ProjectionEventV1 {
 }
 impl ProjectionEventV1 {
     pub fn from_json(raw: &str) -> Result<Self, TerminalError> {
-        let v = parse_value(raw)?;
+        let v = parse_finish_value(raw)?;
         // Go keeps null session tombstones as hidden nonzero reflection state.
         // Tombstones and the propagated layer are consumed at intake.
         if v.get("meta").is_some_and(|m| {
@@ -69,7 +69,7 @@ impl ProjectionEventV1 {
             return Err(TerminalError::InvalidData);
         }
         for v in [&self.data, &self.user].into_iter().flatten() {
-            if !v.is_object() || !profile(v, 0, &mut 32768) {
+            if !v.is_object() || !profile(v, 0, &mut 32768, 65536) {
                 return Err(TerminalError::UnsupportedRepresentation);
             }
         }
@@ -304,7 +304,7 @@ fn project_prepared(
         }
         // The receiving Go Event decodes all data numbers to float64. Raw finish
         // spelling and publication RawMessage must survive until this boundary.
-        let decoded = parse_value(&event).map_err(|_| TerminalError::DeliveryBlocked)?;
+        let decoded = parse_finish_value(&event).map_err(|_| TerminalError::DeliveryBlocked)?;
         let sql_data = encode(&decoded["data"])?;
         let delivery = format!(
             "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}}}",
@@ -346,7 +346,7 @@ fn output(out: &TerminalOutputV1) -> Result<(String, Option<String>), TerminalEr
         TerminalOutputV1::Empty => ("null".into(), None),
         TerminalOutputV1::Text(s) => (s.clone(), Some(quote(s)?)),
         TerminalOutputV1::Object(raw) => {
-            let v = parse_value(raw)?;
+            let v = parse_finish_value(raw)?;
             if !v.is_object() || encode(&v)? != *raw {
                 return Err(TerminalError::NonCanonical);
             }
@@ -368,6 +368,12 @@ fn output(out: &TerminalOutputV1) -> Result<(String, Option<String>), TerminalEr
     })
 }
 pub(super) fn parse_value(raw: &str) -> Result<Value, TerminalError> {
+    parse_value_with_string_limit(raw, 65536)
+}
+fn parse_finish_value(raw: &str) -> Result<Value, TerminalError> {
+    parse_value_with_string_limit(raw, MAX_FINISH_BYTES)
+}
+fn parse_value_with_string_limit(raw: &str, max_string: usize) -> Result<Value, TerminalError> {
     if raw.len() > MAX_EVENT_BYTES {
         return Err(TerminalError::EventOversize);
     }
@@ -376,23 +382,23 @@ pub(super) fn parse_value(raw: &str) -> Result<Value, TerminalError> {
     }
     let v: Value =
         serde_json::from_str(raw).map_err(|_| TerminalError::UnsupportedRepresentation)?;
-    if !profile(&v, 0, &mut 32768) {
+    if !profile(&v, 0, &mut 32768, max_string) {
         return Err(TerminalError::UnsupportedRepresentation);
     }
     Ok(v)
 }
-fn profile(v: &Value, depth: usize, nodes: &mut usize) -> bool {
+fn profile(v: &Value, depth: usize, nodes: &mut usize, max_string: usize) -> bool {
     if depth > 64 || *nodes == 0 {
         return false;
     }
     *nodes -= 1;
     match v {
-        Value::Array(a) => a.iter().all(|v| profile(v, depth + 1, nodes)),
+        Value::Array(a) => a.iter().all(|v| profile(v, depth + 1, nodes, max_string)),
         Value::Object(o) => o
             .iter()
-            .all(|(k, v)| k.len() <= 65536 && profile(v, depth + 1, nodes)),
+            .all(|(k, v)| k.len() <= max_string && profile(v, depth + 1, nodes, max_string)),
         Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
-        Value::String(s) => s.len() <= 65536,
+        Value::String(s) => s.len() <= max_string,
         _ => true,
     }
 }

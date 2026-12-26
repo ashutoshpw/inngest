@@ -118,6 +118,12 @@ pub struct OwnedSdkFailure {
 pub enum OwnedSdkOutcome {
     Response(Box<OwnedSdkProposal>),
     Failure(OwnedSdkFailure),
+    LimitExceeded {
+        authority: OwnedSdkAuthority,
+        error: String,
+        name: &'static str,
+        message: String,
+    },
     /// The claimed item is the due sleep / waitForEvent timeout of a parallel
     /// batch. There is no SDK call: its step completes with `null`.
     Held(OwnedHeldStep),
@@ -684,7 +690,9 @@ impl EffectDispatcher {
         match self.execute_owned_sdk_outcome(owner, config).await? {
             OwnedSdkOutcome::Response(proposal) => Ok(*proposal),
             // This entry point only returns SDK responses.
-            OwnedSdkOutcome::Held(_) | OwnedSdkOutcome::Cancelled(_) => Err(OwnedSdkError::Refused),
+            OwnedSdkOutcome::Held(_)
+            | OwnedSdkOutcome::Cancelled(_)
+            | OwnedSdkOutcome::LimitExceeded { .. } => Err(OwnedSdkError::Refused),
             // Dropping the authority marks the item spent for this lease.
             OwnedSdkOutcome::Failure(OwnedSdkFailure { failure, .. }) => {
                 Err(match failure.class() {
@@ -746,6 +754,21 @@ impl EffectDispatcher {
             facts,
             snapshot,
         } = permit;
+        let function_id = &facts.retained.source.identity().function_id;
+        let step_limit = self.run_limits.step_limit(function_id).await;
+        if step_limit > 0 && snapshot.stack.len() as i64 >= step_limit {
+            let message =
+                format!("The function run exceeded the step limit of {step_limit} steps.");
+            return Ok(OwnedSdkOutcome::LimitExceeded {
+                authority: OwnedSdkAuthority {
+                    owner: authority.owner,
+                    invocation,
+                },
+                error: "function has too many steps".to_owned(),
+                name: "InngestErrFunctionOverflowed",
+                message,
+            });
+        }
         // Go executor.Cancel: a cancelled run makes no further SDK calls.
         if cancelled {
             return Ok(OwnedSdkOutcome::Cancelled(OwnedSdkAuthority {
@@ -922,14 +945,32 @@ impl EffectDispatcher {
         }
         let decoded = sdk_response::decode(response);
         Ok(match decoded {
-            Ok(response) => OwnedSdkOutcome::Response(Box::new(OwnedSdkProposal {
-                response,
-                owner: authority.owner,
-                request_id: request_id.clone(),
-                attempt: snapshot.attempt,
-                max_attempts: snapshot.max_attempts,
-                _invocation: authority.invocation,
-            })),
+            Ok(response) => {
+                let function_id = facts.retained.source.identity().function_id.as_str();
+                if let Some(state_size) = response_state_size(&snapshot, &response.disposition) {
+                    let limit = self.run_limits.state_size_limit(function_id).await;
+                    if state_size as i128 > limit as i128 {
+                        let name = "InngestErrStateOverflowed";
+                        let message = format!(
+                            "The function run exceeded the state size limit of {limit} bytes."
+                        );
+                        return Ok(OwnedSdkOutcome::LimitExceeded {
+                            authority,
+                            error: format!("{name}: {message}"),
+                            name,
+                            message,
+                        });
+                    }
+                }
+                OwnedSdkOutcome::Response(Box::new(OwnedSdkProposal {
+                    response,
+                    owner: authority.owner,
+                    request_id: request_id.clone(),
+                    attempt: snapshot.attempt,
+                    max_attempts: snapshot.max_attempts,
+                    _invocation: authority.invocation,
+                }))
+            }
             Err(failure) => OwnedSdkOutcome::Failure(OwnedSdkFailure {
                 failure: Box::new(failure),
                 authority,
@@ -938,6 +979,34 @@ impl EffectDispatcher {
             }),
         })
     }
+}
+
+/// Go checkpoint.stepOutputSize counts only completed step outputs. Keep the
+/// same accounting while replacing any previously stored step input bytes.
+fn response_state_size(
+    snapshot: &SdkSnapshot,
+    disposition: &sdk_response::SdkDisposition,
+) -> Option<usize> {
+    let ops: Vec<&sdk_response::GeneratorOpcode> = match disposition {
+        sdk_response::SdkDisposition::StepRun(opcode) => vec![opcode],
+        sdk_response::SdkDisposition::Parallel(ops) => ops.iter().collect(),
+        _ => return None,
+    };
+    let mut state_size = snapshot.state_size;
+    let mut changed = false;
+    for opcode in ops
+        .into_iter()
+        .filter(|opcode| matches!(opcode.op.as_str(), "Step" | "StepRun"))
+    {
+        if snapshot.saved_actions.contains(&opcode.id) {
+            continue;
+        }
+        state_size = state_size
+            .checked_add(opcode.output().len())?
+            .checked_sub(snapshot.input_lengths.get(&opcode.id).copied().unwrap_or(0))?;
+        changed = true;
+    }
+    changed.then_some(state_size)
 }
 
 impl State {
@@ -1567,7 +1636,9 @@ fn validate_prospective_replay(
         actions.insert(id.to_owned(), output.to_vec());
         stack.push(id.to_owned());
     }
-    if actions.len() > 256 || stack.len() > 256 {
+    if actions.len() > native_step_state::MAX_STEP_COUNT
+        || stack.len() > native_step_state::MAX_STEP_COUNT
+    {
         return Err(DispatchError::Invariant);
     }
     let envelope = prepared.stored().envelope();
@@ -1711,4 +1782,84 @@ pub(super) async fn connect_state_reader(
     .await
     .map_err(|_| DispatchError::Native)?
     .map_err(|_| DispatchError::Native)
+}
+
+#[cfg(test)]
+mod response_state_size_tests {
+    use super::*;
+
+    fn raw(value: &str) -> Box<serde_json::value::RawValue> {
+        serde_json::value::RawValue::from_string(value.to_owned()).unwrap()
+    }
+
+    fn opcode(op: &str, id: &str, data: Option<&str>) -> sdk_response::GeneratorOpcode {
+        sdk_response::GeneratorOpcode {
+            op: op.to_owned(),
+            id: id.to_owned(),
+            name: String::new(),
+            display_name: None,
+            data: data.map(raw),
+            opts: None,
+            error: None,
+            raw: raw("{}"),
+        }
+    }
+
+    fn snapshot() -> SdkSnapshot {
+        SdkSnapshot {
+            events: vec![],
+            actions: BTreeMap::new(),
+            stack: vec![],
+            stack_index: 0,
+            rv: 2,
+            die: false,
+            state_size: 10,
+            edge_step: String::new(),
+            outgoing: String::new(),
+            held: None,
+            group: String::new(),
+            attempt: 0,
+            max_attempts: 1,
+            generation: 1,
+            job_id: String::new(),
+            saved_actions: HashSet::new(),
+            reader_bytes: 0,
+            item_bytes: 0,
+            input_lengths: BTreeMap::from([(String::from("step"), 3)]),
+        }
+    }
+
+    #[test]
+    fn completed_step_output_replaces_input_bytes_in_state_size() {
+        let snapshot = snapshot();
+        let opcode = opcode("StepRun", "step", Some("{\"x\":1}"));
+        let output_size = opcode.output().len();
+        assert_eq!(
+            response_state_size(&snapshot, &sdk_response::SdkDisposition::StepRun(opcode)),
+            Some(10 + output_size - 3)
+        );
+    }
+
+    #[test]
+    fn only_a_new_completed_step_changes_state_size() {
+        let mut snapshot = snapshot();
+        snapshot.saved_actions.insert("step".to_owned());
+        let output_opcode = opcode("StepRun", "step", Some("1"));
+        assert_eq!(
+            response_state_size(
+                &snapshot,
+                &sdk_response::SdkDisposition::StepRun(output_opcode)
+            ),
+            None
+        );
+
+        let planned = opcode("StepPlanned", "next", None);
+        assert_eq!(
+            response_state_size(
+                &snapshot,
+                &sdk_response::SdkDisposition::Parallel(vec![planned])
+            ),
+            None
+        );
+    }
 }

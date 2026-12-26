@@ -237,10 +237,7 @@ fn error_raw_tokens_null_and_limits_keep_exact_actual_go_bytes() {
                 )
             });
         let expected = row["output"].as_str().unwrap();
-        let admitted = !matches!(
-            name,
-            "depth9999" | "depth10000" | "output64k" | "output64kplus1" | "error-limit-1"
-        );
+        let admitted = !matches!(name, "depth9999" | "depth10000");
         cases.push((
             name.into(),
             Some(error.into_bytes()),

@@ -105,6 +105,7 @@ struct Scan {
 #[derive(Clone)]
 pub struct EffectDispatcher {
     state: Arc<Mutex<State>>,
+    pub(super) run_limits: crate::run_limits::SharedRunLimitOverrides,
     /// The same flag as `ServicePolicy::closed`, readable without the mutex.
     closed: Arc<AtomicBool>,
 }
@@ -197,6 +198,19 @@ impl EffectDispatcher {
         pool: SqlitePool,
         config: &ScheduleStoreConfig,
     ) -> Result<Self, DispatchError> {
+        Self::connect_with_limits(
+            pool,
+            config,
+            Arc::new(crate::run_limits::RunLimitOverrides::default()),
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_with_limits(
+        pool: SqlitePool,
+        config: &ScheduleStoreConfig,
+        run_limits: crate::run_limits::SharedRunLimitOverrides,
+    ) -> Result<Self, DispatchError> {
         let publisher = ScheduleClient::connect(config)
             .await
             .map_err(|_| DispatchError::Native)?;
@@ -218,6 +232,7 @@ impl EffectDispatcher {
         };
         Ok(Self {
             closed,
+            run_limits,
             state: Arc::new(Mutex::new(State {
                 pool,
                 publisher,

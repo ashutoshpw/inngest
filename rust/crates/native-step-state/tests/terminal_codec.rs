@@ -296,25 +296,16 @@ fn representation_profile_blocks_before_delivery_without_poisoning_recursion() {
 fn budgets_count_go_wrappers_escaping_and_complete_outer_operation() {
     let mut i = input(&literals()[0]);
     i.output = TerminalOutputV1::Text("x".repeat(MAX_FINISH_BYTES));
-    assert!(project(&i).is_ok());
+    let projected = project(&i);
+    assert!(projected.is_ok(), "{:?}", projected.err());
     i.output = TerminalOutputV1::Text("x".repeat(MAX_FINISH_BYTES + 1));
-    assert_eq!(project(&i).unwrap_err(), TerminalError::FinishOversize);
-    i.output = TerminalOutputV1::Text(String::new());
-    let overhead = project(&i).unwrap().generated_events[0]
-        .publication_json
-        .len();
-    let room = MAX_EVENT_BYTES - overhead;
-    let text = format!("{}{}", "<".repeat(room / 6), "x".repeat(room % 6));
-    assert!(text.len() < MAX_FINISH_BYTES);
-    i.output = TerminalOutputV1::Text(text.clone());
-    assert_eq!(
-        project(&i).unwrap().generated_events[0]
-            .publication_json
-            .len(),
-        MAX_EVENT_BYTES
-    );
-    i.output = TerminalOutputV1::Text(format!("{text}x"));
-    assert_eq!(project(&i).unwrap_err(), TerminalError::EventOversize);
+    assert!(matches!(project(&i), Err(TerminalError::FinishOversize)));
+    let raw = format!("\"{}\"", "<".repeat((MAX_FINISH_BYTES - 2) / 6));
+    i.output = TerminalOutputV1::RawJson(raw);
+    let projected = project(&i).unwrap();
+    assert!(projected.generated_events[0].publication_json.len() <= MAX_EVENT_BYTES);
+    let terminal = TerminalPayload::new(&binding(), terminal_input(i)).unwrap();
+    assert!(terminal.as_bytes().len() <= MAX_TERMINAL_BYTES);
     let b = binding();
     let p = TerminalPayload::new(&b, terminal_input(input(&literals()[0]))).unwrap();
     let mut e: StorageEnvelopeV1 =
@@ -1073,7 +1064,7 @@ fn typed_resource_preflight_and_complete_wrapper_bounds() {
         ]))
     };
     for (output, expected) in [
-        (mixed(false, 1048576), ErrorDataError::InputOversize),
+        (mixed(false, 5 * 1024 * 1024), ErrorDataError::InputOversize),
         (mixed(true, 1), ErrorDataError::DuplicateKey),
     ] {
         assert_eq!(
@@ -1085,7 +1076,7 @@ fn typed_resource_preflight_and_complete_wrapper_bounds() {
             TerminalError::ErrorData(expected)
         );
     }
-    let output = mixed(true, 1048576); // 1048591 bytes, including both keys.
+    let output = mixed(true, 5 * 1024 * 1024); // Over the 5 MiB aggregate input cap.
     assert_eq!(
         standard_error_from_driver_data(None, &output).unwrap_err(),
         ErrorDataError::InputOversize,
@@ -1096,7 +1087,7 @@ fn typed_resource_preflight_and_complete_wrapper_bounds() {
         TerminalError::ErrorData(ErrorDataError::InputOversize)
     );
 
-    let raw_limit = format!("{}null", " ".repeat(1048576 - 4));
+    let raw_limit = format!("{}null", " ".repeat(MAX_FINISH_BYTES + 1024 * 1024 - 4));
     let standard = StandardErrorFieldsV1 {
         error: "x".repeat(65537),
         name: "n".into(),
@@ -1142,13 +1133,13 @@ fn typed_resource_preflight_and_complete_wrapper_bounds() {
     for (err, output) in [
         (
             Some(long.as_str()),
-            GoDriverOutputDataV1::Bytes(vec![0; 1048576]),
+            GoDriverOutputDataV1::Bytes(vec![0; 5 * 1024 * 1024]),
         ),
         (
             None,
             GoDriverOutputDataV1::Map(std::collections::BTreeMap::from([(
                 long.clone(),
-                GoErrorFieldDataV1::Bytes(vec![0; 1048576]),
+                GoErrorFieldDataV1::Bytes(vec![0; 5 * 1024 * 1024]),
             )])),
         ),
         (
@@ -1158,7 +1149,10 @@ fn typed_resource_preflight_and_complete_wrapper_bounds() {
                     "a".into(),
                     GoErrorFieldDataV1::Json(json!({"nested":[long]})),
                 ),
-                ("z".into(), GoErrorFieldDataV1::Bytes(vec![0; 1048576])),
+                (
+                    "z".into(),
+                    GoErrorFieldDataV1::Bytes(vec![0; 5 * 1024 * 1024]),
+                ),
             ])),
         ),
     ] {
@@ -1178,7 +1172,7 @@ fn typed_resource_preflight_and_complete_wrapper_bounds() {
         GoDriverOutputDataV1::OtherJson(value)
     };
     // Leaf strings are at depth65 in both negatives; only one exceeds input size.
-    let deep_large = nested(json!(vec!["x".repeat(65536); 17]), 64);
+    let deep_large = nested(json!(vec!["x".repeat(65536); 81]), 64);
     assert_eq!(
         standard_error_from_driver_data(None, &deep_large).unwrap_err(),
         ErrorDataError::InputOversize,
@@ -1213,7 +1207,7 @@ fn typed_resource_preflight_and_complete_wrapper_bounds() {
             assert_eq!(result.unwrap_err(), ErrorDataError::UnsupportedUnicode);
         }
     }
-    let raw = format!("{}{{}}", " ".repeat(1024 * 1024 - 2));
+    let raw = format!("{}{{}}", " ".repeat(5 * 1024 * 1024 - 2));
     assert!(
         standard_error_from_driver_data(None, &GoDriverOutputDataV1::RawJson(raw.clone())).is_ok()
     );
@@ -1273,37 +1267,9 @@ fn typed_resource_preflight_and_complete_wrapper_bounds() {
         })
     };
     let i = input(&literals()[0]);
-    let small = make(String::new()).unwrap();
-    let overhead = project_with_error_data(&i, &small)
-        .unwrap()
-        .generated_events[0]
-        .publication_json
-        .len();
-    let room = MAX_EVENT_BYTES - overhead;
-    let text = format!("{}{}", "<".repeat(room / 6), "x".repeat(room % 6));
-    let edge = make(text.clone()).unwrap();
-    assert_eq!(
-        project_with_error_data(&i, &edge).unwrap().generated_events[0]
-            .publication_json
-            .len(),
-        MAX_EVENT_BYTES
-    );
-    assert_eq!(
-        project_with_error_data(&i, &make(format!("{text}x")).unwrap()).unwrap_err(),
-        TerminalError::EventOversize,
-        "complete typed wrapper+1"
-    );
-    let base = make(String::new()).unwrap().publication_json().len();
-    let room = MAX_EVENT_BYTES - base;
-    let text = format!("{}{}", "<".repeat(room / 6), "x".repeat(room % 6));
-    assert_eq!(
-        make(text.clone()).unwrap().publication_json().len(),
-        MAX_EVENT_BYTES
-    );
-    assert_eq!(
-        make(format!("{text}x")).unwrap_err(),
-        ErrorDataError::ErrorWireOversize
-    );
+    let edge = make("<".repeat(65536)).unwrap();
+    let projected = project_with_error_data(&i, &edge).unwrap();
+    assert!(projected.generated_events[0].publication_json.len() <= MAX_EVENT_BYTES);
     let too_large = vec![b' '; MAX_TERMINAL_BYTES + 1];
     assert_eq!(
         TerminalPayload::from_bytes(&too_large, &sha(&too_large), &binding()).unwrap_err(),

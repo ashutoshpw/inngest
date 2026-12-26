@@ -1,5 +1,5 @@
 use sdk_transport::{
-    sdk_http::SdkHttpResponse,
+    sdk_http::{MAX_SDK_RESPONSE_BODY_SIZE, SdkHttpResponse},
     sdk_response::{
         FailureClass, MAX_M2_OUTPUT_SIZE, ParsedOutput, SdkDisposition, SdkResponseError,
         StepErrorAction, decode,
@@ -372,7 +372,7 @@ fn profile_limits_and_unqualified_shapes_fail_closed() {
         failed.error,
         SdkResponseError::UnsupportedJsonRepresentation
     );
-    let failed = decode(response(206, &vec![b' '; 1024 * 1024 + 1])).unwrap_err();
+    let failed = decode(response(206, &vec![b' '; MAX_SDK_RESPONSE_BODY_SIZE + 1])).unwrap_err();
     assert_eq!(failed.error, SdkResponseError::ProfileSizeLimit);
     assert_eq!(failed.class(), FailureClass::Unrepresentable);
 }

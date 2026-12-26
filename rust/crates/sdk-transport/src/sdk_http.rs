@@ -18,7 +18,8 @@ mod diagnostics;
 pub use diagnostics::*;
 use diagnostics::{CaptureMode, DetailedProgress, InternalFailure};
 
-pub const MAX_SDK_RESPONSE_BODY_SIZE: usize = 1024 * 1024;
+/// Go `consts.MaxSDKResponseBodySize` (4 MiB input plus 4 MiB output).
+pub const MAX_SDK_RESPONSE_BODY_SIZE: usize = 8 * 1024 * 1024;
 /// Go: consts.MaxFunctionTimeout.
 const MAX_EXCHANGE: Duration = Duration::from_secs(2 * 60 * 60);
 /// Go: exechttp.Transport TLSHandshakeTimeout.

@@ -1,7 +1,7 @@
 -- Continue v2/capture2 ordinary, v3/capture7 error and v4/capture2 parallel
 -- plan Go-effect planning.
 -- Output is an opaque UTF-8 JSON string: never decode or rewrite its tokens.
-local MAX_PARALLEL_STEPS=100
+local MAX_PARALLEL_STEPS=1000
 local function plan_catalog(c)
   if c.v~=4 then return c.plan==nil end
   if type(c.plan)~='table' or #c.plan<1 or #c.plan>MAX_PARALLEL_STEPS or c.generated.run_at_ms~=nil or c.generated.hold_until_ms~=nil then return false end
@@ -18,7 +18,7 @@ end
 local md_fields={'id','status','debugger','runType','version','rv','ctx','die','sid','sat','schat','hasAI','state_size','event_size','step_count','metadata_size'}
 continue_catalog=function(e,w,sw,base)
   local c=w.continuation
-  if #KEYS~=31 or type(c)~='table' or (c.v~=2 and c.v~=3 and c.v~=4) or not str(c.opcode_id,1024) or #c.opcode_id==0 or not integer(c.negotiated_rv,-1,COUNTER) or not integer(c.metadata_delta,-MAX,MAX) or not str(e.semantic.saved_output,65536) or not str(e.semantic.prepared_successor,262144) or type(c.generated)~='table' or not positive_uuid(c.generated.group) or not hex(c.generated.span,16) or not hex(c.generated.trace,32) or c.generated.trace~=sw.generated.trace or not integer(c.generated.prepared_at_ms,315532800000,TIME_MAX) or c.generated.prepared_at_ms>=e.send_deadline_ms or (c.generated.run_at_ms~=nil and not integer(c.generated.run_at_ms,c.generated.prepared_at_ms,TIME_MAX)) or (c.generated.hold_until_ms~=nil and (c.generated.run_at_ms~=nil or not integer(c.generated.hold_until_ms,c.generated.prepared_at_ms,TIME_MAX))) or not ol_itemid(c.successor_id) or type(c.successor_args)~='table' or #c.successor_args~=14 or type(c.successor_keys)~='table' or #c.successor_keys~=22 then return false end
+  if #KEYS~=31 or type(c)~='table' or (c.v~=2 and c.v~=3 and c.v~=4) or not str(c.opcode_id,1024) or #c.opcode_id==0 or not integer(c.negotiated_rv,-1,COUNTER) or not integer(c.metadata_delta,-MAX,MAX) or not str(e.semantic.saved_output,4194304) or not str(e.semantic.prepared_successor,262144) or type(c.generated)~='table' or not positive_uuid(c.generated.group) or not hex(c.generated.span,16) or not hex(c.generated.trace,32) or c.generated.trace~=sw.generated.trace or not integer(c.generated.prepared_at_ms,315532800000,TIME_MAX) or c.generated.prepared_at_ms>=e.send_deadline_ms or (c.generated.run_at_ms~=nil and not integer(c.generated.run_at_ms,c.generated.prepared_at_ms,TIME_MAX)) or (c.generated.hold_until_ms~=nil and (c.generated.run_at_ms~=nil or not integer(c.generated.hold_until_ms,c.generated.prepared_at_ms,TIME_MAX))) or not ol_itemid(c.successor_id) or type(c.successor_args)~='table' or #c.successor_args~=14 or type(c.successor_keys)~='table' or #c.successor_keys~=22 then return false end
   if c.successor_args[1]~=e.semantic.prepared_successor or c.successor_args[2]~=c.successor_id or not plan_catalog(c) then return false end
   local id=w.identity
   local run,fn,account=id.runId,id.functionId,id.accountId
@@ -69,11 +69,11 @@ continue_snapshot=function(w)
   local stack=0
   if types[3][1]=='list' then stack=redis.call('LLEN',KEYS[16]) end
   local stack_rows={0,{}}
-  if stack>1000 then refusal='stack_bound'
+  if stack>10000 then refusal='stack_bound'
   elseif types[3][1]=='list' then
-    -- LLEN bounds this to Go's default 1,000-step profile. Every admitted
+    -- LLEN bounds this to Go's absolute 10,000-step profile. Every admitted
     -- writer bounds opcode IDs to 1,024 bytes; reject foreign rows explicitly.
-    local rows=redis.call('LRANGE',KEYS[16],0,999)
+    local rows=redis.call('LRANGE',KEYS[16],0,9999)
     local oversized=false
     for _,row in ipairs(rows) do if #row>1024 then refusal='stack_bound'; oversized=true end end
     if oversized then rows={} end
@@ -98,7 +98,7 @@ continue_snapshot=function(w)
     local t=types[i-13][1]; if t~='none' and t~='hash' then return false end
     return decimal(redis.call('HSTRLEN',KEYS[i],c.opcode_id))
   end
-  local e={v=w.continuation.v==3 and 7 or 2,md=md,metadata_fields=decimal(redis.call('HLEN',KEYS[13])),action=hget(14,c.opcode_id,65536),action_len=field_length(14),input=hget(15,c.opcode_id,65536),input_len=field_length(15),stack=decimal(stack),stack_rows=stack_rows,pending={decimal(scard),target==1},successor=successor,successor_members=members,run_members={#runrows,runrows},seen=stringvalue(18),peek=stringvalue(19),predecessor_seen=stringvalue(20),unsupported=unsupported,unsupported_counts={cardinality(24),cardinality(25),cardinality(29),cardinality(31)}}
+  local e={v=w.continuation.v==3 and 7 or 2,md=md,metadata_fields=decimal(redis.call('HLEN',KEYS[13])),action=hget(14,c.opcode_id,4194304),action_len=field_length(14),input=hget(15,c.opcode_id,4194304),input_len=field_length(15),stack=decimal(stack),stack_rows=stack_rows,pending={decimal(scard),target==1},successor=successor,successor_members=members,run_members={#runrows,runrows},seen=stringvalue(18),peek=stringvalue(19),predecessor_seen=stringvalue(20),unsupported=unsupported,unsupported_counts={cardinality(24),cardinality(25),cardinality(29),cardinality(31)}}
   e.refusal=refusal
   if c.v==4 then
     -- A batch only ever creates new items; none may already be queued.
@@ -220,7 +220,7 @@ owned_dequeue_plan=function(p,w,partition,global,accountpart,account,ready,scave
   return {partitionraw=partitionraw,global=global,accountpart=accountpart,account=account,scavenger=scavenger}
 end
 continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last)
-  local p=decode(captured,1048576)
+  local p=decode(captured,10485760)
   local capture=w.continuation.v==3 and 7 or 2
   if not p or p[1]~=capture or #p~=12 or type(p[12])~='table' or p[12].v~=capture then return nil end
   local x,c=p[12],w.continuation
@@ -252,7 +252,7 @@ continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last
     if pending then has_pending=save=='different' and false or (save=='new' and (pending-(x.pending[2] and 1 or 0)>0) or (save=='same' and pending>0)) end
     local action_type=p[2][14][1]
     local pending_type=p[2][17][1]
-    if (action_type~='hash' and action_type~='none') or not number(x.action_len,0,65536) or (save~='different' and pending_type~='set' and pending_type~='none') then
+    if (action_type~='hash' and action_type~='none') or not number(x.action_len,0,4194304) or (save~='different' and pending_type~='set' and pending_type~='none') then
       save='not_applied'; has_pending=cjson.null
     end
     local remaining=pending and pending-((save=='new' and x.pending[2]) and 1 or 0)
@@ -260,7 +260,7 @@ continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last
     -- other items of the batch must still exist to make progress.
     if remaining and remaining>0 and (save=='new' or save=='same') and run_count and run_count>=2 then gated=true
     elseif not remaining or remaining>0 then reason=reason or 'unsupported_pending_topology' end
-    if save=='new' and stack and stack>=1000 then reason=reason or 'stack_bound' end
+    if save=='new' and stack and stack>=10000 then reason=reason or 'stack_bound' end
   end
   local next_size=state_size and state_size+#out-(x.input and #x.input or 0)
   local next_metadata=metadata_size and metadata_size+math.max(c.metadata_delta,0)
@@ -455,7 +455,7 @@ continue_write=function(plan,e,w)
 end
 continue_matches=function(e,w,result)
   if not validresult(result) or result.result_version~=2 or not result.continuation then return false end
-  local p=decode(e.prestate,1048576)
+  local p=decode(e.prestate,10485760)
   if not p or p[1]~=(w.continuation.v==3 and 7 or 2) or not str(p[5],262144) then return false end
   local partition=decode(p[6])
   local started=type(p[7])=='table' and started_ms(p[7][2])

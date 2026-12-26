@@ -403,10 +403,9 @@ cut off at 20 s before. The service now calls any SDK address, as Go's dev and
 self-hosted servers do (`devserver.New`); `INGEST_SDK_PUBLIC_ONLY=1` refuses
 non-public ones.
 
-Differences: `use_api` requests have no API to fetch from until R019; the
-response limit is still 1 MiB; no trace headers; no httpv2 sync driver, so no
-`X-Inngest-Force-Step-Plan` header. Go sends `X-Inngest-Server-Kind` only on
-its own responses, not on SDK calls.
+Differences: `use_api` requests have no API to fetch from until R019; no trace
+headers; no httpv2 sync driver, so no `X-Inngest-Force-Step-Plan` header. Go
+sends `X-Inngest-Server-Kind` only on its own responses, not on SDK calls.
 
 TS e2e `--with-retry`: every case passed, including the new `slow-step` (25 s
 step) and `redirect` (308). In two full `cargo test` runs, at a machine load
@@ -440,10 +439,12 @@ is not written here, because the journaled dispatcher refuses an unknown status.
 Telemetry is accepted and sent nowhere. `bounded_snapshot_capacity_is_checked_before_continue`
 now refuses a state over the new limit, and continues one over 1 MiB.
 
-Still open: one step output is limited to 64 KiB (Go 4 MiB), a run to 256 steps
-(Go 1000) and a response to 1 MiB (R008 step 4). There is no
-`/v1/checkpoint` (R046), so TS SDK v4 spends about 1.7 s per `step.run` on
-retries of it unless `checkpointing: false`; `big-state` turns it off.
+R021 now restores Go's 4 MiB step output and SDK response bounds, the default
+1,000 step limit, the absolute 10,000 step limit, 32 MiB state accounting, and
+the per-function dev limit controls. Near-32 MiB finalizing capacity and
+latency still need a dedicated load check. There is no `/v1/checkpoint` (R046),
+so TS SDK v4 spends about 1.7 s per `step.run` retrying it unless
+`checkpointing: false`; `big-state` turns it off.
 
 ## 2026-12-26: R020 HTTP function invocation
 
@@ -458,3 +459,28 @@ Verification: invocation HTTP integration tests cover the unauthenticated
 positive path, exactly one run without a matching trigger, unknown targets,
 invalid timestamps and the stored invocation metadata. The 2026-12-26 strict
 workspace clippy and four-thread full workspace test run both pass.
+
+## 2026-12-26: R021 step, state and payload limits
+
+The Rust worker now uses Go's 4 MiB step output, 4 MiB SDK request and 8 MiB
+SDK response limits. Run step limits default to 1,000 and can be overridden
+per function; the worker's absolute saved-step bound is 10,000. State defaults
+to 32 MiB. The dev-only signed `/fn/step-limit` and `/fn/state-size-limit`
+routes retain the Go set/delete behavior and error bodies. A limit breach
+becomes the same standard step/state overflow error before the next SDK call is
+sent.
+
+Terminal projection and storage now admit those Go-sized outputs, including
+Go's HTML-escaped JSON expansion. Inbound event admission keeps its existing
+separate bound. The terminal record is capped at 80 MiB and its final events at
+32 MiB. A step-limit override above 10,000 still differs from Go's pre-run
+absolute-limit error path.
+
+Near-32 MiB state capacity and latency remain unverified. Native migration 17
+raises the stored operation payload ceiling; older binaries reject a database
+at version 17 and need to be upgraded with the Rust-compatible build.
+
+Verification on 2026-12-26: strict workspace clippy and
+`cargo +1.94.0 test --offline --workspace -- --test-threads=4` passed. The
+`sdk-transport` contract target passed 22/22 after updating its response-limit
+fixtures to 8 MiB.

@@ -16,7 +16,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::{
     AppState, REGISTRATION_BODY_LIMIT, accept_event, intake, invoke_api, readback, readiness,
-    rest_api, run_status, sdk_api, signals, sync,
+    rest_api, run_limit_api, run_status, sdk_api, signals, sync,
 };
 
 /// Go `headers.HeaderKeyServerKind`.
@@ -44,6 +44,20 @@ impl AppState {
             .route("/v1/runs/{run_id}/jobs", get(rest_api::get_run_jobs))
             .route("/v1/functions", get(rest_api::list_functions))
             .route("/v1/apps/{app_id}/functions", get(readback))
+            .merge(if self.server_kind == crate::ServerKind::Dev {
+                Router::new()
+                    .route(
+                        "/fn/step-limit",
+                        post(run_limit_api::set_step).delete(run_limit_api::remove_step),
+                    )
+                    .route(
+                        "/fn/state-size-limit",
+                        post(run_limit_api::set_state_size)
+                            .delete(run_limit_api::remove_state_size),
+                    )
+            } else {
+                Router::new()
+            })
             .route_layer(middleware::from_fn_with_state(
                 self.clone(),
                 require_signing_key,

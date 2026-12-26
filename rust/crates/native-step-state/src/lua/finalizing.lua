@@ -37,14 +37,14 @@ end
 finalizing_record_matches=function(w)
   local t=w.finalizing
   if not t then return false end
-  local raw=bounded_hget(KEYS[1],'term',2097152)
+  local raw=bounded_hget(KEYS[1],'term',83886080)
   if not raw or redis.sha1hex(raw)~=t.sha1 or bounded_hget(KEYS[1],'term_sha',64)~=t.sha256 or bounded_hget(KEYS[1],'fin_at',16)~=decimal(t.finished_at_ms) then return false end
-  local p=decode(raw,2097152)
+  local p=decode(raw,83886080)
   return p and p.v==1 and p.metadata_identifier==w.metadata_id and p.finished_at_ms==t.finished_at_ms and same_source(p.source,w.source_facts)
 end
 finalizing_snapshot=function(w)
   if not finalizing_record_matches(w) then return nil end
-  local terminal={bounded_hget(KEYS[1],'term',2097152),bounded_hget(KEYS[1],'term_sha',64),bounded_hget(KEYS[1],'fin_at',16),bounded_hget(KEYS[1],'op:'..w.id,65536)}
+  local terminal={bounded_hget(KEYS[1],'term',83886080),bounded_hget(KEYS[1],'term_sha',64),bounded_hget(KEYS[1],'fin_at',16),bounded_hget(KEYS[1],'op:'..w.id,65536)}
   if terminal[4]~=false then return nil end
   if w.kind~='finalize_cleanup' then return terminal end
   local expected={'string','hash','hash','list','set','hash','hash','hash','string','zset','hash','hash','zset','zset','zset','zset','zset','zset','string','zset','string','list','zset','set'}
@@ -71,7 +71,7 @@ finalizing_snapshot=function(w)
       return redis.call('GET',KEYS[i])
     end
     local count=redis.call(t=='hash' and 'HLEN' or (t=='list' and 'LLEN' or 'SCARD'),KEYS[i])
-    if count>1000 then return nil end
+    if count>10000 then return nil end
     local rows={}
     if t=='hash' then
       local fields=redis.call('HKEYS',KEYS[i]);table.sort(fields)
@@ -117,7 +117,7 @@ finalizing_snapshot=function(w)
   local heads={}
   for _,i in ipairs({4,6,9}) do local rows=redis.call('ZRANGE',KEYS[i],0,1,'WITHSCORES');for _,v in ipairs(rows) do if #v>128 then return nil end end;heads[#heads+1]={#rows,rows} end
   local count=redis.call('ZCARD',KEYS[10])
-  if count<1 or count>101 then return nil end
+  if count<1 or count>1000 then return nil end
   local rows=redis.call('ZRANGE',KEYS[10],0,-1,'WITHSCORES')
   for _,v in ipairs(rows) do if #v>128 then return nil end end
   local found=false

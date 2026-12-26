@@ -9,6 +9,7 @@ pub const MAX_RAW_SNAPSHOT_BYTES: usize = crate::DEFAULT_MAX_STATE + 1024 * 1024
 pub const MAX_PRESTATE_BYTES: usize = 2 * MAX_RAW_SNAPSHOT_BYTES + 8 * 1024 * 1024;
 pub const MAX_OPERATION_BYTES: usize = 2 * MAX_PRESTATE_BYTES + 24 * 1024 * 1024;
 pub const MAX_FIELD_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TERMINAL_MUTATION_BYTES: usize = 2 * crate::terminal::MAX_TERMINAL_BYTES + 1024 * 1024;
 const MAX_MS: i64 = (1_i64 << 53) - 1;
 #[derive(Debug, PartialEq, Eq)]
 pub enum OperationError {
@@ -155,11 +156,16 @@ impl StoredOperation {
         {
             return Err(OperationError::InvalidEnvelope);
         }
+        let mutation_limit = if envelope.kind == OperationKind::TerminalIntent {
+            MAX_TERMINAL_MUTATION_BYTES
+        } else {
+            MAX_FIELD_BYTES
+        };
         for (raw, limit) in [
             (Some(envelope.prestate.as_str()), MAX_PRESTATE_BYTES),
             (semantic.expected_owner.as_deref(), MAX_FIELD_BYTES),
             (Some(semantic.predecessor_lineage.as_str()), MAX_FIELD_BYTES),
-            (Some(semantic.mutation.as_str()), MAX_FIELD_BYTES),
+            (Some(semantic.mutation.as_str()), mutation_limit),
         ] {
             let Some(raw) = raw else { continue };
             // Validate syntax without rewriting any whitespace, escapes, numeric

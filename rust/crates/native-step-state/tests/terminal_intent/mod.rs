@@ -118,7 +118,10 @@ fn state_raw_charge(c: &mut redis::Connection) -> usize {
             "hash" => {
                 let mut fields: Vec<String> = redis::cmd("HKEYS").arg(key).query(c).unwrap();
                 fields.sort();
-                assert!(fields.len() <= 1000, "hash cardinality");
+                assert!(
+                    fields.len() <= native_step_state::MAX_STEP_COUNT,
+                    "hash cardinality"
+                );
                 for field in fields {
                     assert!(field.len() <= 1024, "hash field size");
                     let value_len: usize =
@@ -128,7 +131,10 @@ fn state_raw_charge(c: &mut redis::Connection) -> usize {
             }
             "list" => {
                 let count: usize = redis::cmd("LLEN").arg(key).query(c).unwrap();
-                assert!(count <= 1000, "list cardinality");
+                assert!(
+                    count <= native_step_state::MAX_STEP_COUNT,
+                    "list cardinality"
+                );
                 for n in 0..count {
                     let value: String = redis::cmd("LINDEX").arg(key).arg(n).query(c).unwrap();
                     assert!(value.len() <= 1024, "list value size");

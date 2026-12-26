@@ -19,7 +19,7 @@ if not typed(KEYS[2],'string') or not typed(KEYS[3],'hash') or not typed(KEYS[4]
 -- This profile has no legacy per-event list or defers.
 for i=8,11 do if redis.call('EXISTS',KEYS[i])~=0 then return {} end end
 -- Outstanding steps of a parallel batch (Go SavePending).
-if redis.call('SCARD',KEYS[7])>128 then return {} end
+if redis.call('SCARD',KEYS[7])>1000 then return {} end
 local pending=redis.call('SMEMBERS',KEYS[7])
 for _,id in ipairs(pending) do if #id>1024 or not charge(#id) then return {} end end
 local eventlen=redis.call('STRLEN',KEYS[2])
@@ -39,11 +39,12 @@ local function hash(k,maxcount,maxvalue)
   return result
 end
 local metadata=hash(KEYS[4],32,65536)
-local actions=hash(KEYS[3],256,65536)
-local inputs=hash(KEYS[6],256,65536)
+-- Go's absolute limit permits 10,000 sequential steps; parallel plans stay at 1,000.
+local actions=hash(KEYS[3],10000,4194304)
+local inputs=hash(KEYS[6],10000,4194304)
 if not metadata or not actions or not inputs then return {} end
 local count=redis.call('LLEN',KEYS[5])
-if count>256 then return {} end
+if count>10000 then return {} end
 local stack={}
 for i=0,count-1 do
   local value=redis.call('LINDEX',KEYS[5],i)

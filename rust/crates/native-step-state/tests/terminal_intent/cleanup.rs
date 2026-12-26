@@ -843,12 +843,17 @@ fn t3_actual_escaped_outer_and_existing_collection_profile_bounds_are_readonly()
                         .unwrap();
                 }
                 "hash_cardinality" => {
-                    for n in 0..1001 {
+                    for n in 0..=native_step_state::MAX_STEP_COUNT {
                         let _: usize = c.hset(&keys[2], n, "null").unwrap();
                     }
                 }
                 "stack_cardinality" => {
-                    let _: usize = c.rpush(&keys[4], vec!["opcode"; 1001]).unwrap();
+                    let _: usize = c
+                        .rpush(
+                            &keys[4],
+                            vec!["opcode"; native_step_state::MAX_STEP_COUNT + 1],
+                        )
+                        .unwrap();
                 }
                 _ => unreachable!(),
             }

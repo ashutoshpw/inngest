@@ -1360,36 +1360,30 @@ async fn diagnostics_q2_real_partial_head_empty_and_nonempty_body() {
 #[tokio::test]
 async fn diagnostics_q3_actual_overcap_count_is_not_declared_length() {
     let client = SdkHttpClient::new(AddressPolicy::AllowLoopback);
-    let failure = actual_body_failure(
-        &client,
-        "",
-        &vec![b'x'; 1048577],
-        8388609,
-        "",
-        "$trigger",
-        true,
-    )
-    .await
-    .unwrap();
+    let body = vec![b'x'; MAX_SDK_RESPONSE_BODY_SIZE + 1];
+    let declared_length = body.len();
+    let failure = actual_body_failure(&client, "", &body, declared_length, "", "$trigger", true)
+        .await
+        .unwrap();
     assert_eq!(failure.legacy_code(), SdkHttpError::ResponseTooLarge);
     let facts = failure.diagnostics();
     assert_eq!(facts.origin, FailureOrigin::BodyLimit);
     assert_eq!(facts.engine, None);
     assert_eq!(
         facts.head.unwrap().declared_content_length.value,
-        Some(8388609)
+        Some(declared_length as u64)
     );
     assert_eq!(
-        facts.body.observed_at_least, 1048577,
+        facts.body.observed_at_least, declared_length as u64,
         "actual returned chunks, not declared length"
     );
-    assert!(facts.body.accepted_prefix_bytes <= 1048576);
+    assert!(facts.body.accepted_prefix_bytes <= MAX_SDK_RESPONSE_BODY_SIZE as u64);
     assert_eq!(
         facts.body.accepted_prefix_bytes + facts.body.returned_chunk_bytes.unwrap(),
-        1048577
+        declared_length as u64
     );
     assert!(facts.body.limit_exceeded && !facts.body.complete);
-    assert_eq!(facts.body.private_prefix, Availability::ExactPrivate);
+    assert_eq!(facts.body.private_prefix, Availability::OverLimit);
 }
 
 #[tokio::test]
@@ -1614,7 +1608,7 @@ async fn protocol_failure(
     result
 }
 
-const PROTOCOL_V1_JSON: &str = r#"{"v":1,"legacy_code":"RequestFailed","origin":"EngineErr","site":"SendAwait","last_observed":"BeforeHead","engine":{"builder":false,"redirect":false,"status_error":false,"request":true,"body":false,"decode":false,"upgrade":false,"status":null,"error_url_present":true,"connect":"UnboundedPublicTraversal","timeout":"UnboundedPublicTraversal","dns":"UnboundedPublicTraversal"},"chain":{"nodes":[{"kind":"ReqwestRoot","io_kind":null,"raw_os_error":null},{"kind":"OtherSource","io_kind":null,"raw_os_error":null},{"kind":"OtherSource","io_kind":null,"raw_os_error":null},null,null,null,null,null],"len":3,"termination":"End"},"reported_tls":"NotInspectedV1","reported_protocol":"NotInspectedV1","request":{"method":"Post","prepared_target":"ExactPrivate","request_binding":"ExactPrivate"},"head":null,"body":{"accepted_prefix_bytes":0,"returned_chunk_bytes":null,"observed_at_least":0,"complete":false,"response_limit":1048576,"limit_exceeded":false,"private_prefix":"Unavailable"},"coverage":{"request":"CompleteForThisV1","header":"Unavailable","source_chain":"CompleteForThisV1","body_prefix":"Unavailable"},"response_err":"NotProducedByThisOwner"}"#;
+const PROTOCOL_V1_JSON: &str = r#"{"v":1,"legacy_code":"RequestFailed","origin":"EngineErr","site":"SendAwait","last_observed":"BeforeHead","engine":{"builder":false,"redirect":false,"status_error":false,"request":true,"body":false,"decode":false,"upgrade":false,"status":null,"error_url_present":true,"connect":"UnboundedPublicTraversal","timeout":"UnboundedPublicTraversal","dns":"UnboundedPublicTraversal"},"chain":{"nodes":[{"kind":"ReqwestRoot","io_kind":null,"raw_os_error":null},{"kind":"OtherSource","io_kind":null,"raw_os_error":null},{"kind":"OtherSource","io_kind":null,"raw_os_error":null},null,null,null,null,null],"len":3,"termination":"End"},"reported_tls":"NotInspectedV1","reported_protocol":"NotInspectedV1","request":{"method":"Post","prepared_target":"ExactPrivate","request_binding":"ExactPrivate"},"head":null,"body":{"accepted_prefix_bytes":0,"returned_chunk_bytes":null,"observed_at_least":0,"complete":false,"response_limit":8388608,"limit_exceeded":false,"private_prefix":"Unavailable"},"coverage":{"request":"CompleteForThisV1","header":"Unavailable","source_chain":"CompleteForThisV1","body_prefix":"Unavailable"},"response_err":"NotProducedByThisOwner"}"#;
 
 use sdk_transport::sdk_http::{
     HyperProtocolCoverageV2, HyperProtocolFactsV2, MAX_SDK_DIAGNOSTICS_V2_JSON_SIZE,

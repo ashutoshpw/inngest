@@ -17,7 +17,7 @@ policy (`AllowPrivate` as in Go's dev and self-hosted server, `PublicOnly`, or
 to two hours. Redirects are followed as Go follows them, at most 60, with the
 address policy applied to each hop. Cancelling a call drops its future.
 Requests over 4 MiB are sent with `use_api`; decoded response bodies are capped
-at 1 MiB (Go: 8 MiB).
+at 8 MiB, matching Go.
 
 ## Tests
 

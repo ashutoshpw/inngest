@@ -19,9 +19,16 @@ pub use projection::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const MAX_FINISH_BYTES: usize = 64 * 1024;
-pub const MAX_EVENT_BYTES: usize = 256 * 1024;
-pub const MAX_TERMINAL_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_FINISH_BYTES: usize = crate::MAX_STEP_OUTPUT;
+/// A 4 MiB Go step output can expand to six bytes per byte when Go's JSON
+/// encoder escapes HTML-sensitive characters, plus the surrounding event.
+pub const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
+/// Input-event admission keeps its existing bound; it is separate from events
+/// generated while finalizing a run, which can carry a full Go step output.
+pub const MAX_SCHEDULE_EVENT_BYTES: usize = 256 * 1024;
+/// Terminal records can contain both finished and failed events, each with a
+/// worst-case HTML-escaped 4 MiB output, plus the raw output and envelope.
+pub const MAX_TERMINAL_BYTES: usize = 80 * 1024 * 1024;
 pub const MAX_INTERNAL_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_INTERNAL_WITNESS_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SDK_REQUEST_BYTES: usize = 1024 * 1024;

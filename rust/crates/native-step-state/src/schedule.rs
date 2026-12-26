@@ -146,7 +146,7 @@ impl ScheduleSource {
         match self {
             Self::PublicV1(s) => s.to_bytes(),
             Self::InternalV2(s) => {
-                if s.event_json.len() > crate::terminal::MAX_EVENT_BYTES {
+                if s.event_json.len() > crate::terminal::MAX_SCHEDULE_EVENT_BYTES {
                     return Err(ScheduleError::InvalidSource);
                 }
                 s.to_bytes().map_err(invalid)
