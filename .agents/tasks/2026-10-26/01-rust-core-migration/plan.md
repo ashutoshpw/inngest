@@ -69,4 +69,5 @@ Detail and current status are in the [roadmap](references/full-rust-backend-road
 - [Behavior and persistence contracts](references/behavior-contracts.md) — observable Go behaviour to preserve; a porting checklist.
 - [R022 CLI scope](references/r022-cli-scope.md) — accepted command, flag, and validation boundaries for the Rust CLI.
 - [R023 config scope](references/r023-config-scope.md) — Go config precedence, discovery, defaults, and Rust environment compatibility.
+- [R024 test API scope](references/r024-test-api-scope.md) — test routes, timing flags, and safe reset/pause boundaries.
 - [Status](status.md) — one dated note per ported feature, newest first.
