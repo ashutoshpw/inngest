@@ -324,15 +324,23 @@ fn budgets_count_go_wrappers_escaping_and_complete_outer_operation() {
     e.semantic.mutation = String::from_utf8(p.as_bytes().into()).unwrap();
     e.prestate = "\"\"".into();
     let overhead = p.check_operation_budget(&e).unwrap();
-    e.prestate = format!("\"{}\"", "x".repeat(4 * 1024 * 1024 - overhead));
-    assert_eq!(p.check_operation_budget(&e).unwrap(), 4 * 1024 * 1024);
+    e.prestate = format!(
+        "\"{}\"",
+        "x".repeat(native_step_state::operation::MAX_OPERATION_BYTES - overhead)
+    );
+    assert_eq!(
+        p.check_operation_budget(&e).unwrap(),
+        native_step_state::operation::MAX_OPERATION_BYTES
+    );
     e.prestate.insert(1, 'x');
     assert_eq!(
         p.check_operation_budget(&e).unwrap_err(),
         TerminalError::OperationOversize
     );
-    e.prestate = serde_json::to_string(&"\"".repeat(1_100_000)).unwrap();
-    assert!(e.prestate.len() < 4 * 1024 * 1024);
+    e.prestate =
+        serde_json::to_string(&"\"".repeat(native_step_state::operation::MAX_OPERATION_BYTES / 4))
+            .unwrap();
+    assert!(e.prestate.len() < native_step_state::operation::MAX_OPERATION_BYTES);
     assert_eq!(
         p.check_operation_budget(&e).unwrap_err(),
         TerminalError::OperationOversize

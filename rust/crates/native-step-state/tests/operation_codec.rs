@@ -54,20 +54,70 @@ fn canonical_storage_bytes_preserve_opaque_tokens_and_reject_other_wire_identiti
 
 #[test]
 fn operation_cap_counts_the_complete_encoded_envelope_including_escaping() {
-    let mut e: StorageEnvelopeV1 =
+    assert_eq!(MAX_RAW_SNAPSHOT_BYTES, 34_603_008);
+    assert_eq!(MAX_PRESTATE_BYTES, 77_594_624);
+    assert_eq!(MAX_OPERATION_BYTES, 180_355_072);
+    assert_eq!(MAX_FIELD_BYTES, 4 * 1024 * 1024);
+    let fixture: StorageEnvelopeV1 =
         serde_json::from_slice(include_bytes!("fixtures/operation-storage-v1.json")).unwrap();
-    e.prestate = "\"\"".into();
-    let overhead = StoredOperation::new(e.clone()).unwrap().as_bytes().len();
-    e.prestate = format!("\"{}\"", "x".repeat(MAX_OPERATION_BYTES - overhead));
-    assert_eq!(
-        StoredOperation::new(e.clone()).unwrap().as_bytes().len(),
-        4_194_304
-    );
+    let mut e = fixture.clone();
+    // Raw prestate keeps its own ceiling; the serialized outer cap is separate.
+    e.prestate = format!("\"{}\"", "x".repeat(MAX_PRESTATE_BYTES - 2));
+    assert_eq!(e.prestate.len(), MAX_PRESTATE_BYTES);
+    assert!(StoredOperation::new(e.clone()).is_ok());
     e.prestate.insert(1, 'x');
-    assert!(StoredOperation::new(e.clone()).is_err());
-    // A smaller raw token can still overflow after its quotes/backslashes are
-    // escaped inside the outer envelope; raw token length is not the cap.
-    e.prestate = serde_json::to_string(&"\"".repeat(1_100_000)).unwrap();
-    assert!(e.prestate.len() < MAX_OPERATION_BYTES);
-    assert!(StoredOperation::new(e).is_err());
+    assert_eq!(
+        StoredOperation::new(e.clone()).unwrap_err(),
+        OperationError::InvalidEnvelope
+    );
+    // Non-prestate fields keep the old 4 MiB raw ceiling.
+    for field in [
+        "expected_owner",
+        "predecessor_lineage",
+        "mutation",
+        "saved_output",
+        "prepared_successor",
+    ] {
+        let mut f = fixture.clone();
+        let token = escaped_token(MAX_FIELD_BYTES + 2);
+        match field {
+            "expected_owner" => f.semantic.expected_owner = Some(token),
+            "predecessor_lineage" => f.semantic.predecessor_lineage = token,
+            "mutation" => f.semantic.mutation = token,
+            "saved_output" => f.semantic.saved_output = Some(token),
+            "prepared_successor" => f.semantic.prepared_successor = Some(token),
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                StoredOperation::new(f),
+                Err(OperationError::InvalidEnvelope)
+            ),
+            "{field}"
+        );
+    }
+    // A smaller raw token can still overflow the complete outer envelope after
+    // escaping; field length alone is not the outer wire cap.
+    e.prestate = escaped_token(MAX_PRESTATE_BYTES);
+    e.semantic.mutation = escaped_token(MAX_FIELD_BYTES);
+    e.semantic.predecessor_lineage = escaped_token(MAX_FIELD_BYTES);
+    e.semantic.saved_output = Some(escaped_token(MAX_FIELD_BYTES));
+    e.semantic.prepared_successor = Some(escaped_token(MAX_FIELD_BYTES));
+    assert_eq!(
+        StoredOperation::new(e).unwrap_err(),
+        OperationError::InvalidEnvelope
+    );
+}
+
+fn escaped_token(len: usize) -> String {
+    assert!(len >= 2 && len.is_multiple_of(2));
+    let mut token = String::with_capacity(len);
+    token.push('"');
+    for _ in 0..(len - 2) / 2 {
+        token.push_str("\\\"");
+    }
+    token.push('"');
+    assert_eq!(token.len(), len);
+    assert!(serde_json::from_str::<serde_json::Value>(&token).is_ok());
+    token
 }

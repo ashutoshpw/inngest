@@ -2041,8 +2041,10 @@ pub fn first_claim_envelope_bound(
     let mutation_bytes = serde_json::to_vec(&mutation)
         .map_err(|_| OperationError::InvalidEnvelope)?
         .len();
+    // First claims are non-finalizing; keep their complete outer envelope bound
+    // at the 4 MiB bounded-field ceiling even though finalizing operations grow.
     let bound = source_bytes + lineage_bytes + mutation_bytes + 2 * 1024 * 1024 + 16 * 1024;
-    if bound > operation::MAX_OPERATION_BYTES {
+    if bound > operation::MAX_FIELD_BYTES {
         return Err(OperationError::InvalidEnvelope);
     }
     Ok(bound)

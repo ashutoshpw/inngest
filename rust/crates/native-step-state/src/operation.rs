@@ -5,7 +5,10 @@ use crate::schedule::ScheduleSource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-pub const MAX_OPERATION_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RAW_SNAPSHOT_BYTES: usize = crate::DEFAULT_MAX_STATE + 1024 * 1024;
+pub const MAX_PRESTATE_BYTES: usize = 2 * MAX_RAW_SNAPSHOT_BYTES + 8 * 1024 * 1024;
+pub const MAX_OPERATION_BYTES: usize = 2 * MAX_PRESTATE_BYTES + 24 * 1024 * 1024;
+pub const MAX_FIELD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MS: i64 = (1_i64 << 53) - 1;
 #[derive(Debug, PartialEq, Eq)]
 pub enum OperationError {
@@ -152,20 +155,16 @@ impl StoredOperation {
         {
             return Err(OperationError::InvalidEnvelope);
         }
-        for raw in [
-            Some(envelope.prestate.as_str()),
-            semantic.expected_owner.as_deref(),
-            Some(semantic.predecessor_lineage.as_str()),
-            Some(semantic.mutation.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for (raw, limit) in [
+            (Some(envelope.prestate.as_str()), MAX_PRESTATE_BYTES),
+            (semantic.expected_owner.as_deref(), MAX_FIELD_BYTES),
+            (Some(semantic.predecessor_lineage.as_str()), MAX_FIELD_BYTES),
+            (Some(semantic.mutation.as_str()), MAX_FIELD_BYTES),
+        ] {
+            let Some(raw) = raw else { continue };
             // Validate syntax without rewriting any whitespace, escapes, numeric
             // spelling or object order. Binary/corrupt observations fail closed.
-            if raw.len() > MAX_OPERATION_BYTES
-                || serde_json::from_str::<serde_json::Value>(raw).is_err()
-            {
+            if raw.len() > limit || serde_json::from_str::<serde_json::Value>(raw).is_err() {
                 return Err(OperationError::InvalidEnvelope);
             }
         }
@@ -179,7 +178,7 @@ impl StoredOperation {
         .flatten()
         {
             let b = raw.as_bytes();
-            if b.len() > MAX_OPERATION_BYTES
+            if b.len() > MAX_FIELD_BYTES
                 || !crate::json::end(b, 0).is_ok_and(|end| crate::json::skip(b, end) == b.len())
             {
                 return Err(OperationError::InvalidEnvelope);

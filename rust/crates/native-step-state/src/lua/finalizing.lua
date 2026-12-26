@@ -60,7 +60,7 @@ finalizing_snapshot=function(w)
   -- Pending steps (18) are legal: a request of a parallel batch can fail while
   -- others are outstanding; checked against the run index below.
   for _,i in ipairs({19,20,21,32,34,35,37}) do if redis.call('EXISTS',KEYS[i])~=0 then return nil end end
-  local budget=4194304
+  local budget=34603008
   local function consume(n) budget=budget-n;return budget>=0 end
   local function content(i,t)
     local actual=redis.call('TYPE',KEYS[i]).ok
@@ -142,7 +142,7 @@ finalizing_snapshot=function(w)
   return {terminal,state,queue},types
 end
 cleanup_plan=function(e,w,sw,state,item,raw,started,partition,captured)
-  local p=decode(captured,4194304)
+  local p=decode(captured,77594624)
   if not p or p[1]~=5 or type(p[12])~='table' or #p[12]~=3 or not w.cleanup then return nil end
   local function score(s) local n=tonumber(s);if not n or n~=n or n<=0 or n>MAX then return nil end;return n end
   local global,accountpart,account=score(p[8][4]),score(p[8][6]),score(p[8][5])
@@ -194,7 +194,7 @@ cleanup_write=function(plan,w)
 end
 cleanup_matches=function(e,w,result)
   if not validresult(result) or not result.cleanup or not same_terminal(result.terminal,w.finalizing) then return false end
-  local p=decode(e.prestate,4194304)
+  local p=decode(e.prestate,77594624)
   local item=p and decode(p[5]);local partition=p and decode(p[6]);local started=p and type(p[7])=='table' and started_ms(p[7][2])
   if not item or not partition or not started then return false end
   local plan=cleanup_plan(e,w,nil,w.expected,item,p[5],started,partition,e.prestate)

@@ -881,13 +881,27 @@ mod tests {
                 );
             }
             for (name, sql) in schema {
+                // Migration 17 rebuilds this table solely to raise the
+                // operation envelope limit for large Go run state.
+                let expected_sql = if name == "native_operation_intents" {
+                    sql.replace(
+                        "CREATE TABLE native_operation_intents",
+                        "CREATE TABLE \"native_operation_intents\"",
+                    )
+                    .replace(
+                        "length(operation_payload) BETWEEN 1 AND 4194304",
+                        "length(operation_payload) BETWEEN 1 AND 180355072",
+                    )
+                } else {
+                    sql
+                };
                 assert_eq!(
                     sqlx::query_scalar::<_, String>("SELECT sql FROM sqlite_master WHERE name=?")
                         .bind(name)
                         .fetch_one(&mut *c)
                         .await
                         .unwrap(),
-                    sql
+                    expected_sql
                 );
             }
             let after: Vec<(i64, String)> = sqlx::query_as(

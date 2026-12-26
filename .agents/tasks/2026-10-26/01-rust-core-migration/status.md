@@ -413,3 +413,34 @@ step) and `redirect` (308). In two full `cargo test` runs, at a machine load
 above 35, `internal_sources::complete_sql_evidence_utf8_...` answered 503 (the
 read has a 500 ms deadline, `run_status::READ_TIMEOUT`, not changed here); it
 passed in the other full runs, alone, and in the whole `owned_sdk` target.
+
+## 2026-12-25: R019 SDK large-payload and v0 run routes
+
+`sdk_api` serves Go `coreapi`'s `GET /v0/runs/{id}/batch|actions`,
+`DELETE /v0/runs/{id}` and `POST /v0/telemetry` behind the signing key, reading
+the run's state in Go's key layout. Missing state is a 410, as Go's. The state
+and operation bounds now allow Go's 32 MiB run-state limit; verification covers
+4.4 MiB end to end and a 5 MiB cleanup snapshot. Near-limit capacity and
+latency remain unverified.
+
+`/actions` preserves Go's legacy wire encoding for input-only steps: the
+wrapped input bytes are returned as base64 strings; completed outputs are
+returned as decoded JSON values.
+
+Stored JSON for `/batch` and `/actions` now follows Go's 10,000-level nesting
+limit and replacement of invalid UTF-8 / unpaired surrogate data. Verification
+on 2026-12-26: `cargo +1.94.0 fmt --all -- --check`, strict workspace clippy,
+`cargo +1.94.0 test --offline --workspace -- --test-threads=4`, and the full
+TypeScript SDK e2e suite all pass. The unrestricted-parallel workspace run
+first hit timing failures under load; the four-thread run passed.
+
+As in Go, `DELETE /v0/runs/{id}` answers 204 and the run goes on: Go writes
+`status = Cancelled` into the state and its executor never reads it. The status
+is not written here, because the journaled dispatcher refuses an unknown status.
+Telemetry is accepted and sent nowhere. `bounded_snapshot_capacity_is_checked_before_continue`
+now refuses a state over the new limit, and continues one over 1 MiB.
+
+Still open: one step output is limited to 64 KiB (Go 4 MiB), a run to 256 steps
+(Go 1000) and a response to 1 MiB (R008 step 4). There is no
+`/v1/checkpoint` (R046), so TS SDK v4 spends about 1.7 s per `step.run` on
+retries of it unless `checkpointing: false`; `big-state` turns it off.

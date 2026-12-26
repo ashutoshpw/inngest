@@ -3,7 +3,8 @@
 -- Fixed witness-derived keys, bounded counts and length checks BEFORE returning
 -- any source bytes. No SCAN, writes, receipt construction or lease checker.
 if #KEYS~=12 or #ARGV~=1 or #ARGV[1]>13 then return {} end
-local budget=1048576
+-- owned_sdk.rs MAX_STATE: Go's 32 MiB state limit plus 1 MiB.
+local budget=34603008
 local function charge(n)
   budget=budget-n
   return budget>=0

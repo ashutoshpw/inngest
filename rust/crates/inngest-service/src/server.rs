@@ -16,7 +16,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::{
     AppState, REGISTRATION_BODY_LIMIT, accept_event, intake, readback, readiness, rest_api,
-    run_status, signals, sync,
+    run_status, sdk_api, signals, sync,
 };
 
 /// Go `headers.HeaderKeyServerKind`.
@@ -32,6 +32,11 @@ impl AppState {
             .route("/fn/remove", delete(sync::remove_app))
             .route("/native/v1/runs/{run_id}", get(run_status::read))
             .route("/v1/signals", post(signals::receive))
+            // Go coreapi, mounted at /v0.
+            .route("/v0/runs/{run_id}", delete(sdk_api::cancel))
+            .route("/v0/runs/{run_id}/batch", get(sdk_api::batch))
+            .route("/v0/runs/{run_id}/actions", get(sdk_api::actions))
+            .route("/v0/telemetry", post(sdk_api::telemetry))
             .route("/v1/events", get(rest_api::list_events))
             .route("/v1/events/{event_id}", get(rest_api::get_event))
             .route("/v1/events/{event_id}/runs", get(rest_api::event_runs))

@@ -19,7 +19,8 @@ cron = "=0.16.0"
 getrandom = "=0.4.3"
 redis = { version = "=1.8.0", default-features = false, features = ["script", "tls-rustls-insecure", "tokio-comp", "tokio-rustls-comp"] }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value"] }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_stacker = "=0.1.14"
 sha2 = "=0.10.9"
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "sqlite"] }
 subtle = "=2.6.1"

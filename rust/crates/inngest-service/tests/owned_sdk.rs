@@ -352,9 +352,12 @@ impl Fixture {
 
 #[tokio::test]
 async fn bounded_snapshot_capacity_is_checked_before_continue() {
-    for (mode, count, length, should_fit) in [
-        ("two-step-small", 15, 61_000, true),
-        ("two-step-big", 17, 60_000, false),
+    // `added` is what the run's state_size grows by. Go's limit is 32 MiB
+    // (consts.DefaultMaxStateSizeLimit); a state over 1 MiB fits.
+    for (mode, count, length, added, should_fit) in [
+        ("two-step-small", 15, 61_000, 15 * 61_000, true),
+        ("two-step-small", 70, 60_000, 70 * 60_000, true),
+        ("two-step-big", 17, 60_000, 34 * 1024 * 1024, false),
     ] {
         let fixture = Fixture::start(mode).await;
         let dispatcher = fixture.dispatcher().await;
@@ -393,7 +396,7 @@ async fn bounded_snapshot_capacity_is_checked_before_continue() {
         pipe.cmd("HINCRBY")
             .arg(&metadata)
             .arg("state_size")
-            .arg(count * length)
+            .arg(added)
             .ignore();
         pipe.query_async::<()>(&mut fixture.store.connection().await)
             .await

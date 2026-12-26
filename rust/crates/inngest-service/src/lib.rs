@@ -25,6 +25,7 @@ mod rest_api;
 mod run_status;
 pub mod schedule_dispatch;
 pub mod schedule_store;
+mod sdk_api;
 mod server;
 mod signals;
 mod singleton;

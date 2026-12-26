@@ -245,7 +245,7 @@ fn validate_evidence(
         || proof.send_deadline_ms != e.send_deadline_ms
         || !(0..=MAX_MS).contains(&proof.observed_at_ms)
         || proof.evidence.is_empty()
-        || proof.evidence.len() > MAX_OPERATION_BYTES
+        || proof.evidence.len() > crate::internal_source::MAX_MATCH_EVIDENCE_BYTES
     {
         return Err(StoreError::InvalidProof);
     }
@@ -292,9 +292,9 @@ fn decode(row: SqliteRow) -> Result<OperationSnapshot, StoreError> {
             _ => {
                 revision != 1
                     || halt.is_some()
-                    || evidence
-                        .as_ref()
-                        .is_none_or(|v| v.is_empty() || v.len() > MAX_OPERATION_BYTES)
+                    || evidence.as_ref().is_none_or(|v| {
+                        v.is_empty() || v.len() > crate::internal_source::MAX_MATCH_EVIDENCE_BYTES
+                    })
             }
         }
     {
@@ -566,7 +566,7 @@ async fn read_pending(
     if rows.len() >= PENDING_SCAN_LIMIT as usize {
         return Err(StoreError::PendingOverflow);
     }
-    // Check the small ID inventory before loading a possibly 4 MiB payload.
+    // Check the small ID inventory before loading a possibly large payload.
     if rows.len() > 1 {
         return Err(StoreError::InvalidSnapshot);
     }
@@ -612,7 +612,9 @@ pub(crate) async fn load_snapshot(
     if kind != "blob"
         || !(1..=MAX_OPERATION_BYTES as i64).contains(&len)
         || !matches!(evidence_kind.as_str(), "blob" | "null")
-        || evidence_len.is_some_and(|n| !(1..=MAX_OPERATION_BYTES as i64).contains(&n))
+        || evidence_len.is_some_and(|n| {
+            !(1..=crate::internal_source::MAX_MATCH_EVIDENCE_BYTES as i64).contains(&n)
+        })
     {
         return Err(StoreError::InvalidSnapshot);
     }
@@ -697,7 +699,7 @@ async fn admit(
         ) if source_sha256 == &e.source.source_sha256
             && schedule_sha256 == &e.source.schedule_sha256
             && !evidence.is_empty()
-            && evidence.len() <= MAX_OPERATION_BYTES => {}
+            && evidence.len() <= crate::internal_source::MAX_MATCH_EVIDENCE_BYTES => {}
         _ => return Err(StoreError::InvalidProof),
     }
     let active: i64 = sqlx::query_scalar(

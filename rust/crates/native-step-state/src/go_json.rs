@@ -9,7 +9,26 @@ fn invalid<T>(_: T) -> ScheduleError {
 pub fn go_raw(raw: &str) -> Result<String, ScheduleError> {
     String::from_utf8(crate::json::compact(raw.as_bytes()).map_err(invalid)?).map_err(invalid)
 }
+
+/// Validate stored raw JSON with Go's 10,000-level nesting allowance.
+///
+/// The byte scanner deliberately accepts invalid UTF-8 and unpaired escaped
+/// surrogates inside strings; Go's decoder replaces those with U+FFFD when it
+/// materializes an interface value.
+pub fn validate_go_json(raw: &[u8]) -> Result<(), ScheduleError> {
+    let start = crate::json::skip(raw, 0);
+    let end = crate::json::end(raw, start).map_err(invalid)?;
+    if crate::json::skip(raw, end) != raw.len() {
+        return Err(ScheduleError::InvalidSource);
+    }
+    Ok(())
+}
+
 pub fn go_json(value: &Value) -> Result<String, ScheduleError> {
+    stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || go_json_inner(value))
+}
+
+fn go_json_inner(value: &Value) -> Result<String, ScheduleError> {
     Ok(match value {
         Value::Number(n) => {
             let n = n.as_f64().ok_or(ScheduleError::InvalidSource)?;

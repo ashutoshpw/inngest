@@ -575,6 +575,24 @@ const moved = inngest.createFunction(
 );
 functions.push(slowStep, moved);
 
+// Run state over 4 MiB: the request then carries `use_api` and the SDK fetches
+// events and steps from GET /v0/runs/{id}/batch and /actions.
+let apiRequests = 0;
+const bigState = inngest.createFunction(
+  // Without checkpointing: this service has no /v1/checkpoint, and each step
+  // would spend about 1.7 s on the SDK's retries of it.
+  { id: "big-state", checkpointing: false, triggers: [{ event: "e2e/big-state" }] },
+  async ({ event, step }) => {
+    let total = 0;
+    for (let i = 0; i < 68; i++) {
+      const chunk = await step.run(`chunk-${i}`, () => String.fromCharCode(97 + (i % 26)).repeat(63 * 1024));
+      total += chunk.length;
+    }
+    return { total, tag: event.data.tag, usedApi: apiRequests > 0 };
+  },
+);
+functions.push(bigState);
+
 const handler = serve({ client: inngest, functions, servePath: "/api/inngest" });
 
 const port = Number(process.env.PORT);
@@ -596,6 +614,16 @@ createServer((req, res) => {
       if (isSleeper && chunk && String(chunk).includes('"op":"Sleep"')) sleepReturnedAt = Date.now();
       return end(chunk, ...rest);
     };
+    // Note the request's use_api as its body goes by, without consuming it.
+    if (req.method === "POST" && req.url.includes("big-state")) {
+      const chunks = [];
+      const emit = req.emit.bind(req);
+      req.emit = (name, ...args) => {
+        if (name === "data") chunks.push(Buffer.from(args[0]));
+        if (name === "end" && JSON.parse(Buffer.concat(chunks)).use_api) apiRequests += 1;
+        return emit(name, ...args);
+      };
+    }
     return handler(req, res);
   }
   res.statusCode = 404;

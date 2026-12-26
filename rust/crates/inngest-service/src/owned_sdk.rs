@@ -22,7 +22,9 @@ const HTTP_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
 const CONNECT_BUDGET: Duration = Duration::from_secs(15);
 const RENEW_INTERVAL: Duration = Duration::from_secs(8);
 const OWNER_MARGIN_MS: i64 = 5000;
-const MAX_STATE: usize = 1024 * 1024;
+/// Go consts.DefaultMaxStateSizeLimit, plus the queue item and metadata read
+/// with the state. `sdk_snapshot.lua` and native snapshot budgets share this.
+const MAX_STATE: usize = native_step_state::operation::MAX_RAW_SNAPSHOT_BYTES;
 
 /// Explicit local execution configuration. Construction starts no task. Keys
 /// are private and never included in Debug/Display/errors or the sealed result.

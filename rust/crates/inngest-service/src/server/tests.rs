@@ -177,6 +177,10 @@ async fn signing_key_routes_answer_gos_401() {
     let routes = [
         (Method::POST, "/fn/register"),
         (Method::POST, "/v1/signals"),
+        (Method::DELETE, "/v0/runs/x"),
+        (Method::GET, "/v0/runs/x/batch"),
+        (Method::GET, "/v0/runs/x/actions"),
+        (Method::POST, "/v0/telemetry"),
         (Method::GET, "/v1/events"),
         (Method::GET, "/v1/events/x"),
         (Method::GET, "/v1/events/x/runs"),

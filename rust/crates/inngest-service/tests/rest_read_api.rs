@@ -21,6 +21,7 @@ struct Reply {
     status: u16,
     headers: String,
     body: Value,
+    text: String,
 }
 
 async fn request(addr: SocketAddr, method: &str, path: &str, auth: bool, body: &Value) -> Reply {
@@ -44,6 +45,7 @@ async fn request(addr: SocketAddr, method: &str, path: &str, auth: bool, body: &
         status: head.split(' ').nth(1).unwrap().parse().unwrap(),
         headers: head.to_ascii_lowercase(),
         body: serde_json::from_str(body).unwrap_or(Value::Null),
+        text: body.to_owned(),
     }
 }
 
@@ -69,7 +71,7 @@ struct Service {
     pool: sqlx::SqlitePool,
     stop: tokio::sync::oneshot::Sender<()>,
     service: tokio::task::JoinHandle<Result<(), String>>,
-    _store: Store,
+    store: Store,
     _dir: tempfile::TempDir,
 }
 
@@ -159,7 +161,7 @@ impl Service {
             pool,
             stop,
             service,
-            _store: store,
+            store,
             _dir: dir,
         }
     }
@@ -480,6 +482,122 @@ async fn sleeping_run_lists_its_queued_job() {
         "the raw queue item is the run's"
     );
     assert!(job["position"].as_i64().unwrap() >= 0);
+
+    service.shutdown().await;
+}
+
+/// Go coreapi `/v0/runs/{id}`: the state an SDK fetches for a `use_api`
+/// request, and the legacy cancel.
+#[tokio::test]
+async fn v0_run_routes_serve_live_state() {
+    let service = Service::start(206, SLEEP_ONE_HOUR).await;
+    let addr = service.addr;
+    service
+        .send(json!({"id": "evt-1", "name": "svc/event", "data": {"n": 1.0, "html": "<a>"}}))
+        .await;
+    let event = get(addr, "/v1/events").await.body["data"][0].clone();
+    let internal = event["internal_id"].as_str().unwrap();
+    let runs = service.wait_runs(internal, "Running").await;
+    let run_id = runs["data"][0]["run_id"].as_str().unwrap().to_owned();
+
+    // The run is listed before its state exists; wait for the sleep.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while get(addr, &format!("/v1/runs/{run_id}/jobs")).await.body["data"][0]["kind"] != "edge" {
+        assert!(tokio::time::Instant::now() < deadline, "no sleep job");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let batch = get(addr, &format!("/v0/runs/{run_id}/batch")).await;
+    assert_eq!(batch.status, 200, "{}", batch.text);
+    assert!(
+        batch
+            .headers
+            .contains("content-type: text/plain; charset=utf-8"),
+        "{}",
+        batch.headers
+    );
+    assert_eq!(batch.body[0]["name"], "svc/event");
+    // Go's json.Encoder: float64 numbers, HTML escaped, one trailing newline.
+    assert!(
+        batch
+            .text
+            .contains(r#""data":{"html":"\u003ca\u003e","n":1}"#),
+        "{}",
+        batch.text
+    );
+    assert!(batch.text.ends_with("}]\n"), "{}", batch.text);
+
+    // Go state.Actions(): inputs are stored as bytes and JSON encodes those
+    // input-only entries as base64; decoded outputs override their inputs.
+    let mut connection = service.store.connection().await;
+    for (kind, step, value) in [
+        ("inputs", "a", "[1]"),
+        ("inputs", "b", "[2]"),
+        ("actions", "b", r#"{"data":2.50}"#),
+    ] {
+        let function = runs["data"][0]["function_id"].as_str().unwrap();
+        redis::cmd("HSET")
+            .arg(format!("{{estate:{run_id}}}:{kind}:{function}:{run_id}"))
+            .arg(step)
+            .arg(value)
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+    }
+    // The ULID is read in either case.
+    let actions = get(addr, &format!("/v0/runs/{}/actions", run_id.to_lowercase())).await;
+    assert_eq!(actions.status, 200, "{}", actions.text);
+    assert_eq!(
+        actions.text,
+        // The first entry is the sleep's result, saved ahead of the wake.
+        "{\"1bf3a0f1c5e2e7d4a9c85d1b6a3e9d2f7c4b8a0e\":{\"data\":null},\
+         \"a\":\"eyJpbnB1dCI6WzFdfQ==\",\"b\":{\"data\":2.5}}\n"
+    );
+
+    // Go only marks the run; cancelling twice is still a 204.
+    for _ in 0..2 {
+        let cancelled = request(
+            addr,
+            "DELETE",
+            &format!("/v0/runs/{run_id}"),
+            true,
+            &Value::Null,
+        )
+        .await;
+        assert_eq!(cancelled.status, 204, "{}", cancelled.text);
+    }
+
+    let unknown = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    for part in ["batch", "actions"] {
+        let reply = get(addr, &format!("/v0/runs/{unknown}/{part}")).await;
+        assert_eq!(reply.status, 410);
+        assert_eq!(
+            reply.body["error"],
+            format!("runtime state is no longer available for runID: {unknown}")
+        );
+        let reply = get(addr, &format!("/v0/runs/nope/{part}")).await;
+        assert_eq!(reply.status, 400);
+        assert_eq!(reply.body["error"], "The run ID specified is invalid");
+    }
+    for (run, status) in [(unknown, 404), ("nope", 400)] {
+        let reply = request(
+            addr,
+            "DELETE",
+            &format!("/v0/runs/{run}"),
+            true,
+            &Value::Null,
+        )
+        .await;
+        assert_eq!(reply.status, status, "{}", reply.text);
+    }
+    let telemetry = request(
+        addr,
+        "POST",
+        "/v0/telemetry",
+        true,
+        &json!({"eventName": "cli/dev_ui.loaded"}),
+    )
+    .await;
+    assert_eq!((telemetry.status, telemetry.text.as_str()), (200, ""));
 
     service.shutdown().await;
 }

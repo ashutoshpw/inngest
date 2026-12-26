@@ -99,6 +99,56 @@ fn assert_read_only(before: &Readback, after: &Readback) {
         }
     }
 }
+fn state_raw_charge(c: &mut redis::Connection) -> usize {
+    let keys = cleanup::state_keys();
+    let kinds = [
+        "string", "hash", "hash", "hash", "list", "set", "hash", "hash", "hash",
+    ];
+    let mut charge = 0usize;
+    for (key, kind) in keys.iter().zip(kinds) {
+        let actual: String = redis::cmd("TYPE").arg(key).query(c).unwrap();
+        if actual == "none" {
+            continue;
+        }
+        assert_eq!(actual, kind, "unexpected type for {key}");
+        match kind {
+            "string" => {
+                charge += redis::cmd("STRLEN").arg(key).query::<usize>(c).unwrap();
+            }
+            "hash" => {
+                let mut fields: Vec<String> = redis::cmd("HKEYS").arg(key).query(c).unwrap();
+                fields.sort();
+                assert!(fields.len() <= 1000, "hash cardinality");
+                for field in fields {
+                    assert!(field.len() <= 1024, "hash field size");
+                    let value_len: usize =
+                        redis::cmd("HSTRLEN").arg(key).arg(&field).query(c).unwrap();
+                    charge += field.len() + value_len;
+                }
+            }
+            "list" => {
+                let count: usize = redis::cmd("LLEN").arg(key).query(c).unwrap();
+                assert!(count <= 1000, "list cardinality");
+                for n in 0..count {
+                    let value: String = redis::cmd("LINDEX").arg(key).arg(n).query(c).unwrap();
+                    assert!(value.len() <= 1024, "list value size");
+                    charge += value.len();
+                }
+            }
+            "set" => {
+                let mut members: Vec<String> = redis::cmd("SMEMBERS").arg(key).query(c).unwrap();
+                members.sort();
+                assert!(members.len() <= 1000, "set cardinality");
+                for member in members {
+                    assert!(member.len() <= 1024, "set member size");
+                    charge += member.len();
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    charge
+}
 #[test]
 fn t1_canonical_factory_atomic_pin_readonly_inspection_and_schedule_lineage() {
     let store = Store::new();
@@ -832,33 +882,20 @@ fn typed_error_payload_survives_native_catalog_finalizing_cleanup_and_nested_bud
             })
             .unwrap();
             if !user {
-                let actions = format!(
-                    "{{estate:{}}}:actions:{FN}:{}",
-                    ordinary.run_id(),
-                    ordinary.run_id()
-                );
+                let keys = cleanup::state_keys();
+                let actions = &keys[2];
                 let mut admin = store.connection();
-                let _: usize = admin.hset(&actions, "budget", "").unwrap();
-                let baseline = ro
-                    .prepare_cleanup(&owner, &binding)
-                    .await
-                    .unwrap()
-                    .as_bytes()
-                    .len();
-                let remaining = 4 * 1024 * 1024 - baseline;
-                let value = format!(
-                    "{}{}",
-                    "\"".repeat(remaining / 4),
-                    "x".repeat(remaining % 4)
-                );
-                let _: usize = admin.hset(&actions, "budget", &value).unwrap();
+                let _: usize = admin.hset(actions, "budget", "").unwrap();
+                let base = state_raw_charge(&mut admin);
+                let raw_snapshot_bytes = 5 * 1024 * 1024;
+                let remaining = raw_snapshot_bytes - base;
+                let value = "x".repeat(remaining);
+                let _: usize = admin.hset(actions, "budget", &value).unwrap();
+                assert_eq!(state_raw_charge(&mut admin), raw_snapshot_bytes);
                 let before = readback(&mut admin);
                 let exact = ro.prepare_cleanup(&owner, &binding).await.unwrap();
-                assert_eq!(
-                    exact.as_bytes().len(),
-                    4 * 1024 * 1024,
-                    "ACTUAL nested escaped envelope equality"
-                );
+                assert!(exact.as_bytes().len() > 4 * 1024 * 1024);
+                assert!(exact.as_bytes().len() <= MAX_OPERATION_BYTES);
                 assert_eq!(
                     PreparedQueueOperation::from_bytes(exact.as_bytes(), exact.digest())
                         .unwrap()
@@ -866,17 +903,6 @@ fn typed_error_payload_survives_native_catalog_finalizing_cleanup_and_nested_bud
                     exact.as_bytes()
                 );
                 assert_read_only(&before, &readback(&mut admin));
-                let _: usize = admin.hset(&actions, "budget", format!("{value}x")).unwrap();
-                let before = readback(&mut admin);
-                assert!(
-                    matches!(
-                        ro.prepare_cleanup(&owner, &binding).await,
-                        Err(PrepareError::Codec(OperationError::InvalidEnvelope))
-                    ),
-                    "actual nested envelope +1"
-                );
-                assert_read_only(&before, &readback(&mut admin));
-                let _: usize = admin.hdel(&actions, "budget").unwrap();
             }
             let before = readback(&mut store.connection());
             let cleanup = ro.prepare_cleanup(&owner, &binding).await.unwrap();

@@ -64,7 +64,7 @@ local function clock_ms()
   return now
 end
 local function load_catalog()
-  if (#KEYS~=13 and #KEYS~=23 and #KEYS~=31 and #KEYS~=37) or #ARGV~=3 or #ARGV[1]>4194304 or not hex(ARGV[2],64) then return nil end
+  if (#KEYS~=13 and #KEYS~=23 and #KEYS~=31 and #KEYS~=37) or #ARGV~=3 or #ARGV[1]>180355072 or not hex(ARGV[2],64) then return nil end
   local ok,e=pcall(cjson.decode,ARGV[1])
   if not ok or type(e)~='table' or e.storage_version~=1 or not positive_uuid(e.operation_id) or not integer(e.send_deadline_ms,315532800000,TIME_MAX) or type(e.source)~='table' or type(e.semantic)~='table' then return nil end
   local s=e.source
@@ -226,7 +226,7 @@ local function snapshot(w)
     if types then for _,t in ipairs(types) do kt[#kt+1]=t end end
   end
   local encoded=cjson.encode(s)
-  if #encoded>(w.finalizing and 4194304 or 1048576) then return nil end
+  if #encoded>(w.finalizing and 77594624 or 1048576) then return nil end
   return encoded
 end
 
@@ -247,7 +247,7 @@ local function operation_result_matches(e,w,result)
     if not witness or (witness.v~=1 and witness.v~=2) or (witness.v==1 and (#l.schedule_witness>524288 or #e.semantic.predecessor_lineage>2097152)) then return false end
     return retry_matches(e,w,witness,result)
   end
-  local p=decode(e.prestate,w.finalizing and 4194304 or 1048576)
+  local p=decode(e.prestate,w.finalizing and 77594624 or 1048576)
   local original=decode(w.raw)
   if not p or type(p[7])~='table' or not original or not integer(original.genID,1,COUNTER) or not validresult(result) then return false end
   local started=started_ms(p[7][2])

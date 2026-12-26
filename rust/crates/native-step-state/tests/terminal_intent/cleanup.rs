@@ -74,7 +74,7 @@ async fn pin_with_opcode(
     assert!(t1.owner(&out).is_none());
     (w, t1, owner, f)
 }
-fn state_keys() -> Vec<String> {
+pub(super) fn state_keys() -> Vec<String> {
     let run = source().identity.run_id;
     let tag = format!("{{estate:{run}}}");
     vec![
@@ -203,7 +203,7 @@ fn t3_go_delete_and_dequeue_matrix_preserves_pointers_other_jobs_and_seen_ttl() 
                     .await
                     .unwrap_or_else(|e| panic!("{edge}/{topology}: {e:?}"));
                 assert_eq!(op.stored().envelope().semantic.explicit_keys.len(), 37);
-                assert!(op.as_bytes().len() <= 4 * 1024 * 1024);
+                assert!(op.as_bytes().len() <= MAX_OPERATION_BYTES);
                 // More than 1MiB of saved outputs is accepted when the actual outer fits.
                 if topology == "single" {
                     assert!(op.stored().envelope().prestate.len() > 1024 * 1024);
@@ -821,7 +821,12 @@ fn t3_finalizing_takeover_renew_stale_epochs_and_history_bind_execution_time_has
 
 #[test]
 fn t3_actual_escaped_outer_and_existing_collection_profile_bounds_are_readonly() {
-    for profile in ["escaped_outer", "hash_cardinality", "stack_cardinality"] {
+    for profile in [
+        "escaped_outer_large",
+        "budget_overflow",
+        "hash_cardinality",
+        "stack_cardinality",
+    ] {
         let store = Store::new();
         rt().block_on(async {
             let mut q = QueueClient::connect(&store.config).await.unwrap();
@@ -829,8 +834,13 @@ fn t3_actual_escaped_outer_and_existing_collection_profile_bounds_are_readonly()
             let keys = state_keys();
             let mut c = store.connection();
             match profile {
-                "escaped_outer" => {
+                "escaped_outer_large" => {
                     let _: usize = c.hset(&keys[2], "escaped", "\"".repeat(1_100_000)).unwrap();
+                }
+                "budget_overflow" => {
+                    let _: usize = c
+                        .hset(&keys[2], "escaped", "x".repeat(MAX_RAW_SNAPSHOT_BYTES))
+                        .unwrap();
                 }
                 "hash_cardinality" => {
                     for n in 0..1001 {
@@ -843,18 +853,33 @@ fn t3_actual_escaped_outer_and_existing_collection_profile_bounds_are_readonly()
                 _ => unreachable!(),
             }
             let before = readback(&mut c);
-            let failure = q
+            let result = q
                 .prepare_cleanup(&owner, &binding(&t1, owner.terminal()))
                 .await;
-            assert!(failure.is_err(), "{profile}");
-            if profile == "escaped_outer" {
-                assert!(
-                    matches!(
-                        failure,
-                        Err(PrepareError::Codec(OperationError::InvalidEnvelope))
-                    ),
-                    "actual escaped 4MiB envelope must own this refusal"
+            if profile == "escaped_outer_large" {
+                let op = result.unwrap();
+                assert!(op.as_bytes().len() > 4 * 1024 * 1024);
+                assert!(op.as_bytes().len() <= MAX_OPERATION_BYTES);
+                assert_eq!(
+                    PreparedQueueOperation::from_bytes(op.as_bytes(), op.digest())
+                        .unwrap()
+                        .as_bytes(),
+                    op.as_bytes()
                 );
+            } else {
+                let failure = match result {
+                    Ok(_) => panic!("{profile}"),
+                    Err(failure) => failure,
+                };
+                if profile == "budget_overflow" {
+                    assert!(
+                        matches!(
+                            failure,
+                            PrepareError::Rejected(PreparationRejection::InvariantHalt)
+                        ),
+                        "{failure:?}"
+                    );
+                }
             }
             assert_read_only(&before, &readback(&mut c));
         });

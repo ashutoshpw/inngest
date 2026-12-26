@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 16] = [
+const NATIVE_MIGRATIONS: [Migration; 17] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -94,6 +94,10 @@ const NATIVE_MIGRATIONS: [Migration; 16] = [
     Migration {
         version: 16,
         source: include_str!("../native_migrations/000016_batches.sql"),
+    },
+    Migration {
+        version: 17,
+        source: include_str!("../native_migrations/000017_large_state_operations.sql"),
     },
 ];
 
@@ -632,7 +636,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             native_before,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
 
         let schemas_before: Vec<String> = sqlx::query_scalar(
@@ -772,7 +776,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         let existing: (String, String, String) = sqlx::query_as(
             "SELECT dedupe_key, kind, payload FROM native_outbox WHERE dedupe_key = 'existing'",
@@ -1087,7 +1091,7 @@ mod tests {
                 "native_operation_intents",
             ),
             (
-                "INSERT INTO native_schema_version (version) VALUES (17)",
+                "INSERT INTO native_schema_version (version) VALUES (18)",
                 "newer than this binary",
             ),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
@@ -1283,7 +1287,7 @@ mod tests {
         assert_eq!(&native_after[..3], native_before);
         assert_eq!(
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM native_operation_intents")
@@ -1293,6 +1297,426 @@ mod tests {
             0
         );
         migrate(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn native_sixteen_to_seventeen_preserves_operations_children_and_large_state() {
+        use native_step_state::operation::{
+            MAX_OPERATION_BYTES, OperationKind, SourceAuthority, StorageEnvelopeV1, StoredOperation,
+        };
+        use native_step_state::schedule::{ScheduleSourceV1, prepare};
+        use sha2::{Digest, Sha256};
+        use uuid::Uuid;
+
+        async fn rows(pool: &sqlx::SqlitePool, table: &str, order: &str) -> Vec<String> {
+            let names: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                    .bind(table)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+            let columns = names
+                .iter()
+                .map(|name| {
+                    let quoted = name.replace('"', "\"\"");
+                    format!(
+                        "json_array(typeof(\"{quoted}\"), CASE WHEN typeof(\"{quoted}\")='blob' THEN hex(\"{quoted}\") ELSE quote(\"{quoted}\") END)"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let query = format!("SELECT json_array({columns}) FROM \"{table}\" ORDER BY {order}");
+            sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+                .fetch_all(pool)
+                .await
+                .unwrap()
+        }
+        async fn insert_operation(
+            pool: &sqlx::SqlitePool,
+            operation: &StoredOperation,
+            outbox: i64,
+            supersedes: Option<&str>,
+        ) {
+            let envelope = operation.envelope();
+            assert_eq!(envelope.kind, OperationKind::Claim);
+            sqlx::query(
+                "INSERT INTO native_operation_intents
+                    (operation_id, kind, run_id, source_kind, source_reference,
+                     source_outbox_id, schedule_sha256, operation_payload,
+                     operation_sha256, send_deadline_ms, supersedes)
+                 VALUES (?, 'claim', ?, 'schedule', ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&envelope.operation_id)
+            .bind(envelope.source.run_id.as_slice())
+            .bind(outbox.to_string())
+            .bind(outbox)
+            .bind(&envelope.source.schedule_sha256)
+            .bind(operation.as_bytes())
+            .bind(operation.sha256())
+            .bind(envelope.send_deadline_ms)
+            .bind(supersedes)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(directory.path().join("native-sixteen.sqlite"))
+                    .create_if_missing(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        sqlx::raw_sql(GOOSE_LEDGER).execute(&pool).await.unwrap();
+        for migration in &MIGRATIONS {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(goose_up(migration.source).unwrap()))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO goose_db_version (version_id, is_applied) VALUES (?, 1)")
+                .bind(migration.version)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql("CREATE TABLE native_schema_version (version INTEGER PRIMARY KEY NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await.unwrap();
+        for migration in NATIVE_MIGRATIONS.iter().filter(|m| m.version <= 16) {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(migration.source))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO native_schema_version (version) VALUES (?)")
+                .bind(migration.version)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let mut envelope: StorageEnvelopeV1 = serde_json::from_slice(include_bytes!(
+            "../../native-step-state/tests/fixtures/operation-storage-v1.json"
+        ))
+        .unwrap();
+        let source =
+            ScheduleSourceV1::from_bytes(envelope.source.source_payload.as_bytes()).unwrap();
+        let prepared = prepare(&source, 1_700_000_000_000).unwrap();
+        envelope.source.schedule_sha256 = prepared.digest().to_owned();
+        let event_bytes = crate::run_status::ulid_bytes(&source.internal_event_id).unwrap();
+        let function_run_rowid = sqlx::query(
+            "INSERT INTO function_runs
+                (run_id, function_id, function_version, event_id, workspace_id)
+             VALUES (?, ?, 1, ?, ?)",
+        )
+        .bind(envelope.source.run_id.as_slice())
+        .bind(&source.identity.function_id)
+        .bind(event_bytes.as_slice())
+        .bind(&source.identity.env_id)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let run_status_rowid = sqlx::query(
+            "INSERT INTO native_run_status
+                (run_id, function_id, event_internal_id, status)
+             VALUES (?, ?, ?, 'queued')",
+        )
+        .bind(envelope.source.run_id.as_slice())
+        .bind(&source.identity.function_id)
+        .bind(event_bytes.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let event_rowid = sqlx::query(
+            "INSERT INTO events (internal_id, event_id, event_name, event_ts)
+             VALUES (?, 'external', 'test/schedule', '2027-01-15 08:00:00')",
+        )
+        .bind(event_bytes.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let outbox_id = sqlx::query(
+            "INSERT INTO native_outbox
+                (account_id, workspace_id, dedupe_key, kind, payload,
+                 prepared_payload, prepared_sha256, outcome, completed_at)
+             VALUES (?, ?, 'schedule-fixture', 'schedule_run', ?, ?, ?, 'applied', '2027-01-15 08:00:00')",
+        )
+        .bind(&source.identity.account_id)
+        .bind(&source.identity.env_id)
+        .bind(&envelope.source.source_payload)
+        .bind(std::str::from_utf8(prepared.as_bytes()).unwrap())
+        .bind(prepared.digest())
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        envelope.source.authority = SourceAuthority::Schedule { outbox_id };
+
+        let old = StoredOperation::new(envelope.clone()).unwrap();
+        insert_operation(&pool, &old, outbox_id, None).await;
+        sqlx::query(
+            "UPDATE native_operation_intents
+             SET state = 'superseded', revision = 1, evidence = ?
+             WHERE operation_id = ?",
+        )
+        .bind(&b"old operation evidence"[..])
+        .bind(&old.envelope().operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut replacement_envelope = envelope.clone();
+        replacement_envelope.operation_id = Uuid::new_v4().to_string();
+        replacement_envelope.send_deadline_ms += 30_000;
+        let replacement = StoredOperation::new(replacement_envelope).unwrap();
+        insert_operation(
+            &pool,
+            &replacement,
+            outbox_id,
+            Some(&old.envelope().operation_id),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE native_operation_intents
+             SET state = 'proven', revision = 1, evidence = ?
+             WHERE operation_id = ?",
+        )
+        .bind(&b"replacement evidence"[..])
+        .bind(&replacement.envelope().operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let window_id = Uuid::new_v4().to_string();
+        let series_id = Uuid::new_v4().to_string();
+        let scheduled_at_ms = 1_800_000_000_000_i64;
+        let claim_until_ms = scheduled_at_ms + 30_000;
+        let claim_token = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO native_runtime_windows
+                (window_id, series_id, ordinal, episode_key, previous_window_id,
+                 run_id, run_status_rowid, function_run_rowid, event_rowid,
+                 source_outbox_id, schedule_sha256, anchor_operation_id, lane,
+                 cause, scheduled_at_ms, due_at_ms, state, revision)
+             VALUES (?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'sdk_http', 'initial',
+                     ?, ?, 'scheduled', 0)",
+        )
+        .bind(&window_id)
+        .bind(&series_id)
+        .bind("a".repeat(64))
+        .bind(envelope.source.run_id.as_slice())
+        .bind(run_status_rowid)
+        .bind(function_run_rowid)
+        .bind(event_rowid)
+        .bind(outbox_id)
+        .bind(prepared.digest())
+        .bind(&replacement.envelope().operation_id)
+        .bind(scheduled_at_ms)
+        .bind(scheduled_at_ms)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE native_runtime_windows
+             SET state = 'claimed', revision = 1, claim_token = ?,
+                 claimed_at_ms = ?, claim_until_ms = ?
+             WHERE window_id = ?",
+        )
+        .bind(&claim_token)
+        .bind(scheduled_at_ms)
+        .bind(claim_until_ms)
+        .bind(&window_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let send_id = Uuid::new_v4().to_string();
+        let descriptor = b"fixture SDK send descriptor";
+        sqlx::query(
+            "INSERT INTO native_send_claims
+                (send_id, window_id, slot, lane, operation_id, descriptor,
+                 descriptor_sha256, authorized_at_ms, revision)
+             VALUES (?, ?, 1, 'sdk_http', NULL, ?, ?, ?, 0)",
+        )
+        .bind(&send_id)
+        .bind(&window_id)
+        .bind(&descriptor[..])
+        .bind(format!("{:x}", Sha256::digest(descriptor)))
+        .bind(scheduled_at_ms)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let snapshot_tables = [
+            ("native_operation_intents", "operation_id"),
+            ("native_runtime_windows", "window_id"),
+            ("native_send_claims", "send_id"),
+            ("native_outbox", "id"),
+            ("native_run_status", "run_id"),
+            ("function_runs", "rowid"),
+            ("events", "rowid"),
+        ];
+        let mut before = Vec::new();
+        for (table, order) in snapshot_tables {
+            before.push((table, order, rows(&pool, table, order).await));
+        }
+
+        migrate(&pool).await.unwrap();
+
+        for (table, order, expected) in &before {
+            assert_eq!(
+                &rows(&pool, table, order).await,
+                expected,
+                "{table} rows changed during migration 17"
+            );
+        }
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM native_schema_version ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            versions,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        );
+        let triggers: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (
+                'native_operation_intents_insert_guard',
+                'native_operation_intents_immutable',
+                'native_operation_intents_no_delete',
+                'native_operation_intents_retain_source',
+                'native_operation_intents_retain_run',
+                'native_operation_intents_retain_source_insert',
+                'native_operation_intents_retain_run_insert',
+                'native_operation_intents_retain_run_update',
+                'native_runtime_insert',
+                'native_send_insert'
+             ) ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            triggers,
+            vec![
+                "native_operation_intents_immutable",
+                "native_operation_intents_insert_guard",
+                "native_operation_intents_no_delete",
+                "native_operation_intents_retain_run",
+                "native_operation_intents_retain_run_insert",
+                "native_operation_intents_retain_run_update",
+                "native_operation_intents_retain_source",
+                "native_operation_intents_retain_source_insert",
+                "native_runtime_insert",
+                "native_send_insert",
+            ]
+        );
+        let operation_table: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'native_operation_intents'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(operation_table.contains("length(operation_payload) BETWEEN 1 AND 180355072"));
+        let foreign_key_violations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pragma_foreign_key_check")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(foreign_key_violations, 0);
+        let anchor: Option<String> = sqlx::query_scalar(
+            "SELECT anchor_operation_id FROM native_runtime_windows WHERE window_id = ?",
+        )
+        .bind(&window_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            anchor.as_deref(),
+            Some(replacement.envelope().operation_id.as_str())
+        );
+        let claim_window: String =
+            sqlx::query_scalar("SELECT window_id FROM native_send_claims WHERE send_id = ?")
+                .bind(&send_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(claim_window, window_id);
+
+        let mut large_envelope = envelope.clone();
+        large_envelope.operation_id = Uuid::new_v4().to_string();
+        large_envelope.send_deadline_ms += 60_000;
+        large_envelope.prestate = serde_json::to_string(&"x".repeat(5 * 1024 * 1024)).unwrap();
+        let large = StoredOperation::new(large_envelope).unwrap();
+        assert!(large.as_bytes().len() > 4 * 1024 * 1024);
+        assert!(large.as_bytes().len() <= MAX_OPERATION_BYTES);
+        insert_operation(&pool, &large, outbox_id, None).await;
+        sqlx::query(
+            "UPDATE native_operation_intents
+             SET state = 'proven', revision = 1, evidence = ?
+             WHERE operation_id = ?",
+        )
+        .bind(&b"large operation evidence"[..])
+        .bind(&large.envelope().operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let oversized_id = Uuid::new_v4().to_string();
+        let error = sqlx::query(
+            "INSERT INTO native_operation_intents
+                (operation_id, kind, run_id, source_kind, source_reference,
+                 source_outbox_id, schedule_sha256, operation_payload,
+                 operation_sha256, send_deadline_ms, supersedes)
+             VALUES (?, 'claim', ?, 'schedule', ?, ?, ?, zeroblob(180355073), ?, ?, NULL)",
+        )
+        .bind(&oversized_id)
+        .bind(envelope.source.run_id.as_slice())
+        .bind(outbox_id.to_string())
+        .bind(outbox_id)
+        .bind(&envelope.source.schedule_sha256)
+        .bind("0".repeat(64))
+        .bind(envelope.send_deadline_ms + 90_000)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("CHECK constraint failed"),
+            "{error}"
+        );
+
+        let mut halted_envelope = envelope.clone();
+        halted_envelope.operation_id = Uuid::new_v4().to_string();
+        halted_envelope.send_deadline_ms += 120_000;
+        let halted = StoredOperation::new(halted_envelope).unwrap();
+        insert_operation(&pool, &halted, outbox_id, None).await;
+        sqlx::query(
+            "UPDATE native_operation_intents
+             SET state = 'halted', revision = 1, recovery_halt = 'fixture halt'
+             WHERE operation_id = ?",
+        )
+        .bind(&halted.envelope().operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        migrate(&pool).await.unwrap();
+        let stored_large_length: i64 = sqlx::query_scalar(
+            "SELECT length(operation_payload) FROM native_operation_intents WHERE operation_id = ?",
+        )
+        .bind(&large.envelope().operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored_large_length, large.as_bytes().len() as i64);
+        let foreign_key_violations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pragma_foreign_key_check")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(foreign_key_violations, 0);
         pool.close().await;
     }
 }

@@ -586,20 +586,19 @@ where
     ) -> Result<BTreeMap<String, Vec<u8>>, RunStateError> {
         let mut steps = BTreeMap::new();
         for (id, input) in self.hash(self.keys.inputs(function, run)).await? {
-            let input: Box<RawValue> =
-                serde_json::from_slice(&input).map_err(invalid("stored step input"))?;
-            // Go's json.Marshal HTML-escapes the raw input it wraps.
-            let escaped = input
-                .get()
-                .replace('<', "\\u003c")
-                .replace('>', "\\u003e")
-                .replace('&', "\\u0026")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029");
-            steps.insert(id, format!("{{\"input\":{escaped}}}").into_bytes());
+            steps.insert(id, wrap_step_input(&input)?);
         }
-        steps.extend(self.hash(self.keys.actions(function, run)).await?);
+        steps.extend(self.load_step_outputs(function, run).await?);
         Ok(steps)
+    }
+
+    /// Go `Load`'s action hash, without input-only entries.
+    pub async fn load_step_outputs(
+        &self,
+        function: &str,
+        run: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, RunStateError> {
+        self.hash(self.keys.actions(function, run)).await
     }
 
     pub async fn load_step_inputs(
@@ -857,6 +856,23 @@ where
             .await?;
         Ok(())
     }
+}
+
+/// Go `Load` wraps each stored input in a `json.RawMessage` field. Go then
+/// stores the resulting `[]byte` as `any`, so `/actions` JSON encodes an
+/// input-only entry as the base64 form of these wrapper bytes.
+pub fn wrap_step_input(input: &[u8]) -> Result<Vec<u8>, RunStateError> {
+    let input: Box<RawValue> =
+        serde_json::from_slice(input).map_err(invalid("stored step input"))?;
+    // Go's json.Marshal HTML-escapes the raw input it wraps.
+    let escaped = input
+        .get()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    Ok(format!("{{\"input\":{escaped}}}").into_bytes())
 }
 
 /// What Go's `ulid.Parse` checks: length and overflow.

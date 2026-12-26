@@ -385,6 +385,9 @@ def main() -> int:
             ("slow-step", {"name": "e2e/slow-step", "data": {}}, "completed", {"slept": True}),
             ("redirect", {"name": "e2e/moved", "data": {}}, "completed",
              lambda out: isinstance(out, dict) and out.get("redirected", 0) >= 1),
+            # Over 4 MiB of step state: the SDK fetches it from /v0/runs.
+            ("big-state", {"name": "e2e/big-state", "data": {"tag": "kept"}}, "completed",
+             {"total": 68 * 63 * 1024, "tag": "kept", "usedApi": True}),
         ]
         if args.with_retry:
             cases.append(("retry-then-ok", {"name": "e2e/retry", "data": {}}, "completed",
@@ -402,7 +405,7 @@ def main() -> int:
                 rid = wait_for(lambda: min(set(run_ids()) - before, default=None), "run creation", 15)
                 for step in follow:
                     step(rid)
-                timeout = 90 if name == "retry-then-ok" else 60 if name == "slow-step" else 30
+                timeout = 90 if name == "retry-then-ok" else 60 if name == "slow-step" else 300 if name == "big-state" else 30
 
                 def terminal():
                     s, body = http("GET", f"{svc}/native/v1/runs/{rid}")
