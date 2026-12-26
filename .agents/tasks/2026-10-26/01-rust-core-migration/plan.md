@@ -61,9 +61,11 @@ Detail and current status are in the [roadmap](references/full-rust-backend-road
 - [ ] M5 Postgres and throughput
 - [ ] M6 Connect, realtime, observability
 - [ ] M7 Release and cutover
+  - Before handback, review all open repository PRs: merge those that are ready and close the rest with a comment, leaving no PRs open.
 
 ## References
 
 - [Roadmap](references/full-rust-backend-roadmap.md) — milestones, scope, status, known debts.
 - [Behavior and persistence contracts](references/behavior-contracts.md) — observable Go behaviour to preserve; a porting checklist.
+- [R022 CLI scope](references/r022-cli-scope.md) — accepted command, flag, and validation boundaries for the Rust CLI.
 - [Status](status.md) — one dated note per ported feature, newest first.

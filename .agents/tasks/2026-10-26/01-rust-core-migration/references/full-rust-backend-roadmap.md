@@ -1,6 +1,6 @@
 # Rust backend roadmap
 
-**State:** active. Last updated 2026-12-18.
+**State:** active. Last updated 2026-12-26.
 
 ## Goal
 
@@ -81,29 +81,31 @@ Go: `pkg/execution/runner` (cron), `pkg/execution/state` signals,
   `waitForEvent`, `step.invoke`, `step.sleep`, cron triggers
   (`inngest-service/src/cron.rs`), `step.waitForSignal` with `POST /v1/signals`
   (`signals.rs`, `pause.rs`), `onFailure` handlers (event trigger
-  expressions on `inngest/function.failed`).
+  expressions on `inngest/function.failed`), wildcard event triggers.
 - Not started: defers, `step.sendEvent` verification, lifecycle events beyond
-  finished/failed/cancelled, wildcard event triggers.
+  finished/failed/cancelled.
 
-### M3 — CEL (not started)
+### M3 — CEL (partial)
 
 Go: `pkg/expressions`, `pkg/run/cel.go`.
 
-- Today `inngest-service/src/expression.rs` evaluates only the simple forms the
-  TypeScript SDK emits for `waitForEvent` (field access, comparisons, boolean
-  operators). It is a stopgap, not CEL. No CEL crate is available offline;
-  porting needs one added to the vendor cache, otherwise this milestone is blocked.
+  - Today `inngest-service/src/expression.rs` uses the `cel` crate (0.16.1) for
+  standard CEL evaluation and Go-compatible bindings. The R001 parity review is
+  recorded in `status.md`; the remaining semantic gaps are tracked by R002.
 - Needed: event trigger `if`, cancelOn `if`, idempotency, concurrency/throttle keys,
   batch/debounce keys, and SQL lowering of filters.
 
-### M4 — REST, GraphQL, CLI (REST read APIs done 2026-12-18)
+### M4 — REST, GraphQL, CLI (partial)
 
 Go: `pkg/api` (v1/v2), `pkg/coreapi` (GraphQL `/v0/gql`), `cmd`, dev server UI APIs.
 
-- Today: `/health`, `/ready`, `/fn/register`, `/e/{key}`, `/v1/apps/{id}/functions`,
-  `/native/v1/runs/{id}`, `/v1/events[/{id}[/runs]]`, `/v1/runs/{id}[/jobs]`, `/v1/functions`.
-- Needed: dev-server routes, run/event/function REST and GraphQL reads, `invoke`,
-  `/fn/remove`, the CLI (`start`, `dev`).
+- Done: `/health`, `/ready`, `/fn/register`, `/e/{key}`, `/fn/remove`,
+  `/v1/apps/{id}/functions`, `/native/v1/runs/{id}`, `/v1/events[/{id}[/runs]]`,
+  `/v1/runs/{id}[/jobs]`, `/v1/functions`, `POST /invoke/{slug}`, SDK-facing
+  large-payload run APIs, telemetry acceptance, and step/state limit controls.
+- In progress: CLI `dev`, `start`, `version` (R022).
+- Needed: remaining dev-server routes, other run/event/function REST behavior,
+  GraphQL, and later CLI commands and configuration phases.
 
 ### M5 — Postgres and throughput (not started)
 
@@ -124,6 +126,8 @@ Go: `pkg/connect`, `pkg/execution/realtime`, `docs/durable-endpoints`, tracing/m
 - Retire Go: remove first-party Go code, vendored modules and the Go oracle
   helpers (`*.go` fixtures under `rust/`) once their behaviour is covered by
   recorded fixtures.
+- Before handback, review all open repository PRs: merge those that are ready
+  and close the rest with a comment, leaving no PRs open.
 - Staged rollout and rollback plan; requires explicit user approval.
 
 ## Known debts
