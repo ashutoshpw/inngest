@@ -84,6 +84,29 @@ fn validation_is_406_and_decoding_is_an_error() {
 }
 
 #[test]
+fn invocation_replaces_the_name_and_metadata_and_reads_one_json_value() {
+    let event = invocation(
+        br#"{"name":"inngest/reserved","data":{"n":1,"_inngest":{"fn_id":"untrusted"}},"meta":{"sessions":{"manual":"m"},"propagated_sessions":{"manual":"p","org":"42"}}}{"ignored":true}"#,
+        "target-function",
+        1_700_000_000_000,
+    )
+    .unwrap();
+
+    assert_eq!(event.name, native_step_state::schedule::INVOKE_EVENT_NAME);
+    assert_eq!(event.data["_inngest"]["fn_id"], "target-function");
+    assert_eq!(event.data["n"], 1.0);
+    assert_eq!(
+        event.sessions,
+        BTreeMap::from([
+            ("manual".to_owned(), "m".to_owned()),
+            ("org".to_owned(), "42".to_owned()),
+        ])
+    );
+    assert_eq!(event.timestamp_ms, 1_700_000_000_000);
+    assert_eq!(event.external_id.len(), 26);
+}
+
+#[test]
 fn fields_match_as_go_decodes_them() {
     let decoded = event(
         r#"{"NAME":"first","name":"last","Data":{"a":1},"data":{"b":2},"ID":"id","V":"2","unknown":[]}"#,

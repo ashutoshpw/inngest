@@ -15,8 +15,8 @@ use serde::Serialize;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::{
-    AppState, REGISTRATION_BODY_LIMIT, accept_event, intake, readback, readiness, rest_api,
-    run_status, sdk_api, signals, sync,
+    AppState, REGISTRATION_BODY_LIMIT, accept_event, intake, invoke_api, readback, readiness,
+    rest_api, run_status, sdk_api, signals, sync,
 };
 
 /// Go `headers.HeaderKeyServerKind`.
@@ -55,6 +55,10 @@ impl AppState {
             .route(
                 "/e/{event_key}",
                 post(accept_event).layer(DefaultBodyLimit::max(intake::MAX_EVENT_BODY_BYTES)),
+            )
+            .route(
+                "/invoke/{slug}",
+                post(invoke_api::invoke).layer(DefaultBodyLimit::max(intake::MAX_EVENT_BODY_BYTES)),
             )
             .merge(signed)
             .fallback(not_found)

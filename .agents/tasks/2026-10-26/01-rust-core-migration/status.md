@@ -444,3 +444,17 @@ Still open: one step output is limited to 64 KiB (Go 4 MiB), a run to 256 steps
 (Go 1000) and a response to 1 MiB (R008 step 4). There is no
 `/v1/checkpoint` (R046), so TS SDK v4 spends about 1.7 s per `step.run` on
 retries of it unless `checkpointing: false`; `big-state` turns it off.
+
+## 2026-12-26: R020 HTTP function invocation
+
+`POST /invoke/{slug}` is public, uses Go `QueryUnescape` for the path target,
+and creates `inngest/function.invoked` with the target function metadata.
+Sessions are merged and validated before the event is stored. The target is
+scheduled by function ID or slug even when its registered event trigger does
+not match. Unknown targets still receive a 200 event ID and emit the same
+`inngest/function.finished` error event as Go's runner.
+
+Verification: invocation HTTP integration tests cover the unauthenticated
+positive path, exactly one run without a matching trigger, unknown targets,
+invalid timestamps and the stored invocation metadata. The 2026-12-26 strict
+workspace clippy and four-thread full workspace test run both pass.

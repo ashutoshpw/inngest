@@ -225,6 +225,102 @@ async fn accept(
     Ok(internal_id_text)
 }
 
+/// Go `API.Invoke`: stores the invocation event and schedules the requested
+/// function by ID or slug. Like Go's publisher boundary, an unknown or
+/// unrepresentable target still returns the event ID; the request means the
+/// invocation was accepted, not that the target has completed.
+pub(crate) async fn invoke(
+    db: &SqlitePool,
+    seed_header: Option<&str>,
+    function_id: &str,
+    body: &[u8],
+) -> Result<String, IntakeError> {
+    let now_ms = now_millis().ok_or_else(|| error(500, "could not read system clock"))?;
+    let event = inbound::invocation(body, function_id, now_ms)?;
+    let internal_id = match seeded_ulid(seed_header, 0) {
+        Some(id) => id,
+        None => random_ulid(now_ms)?,
+    };
+    let internal_id_text = ulid_string(&internal_id);
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|_| error(500, "event database is unavailable"))?;
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| error(500, "could not begin invoke transaction"))?;
+    let idempotency_now_ms =
+        now_millis().ok_or_else(|| error(500, "could not read system clock"))?;
+    prune_expired_function_event_keys(&mut transaction, idempotency_now_ms).await?;
+    record_event(&mut transaction, &internal_id, &event, now_ms).await?;
+
+    match invoked_function(&mut transaction, function_id).await? {
+        Err(message) => {
+            eprintln!("inngest-service: invocation {function_id}: {message}");
+            // Go's runner publishes a function.finished error when its
+            // invocation event cannot resolve a function. With no source run,
+            // the empty correlation ID cannot resume a step, but other
+            // functions may still subscribe to the lifecycle event.
+            let failure_internal_id = random_ulid(now_ms)?;
+            let failure_external_id = ulid_string(&random_ulid(now_ms)?);
+            let failed = EventInput {
+                external_id: failure_external_id,
+                name: crate::pause::FUNCTION_FINISHED.to_owned(),
+                data: json!({
+                    "function_id": "",
+                    "run_id": "",
+                    "correlation_id": "",
+                    "error": {"name": "Error", "message": message},
+                }),
+                user: Value::Object(Map::new()),
+                version: None,
+                timestamp_ms: now_ms,
+                sessions: Default::default(),
+            };
+            record_event(&mut transaction, &failure_internal_id, &failed, now_ms).await?;
+            trigger_published(&mut transaction, &failure_internal_id, &failed, now_ms).await?;
+        }
+        Ok(schedule) => {
+            let target = schedule.function_id.clone();
+            sqlx::query("SAVEPOINT invoke_schedule")
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| error(500, "could not begin invoke schedule"))?;
+            match schedule_runs(
+                &mut transaction,
+                vec![schedule],
+                &internal_id,
+                &event,
+                now_ms,
+                idempotency_now_ms,
+                RunOrigin::Invoke,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(failed) if failed.status == 501 => {
+                    eprintln!(
+                        "inngest-service: invocation {function_id}: target {target} skipped: {}",
+                        failed.message
+                    );
+                    sqlx::query("ROLLBACK TO invoke_schedule")
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(|_| error(500, "could not undo invoke schedule"))?;
+                }
+                Err(failed) => return Err(failed),
+            }
+        }
+    }
+    trigger_published(&mut transaction, &internal_id, &event, now_ms).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| error(500, "could not commit invoke transaction"))?;
+    Ok(internal_id_text)
+}
+
 /// Go `runner.functions` for an event the server publishes itself: runs every
 /// function with a matching trigger. A function outside the schedule profile is
 /// skipped without failing the caller's transaction.

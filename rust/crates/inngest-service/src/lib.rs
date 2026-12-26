@@ -15,6 +15,7 @@ mod inbound;
 mod intake;
 pub mod internal_child;
 mod internal_source;
+mod invoke_api;
 mod lifecycle;
 mod migrations;
 pub mod operation_store;

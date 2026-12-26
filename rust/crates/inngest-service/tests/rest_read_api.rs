@@ -601,3 +601,73 @@ async fn v0_run_routes_serve_live_state() {
 
     service.shutdown().await;
 }
+
+#[tokio::test]
+async fn invoke_api_targets_a_function_without_signing_key_or_matching_trigger() {
+    let service = Service::start(200, r#"{"invoked":true}"#).await;
+    let reply = request(
+        service.addr,
+        "POST",
+        "/invoke/svc-function",
+        false,
+        &json!({"name":"caller/event", "data":{"n":7}, "user":{"source":"http"}}),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.text);
+    assert_eq!(reply.body["status"], 200);
+    let event_id = reply.body["id"].as_str().expect("invoke event ID");
+
+    let event = get(service.addr, &format!("/v1/events/{event_id}")).await;
+    assert_eq!(event.status, 200, "{}", event.text);
+    assert_eq!(
+        event.body["data"]["data"]["_inngest"]["fn_id"],
+        "svc-function"
+    );
+    assert_eq!(event.body["data"]["name"], "inngest/function.invoked");
+    assert_eq!(event.body["data"]["data"]["n"], 7.0);
+
+    let runs = service.wait_runs(event_id, "Completed").await;
+    assert_eq!(runs["data"].as_array().unwrap().len(), 1, "{runs}");
+    assert_eq!(runs["data"][0]["output"]["invoked"], true);
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn invoke_api_accepts_an_unknown_target_and_emits_the_go_failure_event() {
+    let service = Service::start(200, r#"{"invoked":true}"#).await;
+    let reply = request(
+        service.addr,
+        "POST",
+        "/invoke/missing-function",
+        false,
+        &json!({"data":{"n":7}}),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.text);
+    assert_eq!(reply.body["status"], 200);
+
+    let (name, data): (String, String) = sqlx::query_as(
+        "SELECT event_name, event_data FROM events WHERE event_name = 'inngest/function.finished'",
+    )
+    .fetch_one(&service.pool)
+    .await
+    .unwrap();
+    assert_eq!(name, "inngest/function.finished");
+    let data: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(
+        data["error"]["message"],
+        "could not find function with ID: missing-function"
+    );
+
+    let invalid = request(
+        service.addr,
+        "POST",
+        "/invoke/svc-function",
+        false,
+        &json!({"ts": 315_532_799_999_i64}),
+    )
+    .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.text);
+    assert_eq!(invalid.body["error"], "Invalid invocation event");
+    service.shutdown().await;
+}

@@ -3,8 +3,11 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use serde::de::{Deserializer as _, MapAccess, Visitor};
-use serde_json::{Map, Value, value::RawValue};
+use serde::{
+    Deserialize,
+    de::{Deserializer as _, MapAccess, Visitor},
+};
+use serde_json::{Map, Value, json, value::RawValue};
 
 use crate::intake::{EventInput, IntakeError, error, normalize_go_numbers};
 
@@ -111,7 +114,10 @@ pub(crate) fn go_field_matches(field: &str, ascii_tag: &str) -> bool {
 /// Go `json.Unmarshal` into an `Event`. An error here ends the whole request.
 pub(crate) fn decode(item: &[u8]) -> Result<Decoded, String> {
     let raw: &RawValue = serde_json::from_slice(item).map_err(|error| error.to_string())?;
-    let raw = raw.get();
+    decode_raw(raw.get())
+}
+
+fn decode_raw(raw: &str) -> Result<Decoded, String> {
     let mut event = Decoded::default();
     if raw == "null" {
         return Ok(event);
@@ -153,6 +159,67 @@ pub(crate) fn decode(item: &[u8]) -> Result<Decoded, String> {
         }
     }
     Ok(event)
+}
+
+/// Go `API.Invoke`: decode one event object, replace its user supplied name
+/// with the invocation event, resolve its session layers and attach the target
+/// function metadata. `json.Decoder.Decode` reads one value, leaving any later
+/// bytes unread; the service endpoint follows the same boundary.
+pub(crate) fn invocation(
+    item: &[u8],
+    function_id: &str,
+    now_ms: i64,
+) -> Result<EventInput, IntakeError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(item);
+    let raw = Box::<RawValue>::deserialize(&mut deserializer)
+        .map_err(|_| error(400, "Unable to read post data request"))?;
+    let event =
+        decode_raw(raw.get()).map_err(|_| error(400, "Unable to read post data request"))?;
+    let timestamp_ms = if event.timestamp_ms == 0 {
+        now_ms
+    } else {
+        event.timestamp_ms
+    };
+    if !TIMESTAMPS.contains(&timestamp_ms) {
+        return Err(error(400, "Invalid invocation event"));
+    }
+    let sessions = resolve_sessions(event.meta);
+    if validate_sessions(&sessions).is_err() {
+        return Err(error(400, "Invalid invocation event"));
+    }
+
+    let mut data = event.data.unwrap_or_default();
+    data.insert(
+        "_inngest".into(),
+        json!({
+            "source_app_id": "",
+            "source_fn_id": "",
+            "source_fn_v": 0,
+            "fn_id": function_id,
+            "expire": 0,
+            "gid": "",
+            "name": "",
+        }),
+    );
+    let mut data = Value::Object(data);
+    let mut user = Value::Object(event.user.unwrap_or_default());
+    crate::intake::normalize_go_numbers(&mut data);
+    crate::intake::normalize_go_numbers(&mut user);
+    let external_id = if event.id.is_empty() {
+        crate::intake::ulid_string(&crate::intake::random_ulid(timestamp_ms)?)
+    } else {
+        event.id
+    };
+
+    Ok(EventInput {
+        external_id,
+        name: native_step_state::schedule::INVOKE_EVENT_NAME.to_owned(),
+        data,
+        user,
+        version: Some(event.version).filter(|version| !version.is_empty()),
+        timestamp_ms,
+        sessions,
+    })
 }
 
 /// Go `EventMeta.UnmarshalJSON`.
