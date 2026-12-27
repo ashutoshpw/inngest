@@ -15,8 +15,8 @@ use serde::Serialize;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::{
-    AppState, REGISTRATION_BODY_LIMIT, accept_event, intake, invoke_api, readback, readiness,
-    rest_api, run_limit_api, run_status, sdk_api, signals, sync, test_api,
+    AppState, REGISTRATION_BODY_LIMIT, accept_event, graphql, intake, invoke_api, readback,
+    readiness, rest_api, run_limit_api, run_status, sdk_api, signals, sync, test_api,
 };
 
 /// Go `headers.HeaderKeyServerKind`.
@@ -33,6 +33,7 @@ impl AppState {
             .route("/native/v1/runs/{run_id}", get(run_status::read))
             .route("/v1/signals", post(signals::receive))
             // Go coreapi, mounted at /v0.
+            .route("/v0/gql", get(graphql::handle).post(graphql::handle))
             .route("/v0/runs/{run_id}", delete(sdk_api::cancel))
             .route("/v0/runs/{run_id}/batch", get(sdk_api::batch))
             .route("/v0/runs/{run_id}/actions", get(sdk_api::actions))
@@ -71,6 +72,8 @@ impl AppState {
         Router::new()
             .route("/health", get(health))
             .route("/ready", get(readiness))
+            .route("/v0", get(graphql::playground))
+            .route("/v0/", get(graphql::playground))
             .route(
                 "/e/{event_key}",
                 post(accept_event).layer(DefaultBodyLimit::max(intake::MAX_EVENT_BODY_BYTES)),

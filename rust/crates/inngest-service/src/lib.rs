@@ -12,6 +12,7 @@ pub mod finalize;
 mod flow;
 pub mod gcra;
 mod go_url;
+mod graphql;
 mod inbound;
 mod intake;
 pub mod internal_child;
@@ -74,6 +75,7 @@ pub struct AppState {
     event_keys: Arc<Vec<String>>,
     run_limits: run_limits::SharedRunLimitOverrides,
     function_pauses: flow::FunctionPauses,
+    graphql: graphql::GraphSchema,
 }
 
 async fn initialize_resources(
@@ -129,6 +131,7 @@ async fn initialize_resources(
         event_keys: Arc::new(config.event_keys.clone()),
         run_limits: Arc::new(run_limits::RunLimitOverrides::default()),
         function_pauses: flow::FunctionPauses::default(),
+        graphql: graphql::schema(pool.clone()),
     })
 }
 
