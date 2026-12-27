@@ -49,6 +49,9 @@ const SEND_HEADROOM: Duration = Duration::from_secs(2);
 pub enum DispatchError {
     Store,
     Native,
+    /// Run trace storage failed before a queue/pause side effect was applied.
+    /// This blocks the current item without closing shared dispatch state.
+    Trace,
     Invariant,
     Closed,
 }
