@@ -1,6 +1,6 @@
 //! Go `pkg/testapi`, enabled for either server kind with `TEST_MODE=true`.
-//! Reset intentionally remains unsupported: the configured Valkey database
-//! and SQLite file are not proven to contain test-only data.
+//! Reset is a successful no-op for externally configured Valkey and SQLite
+//! stores, matching Go without flushing data that may be shared.
 
 use axum::{
     Json, Router,
@@ -196,10 +196,10 @@ async fn cancel_function_run(
 }
 
 async fn reset() -> Response {
-    text(
-        StatusCode::NOT_IMPLEMENTED,
-        "Reset is unsupported with external Valkey storage",
-    )
+    // Go only flushes miniredis clusters owned by its dev server. When Redis
+    // is externally configured, ResetAll is a successful no-op. Rust always
+    // uses an externally configured Valkey connection, so never flush it here.
+    text(StatusCode::OK, "ok")
 }
 
 fn text(status: StatusCode, body: &'static str) -> Response {

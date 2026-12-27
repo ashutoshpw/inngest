@@ -177,11 +177,35 @@ async fn test_api_gating_responses_pause_queue_size_and_cancel() {
     let disabled = start_service(&store, &dir.path().join("disabled.sqlite"), false).await;
     let (status, _) = request(disabled.addr, "GET", "/test", None, false).await;
     assert_eq!(status, 404);
+    let (status, _) = request(disabled.addr, "POST", "/test/reset", None, false).await;
+    assert_eq!(status, 404);
     disabled.stop().await;
 
     unsafe { std::env::set_var("TEST_MODE", "true") };
     let sqlite_path = dir.path().join("enabled.sqlite");
     let enabled = start_service(&store, &sqlite_path, true).await;
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE reset_sentinel (value TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO reset_sentinel (value) VALUES ('preserve')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reset_key = format!("testapi:reset-sentinel:{}", uuid::Uuid::new_v4());
+    let mut redis = store.connection().await;
+    let _: () = redis::cmd("SET")
+        .arg(&reset_key)
+        .arg("preserve")
+        .query_async(&mut redis)
+        .await
+        .unwrap();
 
     for path in ["/test", "/test/"] {
         let (status, body) = request(enabled.addr, "GET", path, None, false).await;
@@ -245,8 +269,20 @@ async fn test_api_gating_responses_pause_queue_size_and_cancel() {
     .await;
     assert_eq!((status, body.as_str()), (400, "Invalid runId"));
     let (status, body) = request(enabled.addr, "POST", "/test/reset", None, false).await;
-    assert_eq!(status, 501);
-    assert!(body.contains("unsupported"), "{body}");
+    assert_eq!((status, body.as_str()), (200, "ok"));
+    let sql_sentinel: String = sqlx::query_scalar("SELECT value FROM reset_sentinel LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sql_sentinel, "preserve");
+    let redis_sentinel: String = redis::cmd("GET")
+        .arg(&reset_key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    assert_eq!(redis_sentinel, "preserve");
+    let (status, _) = request(enabled.addr, "GET", "/test/reset", None, false).await;
+    assert_eq!(status, 405);
 
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
@@ -287,11 +323,6 @@ async fn test_api_gating_responses_pause_queue_size_and_cancel() {
     .await;
     assert_eq!(status, 200);
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(&format!("sqlite://{}", sqlite_path.display()))
-        .await
-        .unwrap();
     let function_id: String =
         sqlx::query_scalar("SELECT id FROM functions WHERE slug = 'paused-function'")
             .fetch_one(&pool)
