@@ -518,6 +518,19 @@ impl DirectSignalDelivery {
                 "signal pause resumed a different run",
             ));
         }
+        if outcome.is_some() {
+            let mut connection = self.pool.acquire().await?;
+            let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+            crate::run_trace::finish_wait_for_signal_in(
+                &mut transaction,
+                &claim.run_id,
+                &claim.step_id,
+                now_ms,
+                &claim.resume_output,
+            )
+            .await?;
+            transaction.commit().await?;
+        }
         let state = if outcome.is_some() {
             "resumed"
         } else {

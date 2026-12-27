@@ -459,6 +459,59 @@ async fn run_injected_fault_case(point: DirectTerminalFaultPoint, already_projec
         .unwrap();
     assert_eq!(pending, 1);
 
+    if already_projected {
+        // The same-transaction post-audit is redundant on a read-only replay,
+        // but the pre-audit must still catch out-of-band corruption anywhere
+        // in terminal retention storage.
+        let run_bytes = ulid(&source.identity.run_id);
+        let status_target: Vec<u8> = sqlx::query_scalar(
+            "SELECT target_id FROM native_terminal_links
+             WHERE receipt_run_id = ? AND kind = 'status' AND role = 'parent'",
+        )
+        .bind(run_bytes.as_slice())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let link_guard: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger'
+             AND name = 'native_terminal_link_update'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql("DROP TRIGGER native_terminal_link_update")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let corrupted = sqlx::query(
+            "UPDATE native_terminal_links SET target_id = ?
+             WHERE receipt_run_id = ? AND kind = 'status' AND role = 'parent'",
+        )
+        .bind(vec![0_u8; 16])
+        .bind(run_bytes.as_slice())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(corrupted.rows_affected(), 1);
+        assert!(
+            finalizer.recover_pending_page(8).await.is_err(),
+            "already-projected receipt replay must retain global corruption detection"
+        );
+        sqlx::query(
+            "UPDATE native_terminal_links SET target_id = ?
+             WHERE receipt_run_id = ? AND kind = 'status' AND role = 'parent'",
+        )
+        .bind(status_target)
+        .bind(run_bytes.as_slice())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(link_guard))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
     assert_eq!(finalizer.recover_pending_page(8).await.unwrap(), 1);
     let recovered = terminal_counts(&db, &run_id, "completed", "Completed").await;
     assert_eq!((recovered.0, recovered.1), (1, 1));

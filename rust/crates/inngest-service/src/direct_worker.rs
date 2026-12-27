@@ -124,6 +124,13 @@ where
         }
 
         let source = self.load_source(&item).await?;
+        // A cancellation can be durably consumed while this start or edge is
+        // still waiting in the native queue. Finish it before invoking user
+        // code; the post-response check below still fences cancellations that
+        // arrive during an in-flight SDK request.
+        if self.direct_cancel_requested(&source).await? {
+            return Ok(DirectRunOutcome::Cancelled);
+        }
         let step_attempts = source
             .function()
             .retries
@@ -242,6 +249,9 @@ where
                     return Ok(DirectRunOutcome::NoRequest);
                 }
             }
+        }
+        if self.direct_cancel_requested(&source).await? {
+            return Ok(DirectRunOutcome::Cancelled);
         }
         let edge_step_id = if run.edge.generator_step.is_empty() {
             &run.edge.incoming
@@ -601,7 +611,49 @@ where
         if self.current_claim(info).await?.is_none() {
             return Ok(());
         }
-        self.executor.handle_pause_timeout(item).await
+        self.executor.handle_pause_timeout(item).await?;
+        if matches!(
+            pause.opcode.as_deref(),
+            Some("WaitForEvent" | "WaitForSignal")
+        ) {
+            let saved = self
+                .executor
+                .state
+                .load_steps(&pause.identifier.function_id, &pause.identifier.run_id)
+                .await
+                .map_err(|error| {
+                    retry_always(format!("could not verify timed-out wait output: {error}"))
+                })?;
+            if saved
+                .get(&pause.data_key)
+                .is_some_and(|output| output == b"null")
+            {
+                let ended_at_ms = now_ms();
+                let mut connection = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|error| retry_always(error.to_string()))?;
+                let mut transaction = connection
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .map_err(|error| retry_always(error.to_string()))?;
+                crate::run_trace::finish_timed_out_wait_in(
+                    &mut transaction,
+                    &pause.identifier.run_id,
+                    &pause.data_key,
+                    pause.opcode.as_deref().unwrap_or_default(),
+                    ended_at_ms,
+                )
+                .await
+                .map_err(|error| retry_always(error.to_string()))?;
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|error| retry_always(error.to_string()))?;
+            }
+        }
+        Ok(())
     }
 
     async fn current_claim(&self, info: &RunInfo) -> Result<Option<QueueItem>, RunError> {

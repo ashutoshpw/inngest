@@ -393,6 +393,7 @@ pub(crate) async fn project_direct(
             .bind(run.as_slice())
             .fetch_optional(&mut *tx)
             .await?;
+    let already_projected = existing.is_some();
     let confirmed = if let Some(existing) = existing {
         if existing.as_bytes() != terminal.as_bytes() {
             return Err(StoreError::InvariantConflict);
@@ -404,9 +405,15 @@ pub(crate) async fn project_direct(
         project_terminal_in(&mut tx, terminal, transaction_now_ms).await?;
         receipt_in(&mut tx, terminal).await?
     };
-    crate::terminal_retention::validate_storage(&mut tx)
-        .await
-        .map_err(|_| StoreError::InvalidSnapshot)?;
+    // The existing-receipt branch performs reads only after the initial global
+    // audit. BEGIN IMMEDIATE excludes another writer, so repeating the same
+    // global audit inside that transaction cannot observe a different store.
+    // First-write projection still needs a post-mutation audit.
+    if !already_projected {
+        crate::terminal_retention::validate_storage(&mut tx)
+            .await
+            .map_err(|_| StoreError::InvalidSnapshot)?;
+    }
     tx.commit().await?;
     Ok(confirmed)
 }

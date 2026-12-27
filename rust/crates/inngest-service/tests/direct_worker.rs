@@ -391,6 +391,82 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
 }
 
 #[tokio::test]
+async fn consumed_singleton_cancellation_avoids_an_sdk_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (address, server) = serve(
+        Router::new()
+            .route("/serve", post(counted_sdk))
+            .with_state(calls.clone()),
+    )
+    .await;
+    let (_store, db, source, executor, queue) = scheduled_run(address, 0).await;
+    let now = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO native_pauses
+         (run_id, step_id, function_id, account_id, event_name, trigger_event,
+          created_at_ms, expires_at_ms, state, opcode, cancel)
+         VALUES (?, 'singleton', ?, ?, NULL, '{}', ?, ?, 'consumed', 'WaitForEvent', 1)",
+    )
+    .bind(&source.identity.run_id)
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.account_id)
+    .bind(now)
+    .bind(now + 60_000)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let adapter = adapter(&db, executor.clone());
+    let (handled_tx, handled_rx) = oneshot::channel();
+    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let handled_tx = handled_tx.clone();
+        async move {
+            let result = adapter.handle(info, item).await;
+            if let Some(sender) = handled_tx.lock().unwrap().take() {
+                let _ = sender.send(matches!(&result, Ok(DirectRunOutcome::Cancelled)));
+            }
+            match result? {
+                DirectRunOutcome::Cancelled | DirectRunOutcome::NoRequest => Ok(()),
+                other => Err(RunError::new(
+                    Retry::Never,
+                    format!("singleton cancellation reached the SDK: {other:?}"),
+                )),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue, options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), handled_rx)
+            .await
+            .expect("cancelled start was not handled")
+            .unwrap(),
+        "consumed singleton cancellation was not recognized before the SDK request"
+    );
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        executor
+            .state
+            .load_steps(&source.identity.function_id, &source.identity.run_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "cancelled start created run state before SDK admission"
+    );
+}
+#[tokio::test]
 async fn native_consume_retries_step_error_and_keeps_retry_trace() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let (address, server) = serve(

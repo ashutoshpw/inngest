@@ -322,7 +322,34 @@ impl DirectEventDeliveryStore {
             )
             .await
             .map_err(|error| DirectEventDeliveryError::Resume(format!("{error:?}")))?;
-        Ok(resumed)
+        if !resumed.is_empty() {
+            // Keep each matched pause until its Waiting span is projected.
+            // If SQLite fails here, the event receipt and exact pause are both
+            // still retryable, while SaveStep/enqueue are idempotent.
+            let output = event.event.to_string();
+            let mut connection = self.pool.acquire().await?;
+            let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+            for pause in &resumed {
+                crate::run_trace::finish_wait_for_pause_in(
+                    &mut transaction,
+                    &pause.identifier.run_id,
+                    &pause.data_key,
+                    now_ms,
+                    &event.internal_id,
+                    &output,
+                )
+                .await?;
+            }
+            transaction.commit().await?;
+
+            for pause in &resumed {
+                match executor.pauses.delete(pause).await {
+                    Ok(()) | Err(PauseStoreError::NotInBuffer) => {}
+                    Err(error) => return Err(DirectEventDeliveryError::Pause(error)),
+                }
+            }
+        }
+        Ok(resumed.len())
     }
 
     async fn direct_owned_runs(

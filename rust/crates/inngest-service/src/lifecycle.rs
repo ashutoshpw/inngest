@@ -34,6 +34,9 @@ use tokio::{
 };
 
 const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const DIRECT_DISPATCH_DRAIN_BATCH: usize = 32;
+const DIRECT_IDLE_RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
+const DIRECT_TERMINAL_RECOVERY_PAGE: usize = 64;
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(150);
 const CRON_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CRON_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -46,6 +49,57 @@ const SESSION_SQL_DEADLINE: Duration = Duration::from_secs(2);
 const DIRECT_FN_CONCURRENCY_RETRY_MS: i64 = 2_000;
 const OWNER_SCAN_PAGE: i64 = 128;
 const TRACE_RECEIPT_RECOVERY_PAGE: usize = 16;
+
+#[derive(Default)]
+struct DirectDrainBudget {
+    progressed_passes: usize,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum DirectDrainAction {
+    Idle,
+    Continue,
+    Yield,
+}
+
+impl DirectDrainBudget {
+    fn after_pass(&mut self, progressed: bool) -> DirectDrainAction {
+        if !progressed {
+            self.progressed_passes = 0;
+            return DirectDrainAction::Idle;
+        }
+
+        self.progressed_passes += 1;
+        if self.progressed_passes >= DIRECT_DISPATCH_DRAIN_BATCH {
+            self.progressed_passes = 0;
+            DirectDrainAction::Yield
+        } else {
+            DirectDrainAction::Continue
+        }
+    }
+}
+
+struct DirectRecoveryCadence {
+    next_poll: Instant,
+}
+
+impl DirectRecoveryCadence {
+    fn new(now: Instant) -> Self {
+        Self { next_poll: now }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        now >= self.next_poll
+    }
+
+    fn complete_poll(&mut self, now: Instant, more_work: bool) {
+        self.next_poll = if more_work {
+            now
+        } else {
+            now + DIRECT_IDLE_RECOVERY_INTERVAL
+        };
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SessionMode {
@@ -996,6 +1050,7 @@ async fn direct_dispatch_loop(
     keyspace: DirectKeyspace,
     shutdown: ShutdownContext,
 ) {
+    let work_shutdown = shutdown.clone();
     let work = async move {
         loop {
             let connection = match crate::valkey::data_connection(&valkey_config).await {
@@ -1033,71 +1088,176 @@ async fn direct_dispatch_loop(
             );
             let mut trace_receipt_after: Option<String> = None;
             let mut fn_concurrency_cursor = 0;
+            let mut drain_budget = DirectDrainBudget::default();
+            let mut next_resumer_poll = Instant::now();
+            let mut recovery_cadence = DirectRecoveryCadence::new(Instant::now());
 
             loop {
                 let mut reconnect = false;
-                if let Err(error) = scheduler.dispatch_next().await {
-                    eprintln!("inngest-service: direct schedule dispatch: {error}");
-                    reconnect = true;
-                }
-                if let Err(error) = events.deliver_next(&executor, crate::pause::now_ms()).await {
-                    eprintln!("inngest-service: direct event delivery: {error}");
-                    reconnect = true;
-                }
-                if let Err(error) = signals
-                    .deliver_next(&executor, crate::pause::now_ms())
-                    .await
-                {
-                    eprintln!("inngest-service: direct signal delivery: {error}");
-                    reconnect = true;
-                }
-                if let Err(error) = resumer.settle_due().await {
-                    eprintln!("inngest-service: direct pause settlement: {error}");
-                    reconnect = true;
-                }
-                if let Err(error) = finalizer.recover_pending_page(64).await {
-                    eprintln!("inngest-service: direct terminal recovery: {error}");
-                    reconnect = true;
-                }
-                match fn_concurrency
-                    .recover_terminal_releases(&finalizer, fn_concurrency_cursor, 64)
-                    .await
-                {
-                    Ok((cursor, _)) => fn_concurrency_cursor = cursor,
-                    Err(error) => {
-                        eprintln!("inngest-service: direct function concurrency recovery: {error}");
-                        reconnect = true;
+                for _ in 0..DIRECT_DISPATCH_DRAIN_BATCH {
+                    if work_shutdown.until().is_some() {
+                        return;
                     }
-                }
-                match crate::run_trace::pending_trace_receipt_run_page(
-                    &pool,
-                    trace_receipt_after.as_deref(),
-                    TRACE_RECEIPT_RECOVERY_PAGE,
-                )
-                .await
-                {
-                    Ok(run_ids) if run_ids.is_empty() => trace_receipt_after = None,
-                    Ok(run_ids) => {
-                        for run_id in &run_ids {
-                            if let Err(error) =
-                                crate::run_trace::project_pending_trace_receipts(&pool, run_id)
-                                    .await
-                            {
-                                eprintln!(
-                                    "inngest-service: run {run_id}: project recovered trace receipt: {error}"
-                                );
+                    let mut progressed = false;
+                    let schedule_result = scheduler.dispatch_next().await;
+                    match schedule_result {
+                        Ok(
+                            crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
+                                ..
+                            }
+                            | crate::schedule_dispatch::direct::DirectScheduleOutcome::Skipped {
+                                ..
+                            },
+                        ) => {
+                            progressed = true;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            eprintln!("inngest-service: direct schedule dispatch: {error}");
+                            reconnect = true;
+                        }
+                    }
+                    if !reconnect {
+                        let event_result =
+                            events.deliver_next(&executor, crate::pause::now_ms()).await;
+                        match event_result {
+                            Ok(Some(_)) => progressed = true,
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!("inngest-service: direct event delivery: {error}");
+                                reconnect = true;
                             }
                         }
-                        trace_receipt_after = run_ids.last().cloned();
                     }
-                    Err(error) => {
-                        eprintln!("inngest-service: list pending trace receipts: {error}");
+                    if !reconnect {
+                        let signal_result = signals
+                            .deliver_next(&executor, crate::pause::now_ms())
+                            .await;
+                        match signal_result {
+                            Ok(Some(crate::direct_signal::DirectSignalOutcome::InFlight))
+                            | Ok(None) => {}
+                            Ok(Some(_)) => progressed = true,
+                            Err(error) => {
+                                eprintln!("inngest-service: direct signal delivery: {error}");
+                                reconnect = true;
+                            }
+                        }
+                    }
+                    if !reconnect && Instant::now() >= next_resumer_poll {
+                        if let Err(error) = resumer.settle_due().await {
+                            eprintln!("inngest-service: direct pause settlement: {error}");
+                            reconnect = true;
+                        }
+                        next_resumer_poll = Instant::now() + DISPATCH_POLL_INTERVAL;
+                    }
+                    if !reconnect && recovery_cadence.due(Instant::now()) {
+                        let mut recovery_progress = false;
+                        let mut recovery_more = false;
+                        match finalizer
+                            .recover_pending_page(DIRECT_TERMINAL_RECOVERY_PAGE)
+                            .await
+                        {
+                            Ok(recovered) => {
+                                recovery_progress |= recovered > 0;
+                                recovery_more |= recovered == DIRECT_TERMINAL_RECOVERY_PAGE;
+                            }
+                            Err(error) => {
+                                eprintln!("inngest-service: direct terminal recovery: {error}");
+                                reconnect = true;
+                            }
+                        }
+                        if !reconnect {
+                            let fn_result = fn_concurrency
+                                .recover_terminal_releases(
+                                    &finalizer,
+                                    fn_concurrency_cursor,
+                                    DIRECT_TERMINAL_RECOVERY_PAGE,
+                                )
+                                .await;
+                            match fn_result {
+                                Ok((cursor, recovered)) => {
+                                    fn_concurrency_cursor = cursor;
+                                    recovery_progress |= recovered > 0;
+                                    recovery_more |= cursor != 0;
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "inngest-service: direct function concurrency recovery: {error}"
+                                    );
+                                    reconnect = true;
+                                }
+                            }
+                        }
+                        if !reconnect {
+                            let trace_result = crate::run_trace::pending_trace_receipt_run_page(
+                                &pool,
+                                trace_receipt_after.as_deref(),
+                                TRACE_RECEIPT_RECOVERY_PAGE,
+                            )
+                            .await;
+                            match trace_result {
+                                Ok(run_ids) if run_ids.is_empty() => trace_receipt_after = None,
+                                Ok(run_ids) => {
+                                    recovery_more |= run_ids.len() == TRACE_RECEIPT_RECOVERY_PAGE;
+                                    let mut projection_failed = false;
+                                    for run_id in &run_ids {
+                                        match crate::run_trace::project_pending_trace_receipts(
+                                            &pool, run_id,
+                                        )
+                                        .await
+                                        {
+                                            Ok(projected) => {
+                                                recovery_progress |= projected > 0;
+                                            }
+                                            Err(error) => {
+                                                eprintln!(
+                                                    "inngest-service: run {run_id}: project recovered trace receipt: {error}"
+                                                );
+                                                reconnect = true;
+                                                projection_failed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !projection_failed {
+                                        trace_receipt_after = run_ids.last().cloned();
+                                    }
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "inngest-service: list pending trace receipts: {error}"
+                                    );
+                                    reconnect = true;
+                                }
+                            }
+                        }
+                        progressed |= recovery_progress;
+                        if !reconnect {
+                            recovery_cadence
+                                .complete_poll(Instant::now(), recovery_progress || recovery_more);
+                        }
+                    }
+                    if reconnect {
+                        break;
+                    }
+                    match drain_budget.after_pass(progressed) {
+                        DirectDrainAction::Idle => {
+                            tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
+                            break;
+                        }
+                        DirectDrainAction::Continue => {}
+                        DirectDrainAction::Yield => tokio::task::yield_now().await,
                     }
                 }
                 if reconnect {
+                    if work_shutdown.until().is_some() {
+                        return;
+                    }
+                    // A broken dependency must not turn a persistent failure
+                    // into a hot reconnect loop.
+                    tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
                     break;
                 }
-                tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
             }
         }
     };
@@ -2173,8 +2333,13 @@ async fn finish_server(server: &mut Option<crate::ServerFuture>) -> io::Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{DirectKeyspace, SessionLease, SessionMode, retry_at_with_jitter};
+    use super::{
+        DIRECT_DISPATCH_DRAIN_BATCH, DIRECT_IDLE_RECOVERY_INTERVAL, DirectDrainAction,
+        DirectDrainBudget, DirectKeyspace, DirectRecoveryCadence, SessionLease, SessionMode,
+        retry_at_with_jitter,
+    };
     use sqlx::sqlite::SqlitePoolOptions;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn direct_keyspace_is_stable_for_one_uuid_and_separate_between_stores() {
@@ -2438,6 +2603,44 @@ mod tests {
         assert_eq!(
             retry_at_with_jitter(Some("soon"), now, 0, 1000, 0),
             Some(now + 15)
+        );
+    }
+    #[test]
+    fn direct_drain_yields_after_bounded_progress_and_resets_when_idle() {
+        let mut budget = DirectDrainBudget::default();
+        let mut yields = Vec::new();
+        for pass in 0..50 {
+            if budget.after_pass(true) == DirectDrainAction::Yield {
+                yields.push(pass);
+            }
+        }
+        assert_eq!(yields, [DIRECT_DISPATCH_DRAIN_BATCH - 1]);
+        assert_eq!(budget.progressed_passes, 18);
+
+        assert_eq!(budget.after_pass(false), DirectDrainAction::Idle);
+        assert_eq!(budget.progressed_passes, 0);
+        assert_eq!(budget.after_pass(true), DirectDrainAction::Continue);
+    }
+
+    #[test]
+    fn idle_recovery_is_bounded_and_backlog_drain_stays_immediate() {
+        let start = Instant::now();
+        let mut cadence = DirectRecoveryCadence::new(start);
+        assert!(cadence.due(start), "startup recovery runs immediately");
+
+        cadence.complete_poll(start, false);
+        assert!(!cadence.due(start + DIRECT_IDLE_RECOVERY_INTERVAL - Duration::from_millis(1)));
+        assert!(cadence.due(start + DIRECT_IDLE_RECOVERY_INTERVAL));
+        assert!(
+            !cadence.due(start + Duration::from_millis(250)),
+            "unrelated productive work does not bypass the recovery cadence"
+        );
+
+        let productive = start + Duration::from_millis(250);
+        cadence.complete_poll(productive, true);
+        assert!(
+            cadence.due(productive),
+            "a full or productive page drains immediately"
         );
     }
 }

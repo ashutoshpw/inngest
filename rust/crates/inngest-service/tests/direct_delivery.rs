@@ -40,6 +40,7 @@ const SIGNAL_ID: &str = "direct/delivery.signal";
 struct SdkState {
     event_calls: Arc<AtomicUsize>,
     signal_calls: Arc<AtomicUsize>,
+    timeout_calls: Arc<AtomicUsize>,
 }
 
 async fn event_sdk(State(state): State<SdkState>, method: Method, _body: Bytes) -> Response {
@@ -48,6 +49,27 @@ async fn event_sdk(State(state): State<SdkState>, method: Method, _body: Bytes) 
 
 async fn signal_sdk(State(state): State<SdkState>, method: Method, _body: Bytes) -> Response {
     sdk_response(method, &state.signal_calls, "WaitForSignal")
+}
+
+async fn timeout_sdk(State(state): State<SdkState>, method: Method, _body: Bytes) -> Response {
+    let response = if method == Method::GET {
+        r#"{"ok":true}"#
+    } else if state.timeout_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        r#"[{"id":"wait","op":"WaitForEvent","name":"direct/delivery.event.resume","opts":{"timeout":"250ms"}}]"#
+    } else {
+        r#"[{"op":"RunComplete","data":{"done":true}}]"#
+    };
+    Response::builder()
+        .status(if method == Method::GET {
+            StatusCode::OK
+        } else {
+            StatusCode::PARTIAL_CONTENT
+        })
+        .header("content-type", "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(axum::body::Body::from(response))
+        .unwrap()
 }
 
 fn sdk_response(method: Method, calls: &AtomicUsize, opcode: &str) -> Response {
@@ -83,6 +105,7 @@ struct Harness {
     pool: sqlx::SqlitePool,
     event_calls: Arc<AtomicUsize>,
     signal_calls: Arc<AtomicUsize>,
+    timeout_calls: Arc<AtomicUsize>,
     stop: tokio::sync::oneshot::Sender<()>,
     service: JoinHandle<Result<(), String>>,
     sdk: JoinHandle<()>,
@@ -112,11 +135,13 @@ impl Harness {
 
         let event_calls = Arc::new(AtomicUsize::new(0));
         let signal_calls = Arc::new(AtomicUsize::new(0));
+        let timeout_calls = Arc::new(AtomicUsize::new(0));
         let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sdk_addr = sdk_listener.local_addr().unwrap();
         let sdk_state = SdkState {
             event_calls: event_calls.clone(),
             signal_calls: signal_calls.clone(),
+            timeout_calls: timeout_calls.clone(),
         };
         let sdk = tokio::spawn(async move {
             axum::serve(
@@ -124,6 +149,7 @@ impl Harness {
                 Router::new()
                     .route("/event", any(event_sdk))
                     .route("/signal", any(signal_sdk))
+                    .route("/timeout", any(timeout_sdk))
                     .with_state(sdk_state),
             )
             .await
@@ -180,6 +206,7 @@ impl Harness {
             pool,
             event_calls,
             signal_calls,
+            timeout_calls,
             stop,
             service,
             sdk,
@@ -361,6 +388,28 @@ async fn accepted_event_receipt_resumes_only_the_direct_event_wait() {
     let actions = response_json(&actions);
     assert_eq!(actions["wait"]["name"], EVENT_RESUME);
     assert_eq!(actions["wait"]["data"]["matched"], true);
+    let wait_trace: (String, String, String) = sqlx::query_as(
+        r#"SELECT status, attributes, output FROM spans
+           WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = 'wait'
+             AND json_extract(attributes, '$."step.op"') = 'WaitForEvent'"#,
+    )
+    .bind(&run_id)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    let wait_attributes: Value = serde_json::from_str(&wait_trace.1).unwrap();
+    assert_eq!(wait_trace.0, "Completed");
+    assert_eq!(wait_attributes["step.timed_out"], false);
+    assert!(
+        !wait_attributes["step.found_event_id"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&wait_trace.2).unwrap()["id"],
+        "direct-event-resume"
+    );
     harness.close().await;
 }
 
@@ -416,5 +465,52 @@ async fn signal_receipt_resumes_its_saved_direct_signal_pause() {
     let actions = response_json(&actions);
     assert_eq!(actions["wait"]["data"]["signal"], SIGNAL_ID);
     assert_eq!(actions["wait"]["data"]["data"]["approved"], true);
+    let wait_trace: (String, String, String) = sqlx::query_as(
+        r#"SELECT status, attributes, output FROM spans
+           WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = 'wait'
+             AND json_extract(attributes, '$."step.op"') = 'WaitForSignal'"#,
+    )
+    .bind(&run_id)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    let wait_attributes: Value = serde_json::from_str(&wait_trace.1).unwrap();
+    assert_eq!(wait_trace.0, "Completed");
+    assert_eq!(wait_attributes["step.timed_out"], false);
+    assert_eq!(
+        serde_json::from_str::<Value>(&wait_trace.2).unwrap()["data"]["signal"],
+        SIGNAL_ID
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn direct_timeout_completes_the_wait_trace_after_saving_null() {
+    let harness = Harness::start().await;
+    const FUNCTION: &str = "10000000-0000-4000-8000-000000000103";
+    let function_id = harness.register(FUNCTION, EVENT_START, "timeout").await;
+    let started = post(
+        harness.addr,
+        &format!("/e/{EVENT_KEY}"),
+        json!({"id":"direct-timeout-start","name":EVENT_START,"data":{}}),
+    )
+    .await;
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let run_id = harness.wait_completed(&function_id).await;
+    assert_eq!(harness.timeout_calls.load(Ordering::SeqCst), 2);
+
+    let wait_trace: (String, String, String) = sqlx::query_as(
+        r#"SELECT status, attributes, output FROM spans
+           WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = 'wait'
+             AND json_extract(attributes, '$."step.op"') = 'WaitForEvent'"#,
+    )
+    .bind(&run_id)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    let wait_attributes: Value = serde_json::from_str(&wait_trace.1).unwrap();
+    assert_eq!(wait_trace.0, "Completed");
+    assert_eq!(wait_attributes["step.timed_out"], true);
+    assert_eq!(wait_trace.2, "null");
     harness.close().await;
 }

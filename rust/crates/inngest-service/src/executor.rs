@@ -1135,6 +1135,7 @@ where
             None,
         )
         .await
+        .map(|resumed| resumed.len())
     }
 
     /// Direct durable-delivery adapter for event receipts. The caller passes
@@ -1148,7 +1149,7 @@ where
         received_at_ms: i64,
         now_ms: i64,
         owned_runs: &HashMap<String, (String, String)>,
-    ) -> Result<usize, RunError> {
+    ) -> Result<Vec<Pause>, RunError> {
         self.handle_event_filtered(
             workspace_id,
             incoming,
@@ -1168,9 +1169,9 @@ where
         received_at_ms: i64,
         now_ms: i64,
         owned_runs: Option<&HashMap<String, (String, String)>>,
-    ) -> Result<usize, RunError> {
+    ) -> Result<Vec<Pause>, RunError> {
         let Some(event_name) = incoming.get("name").and_then(Value::as_str) else {
-            return Ok(0);
+            return Ok(Vec::new());
         };
         let output = serde_json::to_vec(incoming).map_err(failed)?;
         let pauses = self
@@ -1232,7 +1233,7 @@ where
             matching.push(pause);
         }
 
-        let mut resumed = 0;
+        let mut resumed = Vec::new();
         for pause in matching {
             let metadata = match self.state.load_metadata(&pause.identifier.run_id).await {
                 Ok(metadata) => metadata,
@@ -1267,15 +1268,17 @@ where
                 self.enqueue_resume_discovery(&metadata, &pause, mode, now_ms)
                     .await?;
             }
-            match self.pauses.delete(&pause).await {
-                Ok(()) | Err(PauseStoreError::NotInBuffer) => {}
-                Err(error) => {
-                    return Err(retry_always_message(format!(
-                        "error deleting event pause: {error}"
-                    )));
+            if owned_runs.is_none() {
+                match self.pauses.delete(&pause).await {
+                    Ok(()) | Err(PauseStoreError::NotInBuffer) => {}
+                    Err(error) => {
+                        return Err(retry_always_message(format!(
+                            "error deleting event pause: {error}"
+                        )));
+                    }
                 }
             }
-            resumed += 1;
+            resumed.push(pause);
         }
         Ok(resumed)
     }
