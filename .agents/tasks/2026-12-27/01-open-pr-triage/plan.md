@@ -36,4 +36,5 @@ Capture a paginated snapshot, group PRs by dependency and behavior, and use inde
 - [Initial inventory](references/initial-inventory.md) — paginated snapshot and first merge candidates.
 - [Review batch 01 challenger](references/review-batch-01-challenger.md) — provisional findings for #4454 and the dashboard RBAC stack.
 - [Review batch 01 reconciled](references/review-batch-01-reconciled.md) — reconciled findings and failed closure attempts.
+- [Review batch 02 reconciled](references/review-batch-02-reconciled.md) — independent merge-readiness reviews and failed merge attempt.
 - [Status](status.md) — current audit and cleanup progress.
