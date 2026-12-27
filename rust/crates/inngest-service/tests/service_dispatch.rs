@@ -1546,6 +1546,62 @@ async fn assert_completed_once(harness: &Harness, calls: &Calls, expected: usize
     assert_eq!(calls.len(), expected, "{:?}", step_ids(&calls));
 }
 
+async fn graphql_data(addr: std::net::SocketAddr, query: String) -> serde_json::Value {
+    let response = http_post(addr, "/v0/gql", json!({"query":query})).await;
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .expect("GraphQL response has HTTP headers");
+    let body: serde_json::Value = serde_json::from_str(body).expect("GraphQL response is JSON");
+    assert!(body.get("errors").is_none(), "{body}");
+    body["data"].clone()
+}
+
+async fn assert_step_trace_outputs(harness: &Harness, expected: &[(&str, &str)]) {
+    let data = graphql_data(
+        harness.addr,
+        format!(
+            "{{ runTrace(runID: \"{}\") {{ spanID status childrenSpans {{ name status stepOp stepID parentSpanID outputID }} }} }}",
+            harness.run_id
+        ),
+    )
+    .await;
+    let trace = &data["runTrace"];
+    assert_eq!(trace["status"], "COMPLETED");
+    let children = trace["childrenSpans"]
+        .as_array()
+        .expect("run trace contains child spans");
+    assert_eq!(children.len(), expected.len());
+    for (step_id, step_output) in expected {
+        let child = children
+            .iter()
+            .find(|child| child["stepID"] == *step_id)
+            .unwrap_or_else(|| panic!("run trace has no child for {step_id}: {children:?}"));
+        assert_eq!(child["status"], "COMPLETED");
+        assert_eq!(child["stepOp"], "RUN");
+        assert_eq!(child["parentSpanID"], trace["spanID"]);
+        let output_id = child["outputID"]
+            .as_str()
+            .expect("completed planned step has an output ID");
+        let output = graphql_data(
+            harness.addr,
+            format!("{{ runTraceSpanOutputByID(outputID: \"{output_id}\") {{ data }} }}"),
+        )
+        .await;
+        let encoded = output["runTraceSpanOutputByID"]["data"]
+            .as_str()
+            .expect("step output data is the stored JSON string");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(encoded).unwrap(),
+            json!(step_output)
+        );
+    }
+}
+
+const PLAN_A: &str = r#"[{"op":"StepPlanned","id":"a","name":"a"}]"#;
+const PLAN_DUPLICATE_NAME: &str =
+    r#"[{"op":"StepPlanned","id":"a","name":"same"},{"op":"StepPlanned","id":"b","name":"same"}]"#;
+
 #[tokio::test]
 async fn parallel_steps_completing_out_of_order_discover_once() {
     let calls: Calls = Default::default();
@@ -1580,6 +1636,27 @@ async fn parallel_steps_completing_out_of_order_discover_once() {
         assert_eq!(last["steps"]["b"], json!({"data":"b-out"}));
         assert_eq!(last["ctx"]["stack"]["stack"], json!([second, first]));
     }
+    assert_step_trace_outputs(&harness, &[("a", "a-out"), ("b", "b-out")]).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn single_step_planned_response_is_persisted_and_readable_from_graphql() {
+    let calls: Calls = Default::default();
+    let stub = parallel_stub(calls.clone(), PLAN_A, |id, _| step_ran(id));
+    let harness = Harness::start(stub).await;
+    assert_completed_once(&harness, &calls, 3).await;
+    assert_step_trace_outputs(&harness, &[("a", "a-out")]).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn same_named_step_plans_keep_independent_trace_outputs() {
+    let calls: Calls = Default::default();
+    let stub = parallel_stub(calls.clone(), PLAN_DUPLICATE_NAME, |id, _| step_ran(id));
+    let harness = Harness::start_with(stub, None, 10).await;
+    assert_completed_once(&harness, &calls, 4).await;
+    assert_step_trace_outputs(&harness, &[("a", "a-out"), ("b", "b-out")]).await;
     harness.shutdown().await;
 }
 
