@@ -48,6 +48,23 @@ async fn store_witness(
     id: i64,
     source: &ScheduleSourceV1,
 ) -> PreparedScheduleV1 {
+    // Model a direct owner that selected the run before the first Valkey
+    // effect, then crashed after the immutable witness commit. The expired
+    // claim lets dispatch_next recover through the direct-only lane.
+    sqlx::query("UPDATE native_run_owners SET owner = 'direct' WHERE outbox_id = ?")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE native_outbox
+         SET attempts = 1, claim_token = 'expired-direct-test-claim', claim_until_ms = 0
+         WHERE id = ? AND attempts = 0 AND claim_token IS NULL",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let mut client = ScheduleClient::connect(&store.config).await.unwrap();
     let now = client.server_time_ms().await.unwrap();
     let witness =
@@ -131,6 +148,13 @@ async fn direct_schedule_creates_native_state_and_start_item_then_applies_outbox
         consumer.dispatch_next().await.unwrap(),
         inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
     );
+    let owner: String =
+        sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE outbox_id = ?")
+            .bind(outbox_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(owner, "direct");
     let run = state.load_state(&source.identity.run_id).await.unwrap();
     assert_eq!(
         run.metadata.identifier.function_id,
@@ -152,6 +176,66 @@ async fn direct_schedule_creates_native_state_and_start_item_then_applies_outbox
             .await
             .unwrap();
     assert_eq!(outcome.as_deref(), Some("applied"));
+}
+
+#[tokio::test]
+async fn direct_schedule_blocks_owner_run_id_mismatch_before_native_effects() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let original_id = db.seed(&store, "owner-binding-original").await;
+    let source = source_for(&db, original_id).await;
+    let wrong_run_id = "01JQDAE4RQF8MBCR55T5AK4KXW";
+    assert_ne!(source.identity.run_id, wrong_run_id);
+
+    sqlx::query("UPDATE native_outbox SET available_at = '2100-01-01' WHERE id = ?")
+        .bind(original_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let bad_id = sqlx::query(
+        "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload)
+         VALUES (?, ?, ?, 'schedule_run', ?)",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(format!("schedule:{wrong_run_id}"))
+    .bind(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Blocked {
+            outbox_id: bad_id,
+        }
+    );
+    assert!(matches!(
+        state.load_state(&source.identity.run_id).await,
+        Err(native_step_state::run_state::RunStateError::RunNotFound)
+    ));
+    assert!(
+        queue
+            .run_jobs(&source.identity.run_id, &source.identity.env_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let owner: String =
+        sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE outbox_id = ?")
+            .bind(bad_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(owner, "direct");
 }
 
 #[tokio::test]

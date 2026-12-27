@@ -163,6 +163,7 @@ async fn prepare_next_kind(
     let canonical = source.to_bytes().map_err(|_| PrepareError::Invariant)?;
     let source_hash = format!("{:x}", Sha256::digest(&canonical));
     if canonical != claim.source_payload.as_bytes()
+        || source.identity().run_id != claim.run_id
         || source.identity().account_id != claim.account_id
         || source.identity().env_id != claim.workspace_id
     {

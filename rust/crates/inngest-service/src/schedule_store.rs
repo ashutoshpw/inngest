@@ -71,6 +71,8 @@ impl PreparedWitness {
 #[derive(Clone, Debug)]
 pub struct Claim {
     pub id: i64,
+    /// Run identity fixed by `native_run_owners` for this outbox row.
+    pub run_id: String,
     pub account_id: String,
     pub workspace_id: String,
     pub source_payload: String,
@@ -78,6 +80,7 @@ pub struct Claim {
     pub token: String,
     pub deadline_ms: i64,
     pub prepared: Option<PreparedWitness>,
+    owner: ClaimOwner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,51 +132,153 @@ pub async fn claim_next(
     pool: &SqlitePool,
     sampled_valkey_time_ms: i64,
 ) -> Result<Option<Claim>, StoreError> {
-    claim_next_kind(pool, sampled_valkey_time_ms, true).await
+    claim_next_kind(pool, sampled_valkey_time_ms, true, ClaimOwner::Legacy).await
+}
+
+/// Explicitly selects direct ownership and claims one schedule row before any
+/// native run-state or queue effect. An untouched legacy-default row may move
+/// to direct under the same immediate transaction as its first claim; an
+/// attempted, prepared, or completed legacy row can never be taken over.
+pub(crate) async fn claim_next_direct(
+    pool: &SqlitePool,
+    sampled_valkey_time_ms: i64,
+) -> Result<Option<Claim>, StoreError> {
+    claim_next_kind(pool, sampled_valkey_time_ms, true, ClaimOwner::Direct).await
 }
 
 pub(crate) async fn claim_next_unprepared(
     pool: &SqlitePool,
     now: i64,
 ) -> Result<Option<Claim>, StoreError> {
-    claim_next_kind(pool, now, false).await
+    claim_next_kind(pool, now, false, ClaimOwner::Legacy).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaimOwner {
+    Legacy,
+    Direct,
+}
+impl ClaimOwner {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Direct => "direct",
+        }
+    }
 }
 
 async fn claim_next_kind(
     pool: &SqlitePool,
     sampled_valkey_time_ms: i64,
     include_prepared: bool,
+    owner: ClaimOwner,
 ) -> Result<Option<Claim>, StoreError> {
     validate_time(sampled_valkey_time_ms)?;
     let mut connection = pool.acquire().await?;
     let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
     let token = Uuid::new_v4().to_string();
     let deadline_ms = sampled_valkey_time_ms + CLAIM_WINDOW_MS;
+    let candidate: Option<(i64, String, String)> = match owner {
+        ClaimOwner::Legacy => {
+            sqlx::query_as(
+                "SELECT o.id, ro.owner, ro.run_id
+                 FROM native_outbox o
+                 JOIN native_run_owners ro ON ro.outbox_id = o.id
+                 WHERE o.kind = 'schedule_run' AND o.outcome IS NULL AND o.completed_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
+                   AND o.recovery_halt IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)
+                   AND (? OR (o.prepared_payload IS NULL AND o.prepared_sha256 IS NULL))
+                   AND julianday(o.available_at) <= julianday(? / 1000.0, 'unixepoch')
+                   AND (o.claim_until_ms IS NULL OR o.claim_until_ms <= ?)
+                   AND ro.owner = 'legacy'
+                 ORDER BY o.available_at, o.id LIMIT 1",
+            )
+            .bind(include_prepared)
+            .bind(sampled_valkey_time_ms)
+            .bind(sampled_valkey_time_ms)
+            .fetch_optional(&mut *transaction)
+            .await?
+        }
+        ClaimOwner::Direct => {
+            sqlx::query_as(
+                "SELECT o.id, ro.owner, ro.run_id
+                 FROM native_outbox o
+                 JOIN native_run_owners ro ON ro.outbox_id = o.id
+                 WHERE o.kind = 'schedule_run' AND o.outcome IS NULL AND o.completed_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
+                   AND o.recovery_halt IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)
+                   AND (? OR (o.prepared_payload IS NULL AND o.prepared_sha256 IS NULL))
+                   AND julianday(o.available_at) <= julianday(? / 1000.0, 'unixepoch')
+                   AND (o.claim_until_ms IS NULL OR o.claim_until_ms <= ?)
+                   AND (ro.owner = 'direct' OR
+                        (ro.owner = 'legacy' AND o.attempts = 0 AND o.claim_token IS NULL
+                         AND o.claim_until_ms IS NULL AND o.prepared_payload IS NULL
+                         AND o.prepared_sha256 IS NULL))
+                 ORDER BY CASE WHEN ro.owner = 'direct' THEN 0 ELSE 1 END, o.available_at, o.id
+                 LIMIT 1",
+            )
+            .bind(include_prepared)
+            .bind(sampled_valkey_time_ms)
+            .bind(sampled_valkey_time_ms)
+            .fetch_optional(&mut *transaction)
+            .await?
+        }
+    };
+    let Some((candidate_id, candidate_owner, run_id)) = candidate else {
+        transaction.commit().await?;
+        return Ok(None);
+    };
+    if owner == ClaimOwner::Direct && candidate_owner == "legacy" {
+        let changed = sqlx::query(
+            "UPDATE native_run_owners SET owner = 'direct'
+             WHERE outbox_id = ? AND owner = 'legacy'",
+        )
+        .bind(candidate_id)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+    }
+    let owner_name = match owner {
+        ClaimOwner::Legacy => "legacy",
+        ClaimOwner::Direct => "direct",
+    };
     let row = sqlx::query(
         "UPDATE native_outbox
          SET claim_token = ?, claim_until_ms = ?, attempts = attempts + 1,
              had_unknown = CASE WHEN prepared_payload IS NULL THEN 0 ELSE had_unknown END
-         WHERE id = (
-             SELECT id FROM native_outbox
-             WHERE kind = 'schedule_run' AND outcome IS NULL AND completed_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
-               AND recovery_halt IS NULL
-               AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)
-               AND (? OR (prepared_payload IS NULL AND prepared_sha256 IS NULL))
-               AND julianday(available_at) <= julianday(? / 1000.0, 'unixepoch')
-               AND (claim_until_ms IS NULL OR claim_until_ms <= ?)
-             ORDER BY available_at, id LIMIT 1
-         )
+         WHERE id = ? AND kind = 'schedule_run' AND outcome IS NULL AND completed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
+           AND recovery_halt IS NULL
+           AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)
+           AND EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               WHERE ro.outbox_id = native_outbox.id AND ro.owner = ?
+           )
+           AND (? OR (prepared_payload IS NULL AND prepared_sha256 IS NULL))
+           AND julianday(available_at) <= julianday(? / 1000.0, 'unixepoch')
+           AND (claim_until_ms IS NULL OR claim_until_ms <= ?)
          RETURNING id, account_id, workspace_id, payload, attempts,
                    prepared_payload, prepared_sha256",
     )
     .bind(&token)
     .bind(deadline_ms)
+    .bind(candidate_id)
+    .bind(owner_name)
     .bind(include_prepared)
     .bind(sampled_valkey_time_ms)
     .bind(sampled_valkey_time_ms)
     .fetch_optional(&mut *transaction)
     .await?;
+    if row.is_none() {
+        transaction.rollback().await?;
+        return Ok(None);
+    }
     let claim = if let Some(row) = row {
         let payload: Option<String> = row.try_get("prepared_payload")?;
         let hash: Option<String> = row.try_get("prepared_sha256")?;
@@ -184,6 +289,7 @@ async fn claim_next_kind(
         };
         Some(Claim {
             id: row.try_get("id")?,
+            run_id,
             account_id: row.try_get("account_id")?,
             workspace_id: row.try_get("workspace_id")?,
             source_payload: row.try_get("payload")?,
@@ -191,6 +297,7 @@ async fn claim_next_kind(
             token,
             deadline_ms,
             prepared,
+            owner,
         })
     } else {
         None
@@ -244,6 +351,10 @@ pub async fn persist_prepared_classified(
          WHERE id = ? AND claim_token = ? AND claim_until_ms = ? AND claim_until_ms > ?
            AND outcome IS NULL AND completed_at IS NULL AND recovery_halt IS NULL
            AND prepared_payload IS NULL AND prepared_sha256 IS NULL
+           AND EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               WHERE ro.outbox_id = native_outbox.id AND ro.owner = ?
+           )
            AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
            AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)",
     )
@@ -253,6 +364,7 @@ pub async fn persist_prepared_classified(
     .bind(&claim.token)
     .bind(claim.deadline_ms)
     .bind(now)
+    .bind(claim.owner.as_str())
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -260,12 +372,17 @@ pub async fn persist_prepared_classified(
     let row = sqlx::query(
         "SELECT prepared_payload, prepared_sha256 FROM native_outbox
          WHERE id = ? AND claim_token = ? AND claim_until_ms = ? AND claim_until_ms > ?
-           AND outcome IS NULL AND completed_at IS NULL AND recovery_halt IS NULL",
+           AND outcome IS NULL AND completed_at IS NULL AND recovery_halt IS NULL
+           AND EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               WHERE ro.outbox_id = native_outbox.id AND ro.owner = ?
+           )",
     )
     .bind(claim.id)
     .bind(&claim.token)
     .bind(claim.deadline_ms)
     .bind(now)
+    .bind(claim.owner.as_str())
     .fetch_optional(&mut *tx)
     .await?;
     let stored = row
@@ -291,6 +408,7 @@ pub async fn persist_prepared_classified(
 #[derive(Clone, Debug)]
 pub struct PendingPreparedSnapshot {
     pub id: i64,
+    run_id: String,
     pub account_id: String,
     pub workspace_id: String,
     pub source_payload: String,
@@ -300,11 +418,13 @@ pub struct PendingPreparedSnapshot {
     pub attempts: i64,
     pub had_unknown: bool,
     pub recovery_halt: Option<String>,
+    owner: ClaimOwner,
 }
 impl PendingPreparedSnapshot {
     pub(crate) fn claim(&self) -> Result<Claim, StoreError> {
         Ok(Claim {
             id: self.id,
+            run_id: self.run_id.clone(),
             account_id: self.account_id.clone(),
             workspace_id: self.workspace_id.clone(),
             source_payload: self.source_payload.clone(),
@@ -312,6 +432,7 @@ impl PendingPreparedSnapshot {
             token: self.token.clone().ok_or(StoreError::InvalidSnapshot)?,
             deadline_ms: self.deadline_ms.ok_or(StoreError::InvalidSnapshot)?,
             prepared: Some(self.prepared.clone()),
+            owner: self.owner,
         })
     }
 }
@@ -324,15 +445,21 @@ pub async fn pending_prepared(
         return Err(StoreError::InvalidSnapshot);
     }
     let rows = sqlx::query(
-        "SELECT id, account_id, workspace_id, payload, prepared_payload, prepared_sha256,
-                claim_token, claim_until_ms, attempts, had_unknown, recovery_halt, outcome, completed_at
-         FROM native_outbox WHERE kind = 'schedule_run' AND (
+        "SELECT o.id, ro.run_id, ro.owner, o.account_id, o.workspace_id, o.payload,
+                o.prepared_payload, o.prepared_sha256, o.claim_token, o.claim_until_ms,
+                o.attempts, o.had_unknown, o.recovery_halt, o.outcome, o.completed_at
+         FROM native_outbox o
+         JOIN native_run_owners ro ON ro.outbox_id = o.id
+         WHERE o.kind = 'schedule_run' AND ro.owner = 'legacy' AND (
              (outcome IS NULL AND (prepared_payload IS NOT NULL OR prepared_sha256 IS NOT NULL))
              OR (outcome IS NULL) <> (completed_at IS NULL)
              OR (prepared_payload IS NULL) <> (prepared_sha256 IS NULL)
              OR (outcome IN ('applied','skipped') AND prepared_payload IS NULL))
-         ORDER BY id LIMIT ?")
-        .bind(limit).fetch_all(pool).await?;
+         ORDER BY o.id LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
     if rows.len() > 32 {
         return Err(StoreError::PendingOverflow);
     }
@@ -355,6 +482,7 @@ pub async fn pending_prepared(
             }
             Ok(PendingPreparedSnapshot {
                 id: r.try_get("id")?,
+                run_id: r.try_get("run_id")?,
                 account_id: r.try_get("account_id")?,
                 workspace_id: r.try_get("workspace_id")?,
                 source_payload: r.try_get("payload")?,
@@ -364,6 +492,7 @@ pub async fn pending_prepared(
                 attempts: r.try_get("attempts")?,
                 had_unknown: unknown == 1,
                 recovery_halt: r.try_get("recovery_halt")?,
+                owner: ClaimOwner::Legacy,
             })
         })
         .collect()
@@ -391,6 +520,10 @@ pub(crate) async fn reclaim_prepared(
          WHERE id = ? AND claim_token = ? AND claim_until_ms = ? AND claim_until_ms <= ?
            AND payload = ? AND account_id = ? AND workspace_id = ? AND prepared_sha256 = ? AND prepared_payload = ?
            AND outcome IS NULL AND completed_at IS NULL AND recovery_halt IS NULL
+           AND EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               WHERE ro.outbox_id = native_outbox.id AND ro.owner = 'legacy'
+           )
            AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
            AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)
          RETURNING attempts")
@@ -442,7 +575,11 @@ async fn record_diagnostic(
         "UPDATE native_outbox SET had_unknown = 1, last_error = ?,
              recovery_halt = CASE WHEN ? THEN ? ELSE recovery_halt END
          WHERE id = ? AND claim_token = ? AND claim_until_ms = ? AND claim_until_ms > ?
-           AND outcome IS NULL AND completed_at IS NULL AND recovery_halt IS NULL",
+           AND outcome IS NULL AND completed_at IS NULL AND recovery_halt IS NULL
+           AND EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               WHERE ro.outbox_id = native_outbox.id AND ro.owner = ?
+           )",
     )
     .bind(diagnostic)
     .bind(halt)
@@ -451,6 +588,7 @@ async fn record_diagnostic(
     .bind(&claim.token)
     .bind(claim.deadline_ms)
     .bind(now_ms)
+    .bind(claim.owner.as_str())
     .execute(pool)
     .await?;
     Ok(CasResult::from_rows(result.rows_affected()))
@@ -485,6 +623,10 @@ pub async fn record_outcome(
              last_error = ?
          WHERE id = ? AND claim_token = ? AND claim_until_ms = ? AND claim_until_ms > ?
            AND outcome IS NULL AND completed_at IS NULL AND recovery_halt IS NULL
+           AND EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               WHERE ro.outbox_id = native_outbox.id AND ro.owner = ?
+           )
            AND ((? = 'blocked' AND had_unknown = 0)
                 OR (? <> 'blocked' AND prepared_payload IS NOT NULL AND prepared_sha256 = ?))",
     )
@@ -495,6 +637,7 @@ pub async fn record_outcome(
     .bind(&claim.token)
     .bind(claim.deadline_ms)
     .bind(sampled_valkey_time_ms)
+    .bind(claim.owner.as_str())
     .bind(outcome)
     .bind(outcome)
     .bind(hash)
@@ -530,10 +673,14 @@ pub(crate) async fn reconcile_receipt(
         "UPDATE native_outbox SET outcome = ?, completed_at = strftime('%Y-%m-%d %H:%M:%f', ? / 1000.0, 'unixepoch')
          WHERE id = ? AND claim_token = ? AND claim_until_ms = ? AND claim_until_ms > ?
            AND prepared_sha256 = ? AND outcome IS NULL AND completed_at IS NULL AND recovery_halt IS NULL
+           AND EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               WHERE ro.outbox_id = native_outbox.id AND ro.owner = ?
+           )
            AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
            AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)")
         .bind(if skipped { "skipped" } else { "applied" }).bind(now).bind(claim.id).bind(&claim.token)
-        .bind(claim.deadline_ms).bind(now).bind(hash).execute(&mut *tx).await?;
+        .bind(claim.deadline_ms).bind(now).bind(hash).bind(claim.owner.as_str()).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
         return Ok(CasResult::NotWritten);
     }
@@ -653,6 +800,14 @@ mod tests {
         )
         .bind(key).bind(" {\"v\":1,\"unchanged\":true} \n").bind(due)
         .execute(pool).await.unwrap().last_insert_rowid()
+    }
+
+    async fn owner(pool: &SqlitePool, outbox_id: i64) -> String {
+        sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE outbox_id = ?")
+            .bind(outbox_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     fn witness() -> PreparedWitness {
@@ -1210,5 +1365,77 @@ mod tests {
                 .is_err()
         );
         assert!(is_blocked(&pool, "valid-queue-key").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_claim_selects_owner_atomically_and_legacy_cannot_reclaim() {
+        let (_dir, pool) = database().await;
+        let id = insert(&pool, "direct-owner", NOW).await;
+
+        let direct = claim_next_direct(&pool, NOW).await.unwrap().unwrap();
+        assert_eq!(direct.id, id);
+        assert_eq!(direct.attempts, 1);
+        assert_eq!(owner(&pool, id).await, "direct");
+        assert!(
+            claim_next(&pool, direct.deadline_ms)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let replay = claim_next_direct(&pool, direct.deadline_ms)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.id, id);
+        assert_eq!(replay.attempts, 2);
+        assert_eq!(owner(&pool, id).await, "direct");
+    }
+
+    #[tokio::test]
+    async fn legacy_claim_prevents_later_direct_owner_takeover() {
+        let (_dir, pool) = database().await;
+        let id = insert(&pool, "legacy-owner", NOW).await;
+
+        let legacy = claim_next(&pool, NOW).await.unwrap().unwrap();
+        assert_eq!(legacy.id, id);
+        assert_eq!(owner(&pool, id).await, "legacy");
+        assert!(
+            claim_next_direct(&pool, legacy.deadline_ms)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(owner(&pool, id).await, "legacy");
+
+        let replay = claim_next(&pool, legacy.deadline_ms)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.id, id);
+        assert_eq!(owner(&pool, id).await, "legacy");
+    }
+
+    #[tokio::test]
+    async fn concurrent_direct_and_legacy_claims_have_exactly_one_owner() {
+        let (dir, pool) = database().await;
+        let id = insert(&pool, "owner-race", NOW).await;
+        let other = open(&dir.path().join("recovery.sqlite")).await;
+
+        let (legacy, direct) =
+            tokio::join!(claim_next(&pool, NOW), claim_next_direct(&other, NOW),);
+        let legacy = legacy.unwrap();
+        let direct = direct.unwrap();
+        assert_ne!(legacy.is_some(), direct.is_some());
+        assert_eq!(
+            owner(&pool, id).await,
+            if direct.is_some() { "direct" } else { "legacy" }
+        );
+        let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM native_outbox WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attempts, 1);
     }
 }

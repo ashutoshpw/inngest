@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 17] = [
+const NATIVE_MIGRATIONS: [Migration; 18] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -98,6 +98,10 @@ const NATIVE_MIGRATIONS: [Migration; 17] = [
     Migration {
         version: 17,
         source: include_str!("../native_migrations/000017_large_state_operations.sql"),
+    },
+    Migration {
+        version: 18,
+        source: include_str!("../native_migrations/000018_direct_run_owners.sql"),
     },
 ];
 
@@ -636,7 +640,9 @@ mod tests {
                 .unwrap();
         assert_eq!(
             native_before,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ]
         );
 
         let schemas_before: Vec<String> = sqlx::query_scalar(
@@ -776,7 +782,9 @@ mod tests {
                 .unwrap();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ]
         );
         let existing: (String, String, String) = sqlx::query_as(
             "SELECT dedupe_key, kind, payload FROM native_outbox WHERE dedupe_key = 'existing'",
@@ -1091,7 +1099,7 @@ mod tests {
                 "native_operation_intents",
             ),
             (
-                "INSERT INTO native_schema_version (version) VALUES (18)",
+                "INSERT INTO native_schema_version (version) VALUES (19)",
                 "newer than this binary",
             ),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
@@ -1287,7 +1295,9 @@ mod tests {
         assert_eq!(&native_after[..3], native_before);
         assert_eq!(
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ]
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM native_operation_intents")
@@ -1444,10 +1454,11 @@ mod tests {
             "INSERT INTO native_outbox
                 (account_id, workspace_id, dedupe_key, kind, payload,
                  prepared_payload, prepared_sha256, outcome, completed_at)
-             VALUES (?, ?, 'schedule-fixture', 'schedule_run', ?, ?, ?, 'applied', '2027-01-15 08:00:00')",
+             VALUES (?, ?, ?, 'schedule_run', ?, ?, ?, 'applied', '2027-01-15 08:00:00')",
         )
         .bind(&source.identity.account_id)
         .bind(&source.identity.env_id)
+        .bind(format!("schedule:{}", source.identity.run_id))
         .bind(&envelope.source.source_payload)
         .bind(std::str::from_utf8(prepared.as_bytes()).unwrap())
         .bind(prepared.digest())
@@ -1571,7 +1582,7 @@ mod tests {
             assert_eq!(
                 &rows(&pool, table, order).await,
                 expected,
-                "{table} rows changed during migration 17"
+                "{table} rows changed during migration 18"
             );
         }
         let versions: Vec<i64> =
@@ -1581,7 +1592,20 @@ mod tests {
                 .unwrap();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ]
+        );
+        let owner: (String, i64, String) = sqlx::query_as(
+            "SELECT run_id, outbox_id, owner FROM native_run_owners WHERE outbox_id = ?",
+        )
+        .bind(outbox_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            owner,
+            (source.identity.run_id.clone(), outbox_id, "legacy".into())
         );
         let triggers: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (

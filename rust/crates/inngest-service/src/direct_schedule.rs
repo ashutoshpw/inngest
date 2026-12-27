@@ -90,7 +90,7 @@ where
     /// the exact source identity through idempotent native stores.
     pub async fn dispatch_next(&self) -> Result<DirectScheduleOutcome, DirectScheduleError> {
         let now = self.server_time_ms().await?;
-        let claim = match sql(schedule_store::claim_next(&self.pool, now)).await? {
+        let claim = match sql(schedule_store::claim_next_direct(&self.pool, now)).await? {
             Some(claim) => claim,
             None => return Ok(DirectScheduleOutcome::Idle),
         };
@@ -118,16 +118,17 @@ where
             .to_bytes()
             .map_err(|_| DirectScheduleError::InvalidSource)?;
         if canonical != claim.source_payload.as_bytes()
+            || source.identity().run_id != claim.run_id
             || source.identity().account_id != claim.account_id
             || source.identity().env_id != claim.workspace_id
         {
             if claim.prepared.is_none() {
                 return self
-                    .known_blocked(&claim, "schedule_source_binding_mismatch")
+                    .known_blocked(&claim, "schedule_owner_source_binding_mismatch")
                     .await;
             }
             return self
-                .halt_invariant(&claim, "schedule_source_binding_mismatch")
+                .halt_invariant(&claim, "schedule_owner_source_binding_mismatch")
                 .await;
         }
         if let Some(internal) = source.internal()
