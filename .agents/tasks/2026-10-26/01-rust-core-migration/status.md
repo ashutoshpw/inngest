@@ -665,13 +665,16 @@ repair the state-to-queue gap without changing generated run metadata. A
 foreign queue-item collision records a queryable skipped run; same-run witness
 or item mismatches halt for repair.
 
-The focused real SQLite+Valkey integration target passes 3/3 tests for normal
-creation, replay after state creation, and a foreign queue-item collision.
-This consumer is isolated and not service-wired. SQLite remains the admission
-owner for function-event dedupe, rate limits, singleton, and cancellation
-pauses. Move singleton/cancel pause admission to Valkey and ensure only one
-admission path is active before a worker cutover. R026's full scheduling
-parity, skip reasons, and admission migration remain open.
+The focused real SQLite+Valkey integration target passes 4/4 tests for normal
+creation, replay after state creation, a foreign queue-item collision, and a
+same-run state mismatch that durably halts under the active claim. Known
+invariant halts now honor the claim CAS; transient internal-source SQL errors
+and deadline failures stay retryable. This consumer is isolated and not
+service-wired. SQLite remains the admission owner for function-event dedupe,
+rate limits, singleton, and cancellation pauses. Move singleton/cancel pause
+admission to Valkey and ensure only one admission path is active before a
+worker cutover. R026's full scheduling parity, skip reasons, and admission
+migration remain open.
 
 ## 2026-12-27: R112 evidence and direct-worker prerequisites
 
