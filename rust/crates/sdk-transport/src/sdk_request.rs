@@ -130,7 +130,6 @@ pub fn replay_request_body(input: ReplayRequest<'_>) -> Result<Vec<u8>, &'static
     if input.account_id.is_empty()
         || input.function_id.is_empty()
         || input.run_id.is_empty()
-        || input.step_id.is_empty()
         || input.queue_item_id.is_empty()
         || input.max_attempts == 0
         || input.generation_id == Some(0)

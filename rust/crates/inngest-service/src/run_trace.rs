@@ -1441,6 +1441,14 @@ pub(crate) async fn finish_run_with_error_in(
         _ => "Unknown",
     };
     let root_span_id = root_span_id(run_id);
+    let span_output = if matches!(status, RUN_COMPLETED | RUN_FAILED) {
+        output
+            .map(|output| finalization_output(status, output, error_output))
+            .transpose()?
+            .map(String::into_bytes)
+    } else {
+        output.map(<[u8]>::to_vec)
+    };
 
     sqlx::query("UPDATE trace_runs SET status = ?, ended_at = ?, output = ? WHERE run_id = ?")
         .bind(status)
@@ -1463,7 +1471,7 @@ pub(crate) async fn finish_run_with_error_in(
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
     attributes["dynamic.status"] = status_name.into();
     attributes["ended_at"] = ended_at_ms.into();
-    if output.is_some() {
+    if span_output.is_some() {
         attributes["output.id"] = span_output_id(run_id, &trace_id, &root_span_id).into();
     }
     sqlx::query(
@@ -1473,7 +1481,7 @@ pub(crate) async fn finish_run_with_error_in(
     .bind(&timestamp)
     .bind(status_name)
     .bind(attributes.to_string())
-    .bind(output)
+    .bind(span_output.as_deref())
     .bind(&trace_id)
     .bind(&root_span_id)
     .execute(&mut *tx)
@@ -1598,14 +1606,29 @@ fn finalization_output(
     output: &[u8],
     error_output: Option<&[u8]>,
 ) -> Result<String, sqlx::Error> {
-    let (key, value) = if status == RUN_FAILED {
-        ("error", error_output.unwrap_or(output))
+    let value = if status == RUN_FAILED {
+        error_output.unwrap_or(output)
     } else {
-        ("data", output)
+        output
     };
     let value = std::str::from_utf8(value).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-    serde_json::from_slice::<serde_json::Value>(value.as_bytes())
+    let parsed = serde_json::from_slice::<serde_json::Value>(value.as_bytes())
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    // Go DriverResponse.GetTraceFunctionOutput preserves a StandardError
+    // envelope that is already wrapped instead of nesting it under another
+    // `error` key.
+    if parsed
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .is_some_and(serde_json::Value::is_string)
+    {
+        return Ok(value.to_owned());
+    }
+    let key = if status == RUN_FAILED {
+        "error"
+    } else {
+        "data"
+    };
     Ok(format!("{{\"{key}\":{value}}}"))
 }
 
@@ -2429,6 +2452,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(root_status, "Cancelled");
+        let root_output: (Option<String>, Option<String>) = sqlx::query_as(
+            r#"SELECT output, json_extract(attributes, '$."output.id"')
+               FROM spans WHERE run_id = ? AND parent_span_id IS NULL"#,
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(root_output, (None, None));
         let finalization_children: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM spans WHERE run_id = ? AND name = 'Finalization'",
         )
@@ -2499,7 +2531,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_finalization_child_uses_the_terminal_error_payload() {
+    async fn failed_run_and_finalization_spans_use_the_terminal_error_payload() {
         let db = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -2538,7 +2570,45 @@ mod tests {
         .fetch_one(&db)
         .await
         .unwrap();
-        assert_eq!(output, r#"{"error":{"message":"nope!","name":"Error"}}"#);
+        let wrapped_error = r#"{"error":{"message":"nope!","name":"Error"}}"#;
+        assert_eq!(output, wrapped_error);
+        let root: (Option<String>, Option<String>) = sqlx::query_as(
+            r#"SELECT CAST(output AS TEXT), json_extract(attributes, '$."output.id"')
+               FROM spans WHERE run_id = ? AND parent_span_id IS NULL"#,
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(root.0.as_deref(), Some(wrapped_error));
+        assert_eq!(
+            root.1.as_deref(),
+            Some(span_output_id(&run_id, &trace_id(&run_id), &root_span_id(&run_id)).as_str())
+        );
+        let raw_trace_output: String =
+            sqlx::query_scalar("SELECT CAST(output AS TEXT) FROM trace_runs WHERE run_id = ?")
+                .bind(&run_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(raw_trace_output, r#""nope!""#);
+    }
+
+    #[test]
+    fn finalization_output_preserves_existing_error_envelopes() {
+        assert_eq!(
+            finalization_output(
+                RUN_FAILED,
+                br#"{"error":{"message":"already wrapped"}}"#,
+                None,
+            )
+            .unwrap(),
+            r#"{"error":{"message":"already wrapped"}}"#
+        );
+        assert_eq!(
+            finalization_output(RUN_COMPLETED, b"[1,2]", None).unwrap(),
+            r#"{"data":[1,2]}"#
+        );
     }
 
     #[tokio::test]

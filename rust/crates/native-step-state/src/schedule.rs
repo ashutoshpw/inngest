@@ -86,9 +86,12 @@ impl ScheduleFunction {
             && self.version <= i32::MAX as u32
             && self.retries <= 20
             && PRIORITY_FACTOR_RANGE.contains(&self.priority())
-            && [&self.name, &self.slug, &self.step_id, &self.step_name]
+            // Go preserves an omitted SDK step ID as the empty string. The
+            // other function/step labels are required by registration.
+            && [&self.name, &self.slug, &self.step_name]
                 .iter()
                 .all(|value| !value.is_empty() && value.len() <= 1024)
+            && self.step_id.len() <= 1024
     }
 }
 /// Intake-owned source facts, separate from effect bytes. Public deserialization

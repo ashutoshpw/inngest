@@ -370,6 +370,56 @@ async fn signed_initial_then_negotiated_replay_match_literal_go_wire_at_peer() {
     }
 }
 
+#[tokio::test]
+async fn empty_step_id_is_preserved_in_query_header_and_initial_context() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/run?stepId=old&token=fixture",
+        listener.local_addr().unwrap()
+    );
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, received) = receive(stream).await;
+        reply(
+            stream,
+            200,
+            "Content-Type: application/json\r\nX-Inngest-SDK: inngest-js:v3.2.1\r\n",
+            b"[]",
+        )
+        .await;
+        received
+    });
+
+    let mut request = initial(br#"{"name":"fixture/empty-step-id","data":{}}"#);
+    request.step_id = "";
+    let response = SdkHttpClient::new(AddressPolicy::AllowLoopback)
+        .execute_initial(
+            InitialSdkCall {
+                url: &url,
+                signing_key: b"signing-secret",
+                edge_step_id: "",
+                request,
+            },
+            budget(),
+            pending(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.body, b"[]");
+
+    let received = timeout(Duration::from_secs(2), peer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        received.line,
+        "POST /run?stepId=&token=fixture HTTP/1.1\r\n"
+    );
+    assert_eq!(received.headers["x-inngest-step-id"], "");
+    let body: serde_json::Value = serde_json::from_slice(&received.body).unwrap();
+    assert_eq!(body["ctx"]["step_id"], "");
+}
+
 #[test]
 fn malformed_go_corpus_is_rejected_at_source_boundary() {
     for (name, error) in [

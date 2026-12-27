@@ -688,9 +688,6 @@ fn prepare_url(raw: &str, step_id: &str) -> Result<Url, SdkHttpError> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(SdkHttpError::UnsupportedScheme);
     }
-    if step_id.is_empty() {
-        return Err(SdkHttpError::InvalidRequest);
-    }
     let mut pairs = parse_go_query(url.query());
     pairs.insert(b"stepId".to_vec(), vec![step_id.as_bytes().to_vec()]);
     set_go_query(&mut url, pairs);

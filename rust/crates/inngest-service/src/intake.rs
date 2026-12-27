@@ -2300,8 +2300,9 @@ pub(crate) fn error(status: u16, message: impl Into<Cow<'static, str>>) -> Intak
 #[cfg(test)]
 mod tests {
     use super::{
-        RunIdentity, ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceV1,
-        matching_patterns, publish_direct_step_invoke, seeded_ulid, sqlite_timestamp, ulid_string,
+        EventInput, RunIdentity, RunOrigin, ScheduleEvent, ScheduleFunction, ScheduleSource,
+        ScheduleSourceV1, match_function, matching_patterns, publish_direct_step_invoke,
+        schedule_payload, seeded_ulid, sqlite_timestamp, ulid_string,
     };
     use crate::executor::invoke_direct::{InvokePublication, InvokePublishOutcome};
     use serde_json::json;
@@ -2354,6 +2355,87 @@ mod tests {
             },
             receipt_at_ms: 1_800_000_000_123,
         }
+    }
+
+    #[test]
+    fn go_valid_empty_step_id_is_preserved_and_other_step_requirements_remain() {
+        let config = json!({
+            "fv": 1,
+            "name": "streaming function",
+            "slug": "streaming-function",
+            "triggers": [{"event": "my-event"}],
+            "steps": [{
+                "id": "",
+                "name": "Step 1",
+                "uri": "http://localhost:3000/api/inngest?fnId=another-fn",
+                "retries": 0
+            }]
+        });
+        let function_id = "10000000-0000-4000-8000-000000000001";
+        let app_id = "10000000-0000-4000-8000-000000000004";
+        let schedule = match_function(
+            function_id,
+            app_id.into(),
+            "serve",
+            &config.to_string(),
+            "my-event",
+            &json!({}),
+        )
+        .unwrap()
+        .expect("Go-valid function should match");
+        assert_eq!(schedule.step_id, "");
+
+        let now_ms = 1_800_000_000_000;
+        let run_id = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA=="), 0).unwrap();
+        let internal_id = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA=="), 1).unwrap();
+        let event = EventInput {
+            external_id: "event-streaming".into(),
+            name: "my-event".into(),
+            data: json!({"foo": "bar"}),
+            user: json!({}),
+            version: None,
+            timestamp_ms: now_ms,
+            sessions: Default::default(),
+        };
+        let payload = schedule_payload(
+            &schedule,
+            &internal_id,
+            run_id,
+            &event,
+            now_ms,
+            RunOrigin::Event,
+        )
+        .unwrap();
+        let persisted = ScheduleSourceV1::from_bytes(payload.as_bytes()).unwrap();
+        assert_eq!(persisted.function.step_id, "");
+
+        let mut too_long = config.clone();
+        too_long["steps"][0]["id"] = "x".repeat(1025).into();
+        let rejected = match_function(
+            function_id,
+            app_id.into(),
+            "serve",
+            &too_long.to_string(),
+            "my-event",
+            &json!({}),
+        )
+        .err()
+        .expect("overlong step IDs should fail registration");
+        assert_eq!(rejected.status, 501);
+
+        let mut missing_name = config;
+        missing_name["steps"][0]["name"] = "".into();
+        let rejected = match_function(
+            function_id,
+            app_id.into(),
+            "serve",
+            &missing_name.to_string(),
+            "my-event",
+            &json!({}),
+        )
+        .err()
+        .expect("an empty step name should fail registration");
+        assert_eq!(rejected.status, 501);
     }
 
     async fn seed_invoked_function(

@@ -351,7 +351,11 @@ where
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                return self.transport_failure(run, configured_attempts, error.to_string());
+                return self.transport_failure(
+                    run,
+                    configured_attempts,
+                    go_transport_failure_message(error),
+                );
             }
         };
         // The direct executor persists StepRun checkpoints and can therefore
@@ -1152,10 +1156,36 @@ fn now_ms() -> i64 {
         .map_or(0, |time| time.as_millis() as i64)
 }
 
+fn go_transport_failure_message(error: sdk_transport::sdk_http::SdkHttpError) -> String {
+    match error {
+        sdk_transport::sdk_http::SdkHttpError::ResponseBodyFailed => {
+            "Your server reset the connection while we were reading the reply: Unexpected ending response".into()
+        }
+        error => error.to_string(),
+    }
+}
+
 fn invariant(message: impl Into<String>) -> RunError {
     RunError::new(Retry::Never, message)
 }
 
 fn retry_always(message: impl Into<String>) -> RunError {
     RunError::new(Retry::Always, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_body_read_failure_uses_go_user_message() {
+        assert_eq!(
+            go_transport_failure_message(sdk_transport::sdk_http::SdkHttpError::ResponseBodyFailed),
+            "Your server reset the connection while we were reading the reply: Unexpected ending response"
+        );
+        assert_eq!(
+            go_transport_failure_message(sdk_transport::sdk_http::SdkHttpError::DnsFailure),
+            "SDK transport: DnsFailure"
+        );
+    }
 }
