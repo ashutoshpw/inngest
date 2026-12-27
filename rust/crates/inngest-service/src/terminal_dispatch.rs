@@ -15,6 +15,7 @@ use native_step_state::{
 use sdk_transport::sdk_response::{
     ParsedOutput, SdkDisposition, SdkResponseError, SdkResponseFailure,
 };
+use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TerminalDispatchResult {
@@ -148,16 +149,7 @@ impl EffectDispatcher {
         error: &str,
         message: &str,
     ) -> Result<TerminalDispatchResult, OwnedSdkError> {
-        let output = GoDriverOutputDataV1::RawJson(
-            serde_json::json!({
-                "error": {
-                    "error": error,
-                    "name": name,
-                    "message": message,
-                }
-            })
-            .to_string(),
-        );
+        let output = standard_error_output(error, name, message);
         let end = driver_end(name, &output, error.to_owned());
         let (owner, invocation) = authority.into_parts();
         self.finish_owned(owner, invocation, end).await
@@ -361,6 +353,21 @@ impl EffectDispatcher {
     pub async fn recover_terminal(&self) -> Result<TerminalDispatchResult, DispatchError> {
         self.bounded(|s| Box::pin(s.recover_terminal())).await
     }
+}
+
+/// Go `StandardError.Serialize("error")`: struct field order is part of the
+/// output string returned by the legacy functionRun GraphQL resolver.
+fn standard_error_output(error: &str, name: &str, message: &str) -> GoDriverOutputDataV1 {
+    let quote = |value: &str| {
+        native_step_state::go_json::go_json(&Value::String(value.to_owned()))
+            .expect("a string always has a Go-compatible JSON encoding")
+    };
+    GoDriverOutputDataV1::RawJson(format!(
+        "{{\"error\":{{\"error\":{},\"name\":{},\"message\":{}}}}}",
+        quote(error),
+        quote(name),
+        quote(message)
+    ))
 }
 impl State {
     pub(super) async fn inspect_terminal_receipts(
@@ -931,19 +938,21 @@ mod tests {
                 "The function run exceeded the state size limit of 17 bytes.",
             ),
         ] {
-            let output = GoDriverOutputDataV1::RawJson(
-                serde_json::json!({
-                    "error": {
-                        "error": error,
-                        "name": name,
-                        "message": message,
-                    }
-                })
-                .to_string(),
+            let output = standard_error_output(error, name, message);
+            let GoDriverOutputDataV1::RawJson(raw_output) = output else {
+                panic!("generated limit error should be raw JSON");
+            };
+            assert_eq!(
+                raw_output,
+                format!(
+                    "{{\"error\":{{\"error\":\"{error}\",\"name\":\"{name}\",\"message\":\"{message}\"}}}}"
+                )
             );
-            let RunEnd::DriverFailed { error_json, .. } =
-                driver_end(name, &output, error.to_owned())
-            else {
+            let RunEnd::DriverFailed { error_json, .. } = driver_end(
+                name,
+                &GoDriverOutputDataV1::RawJson(raw_output),
+                error.to_owned(),
+            ) else {
                 panic!("Go StandardError must remain a driver failure");
             };
             assert_eq!(
