@@ -442,9 +442,9 @@ now refuses a state over the new limit, and continues one over 1 MiB.
 R021 now restores Go's 4 MiB step output and SDK response bounds, the default
 1,000 step limit, the absolute 10,000 step limit, 32 MiB state accounting, and
 the per-function dev limit controls. Near-32 MiB finalizing capacity and
-latency still need a dedicated load check. There is no `/v1/checkpoint` (R046),
-so TS SDK v4 spends about 1.7 s per `step.run` retrying it unless
-`checkpointing: false`; `big-state` turns it off.
+latency still need a dedicated load check. R046 now exposes both async
+checkpoint routes and is validated through the opt-in direct worker; it is not
+wired into the default legacy worker.
 
 ## 2026-12-26: R020 HTTP function invocation
 
@@ -572,9 +572,9 @@ empty.
   claims, queue size, run cancellation, `--tick` and `--retry-interval` are
   wired. `TEST_MODE=true` exposes these routes for both `dev` and `start`,
   outside signed middleware, matching Go's shared mount. `/test/reset` returns
-  501 because external Valkey and SQLite cannot be proven test-only. The test
-  API test and retry-interval dispatch coverage pass; reset and complete
-  pause/cancel behavior remain open.
+  Go's external-store no-op 200 and leaves SQLite and Valkey intact; sentinel
+  tests cover both stores. Queue size/cancel use the selected keyspace in
+  direct mode. Full pause/cancel behavior remains open.
 - **R025 real CLI baseline — done.** The actual `inngest` binary ran all 85
   tests: 25 passed, 60 failed, 0 skipped or timed out, across 7/42 fully
   passing files. The run reproduces 46 GraphQL 404 blockers, six explicit
@@ -623,8 +623,9 @@ bodies to 1 MiB and GraphQL query depth/complexity to 8/256.
 Verification: GraphQL integration tests pass 2/2, including auth, query shape,
 filters, archived app/function behavior, GET and playground routes, plus body
 limits. The schema SDL test and `cargo +1.94.0 fmt --all -- --check` pass; an
-offline binary build completed. This is the app/function query slice only;
-mutations and invoke are R066, and event, run and trace queries are R067–R069.
+offline binary build completed. This is the app/function query slice;
+mutations and invoke are R066, and run and trace queries remain R068–R069.
+R067 event queries are covered below.
 
 **R111 seeded retries — done.** Go's `TestSendIdempotentRetry` forwards the
 same seeded request twice. The SQLite events table allows duplicate rows for
@@ -738,9 +739,10 @@ deterministic simulator or benchmark suite:
   compatibility. Checked Go-generated fixtures cover individual codecs,
   scheduling, continuation, retry and terminal payloads, but do not replay a
   complete run transcript.
-- No general virtual-time replay driver, `proptest`/`loom` dependency or model
-  suite, or comparable Go/Rust resource benchmark target was found in the Rust
-  manifests and scripts.
+- No general virtual-time replay driver or `proptest`/`loom` model suite was
+  found. R118 now has a test-only Go/Rust runner and sanitized results, but the
+  report compares one fixed workload against archived Rust snapshot `2298761a7`
+  and does not characterize the current direct-session implementation.
 
 The next useful implementation is a small deterministic run driver built from
 existing boundary seams: start with a scripted clock and SDK transport, record
@@ -752,3 +754,60 @@ terminal change should keep its focused crash/claim/replay tests; the larger
 R116–R118 backlog is not a reason to postpone parity fixes. R104 now explicitly
 requires structured Tokio task supervision and bounded shutdown in addition to
 fault injection and restart recovery.
+
+## 2026-12-27: opt-in session and current parity gates
+
+Recent accepted implementation slices are recorded by commit:
+
+- `13d64ffe7` adds an opt-in direct `ServiceSession` behind `--direct-worker`.
+  The service's default worker remains on the journaled path; this commit does
+  not cut the default service over. Focused direct Rust integration targets
+  passed 43/43 and the service library passed 321/321 in the coordinated run.
+- `6a8040d34` adds direct function-concurrency semaphores. The focused Rust
+  concurrency target passed 14/14. The Go artifact
+  `rust/target/go_e2e/fn-concurrency-worker-20261227/results.tsv` records
+  `TestFnConcurrency` and `TestFnConcurrency_Key` passing; the same selected
+  run also records `TestWorkerConcurrency` as a failure, so this is not full
+  queue-worker concurrency parity.
+- `62fe74adf` implements the R067 `eventsV2` GraphQL query slice. Go
+  `TestEventList` passes 1/1 in
+  `rust/target/go_e2e/current-r067-batch-20261227/results.tsv` against binary
+  SHA `e5666c7324a7c0b09e22cbcaecc31176285cb630697cd82b66fab936f2cadbf2`.
+- `eb8cff9d6` adds R046 direct async checkpoint routes, request and live-lease
+  fencing, idempotent outputs and direct-only decoder admission. Rust
+  `checkpoint_api` passed 2/2 and the direct decoder contract passed 1/1 from
+  an exported staged index. Go `TestFnCheckpoint` and
+  `TestCheckpointMaxDuration` passed 2/2 with `--direct-worker` against release
+  SHA `d1d3296a4fb999f4ddb6bb74c2f9ed10003e089fa76546a4785a7e59cdeb00b8`.
+- `76c879e19` adds the R118 runner and sanitized comparison report. It compares
+  Go with archived Rust snapshot `2298761a7`; it does not measure the current
+  opt-in session.
+
+The latest saved full harness result is
+`rust/target/go_e2e/current-full-20261227/results.tsv`: 43 PASS, 42 FAIL and 1
+SKIP. The skipped case is the opt-in `TestR118ComparableWorkload`, so 43 of the
+85 ordinary tests passed. Its binary SHA is
+`96cdfb956f5de31825957ca72c2cb8289178283af5d3c666cc3b17e0590a8c0b`; the
+artifact does not record build profile or worker mode. It predates R067 and
+R046: `TestEventList` reports unknown `eventsV2`, and both checkpoint selectors
+fail there. Treat it as a broad historical snapshot, not validation of the
+later slices. There is not yet a full Go run against the current committed
+source.
+
+Remaining gates with focused evidence:
+
+- R024's reset route is a tested Go-compatible no-op for externally managed
+  SQLite and Valkey, but complete pause/cancel and endpoint parity remains
+  open.
+- R068 legacy `functionRun` history, cancel and rerun resolvers remain absent.
+- R069's current `TestFunctionSteps` focused rerun still fails on the wait-step
+  output/span. The run, trace and output query slice is not complete.
+- R112, R113 and R115 remain open; the saved full run still has these failures,
+  and R112's 15-second cancellation gate remains sensitive to serial terminal
+  work.
+- R114 is isolated to the valid empty `SDKStep.ID` described in the backlog.
+  The current release `--direct-worker` selector is still 0/1; the SDK stream
+  response decoder has not been exercised by that test yet.
+- R118's report is useful only for the archived snapshot and fixed 16-run
+  workload. A parity-validated current release needs a matched rerun before
+  those numbers can describe the direct session.
