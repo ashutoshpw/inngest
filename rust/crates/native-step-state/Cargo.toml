@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 rand = "0.9"
 redis = { version = "=1.8.0", default-features = false, features = ["script", "tokio-comp"] }

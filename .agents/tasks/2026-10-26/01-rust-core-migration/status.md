@@ -562,3 +562,19 @@ so focused runs do not overstate a partial file as fully passing.
   across 7/42 files and used a CLI stand-in. The real Rust binary now builds;
   rerun the harness against it before updating those results. The old six
   `/test/reset` 404s should now report the documented 501 limitation.
+
+## 2026-12-27: R037 Redis pause-store substrate
+
+`native-step-state::pause_store` now wraps Go's `savePause.lua` and
+`deletePause.lua` and uses Go's `{estate}` pause keys. It provides pause
+save/load/delete, event and correlation lookup, event-time indexes, and run
+pause cleanup. Pause JSON keeps Go's field names, Unix-millisecond expiry,
+RFC3339 creation time, optional-field behavior, and signal replacement input.
+It writes Go's capitalized `Metadata` field while accepting the older lower-case
+alias, and missing `ca` values default to Go's zero-time sentinel for index-score
+fallback.
+`cargo +1.94.0 check --offline -p native-step-state` passed; no tests were run.
+
+R037 remains partial. The service still uses `native_pauses`; this change does
+not switch worker matching or resume transactions. Pause timeout queue items
+remain R036, and pause block storage remains R038.

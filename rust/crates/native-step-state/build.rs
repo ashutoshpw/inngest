@@ -20,6 +20,8 @@ fn main() {
         "savePending.lua",
         "updateMetadata.lua",
         "setStatus.lua",
+        "savePause.lua",
+        "deletePause.lua",
     ] {
         copy(name);
     }

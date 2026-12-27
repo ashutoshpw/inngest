@@ -1571,6 +1571,7 @@ dependencies = [
 name = "native-step-state"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "rand 0.9.5",
  "redis",
  "sdk-transport",

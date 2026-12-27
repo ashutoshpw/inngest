@@ -9,6 +9,7 @@ pub mod go_json;
 mod json;
 pub mod operation;
 pub mod operation_inspect;
+pub mod pause_store;
 pub mod queue;
 pub mod queue_consumer;
 pub mod queue_item;
