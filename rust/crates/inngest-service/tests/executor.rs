@@ -27,6 +27,7 @@ use common::{Valkey, valkey};
 const FUNCTION: &str = "11222222-2222-4222-8222-222222222222";
 const ACCOUNT: &str = "33333333-3333-4333-8333-333333333333";
 const ENV: &str = "44444444-4444-4444-8444-444444444444";
+const MAX_RESUME_DATA: usize = 65_000;
 
 type Exec = Executor<MultiplexedConnection>;
 
@@ -45,6 +46,22 @@ fn incoming_event(name: &str, data: Value, id: &str) -> Value {
         "id": id,
         "ts": now_ms(),
     })
+}
+
+fn event_with_resume_size(name: &str, size: usize) -> Value {
+    let empty = json!({"name": name, "data": ""});
+    let base_size = serde_json::to_vec(&empty).unwrap().len();
+    assert!(size >= base_size);
+    let event = json!({"name": name, "data": "x".repeat(size - base_size)});
+    assert_eq!(serde_json::to_vec(&event).unwrap().len(), size);
+    event
+}
+
+fn signal_data_with_resume_size(signal: &str, size: usize) -> Box<serde_json::value::RawValue> {
+    let empty = json!({"data": {"signal": signal, "data": ""}});
+    let base_size = serde_json::to_vec(&empty).unwrap().len();
+    assert!(size >= base_size);
+    serde_json::value::to_raw_value(&json!("x".repeat(size - base_size))).unwrap()
 }
 
 fn executor(valkey: &Valkey) -> Exec {
@@ -107,7 +124,9 @@ fn ops(body: Value) -> Vec<GeneratorOpcode> {
         | SdkDisposition::StepError(op)
         | SdkDisposition::StepFailed(op)
         | SdkDisposition::Sleep(op)
-        | SdkDisposition::WaitForEvent(op) => vec![op],
+        | SdkDisposition::WaitForEvent(op)
+        | SdkDisposition::WaitForSignal(op)
+        | SdkDisposition::InvokeFunction(op) => vec![op],
         SdkDisposition::Parallel(ops) => ops,
         other => panic!("unexpected disposition: {other:?}"),
     }
@@ -427,13 +446,13 @@ async fn limits_and_unsupported_opcodes_change_nothing() {
 
     let wait = ops(json!([
         {"op": "Sleep", "id": "nap", "name": "1s"},
-        {"op": "WaitForSignal", "id": "w", "opts": {"signal": "s", "timeout": "1h"}},
+        {"op": "InvokeFunction", "id": "invoke", "opts": {"function_id": "other"}},
     ]));
     let error = executor
         .handle_response(&run, reply(&wait))
         .await
         .unwrap_err();
-    assert_eq!(error.message, "unsupported opcode: WaitForSignal");
+    assert_eq!(error.message, "unsupported opcode: InvokeFunction");
     assert_eq!(queue_size(&valkey).await, 0);
 
     run.metadata.state_size = 32 * 1024 * 1024;
@@ -624,6 +643,205 @@ async fn invalid_wait_expression_precedes_too_long_timeout() {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn wait_for_signal_persists_timeout_and_resumes_with_wrapped_data() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let item = start(&executor).await;
+    let run = prepare(&executor, item).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let op = ops(json!([{
+        "op": "WaitForSignal",
+        "id": "signal-step",
+        "opts": {"signal": "approve-42", "timeout": "30s"}
+    }]));
+    assert_eq!(
+        executor.handle_response(&run, reply(&op)).await.unwrap(),
+        Handled::Continued
+    );
+
+    let timeout = queued(&executor, &format!("{FUNCTION}:{run_id}-signal-step")).await;
+    let payload: PayloadPauseTimeout =
+        serde_json::from_str(timeout.payload.as_ref().unwrap().get()).unwrap();
+    assert_eq!(payload.pause.opcode.as_deref(), Some("WaitForSignal"));
+    assert_eq!(payload.pause.signal_id.as_deref(), Some("approve-42"));
+    assert_eq!(payload.pause.data_key, "signal-step");
+    assert_eq!(
+        executor
+            .pauses
+            .by_signal_id(ENV, "approve-42")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        payload.pause_id
+    );
+
+    let data = serde_json::value::to_raw_value(&json!({"approved": true})).unwrap();
+    assert_eq!(
+        executor
+            .handle_signal(ENV, "approve-42", Some(&data), now_ms())
+            .await
+            .unwrap(),
+        Some(run_id.clone())
+    );
+    assert_eq!(
+        stored(&executor, &run_id, "signal-step").await,
+        Some(r#"{"data":{"signal":"approve-42","data":{"approved":true}}}"#.into())
+    );
+    let successor = queued(&executor, &format!("{FUNCTION}:{run_id}-signal-step-event")).await;
+    assert_eq!(
+        edge(&successor),
+        json!({"incoming": "step", "outgoing": "signal-step"})
+    );
+    assert!(
+        executor
+            .pauses
+            .by_signal_id(ENV, "approve-42")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        executor
+            .handle_signal(ENV, "approve-42", Some(&data), now_ms())
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn signal_conflict_fails_before_response_metadata_or_pending_writes() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let first = prepare(&executor, start(&executor).await).await;
+    let first_run_id = first.metadata.identifier.run_id.clone();
+    let first_op = ops(json!([{
+        "op": "WaitForSignal", "id": "first", "opts": {"signal": "one-owner"}
+    }]));
+    executor
+        .handle_response(&first, reply(&first_op))
+        .await
+        .unwrap();
+
+    let contender = prepare(&executor, start(&executor).await).await;
+    let contender_id = contender.metadata.identifier.run_id.clone();
+    let before = executor.state.load_metadata(&contender_id).await.unwrap();
+    let conflict = ops(json!([{
+        "op": "WaitForSignal", "id": "second", "opts": {"signal": "one-owner"}
+    }]));
+    let handled = executor
+        .handle_response(&contender, reply(&conflict))
+        .await
+        .unwrap();
+    assert_eq!(
+        handled,
+        Handled::Failed {
+            name: "Error",
+            message: "Signal conflict; signal wait already exists for another run".into(),
+        }
+    );
+    let after = executor.state.load_metadata(&contender_id).await.unwrap();
+    assert_eq!(after.request_version, before.request_version);
+    assert_eq!(after.force_step_plan, before.force_step_plan);
+    assert!(
+        executor
+            .state
+            .load_pending(FUNCTION, &contender_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        executor
+            .pauses
+            .by_signal_id(ENV, "one-owner")
+            .await
+            .unwrap()
+            .unwrap()
+            .identifier
+            .run_id,
+        first_run_id
+    );
+    assert_eq!(queue_size(&valkey).await, 1);
+}
+
+#[tokio::test]
+async fn old_replaced_signal_timeout_does_not_remove_new_mapping() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let first = prepare(&executor, start(&executor).await).await;
+    let first_run_id = first.metadata.identifier.run_id.clone();
+    let first_op = ops(json!([{
+        "op": "WaitForSignal", "id": "wait", "opts": {"signal": "replace-me"}
+    }]));
+    executor
+        .handle_response(&first, reply(&first_op))
+        .await
+        .unwrap();
+    let old_timeout = queued(&executor, &format!("{FUNCTION}:{first_run_id}-wait")).await;
+
+    let replacement = prepare(&executor, start(&executor).await).await;
+    let replacement_id = replacement.metadata.identifier.run_id.clone();
+    let replacement_op = ops(json!([{
+        "op": "WaitForSignal",
+        "id": "wait",
+        "opts": {"signal": "replace-me", "conflict": "replace"}
+    }]));
+    executor
+        .handle_response(&replacement, reply(&replacement_op))
+        .await
+        .unwrap();
+    let replacement_pause = executor
+        .pauses
+        .by_signal_id(ENV, "replace-me")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replacement_pause.identifier.run_id, replacement_id);
+
+    executor.handle_pause_timeout(&old_timeout).await.unwrap();
+    let still_waiting = executor
+        .pauses
+        .by_signal_id(ENV, "replace-me")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_waiting.id, replacement_pause.id);
+    assert_eq!(still_waiting.identifier.run_id, replacement_id);
+}
+
+#[tokio::test]
+async fn signal_and_timeout_race_save_and_enqueue_one_resume() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let run = prepare(&executor, start(&executor).await).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let op = ops(json!([{
+        "op": "WaitForSignal", "id": "race", "opts": {"signal": "race-signal", "timeout": "30s"}
+    }]));
+    executor.handle_response(&run, reply(&op)).await.unwrap();
+    let timeout = queued(&executor, &format!("{FUNCTION}:{run_id}-race")).await;
+    let data = serde_json::value::to_raw_value(&json!({"ok": true})).unwrap();
+    let now = now_ms();
+
+    let (signal_result, timeout_result) = tokio::join!(
+        executor.handle_signal(ENV, "race-signal", Some(&data), now),
+        executor.handle_pause_timeout(&timeout)
+    );
+    assert!(signal_result.unwrap().is_none_or(|id| id == run_id));
+    timeout_result.unwrap();
+
+    let saved: Value =
+        serde_json::from_str(&stored(&executor, &run_id, "race").await.unwrap()).unwrap();
+    assert!(
+        saved == Value::Null
+            || saved == json!({"data": {"signal": "race-signal", "data": {"ok": true}}})
+    );
+    assert_eq!(queue_size(&valkey).await, 2);
 }
 
 #[tokio::test]
@@ -1001,6 +1219,143 @@ async fn event_matching_filters_expression_and_received_at() {
             .await
             .unwrap(),
         1
+    );
+}
+
+#[tokio::test]
+async fn event_resume_data_over_65000_bytes_is_saved() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+
+    let exact = prepare(&executor, start(&executor).await).await;
+    let exact_id = exact.metadata.identifier.run_id.clone();
+    let exact_op = ops(json!([{
+        "op": "WaitForEvent", "id": "exact", "name": "svc/exact",
+        "opts": {"timeout": "30s"}
+    }]));
+    executor
+        .handle_response(&exact, reply(&exact_op))
+        .await
+        .unwrap();
+    let exact_event = event_with_resume_size("svc/exact", MAX_RESUME_DATA);
+    assert_eq!(
+        executor
+            .handle_event(
+                ENV,
+                &exact_event,
+                &Ulid::new().to_string(),
+                now_ms(),
+                now_ms()
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        stored(&executor, &exact_id, "exact").await.unwrap().len(),
+        MAX_RESUME_DATA
+    );
+
+    let oversized = prepare(&executor, start(&executor).await).await;
+    let oversized_id = oversized.metadata.identifier.run_id.clone();
+    let oversized_op = ops(json!([{
+        "op": "WaitForEvent", "id": "oversized", "name": "svc/oversized",
+        "opts": {"timeout": "30s"}
+    }]));
+    executor
+        .handle_response(&oversized, reply(&oversized_op))
+        .await
+        .unwrap();
+    let oversized_event = event_with_resume_size("svc/oversized", MAX_RESUME_DATA + 1);
+    assert_eq!(
+        executor
+            .handle_event(
+                ENV,
+                &oversized_event,
+                &Ulid::new().to_string(),
+                now_ms(),
+                now_ms(),
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        stored(&executor, &oversized_id, "oversized")
+            .await
+            .unwrap()
+            .len(),
+        MAX_RESUME_DATA + 1
+    );
+    assert_eq!(
+        executor
+            .pauses
+            .event_pause_count(ENV, "svc/oversized")
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn signal_resume_data_over_65000_bytes_is_saved() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+
+    let exact = prepare(&executor, start(&executor).await).await;
+    let exact_id = exact.metadata.identifier.run_id.clone();
+    let exact_op = ops(json!([{
+        "op": "WaitForSignal", "id": "exact", "opts": {"signal": "signal-exact"}
+    }]));
+    executor
+        .handle_response(&exact, reply(&exact_op))
+        .await
+        .unwrap();
+    let exact_data = signal_data_with_resume_size("signal-exact", MAX_RESUME_DATA);
+    assert_eq!(
+        executor
+            .handle_signal(ENV, "signal-exact", Some(&exact_data), now_ms())
+            .await
+            .unwrap(),
+        Some(exact_id.clone())
+    );
+    assert_eq!(
+        stored(&executor, &exact_id, "exact").await.unwrap().len(),
+        MAX_RESUME_DATA
+    );
+
+    let oversized = prepare(&executor, start(&executor).await).await;
+    let oversized_id = oversized.metadata.identifier.run_id.clone();
+    let oversized_op = ops(json!([{
+        "op": "WaitForSignal", "id": "oversized", "opts": {"signal": "signal-oversized"}
+    }]));
+    executor
+        .handle_response(&oversized, reply(&oversized_op))
+        .await
+        .unwrap();
+    let oversized_data = signal_data_with_resume_size("signal-oversized", MAX_RESUME_DATA + 1);
+    assert_eq!(
+        executor
+            .handle_signal(ENV, "signal-oversized", Some(&oversized_data), now_ms())
+            .await
+            .unwrap(),
+        Some(oversized_id.clone())
+    );
+    assert_eq!(
+        stored(&executor, &oversized_id, "oversized")
+            .await
+            .unwrap()
+            .len(),
+        MAX_RESUME_DATA + 1
+    );
+    assert_eq!(
+        executor
+            .pauses
+            .by_signal_id(ENV, "signal-oversized")
+            .await
+            .unwrap()
+            .is_none(),
+        true
     );
 }
 

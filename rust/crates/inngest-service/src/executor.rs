@@ -4,10 +4,10 @@
 //! `HandleGeneratorResponse`, `maybeEnqueueDiscoveryStep` and their job IDs).
 //!
 //! The worker does not run on this yet (backlog R008). Ordinary WaitForEvent
-//! pause, event resumption and timeout handling are available to direct
-//! callers. Cancellation, signal/invoke pauses, lifecycles, spans, run
-//! validation, cancellation checks and eager timeouts are not. A failed or
-//! completed run is returned to the caller, which ends it with `finalize`.
+//! pause, event/signal resumption and timeout handling are available to direct
+//! callers. Cancellation, invoke pauses, lifecycles, spans, run validation,
+//! cancellation checks and eager timeouts are not. A failed or completed run
+//! is returned to the caller, which ends it with `finalize`.
 //!
 //! The direct WaitForEvent path has no OpenTelemetry carrier, so its pause
 //! metadata is null. The timeout payload follows Go's fields but does not
@@ -41,6 +41,8 @@ const MAX_STEPS: usize = 1_000;
 const MAX_STATE_SIZE: usize = native_step_state::DEFAULT_MAX_STATE;
 /// Go `constraintapi.SemaphoreReleaseAuto`.
 const SEMAPHORE_RELEASE_AUTO: i64 = 0;
+/// Go `state.WrapInStandardError(ErrSignalConflict, "Error", ...)`.
+const SIGNAL_CONFLICT_MESSAGE: &str = "Signal conflict; signal wait already exists for another run";
 
 /// Go `runInstance`: what the SDK request and its response need.
 #[derive(Debug)]
@@ -330,6 +332,7 @@ where
                     | "StepPlanned"
                     | "Sleep"
                     | "WaitForEvent"
+                    | "WaitForSignal"
             )
         }) {
             return Err(failed(format!("unsupported opcode: {}", op.op)).into());
@@ -349,6 +352,7 @@ where
         // Preflight all expressions before request-version metadata, pending
         // steps, interpolation or pause writes can change the run.
         validate_wait_expressions(ops, &run.metadata.identifier.run_id)?;
+        self.preflight_signal_conflicts(run, ops).await?;
 
         let metadata = &run.metadata;
         let run_id = &metadata.identifier.run_id;
@@ -374,9 +378,12 @@ where
         let mut coalesce = None;
         if parallel
             && version >= 2
-            && ops
-                .iter()
-                .any(|op| matches!(op.op.as_str(), "StepPlanned" | "Sleep" | "WaitForEvent"))
+            && ops.iter().any(|op| {
+                matches!(
+                    op.op.as_str(),
+                    "StepPlanned" | "Sleep" | "WaitForEvent" | "WaitForSignal"
+                )
+            })
         {
             let ids: Vec<&str> = ops.iter().map(|op| op.id.as_str()).collect();
             coalesce = Some(coalesce_key(run_id, &ids));
@@ -422,9 +429,47 @@ where
             "StepPlanned" => Ok(self.step_planned(run, op, coalesce).await?),
             "Sleep" => self.sleep(run, op).await,
             "WaitForEvent" => self.wait_for_event(run, op, coalesce).await,
+            "WaitForSignal" => self.wait_for_signal(run, op, coalesce).await,
             // OpcodeNone ends this branch of a parallel run.
             _ => Ok(()),
         }
+    }
+
+    /// Catch signal conflicts before response metadata or pending steps are
+    /// written. The pause save still arbitrates a race after this preflight.
+    async fn preflight_signal_conflicts(
+        &self,
+        run: &Run,
+        ops: &[GeneratorOpcode],
+    ) -> Result<(), Abort> {
+        let identifier = &run.metadata.identifier;
+        for op in ops.iter().filter(|op| op.op == "WaitForSignal") {
+            let Ok(wait) = op.wait_for_signal(now_ms()) else {
+                continue;
+            };
+            if wait.replace_on_conflict {
+                continue;
+            }
+            let pause_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!("{}{}", identifier.run_id, op.id).as_bytes(),
+            )
+            .to_string();
+            let existing = self
+                .pauses
+                .by_signal_id(&identifier.env_id, &wait.signal)
+                .await
+                .map_err(|error| {
+                    retry_always_message(format!("error checking signal pause: {error}"))
+                })?;
+            if existing.is_some_and(|pause| pause.id != pause_id) {
+                return Err(Abort::Fail {
+                    name: "Error",
+                    message: SIGNAL_CONFLICT_MESSAGE.into(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Go `handleGeneratorStep`.
@@ -674,7 +719,94 @@ where
         }
     }
 
-    /// Go `handlePauseTimeout` / `ResumePauseTimeout` for WaitForEvent. The
+    /// Go `handleGeneratorWaitForSignal`: persist the signal pause and enqueue
+    /// its timeout item. Signal replacement is atomic in `PauseStore::save`.
+    async fn wait_for_signal(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+        coalesce: Option<&str>,
+    ) -> Result<(), Abort> {
+        let wait = op.wait_for_signal(now_ms()).map_err(|error| {
+            Abort::Error(failed(format!("unable to parse signal opts: {error:?}")))
+        })?;
+        let identifier = &run.metadata.identifier;
+        let pause_id = Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("{}{}", identifier.run_id, op.id).as_bytes(),
+        )
+        .to_string();
+        let mode = parallel_mode(op);
+        let pause = Pause {
+            id: pause_id.clone(),
+            workspace_id: identifier.env_id.clone(),
+            identifier: PauseIdentifier {
+                run_id: identifier.run_id.clone(),
+                function_id: identifier.function_id.clone(),
+                account_id: identifier.account_id.clone(),
+            },
+            outgoing: op.id.clone(),
+            incoming: run.edge.incoming.clone(),
+            step_name: op.display_name.clone().unwrap_or_else(|| {
+                if op.name.is_empty() {
+                    op.id.clone()
+                } else {
+                    op.name.clone()
+                }
+            }),
+            opcode: Some("WaitForSignal".into()),
+            expires_ms: wait.expires_at_ms,
+            signal_id: Some(wait.signal),
+            replace_signal_on_conflict: wait.replace_on_conflict,
+            data_key: op.id.clone(),
+            max_attempts: Some(max_attempts(&run.item)),
+            group_id: run.item.group_id.clone(),
+            // This direct route has no OTel carrier to copy from the SDK call.
+            metadata: Value::Null,
+            parallel_mode: parallel_mode_name(mode).map(Into::into),
+            parallel_coalesce_key: coalesce.unwrap_or_default().into(),
+            created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            ..Pause::default()
+        };
+        match self.pauses.save(pause.clone()).await {
+            Ok(_) | Err(PauseStoreError::AlreadyExists) => {}
+            Err(PauseStoreError::SignalConflict) => {
+                return Err(Abort::Fail {
+                    name: "Error",
+                    message: SIGNAL_CONFLICT_MESSAGE.into(),
+                });
+            }
+            Err(error) => {
+                return Err(retry_always_message(format!("error saving pause: {error}")).into());
+            }
+        }
+
+        let item = Item {
+            job_id: Some(format!("{}-{}", job_prefix(identifier), op.id)),
+            group_id: run.item.group_id.clone(),
+            env_id: identifier.env_id.clone(),
+            kind: KIND_PAUSE.into(),
+            identifier: v1_identifier(identifier),
+            priority_factor: run.item.priority_factor,
+            concurrency_keys: run.item.concurrency_keys.clone(),
+            parallel_mode: mode,
+            payload: Some(
+                serde_json::value::to_raw_value(&PayloadPauseTimeout { pause_id, pause })
+                    .map_err(failed)?,
+            ),
+            ..Item::default()
+        };
+        match self
+            .queue
+            .enqueue(item, wait.expires_at_ms, now_ms(), None)
+            .await
+        {
+            Ok(_) | Err(QueueError::ItemExists { .. }) => Ok(()),
+            Err(error) => Err(retry_always(error).into()),
+        }
+    }
+
+    /// Go `handlePauseTimeout` / `ResumePauseTimeout` for ordinary waits. The
     /// saved state is raw `null`; Go's SDK request loader exposes it as
     /// `{"data":null}`. A duplicate with different event data means the
     /// event path won, while an identical timeout retry still enqueues after
@@ -694,7 +826,10 @@ where
                 "pause timeout payload does not match its queue item",
             ));
         }
-        if pause.opcode.as_deref() != Some("WaitForEvent") {
+        if !matches!(
+            pause.opcode.as_deref(),
+            Some("WaitForEvent" | "WaitForSignal")
+        ) {
             return Err(failed(format!(
                 "unsupported pause timeout opcode: {:?}",
                 pause.opcode
@@ -782,7 +917,7 @@ where
             .map_err(|error| {
                 retry_always_message(format!("error loading event pauses: {error}"))
             })?;
-        let mut resumed = 0;
+        let mut matching = Vec::new();
 
         for pause in pauses {
             // This route only resumes normal event waits. Cancellation,
@@ -822,7 +957,11 @@ where
                     }
                 }
             }
+            matching.push(pause);
+        }
 
+        let mut resumed = 0;
+        for pause in matching {
             let metadata = match self.state.load_metadata(&pause.identifier.run_id).await {
                 Ok(metadata) => metadata,
                 Err(RunStateError::RunNotFound) => continue,
@@ -853,7 +992,7 @@ where
 
             let mode = pause_parallel_mode(&pause);
             if should_enqueue_discovery(has_pending, mode) {
-                self.enqueue_event_discovery(&metadata, &pause, mode, now_ms)
+                self.enqueue_resume_discovery(&metadata, &pause, mode, now_ms)
                     .await?;
             }
             match self.pauses.delete(&pause).await {
@@ -869,7 +1008,111 @@ where
         Ok(resumed)
     }
 
-    async fn enqueue_event_discovery(
+    /// Go `ResumeSignal`: save the wrapped signal payload, wake the run, then
+    /// remove the pause. A queue failure keeps the pause so a retried signal
+    /// can complete the enqueue after the idempotent state write.
+    pub async fn handle_signal(
+        &self,
+        workspace_id: &str,
+        signal_id: &str,
+        data: Option<&serde_json::value::RawValue>,
+        now_ms: i64,
+    ) -> Result<Option<String>, RunError> {
+        if signal_id.is_empty() {
+            return Err(failed("signal ID is empty"));
+        }
+
+        #[derive(serde::Serialize)]
+        struct SignalStepReturn<'a> {
+            signal: &'a str,
+            data: &'a serde_json::value::RawValue,
+        }
+        #[derive(serde::Serialize)]
+        struct Resumed<'a> {
+            data: SignalStepReturn<'a>,
+        }
+        let null =
+            serde_json::value::RawValue::from_string("null".into()).expect("null is valid JSON");
+        let output = serde_json::to_vec(&Resumed {
+            data: SignalStepReturn {
+                signal: signal_id,
+                data: data.unwrap_or(&null),
+            },
+        })
+        .map_err(failed)?;
+        let Some(pause) = self
+            .pauses
+            .by_signal_id(workspace_id, signal_id)
+            .await
+            .map_err(|error| {
+                retry_always_message(format!("error loading signal pause: {error}"))
+            })?
+        else {
+            return Ok(None);
+        };
+        if pause.workspace_id != workspace_id
+            || pause.signal_id.as_deref() != Some(signal_id)
+            || pause.opcode.as_deref() != Some("WaitForSignal")
+            || pause.cancel
+            || pause.on_timeout
+            || pause.event.is_some()
+            || pause.invoke_correlation_id.is_some()
+        {
+            return Ok(None);
+        }
+        if pause.expires_ms < now_ms {
+            // Go retains an expired pause for its ten-minute timeout cleanup
+            // grace, and ignores deletion errors on this opportunistic path.
+            if pause.expires_ms.saturating_add(10 * 60 * 1000) < now_ms {
+                let _ = self.pauses.delete(&pause).await;
+            }
+            return Ok(None);
+        }
+
+        let metadata = match self.state.load_metadata(&pause.identifier.run_id).await {
+            Ok(metadata) => metadata,
+            Err(RunStateError::RunNotFound) => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        };
+        let saved = self
+            .state
+            .save_step(
+                &pause.identifier.function_id,
+                &pause.identifier.run_id,
+                &pause.data_key,
+                &output,
+                0,
+            )
+            .await;
+        let has_pending = match saved {
+            Ok(SavedStep::New { has_pending } | SavedStep::Idempotent { has_pending }) => {
+                has_pending
+            }
+            // A timeout or another signal delivery won the state arbitration.
+            Err(RunStateError::DuplicateResponse | RunStateError::RunNotFound) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(retry_always_message(format!(
+                    "error saving signal wait step: {error}"
+                )));
+            }
+        };
+
+        let mode = pause_parallel_mode(&pause);
+        if should_enqueue_discovery(has_pending, mode) {
+            self.enqueue_resume_discovery(&metadata, &pause, mode, now_ms)
+                .await?;
+        }
+        match self.pauses.delete(&pause).await {
+            Ok(()) | Err(PauseStoreError::NotInBuffer) => Ok(Some(pause.identifier.run_id)),
+            Err(error) => Err(retry_always_message(format!(
+                "error deleting signal pause: {error}"
+            ))),
+        }
+    }
+
+    async fn enqueue_resume_discovery(
         &self,
         metadata: &RunMetadata,
         pause: &Pause,
@@ -915,13 +1158,13 @@ where
             .await
             .map_err(|error| {
                 retry_always_message(format!(
-                    "error resetting force step plan after event wait: {error}"
+                    "error resetting force step plan after pause resume: {error}"
                 ))
             })?;
         match self.queue.enqueue(item, now_ms, now_ms, None).await {
             Ok(_) | Err(QueueError::ItemExists { .. }) => Ok(()),
             Err(error) => Err(retry_always_message(format!(
-                "error enqueueing after event wait: {error}"
+                "error enqueueing after pause resume: {error}"
             ))),
         }
     }
