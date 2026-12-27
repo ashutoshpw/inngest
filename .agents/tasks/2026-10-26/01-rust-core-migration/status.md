@@ -484,3 +484,62 @@ Verification on 2026-12-26: strict workspace clippy and
 `cargo +1.94.0 test --offline --workspace -- --test-threads=4` passed. The
 `sdk-transport` contract target passed 22/22 after updating its response-limit
 fixtures to 8 MiB.
+
+## 2026-12-27: R025 Go e2e harness and baseline
+
+`rust/scripts/go_e2e/run.py` runs `tests/golang` against the Rust `inngest dev`
+binary. It builds the binary on the host (`cargo +1.94.0 build --offline --bin
+inngest`), compiles the test package once in `golang:1.26`, and gives every
+top-level test its own Valkey, SQLite directory and server. The environment is
+the `golang` job of `.github/workflows/e2e.yml` (SQLite, key queues off); the
+server gets `TEST_MODE=true` and no signing or event key. Results are
+`results.tsv` (per test), `files.tsv` (per file) and per-test server and Go
+logs under `rust/target/go_e2e/`. `--only REGEX`, `--strict`, `--binary`,
+`--out`, `--timeout`. The containers have loopback only, so no test can reach an
+outside service. A shell that predates its `docker` group membership needs
+`sg docker -c '...'`. A killed harness (SIGKILL) leaves containers, labelled
+`inngest.go_e2e`.
+
+**The baseline was not run with R022's binary**, which did not exist yet. It ran
+`inngest-service` (built from main at R021) through a throwaway `--binary`
+stand-in, outside the repository, that maps the `dev` flags to `INGEST_*`
+variables. The harness passes `dev --no-discovery --no-poll --redis-uri
+redis://127.0.0.1:6379 --sqlite-dir /data` (`SERVER_ARGS` in the script) and
+expects the default listener to answer on `127.0.0.1:8288`. Rerun once R022
+lands.
+
+Baseline 2026-12-27: 25/85 tests pass, 60 fail, none skipped or timed out; 7/42
+files pass. About 17 minutes of test time.
+
+- Files passing: `app_url_change`, `debounce`, `failure_handling`,
+  `multi_trigger_expression`, `priority`, `rate_limit`, `step_error`.
+- Files failing (passed/total): `basic_step` 0/1, `cancel_pause` 0/1, `cancel`
+  0/1, `checkpoint` 0/2, `concurrency_acct_scope` 0/1,
+  `concurrency_fn_concurrency` 0/2, `concurrency_fn_scope` 3/4,
+  `concurrency_worker` 0/1, `connect` 0/1, `cron` 3/6, `event_idempotency` 0/1,
+  `event_list` 0/1, `event` 1/2, `failure` 0/4, `fn_output` 0/1,
+  `function_runs` 0/3, `infer` 0/1, `invoke` 0/5, `non_json_output` 0/1,
+  `not_sdk_response` 0/1, `parallel` 0/6, `realtime` 0/1, `redirect` 0/1,
+  `retry` 0/2, `send_idempotent_retry` 0/1, `singleton` 3/4, `sleep` 1/2,
+  `state_size_limit` 0/1, `step_limit` 0/1, `step_pause_deadlock` 0/1,
+  `step_retry` 0/1, `streaming` 0/1, `throttle` 0/1, `timeouts` 2/4, `wait` 0/6.
+
+First blocker of the 60 failures; later gaps can hide behind it:
+
+- 46: GraphQL (`/v0/gql` 404). Three of them also log `UnsupportedParallel`
+  (R042).
+- 6: `/test/reset` 404 (R024), in the concurrency tests and
+  `TestWaitForEvent_Timeout`.
+- Connect (`TestEndToEnd`), realtime (`TestRealtime`, R076–R078) and AIGateway
+  (`TestStepInfer`, R044): one each.
+- Five runtime gaps, one each, which failed again in a second run: R111–R115 in
+  the backlog.
+
+Harness checks: `py_compile`; a focused run (debounce passes, singleton cancel
+fails without stopping the run, `--strict` exits 1); `--timeout 5` gives
+`TIMEOUT`; SIGINT during compile and SIGTERM during a test exit 130; no
+harness container was left after any of these or the full run.
+
+Coordinator review: a fresh `--only TestDebounceWithSingleKey` run passed in
+24.65 s. The file report correctly says `PARTIAL` (1 of 4 top-level tests ran),
+so focused runs do not overstate a partial file as fully passing.

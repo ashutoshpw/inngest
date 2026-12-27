@@ -55,6 +55,12 @@ oracles/e2e in a throwaway `golang:1.26` container.
 - [ ] R024 **Test API**. `pkg/testapi` (`/test`), retry-interval linear backoff, `--tick`, `--queue-workers`. Accept: endpoint tests.
 - [ ] R025 **Run Go e2e suite against the Rust binary**. `tests/golang/*.go`, `.github/workflows/e2e.yml`. Script that runs it in a golang container against `inngest dev`; record pass/fail per file in status.md; fix only trivial gaps, append new items for the rest. Accept: script committed and runs.
   - Preflight (2026-12-27): current baseline is 7/42 files passing; most failures stop at missing `/v0/gql`. R022's `inngest` binary and R024's `/test` API precede the harness. Four reproducible runtime gaps are recorded in [r025-go-e2e-scope.md](references/r025-go-e2e-scope.md).
+  - Partial (2026-12-27): `rust/scripts/go_e2e/run.py` is written; baseline 25/85 tests, 7/42 files (status.md), taken with `inngest-service` behind a stand-in. Left: rerun with R022's `inngest`, then check off. A fifth runtime gap turned up; they are R111–R115.
+- [ ] R111 **Send retries with a seeded event ID**. `TestSendIdempotentRetry`: the server repeats `schedule dispatch Store` and neither function runs. Suspected seeded-ID collision, unconfirmed; check whether unrelated events stall too (retry loop in `it/src/lifecycle.rs`). Accept: the Go test passes under `go_e2e/run.py`.
+- [ ] R112 **Singleton cancel mode under Go's test**. `TestSingletonCancelMode` fails at `singleton_test.go:236`. Accept: the Go test passes under `go_e2e/run.py`.
+- [ ] R113 **Keyed throttle under Go's test**. `TestThrottle` fails at `throttle_test.go:179`; the server logs `owned SDK transport` errors, cause not isolated. Accept: the Go test passes under `go_e2e/run.py`.
+- [ ] R114 **Streaming function is not scheduled**. `TestStreaming`: the send answers 501 and the server logs `registered function is outside the M2 schedule profile`; the rejecting condition is unknown. Accept: the Go test passes under `go_e2e/run.py`.
+- [ ] R115 **Runs with invalid wait expressions start too slowly**. `TestManyWaitInvalidExpressions` (`wait_test.go:476`): of 51 events, only 18 and 24 reached the function within 20 s in two runs; cause not isolated. Accept: the Go test passes under `go_e2e/run.py`.
 
 ## D. Flow control and scheduling
 

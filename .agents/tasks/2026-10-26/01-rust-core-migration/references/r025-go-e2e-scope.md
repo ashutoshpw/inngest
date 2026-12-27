@@ -16,8 +16,22 @@ as separate migration backlog items.
 - GraphQL remains unported, so many tests will stop at `/v0/gql` 404. R025's
   acceptance is the committed harness and honest per-test reporting, not a
   green suite before the missing API work lands.
-- Baseline probe: 7/42 files passed; 20/85 top-level tests passed, 44 failed,
-  and 21 did not run after a nil-pointer panic killed their file's test binary.
+- Initial per-file probe: 7/42 files passed; 20/85 top-level tests passed, 44
+  failed, and 21 did not run after a nil-pointer panic killed their file's test
+  binary. This was superseded by the isolated top-level test harness below.
+
+## Harness baseline
+
+The first full run used the R021 `inngest-service` behind a temporary command
+line stand-in because R022's `inngest` binary was not available yet. It
+recorded 25/85 top-level tests passing, 60 failing, none skipped or timed out,
+and 7/42 files passing. The run took about 17 minutes. First blockers were 46
+GraphQL 404s, six `/test/reset` 404s, three Connect/realtime/AIGateway gaps,
+and five reproducible runtime gaps. R111–R115 record those runtime gaps.
+
+Re-run the same command against the real Rust `inngest dev` binary once R022
+lands. The stand-in run establishes that the harness works and the failures are
+reported per test; it is not acceptance against the final CLI.
 
 ## Harness design
 
@@ -37,7 +51,8 @@ signing key is set even in dev mode.
 Pipe `go test -v` through `go tool test2json`. Write a TSV with file, test,
 PASS/FAIL/SKIP/TIMEOUT and elapsed seconds; keep per-test server and Go logs.
 Add `--only` for focused runs and optional `--strict` for callers that want
-test failures to fail the harness. Clean uniquely named containers on exit.
+test failures to fail the harness. Mark file results `PARTIAL` when `--only`
+selects only some tests in a file. Clean uniquely named containers on exit.
 
 ## Existing backlog gaps
 
@@ -53,7 +68,7 @@ test failures to fail the harness. Clean uniquely named containers on exit.
 R021's Go end-to-end tests may stop at GraphQL before reaching step/state-limit
 behavior; its focused Rust integration tests remain the current evidence.
 
-## Reproducible product gaps to add after R025 harness exists
+## Reproducible product gaps
 
 These failures reproduced in isolation; R025 should report them and leave fixes
 to their own phases:
@@ -67,6 +82,8 @@ to their own phases:
    but their cause is not yet isolated.
 4. The streaming test function is not scheduled and the service reports it as
    outside the M2 schedule profile; the exact rejection condition is unknown.
+5. `TestManyWaitInvalidExpressions` (`wait_test.go:476`) delivered only 18 and
+   24 of 51 handler calls within 20 seconds in two runs; the cause is unknown.
 
 `TestSingletonDifferentKeysBothRun` and `TestTimeoutFinish` failed in file
 runs but passed alone. One top-level test per process avoids state leakage.
@@ -78,3 +95,5 @@ runs but passed alone. One top-level test per process avoids state leakage.
   aborting the harness.
 - A full baseline run records exactly 85 top-level result rows.
 - No harness containers remain after exit.
+- The baseline so far used a CLI stand-in; R025 remains partial until the real
+  R022 binary passes through the harness.
