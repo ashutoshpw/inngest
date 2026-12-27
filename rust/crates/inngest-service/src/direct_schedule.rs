@@ -130,12 +130,12 @@ where
                 .halt_invariant(&claim, "schedule_source_binding_mismatch")
                 .await;
         }
-        if let Some(internal) = source.internal() {
-            if !self.verify_internal_source(internal, &claim).await? {
-                return self
-                    .halt_invariant(&claim, "invalid_internal_schedule_source")
-                    .await;
-            }
+        if let Some(internal) = source.internal()
+            && !self.verify_internal_source(internal, &claim).await?
+        {
+            return self
+                .halt_invariant(&claim, "invalid_internal_schedule_source")
+                .await;
         }
 
         let source_sha256 = format!("{:x}", Sha256::digest(&canonical));

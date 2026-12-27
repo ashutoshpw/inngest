@@ -1,0 +1,702 @@
+//! Isolated direct request adapter over native queue items.
+//!
+//! The scheduled run's retained source supplies its immutable function
+//! version, step ID, retry count, and URL. This module does not start a queue
+//! consumer or change the service's current worker owner. Terminal outcomes
+//! are returned to the caller for the separately owned finalization path.
+
+use crate::executor::{Executor, Handled, Reply, Run};
+use native_step_state::{
+    queue_consumer::{Retry, RunError, RunInfo},
+    queue_item::{
+        Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_PAUSE, KIND_SLEEP, KIND_START, PayloadPauseTimeout,
+        QueueItem,
+    },
+    schedule::{PreparedScheduleV1, ScheduleSource},
+};
+use redis::aio::ConnectionLike;
+use sdk_transport::{
+    sdk_http::{AddressPolicy, CallBudget, InitialSdkCall, ReplaySdkCall, SdkHttpClient},
+    sdk_request::{InitialRequest, ReplayRequest},
+    sdk_response::{self, GeneratorOpcode, ParsedOutput, SdkDisposition, SdkResponseFailure},
+};
+use sha2::{Digest, Sha256};
+use sqlx::{Acquire, Connection, Row, SqlitePool};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::time::Instant;
+
+const HTTP_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
+const CONNECT_BUDGET: Duration = Duration::from_secs(15);
+const GO_HTTP_DRIVER_ENV: &str = "";
+const RUN_INTEGRITY_BLOCK: &str = "direct_queue_integrity_failure";
+const CLAIM_CHECK_BUDGET: Duration = Duration::from_millis(250);
+
+#[derive(Debug)]
+pub enum DirectRunFailure {
+    Sdk(SdkResponseFailure),
+    Early { name: &'static str, message: String },
+    Transport(String),
+}
+
+/// A completed request's next owner. The queue callback may acknowledge
+/// `Continued` and `NoRequest`; it must hand terminal outcomes to its
+/// finalizer before acknowledging the queue item.
+#[derive(Debug)]
+pub enum DirectRunOutcome {
+    NoRequest,
+    Continued,
+    Completed { run: Run, output: ParsedOutput },
+    Failed { run: Run, failure: DirectRunFailure },
+}
+
+#[derive(Clone)]
+pub struct DirectRequestAdapter<C> {
+    pool: SqlitePool,
+    executor: Executor<C>,
+    address_policy: AddressPolicy,
+    signing_key: Vec<u8>,
+}
+
+impl<C> DirectRequestAdapter<C>
+where
+    C: ConnectionLike + Clone + Send + Sync,
+{
+    pub fn new(
+        pool: SqlitePool,
+        executor: Executor<C>,
+        address_policy: AddressPolicy,
+        signing_key: &[u8],
+    ) -> Self {
+        Self {
+            pool,
+            executor,
+            address_policy,
+            signing_key: signing_key.to_vec(),
+        }
+    }
+
+    /// Executes one leased native queue item through the local SDK transport
+    /// and `Executor`. Dropping this future drops the HTTP request too, which
+    /// is how `queue_consumer` fences an item after lease loss.
+    pub async fn handle(&self, info: RunInfo, item: Item) -> Result<DirectRunOutcome, RunError> {
+        match self.handle_claimed(&info, item).await {
+            Err(error) if error.retry == Retry::Never => {
+                if self.block_current_run(&info).await? {
+                    Ok(DirectRunOutcome::NoRequest)
+                } else {
+                    Err(retry_always(
+                        "could not durably record direct queue integrity failure",
+                    ))
+                }
+            }
+            result => result,
+        }
+    }
+
+    async fn handle_claimed(
+        &self,
+        info: &RunInfo,
+        item: Item,
+    ) -> Result<DirectRunOutcome, RunError> {
+        let Some(queued) = self.current_claim(info).await? else {
+            return Ok(DirectRunOutcome::NoRequest);
+        };
+        if !same_item(&queued.data, &item) {
+            return Err(invariant("leased queue item changed during dispatch"));
+        }
+        if !self.run_is_active(&item).await? {
+            return Ok(DirectRunOutcome::NoRequest);
+        }
+        if item.kind == KIND_PAUSE {
+            let source = self.load_source(&item).await?;
+            self.handle_pause_timeout(info, &item, &source).await?;
+            return Ok(DirectRunOutcome::NoRequest);
+        }
+        if !matches!(
+            item.kind.as_str(),
+            KIND_START | KIND_EDGE | KIND_EDGE_ERROR | KIND_SLEEP
+        ) {
+            return Err(RunError::new(
+                Retry::Always,
+                format!("unsupported direct queue item kind: {}", item.kind),
+            ));
+        }
+
+        let source = self.load_source(&item).await?;
+        let step_attempts = source
+            .function()
+            .retries
+            .checked_add(1)
+            .ok_or_else(|| invariant("registered retry count overflowed"))?;
+        let Some(run) = self
+            .executor
+            .prepare(item, &source.function().step_id, i64::from(step_attempts))
+            .await?
+        else {
+            return Ok(DirectRunOutcome::NoRequest);
+        };
+
+        let generation = u64::try_from(info.generation_id)
+            .ok()
+            .filter(|value| (1..=i32::MAX as u64).contains(value))
+            .ok_or_else(|| invariant("queue generation is invalid"))?;
+        let request_id = dispatch_request_id(now_ms(), &info.job_id, generation)?;
+        let queue_item_id = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("{}::", info.job_id),
+        );
+        let events: Vec<Vec<u8>> = run
+            .events
+            .iter()
+            .map(|event| event.as_bytes().to_vec())
+            .collect();
+        let configured_attempts =
+            u32::try_from(run.item.max_attempts.unwrap_or(i64::from(step_attempts)))
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| invariant("queue max attempts is invalid"))?;
+        if configured_attempts != step_attempts {
+            return Err(invariant(
+                "queue max attempts do not match registered config",
+            ));
+        }
+        let attempt =
+            u32::try_from(run.item.attempt).map_err(|_| invariant("queue attempt is invalid"))?;
+        let edge_step_id = if run.edge.generator_step.is_empty() {
+            &run.edge.incoming
+        } else {
+            &run.edge.generator_step
+        };
+        let client = SdkHttpClient::new(self.address_policy);
+        let budget = CallBudget::new(Instant::now() + HTTP_BUDGET, CONNECT_BUDGET)
+            .map_err(|error| retry_always(format!("invalid SDK request budget: {error}")))?;
+        let response = if run.metadata.request_version == -1 {
+            let Some(first_event) = events.first() else {
+                return Err(invariant("scheduled run has no trigger event"));
+            };
+            client
+                .execute_initial(
+                    InitialSdkCall {
+                        url: &source.function().step_uri,
+                        signing_key: &self.signing_key,
+                        edge_step_id,
+                        request: InitialRequest {
+                            account_id: &source.identity().account_id,
+                            function_id: &source.identity().function_id,
+                            run_id: &source.identity().run_id,
+                            environment: GO_HTTP_DRIVER_ENV,
+                            step_id: &source.function().step_id,
+                            attempt,
+                            max_attempts: configured_attempts,
+                            queue_item_id: &queue_item_id,
+                            job_id: Some(&info.job_id),
+                            request_id: Some(&request_id),
+                            generation_id: Some(generation),
+                            event_json: first_event,
+                            later_events_json: &events[1..],
+                        },
+                    },
+                    budget,
+                    std::future::pending::<()>(),
+                )
+                .await
+        } else {
+            let steps = self
+                .executor
+                .state
+                .load_steps(&source.identity().function_id, &source.identity().run_id)
+                .await
+                .map_err(|error| retry_always(format!("could not load run steps: {error}")))?;
+            let state_size = usize::try_from(run.metadata.state_size)
+                .map_err(|_| invariant("run state size is invalid"))?;
+            client
+                .execute_replay(
+                    ReplaySdkCall {
+                        url: &source.function().step_uri,
+                        signing_key: &self.signing_key,
+                        edge_step_id,
+                        request: ReplayRequest {
+                            account_id: &source.identity().account_id,
+                            function_id: &source.identity().function_id,
+                            run_id: &source.identity().run_id,
+                            environment: GO_HTTP_DRIVER_ENV,
+                            step_id: &source.function().step_id,
+                            max_attempts: configured_attempts,
+                            queue_item_id: &queue_item_id,
+                            job_id: Some(&info.job_id),
+                            request_id: Some(&request_id),
+                            generation_id: Some(generation),
+                            events_json: &events,
+                            steps_json: &steps,
+                            stack: &run.metadata.stack,
+                            stack_index: run.stack_index,
+                            attempt,
+                            request_version: run.metadata.request_version,
+                            disable_immediate_execution: run.metadata.force_step_plan,
+                            state_size,
+                            defers: &BTreeMap::new(),
+                        },
+                    },
+                    budget,
+                    std::future::pending::<()>(),
+                )
+                .await
+        };
+
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                return self.transport_failure(run, configured_attempts, error.to_string());
+            }
+        };
+        let decoded = match sdk_response::decode(response) {
+            Ok(decoded) => decoded,
+            Err(failure) => return self.response_failure(run, failure, configured_attempts),
+        };
+        if self.current_claim(info).await?.is_none() {
+            return Ok(DirectRunOutcome::NoRequest);
+        }
+        let sdk_response::DecodedSdkResponse {
+            source: response,
+            disposition,
+        } = decoded;
+        if let SdkDisposition::RunComplete(output) = disposition {
+            return Ok(DirectRunOutcome::Completed { run, output });
+        }
+        let ops = disposition_ops(disposition);
+        match self
+            .executor
+            .handle_response_with_invoke_publisher(
+                &run,
+                Reply {
+                    ops: &ops,
+                    request_version: response.request_version,
+                    no_retry: response.no_retry,
+                    retry_at_ms: response.retry_at_ms,
+                },
+                &crate::executor::invoke_direct::SqliteInvokePublisher::new(self.pool.clone()),
+            )
+            .await?
+        {
+            Handled::Continued => Ok(DirectRunOutcome::Continued),
+            Handled::Failed { name, message } => Ok(DirectRunOutcome::Failed {
+                run,
+                failure: DirectRunFailure::Early { name, message },
+            }),
+        }
+    }
+
+    async fn handle_pause_timeout(
+        &self,
+        info: &RunInfo,
+        item: &Item,
+        source: &ScheduleSource,
+    ) -> Result<(), RunError> {
+        let payload = item
+            .payload
+            .as_ref()
+            .ok_or_else(|| invariant("pause timeout item has no payload"))?;
+        let timeout: PayloadPauseTimeout = serde_json::from_str(payload.get())
+            .map_err(|_| invariant("pause timeout payload is invalid"))?;
+        let pause = timeout.pause;
+        if timeout.pause_id != pause.id
+            || pause.identifier.run_id != source.identity().run_id
+            || pause.identifier.function_id != source.identity().function_id
+            || pause.identifier.account_id != source.identity().account_id
+            || pause.workspace_id != source.identity().env_id
+            || pause.identifier.run_id != item.identifier.run_id
+            || pause.identifier.function_id != item.identifier.function_id
+            || pause.identifier.account_id != item.identifier.account_id
+            || pause.workspace_id != item.env_id
+        {
+            return Err(invariant(
+                "pause timeout does not match retained run source",
+            ));
+        }
+        if !matches!(
+            pause.opcode.as_deref(),
+            Some("WaitForEvent" | "WaitForSignal" | "InvokeFunction")
+        ) {
+            return Err(retry_always(
+                "pause timeout opcode is handled by another direct owner",
+            ));
+        }
+        let stored = self
+            .executor
+            .pauses
+            .by_id(&pause.id)
+            .await
+            .map_err(|_| retry_always("could not read persisted pause"))?;
+        let Some(stored) = stored else {
+            // The event/resume path may have won the race with this timeout.
+            return Ok(());
+        };
+        if stored != pause
+            || stored.identifier.run_id != item.identifier.run_id
+            || stored.identifier.function_id != item.identifier.function_id
+            || stored.identifier.account_id != item.identifier.account_id
+            || stored.workspace_id != item.env_id
+        {
+            return Err(invariant("stored pause does not match timeout queue item"));
+        }
+        if self.current_claim(info).await?.is_none() {
+            return Ok(());
+        }
+        self.executor.handle_pause_timeout(item).await
+    }
+
+    async fn current_claim(&self, info: &RunInfo) -> Result<Option<QueueItem>, RunError> {
+        for _ in 0..2 {
+            let Some(before) = info.current_lease_id().await else {
+                return Ok(None);
+            };
+            let item = match self.executor.queue.load(&info.job_id).await {
+                Ok(item) => item,
+                Err(native_step_state::queue_store::QueueError::ItemNotFound) => {
+                    return Ok(None);
+                }
+                Err(_) => return Err(retry_always("could not verify native queue lease")),
+            };
+            let after = info.current_lease_id().await;
+            if Some(before) != after {
+                // A renewal overlapped the queue snapshot. Retry instead of
+                // mistaking the old/new token gap for lease loss.
+                continue;
+            }
+            if item.id != info.job_id
+                || item.generation_id != info.generation_id
+                || item.lease_id != after
+                || !item.is_leased(now_ms())
+            {
+                return Ok(None);
+            }
+            return Ok(Some(item));
+        }
+        Err(retry_always(
+            "native queue lease changed during verification",
+        ))
+    }
+
+    async fn current_claim_bounded(&self, info: &RunInfo) -> Result<Option<QueueItem>, RunError> {
+        tokio::time::timeout(CLAIM_CHECK_BUDGET, self.current_claim(info))
+            .await
+            .map_err(|_| retry_always("native queue lease check timed out"))?
+    }
+
+    async fn run_is_active(&self, item: &Item) -> Result<bool, RunError> {
+        let run_id = crate::run_status::ulid_bytes(&item.identifier.run_id)
+            .ok_or_else(|| invariant("queue item has an invalid run id"))?;
+        let schedule_key = format!("schedule:{}", item.identifier.run_id);
+        let row = sqlx::query(
+            "SELECT n.status, n.blocked_reason,
+                    EXISTS(SELECT 1 FROM function_runs f
+                           WHERE f.run_id = n.run_id AND f.function_id = n.function_id
+                             AND f.workspace_id = ?) AS run_workspace_matches,
+                    EXISTS(SELECT 1 FROM native_outbox o
+                           WHERE o.kind = 'schedule_run' AND o.dedupe_key = ?
+                             AND o.account_id = ? AND o.workspace_id = ?)
+                        AS source_tenant_matches
+             FROM native_run_status n
+             WHERE n.run_id = ? AND n.function_id = ?",
+        )
+        .bind(&item.env_id)
+        .bind(&schedule_key)
+        .bind(&item.identifier.account_id)
+        .bind(&item.env_id)
+        .bind(run_id.as_slice())
+        .bind(&item.identifier.function_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| retry_always("could not verify native run status"))?
+        .ok_or_else(|| invariant("queue item has no native run status"))?;
+        let status: String = row
+            .try_get("status")
+            .map_err(|_| retry_always("could not read native run status"))?;
+        let blocked: Option<String> = row
+            .try_get("blocked_reason")
+            .map_err(|_| retry_always("could not read native run block"))?;
+        if blocked.is_some() || !matches!(status.as_str(), "queued" | "running") {
+            return Ok(false);
+        }
+        let run_workspace_matches: i64 = row
+            .try_get("run_workspace_matches")
+            .map_err(|_| retry_always("could not read run workspace binding"))?;
+        let source_tenant_matches: i64 = row
+            .try_get("source_tenant_matches")
+            .map_err(|_| retry_always("could not read run tenant binding"))?;
+        if run_workspace_matches != 1 || source_tenant_matches != 1 {
+            return Err(invariant("native run tenant binding is invalid"));
+        }
+        Ok(true)
+    }
+
+    async fn block_current_run(&self, info: &RunInfo) -> Result<bool, RunError> {
+        // Avoid taking SQLite's global writer lock when the callback has
+        // already lost its Redis claim.
+        let Some(queued) = self.current_claim_bounded(info).await? else {
+            return Ok(false);
+        };
+        let item = queued.data.clone();
+        let Some(run_id) = crate::run_status::ulid_bytes(&item.identifier.run_id) else {
+            return Ok(false);
+        };
+        let schedule_key = format!("schedule:{}", item.identifier.run_id);
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| retry_always("could not open run integrity transaction"))?;
+        let mut transaction = connection
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|_| retry_always("could not begin run integrity transaction"))?;
+        let latest = match self.current_claim_bounded(info).await {
+            Ok(latest) => latest,
+            Err(error) => {
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|_| retry_always("could not finish run integrity transaction"))?;
+                return Err(error);
+            }
+        };
+        let Some(latest) = latest else {
+            transaction
+                .rollback()
+                .await
+                .map_err(|_| retry_always("could not finish run integrity transaction"))?;
+            return Ok(false);
+        };
+        if latest.id != queued.id
+            || latest.generation_id != queued.generation_id
+            || !same_item(&latest.data, &item)
+        {
+            transaction
+                .rollback()
+                .await
+                .map_err(|_| retry_always("could not finish run integrity transaction"))?;
+            return Ok(false);
+        }
+        let changed = sqlx::query(
+            "UPDATE native_run_status
+             SET blocked_reason = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE run_id = ? AND function_id = ? AND status IN ('queued', 'running')
+               AND blocked_reason IS NULL
+               AND EXISTS(SELECT 1 FROM function_runs f
+                          WHERE f.run_id = native_run_status.run_id
+                            AND f.function_id = native_run_status.function_id
+                            AND f.workspace_id = ?)
+               AND EXISTS(SELECT 1 FROM native_outbox o
+                          WHERE o.kind = 'schedule_run' AND o.dedupe_key = ?
+                            AND o.account_id = ? AND o.workspace_id = ?)",
+        )
+        .bind(RUN_INTEGRITY_BLOCK)
+        .bind(run_id.as_slice())
+        .bind(&item.identifier.function_id)
+        .bind(&item.env_id)
+        .bind(&schedule_key)
+        .bind(&item.identifier.account_id)
+        .bind(&item.env_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| retry_always("could not persist run integrity block"))?
+        .rows_affected();
+        if changed != 1 {
+            transaction
+                .rollback()
+                .await
+                .map_err(|_| retry_always("could not finish run integrity transaction"))?;
+            return Ok(false);
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|_| retry_always("could not commit run integrity block"))?;
+        Ok(true)
+    }
+
+    async fn load_source(&self, item: &Item) -> Result<ScheduleSource, RunError> {
+        let rows = sqlx::query(
+            "SELECT id, account_id, workspace_id, payload, prepared_payload, prepared_sha256
+             FROM native_outbox
+             WHERE kind = 'schedule_run'
+               AND CASE WHEN json_valid(payload)
+                        THEN json_extract(payload, '$.identity.runId') END = ?
+             ORDER BY id LIMIT 2",
+        )
+        .bind(&item.identifier.run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| retry_always("could not read retained schedule source"))?;
+        if rows.len() != 1 {
+            return Err(invariant("run has no unique retained schedule source"));
+        }
+        let row = &rows[0];
+        let outbox_id = row
+            .try_get::<i64, _>("id")
+            .map_err(|_| invariant("schedule source id is invalid"))?;
+        let account_id = row
+            .try_get::<String, _>("account_id")
+            .map_err(|_| invariant("schedule source account is invalid"))?;
+        let workspace_id = row
+            .try_get::<String, _>("workspace_id")
+            .map_err(|_| invariant("schedule source workspace is invalid"))?;
+        let payload = row
+            .try_get::<String, _>("payload")
+            .map_err(|_| invariant("schedule source payload is invalid"))?;
+        let source = ScheduleSource::from_bytes(payload.as_bytes())
+            .map_err(|_| invariant("retained schedule source is invalid"))?;
+        let canonical = source
+            .to_bytes()
+            .map_err(|_| invariant("retained schedule source is invalid"))?;
+        let identity = source.identity();
+        if canonical.as_slice() != payload.as_bytes()
+            || identity.run_id != item.identifier.run_id
+            || identity.function_id != item.identifier.function_id
+            || identity.account_id != item.identifier.account_id
+            || identity.env_id != item.identifier.env_id
+            || identity.app_id != item.identifier.app_id
+            || i64::from(source.function().version) != item.identifier.function_version
+            || item.env_id != identity.env_id
+            || account_id != identity.account_id
+            || workspace_id != identity.env_id
+            || !source.function().is_admissible()
+        {
+            return Err(invariant(
+                "queue item does not match retained function config",
+            ));
+        }
+        let prepared_payload = row
+            .try_get::<Option<String>, _>("prepared_payload")
+            .map_err(|_| invariant("schedule witness is invalid"))?
+            .ok_or_else(|| invariant("schedule witness is missing"))?;
+        let prepared_sha256 = row
+            .try_get::<Option<String>, _>("prepared_sha256")
+            .map_err(|_| invariant("schedule witness hash is invalid"))?
+            .ok_or_else(|| invariant("schedule witness hash is missing"))?;
+        let witness = PreparedScheduleV1::from_bytes(prepared_payload.as_bytes(), &prepared_sha256)
+            .map_err(|_| invariant("schedule witness is invalid"))?;
+        let source_sha256 = format!("{:x}", Sha256::digest(&canonical));
+        if witness.source_digest() != source_sha256 {
+            return Err(invariant("schedule witness does not bind retained source"));
+        }
+        if let Some(internal) = source.internal() {
+            self.verify_internal_source(internal, &payload, outbox_id)
+                .await?;
+        }
+        Ok(source)
+    }
+
+    async fn verify_internal_source(
+        &self,
+        source: &native_step_state::terminal::InternalSourceV2,
+        payload: &str,
+        outbox_id: i64,
+    ) -> Result<(), RunError> {
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| retry_always("could not open internal schedule source"))?;
+        let mut transaction = connection
+            .begin()
+            .await
+            .map_err(|_| retry_always("could not begin internal schedule source check"))?;
+        let result =
+            crate::internal_source::load(&mut transaction, source, payload, outbox_id).await;
+        transaction
+            .rollback()
+            .await
+            .map_err(|_| retry_always("could not finish internal schedule source check"))?;
+        match result {
+            Ok(_) => Ok(()),
+            Err(crate::operation_store::StoreError::Sqlite(_)) => {
+                Err(retry_always("could not check internal schedule source"))
+            }
+            Err(_) => Err(invariant("internal schedule source failed validation")),
+        }
+    }
+
+    fn response_failure(
+        &self,
+        run: Run,
+        failure: SdkResponseFailure,
+        max_attempts: u32,
+    ) -> Result<DirectRunOutcome, RunError> {
+        let can_retry =
+            failure.retryable() && run.item.attempt.saturating_add(1) < i64::from(max_attempts);
+        if can_retry {
+            let mut error = RunError::new(
+                Retry::Attempts,
+                format!("SDK response: {:?}", failure.error),
+            );
+            error.retry_at_ms = failure.source.retry_at_ms;
+            return Err(error);
+        }
+        Ok(DirectRunOutcome::Failed {
+            run,
+            failure: DirectRunFailure::Sdk(failure),
+        })
+    }
+
+    fn transport_failure(
+        &self,
+        run: Run,
+        max_attempts: u32,
+        message: String,
+    ) -> Result<DirectRunOutcome, RunError> {
+        if run.item.attempt.saturating_add(1) < i64::from(max_attempts) {
+            return Err(RunError::new(Retry::Attempts, message));
+        }
+        Ok(DirectRunOutcome::Failed {
+            run,
+            failure: DirectRunFailure::Transport(message),
+        })
+    }
+}
+
+fn disposition_ops(disposition: SdkDisposition) -> Vec<GeneratorOpcode> {
+    match disposition {
+        SdkDisposition::StepRun(op)
+        | SdkDisposition::StepError(op)
+        | SdkDisposition::StepFailed(op)
+        | SdkDisposition::Sleep(op)
+        | SdkDisposition::WaitForEvent(op)
+        | SdkDisposition::InvokeFunction(op)
+        | SdkDisposition::WaitForSignal(op) => vec![op],
+        SdkDisposition::Parallel(ops) => ops,
+        SdkDisposition::RunComplete(_) => unreachable!("handled above"),
+    }
+}
+
+fn dispatch_request_id(now: i64, job: &str, generation: u64) -> Result<String, RunError> {
+    if !(0..(1_i64 << 48)).contains(&now) {
+        return Err(invariant("request timestamp is outside ULID range"));
+    }
+    let digest = Sha256::digest(format!("{job}:{generation}").as_bytes());
+    let mut bytes = [0; 16];
+    bytes[..6].copy_from_slice(&now.to_be_bytes()[2..]);
+    bytes[6..].copy_from_slice(&digest[..10]);
+    Ok(crate::intake::ulid_string(&bytes))
+}
+
+fn same_item(left: &Item, right: &Item) -> bool {
+    matches!(
+        (serde_json::to_value(left), serde_json::to_value(right)),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as i64)
+}
+
+fn invariant(message: impl Into<String>) -> RunError {
+    RunError::new(Retry::Never, message)
+}
+
+fn retry_always(message: impl Into<String>) -> RunError {
+    RunError::new(Retry::Always, message)
+}

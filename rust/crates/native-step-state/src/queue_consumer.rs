@@ -26,7 +26,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch},
     task::JoinSet,
     time::{Instant, MissedTickBehavior},
 };
@@ -70,6 +70,38 @@ pub struct ConsumerOptions {
     /// A fixed retry delay (`--retry-interval`) instead of the backoff table.
     pub retry_interval: Option<Duration>,
 }
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_info_read_waits_for_lease_renewal_to_publish() {
+        let current_lease = Arc::new(RwLock::new(Some("old-token".to_owned())));
+        let info = RunInfo {
+            job_id: "job".into(),
+            generation_id: 1,
+            scavenge_count: 0,
+            current_lease: current_lease.clone(),
+        };
+        let mut renewal = current_lease.write().await;
+        let (read_tx, mut read_rx) = tokio::sync::oneshot::channel();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = started_tx.send(());
+            let _ = read_tx.send(info.current_lease_id().await);
+        });
+        started_rx.await.unwrap();
+        assert!(matches!(
+            read_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        *renewal = Some("new-token".to_owned());
+        drop(renewal);
+        assert_eq!(read_rx.await.unwrap().as_deref(), Some("new-token"));
+    }
+}
 impl Default for ConsumerOptions {
     fn default() -> Self {
         Self {
@@ -99,6 +131,15 @@ pub struct RunInfo {
     pub generation_id: i64,
     /// How often the item was recovered from an expired lease.
     pub scavenge_count: i64,
+    /// The lease currently held by this handler. The consumer refreshes it
+    /// whenever it extends the lease, so a direct handler can fence durable
+    /// writes against the exact active queue claim.
+    current_lease: Arc<RwLock<Option<String>>>,
+}
+impl RunInfo {
+    pub async fn current_lease_id(&self) -> Option<String> {
+        self.current_lease.read().await.clone()
+    }
 }
 
 /// Whether a failed item is retried (Go `queue.ShouldRetry`).
@@ -506,10 +547,12 @@ where
     async fn process(self: Arc<Self>, job: Leased) {
         let Leased { mut item, permit } = job;
         let _permit = permit;
+        let current_lease = Arc::new(RwLock::new(item.lease_id.clone()));
         let info = RunInfo {
             job_id: item.id.clone(),
             generation_id: item.generation_id,
             scavenge_count: item.scavenge_count,
+            current_lease: current_lease.clone(),
         };
         let mut running = JoinSet::new();
         let (inner, data, at_ms) = (self.clone(), item.data.clone(), item.at_ms);
@@ -531,14 +574,25 @@ where
                     let Some(lease) = item.lease_id.as_deref() else {
                         continue;
                     };
+                    // The run callback verifies its lease concurrently in
+                    // another task. Keep that read behind this write lock
+                    // until Valkey has returned and the refreshed token is
+                    // published, so it cannot mistake a successful renewal
+                    // for lease loss.
+                    let mut current_lease = current_lease.write().await;
                     let extended = self
                         .store
                         .extend_lease(&item, lease, self.options.lease_duration, now_ms())
                         .await;
                     match extended {
-                        Ok(lease) => item.lease_id = Some(lease),
+                        Ok(lease) => {
+                            item.lease_id = Some(lease.clone());
+                            *current_lease = Some(lease);
+                        }
                         // Without the lease the job must stop.
                         Err(error) => {
+                            *current_lease = None;
+                            drop(current_lease);
                             running.shutdown().await;
                             break Err(RunError::new(
                                 Retry::Attempts,

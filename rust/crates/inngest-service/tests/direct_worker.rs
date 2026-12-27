@@ -1,0 +1,612 @@
+//! Direct SDK request handling through the native schedule and queue stores.
+//! The registered schedule source is the only source of SDK URL/retry config.
+mod support;
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::State,
+    http::{Response, StatusCode, header},
+    routing::post,
+};
+use base64::Engine;
+use inngest_service::{
+    direct_worker::{DirectRequestAdapter, DirectRunOutcome},
+    executor::Executor,
+    schedule_dispatch::direct::DirectScheduleConsumer,
+};
+use native_step_state::{
+    pause_store::{Pause, PauseIdentifier, PauseKeys, PauseStore},
+    queue_consumer::{ConsumerOptions, Retry, RunError, consume},
+    queue_item::{KIND_PAUSE, PayloadPauseTimeout, QueueItem},
+    queue_store::{QueueKeys, QueueStore},
+    run_state::{RunStateKeys, RunStateStore},
+    schedule::{ScheduleClient, ScheduleSourceV1},
+};
+use redis::aio::MultiplexedConnection;
+use sdk_transport::sdk_http::AddressPolicy;
+use serde_json::Value;
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use support::{Database, Store, source as support_source, ulid};
+use tokio::sync::{Notify, oneshot};
+
+type Exec = Executor<MultiplexedConnection>;
+
+#[derive(Clone)]
+struct RetryState {
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn retry_sdk(State(state): State<RetryState>, body: Bytes) -> Response<axum::body::Body> {
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    let mut requests = state.requests.lock().unwrap();
+    let retry = !requests.is_empty();
+    requests.push(request);
+    drop(requests);
+    if !retry {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(axum::body::Body::empty())
+            .unwrap();
+    }
+    sdk_response()
+}
+
+#[derive(Clone)]
+struct HeldState {
+    started: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    released: Arc<AtomicBool>,
+    release_notify: Arc<Notify>,
+}
+
+async fn held_sdk(State(state): State<HeldState>, _body: Bytes) -> Response<axum::body::Body> {
+    if let Some(started) = state.started.lock().unwrap().take() {
+        let _ = started.send(());
+    }
+    while !state.released.load(Ordering::Acquire) {
+        state.release_notify.notified().await;
+    }
+    sdk_response()
+}
+
+fn sdk_response() -> Response<axum::body::Body> {
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(axum::body::Body::from(
+            r#"[{"op":"StepRun","id":"result","name":"result","data":{"ok":true}}]"#,
+        ))
+        .unwrap()
+}
+
+async fn serve(app: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (address, task)
+}
+
+async fn scheduled_run(
+    address: SocketAddr,
+    retries: u32,
+) -> (
+    Store,
+    Database,
+    ScheduleSourceV1,
+    Exec,
+    QueueStore<MultiplexedConnection>,
+) {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = client.server_time_ms().await.unwrap();
+    let mut source = support_source(now);
+    source.function.step_uri = format!("http://{address}/serve");
+    source.function.retries = retries;
+    let run = ulid(&source.identity.run_id);
+    let event_id = ulid(&source.internal_event_id);
+    sqlx::query(
+        "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(run.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(i64::from(source.function.version))
+    .bind(event_id.as_slice())
+    .bind(&source.identity.env_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+         VALUES (?, ?, ?, 'queued')",
+    )
+    .bind(run.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(event_id.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events(internal_id,account_id,workspace_id,event_id,event_name,event_data,event_user,event_v,event_ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0,'unixepoch'))",
+    )
+    .bind(event_id.as_slice())
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(&source.event.id)
+    .bind(&source.event.name)
+    .bind(source.event.data.to_string())
+    .bind(source.event.user.to_string())
+    .bind(&source.event.v)
+    .bind(source.event.ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let outbox_id = sqlx::query(
+        "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+         VALUES (?, ?, ?, 'schedule_run', ?)",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(format!("schedule:{}", source.identity.run_id))
+    .bind(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+
+    let connection = store.connection().await;
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let consumer = DirectScheduleConsumer::new(db.pool.clone(), connection.clone());
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+    );
+    let executor = Executor {
+        state: RunStateStore::new(connection.clone(), RunStateKeys::default()),
+        queue: queue.clone(),
+        pauses: PauseStore::new(connection, PauseKeys::default()),
+    };
+    (store, db, source, executor, queue)
+}
+
+fn adapter(db: &Database, executor: Exec) -> DirectRequestAdapter<MultiplexedConnection> {
+    DirectRequestAdapter::new(
+        db.pool.clone(),
+        executor,
+        AddressPolicy::AllowLoopback,
+        b"direct-worker-test-key",
+    )
+}
+
+fn options() -> ConsumerOptions {
+    ConsumerOptions {
+        workers: 8,
+        partition_workers: 2,
+        poll_tick: Duration::from_millis(10),
+        sequential: false,
+        scavenger: false,
+        retry_interval: Some(Duration::from_millis(20)),
+        ..ConsumerOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (address, server) = serve(Router::new().route("/serve", post(retry_sdk)).with_state(
+        RetryState {
+            requests: requests.clone(),
+        },
+    ))
+    .await;
+    let (_store, db, source, executor, queue) = scheduled_run(address, 1).await;
+    let adapter = adapter(&db, executor.clone());
+    let (finished_tx, finished_rx) = oneshot::channel();
+    let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let finished_tx = finished_tx.clone();
+        async move {
+            match adapter.handle(info, item).await? {
+                DirectRunOutcome::Continued => {
+                    if let Some(sender) = finished_tx.lock().unwrap().take() {
+                        let _ = sender.send(());
+                    }
+                    Ok(())
+                }
+                DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
+                    RunError::new(Retry::Never, "test expected a continued SDK response"),
+                ),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue, options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(8), finished_rx)
+        .await
+        .expect("SDK request did not complete after retry")
+        .unwrap();
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "expected one retry request: {requests:?}"
+    );
+    let first = &requests[0]["ctx"];
+    let second = &requests[1]["ctx"];
+    assert_eq!(first["run_id"], source.identity.run_id);
+    assert_eq!(first["step_id"], source.function.step_id);
+    assert_eq!(first["attempt"], 0);
+    assert_eq!(second["attempt"], 1);
+    assert_eq!(first["max_attempts"], 2);
+    assert_eq!(second["max_attempts"], 2);
+    assert_eq!(first["job_id"], second["job_id"]);
+    assert_ne!(first["generation_id"], second["generation_id"]);
+    assert_ne!(first["request_id"], second["request_id"]);
+    let expected_qi = base64::engine::general_purpose::STANDARD
+        .encode(format!("{}::", first["job_id"].as_str().unwrap()));
+    assert_eq!(first["qi_id"], expected_qi);
+
+    let steps = executor
+        .state
+        .load_steps(&source.identity.function_id, &source.identity.run_id)
+        .await
+        .unwrap();
+    assert_eq!(steps["result"], br#"{"data":{"ok":true}}"#);
+}
+
+#[tokio::test]
+async fn native_consume_keeps_claim_current_across_lease_renewal() {
+    let (started_tx, started_rx) = oneshot::channel();
+    let released = Arc::new(AtomicBool::new(false));
+    let release_notify = Arc::new(Notify::new());
+    let (address, server) = serve(Router::new().route("/serve", post(held_sdk)).with_state(
+        HeldState {
+            started: Arc::new(Mutex::new(Some(started_tx))),
+            released: released.clone(),
+            release_notify: release_notify.clone(),
+        },
+    ))
+    .await;
+    let (_store, db, source, executor, queue) = scheduled_run(address, 0).await;
+    let adapter = adapter(&db, executor.clone());
+    let (handled_tx, handled_rx) = oneshot::channel();
+    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let handled_tx = handled_tx.clone();
+        async move {
+            let result = adapter.handle(info, item).await;
+            if let Some(sender) = handled_tx.lock().unwrap().take() {
+                let _ = sender.send(matches!(&result, Ok(DirectRunOutcome::Continued)));
+            }
+            match result? {
+                DirectRunOutcome::Continued | DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
+                    RunError::new(Retry::Never, "test expected a continued SDK response"),
+                ),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let mut consumer_options = options();
+    consumer_options.lease_duration = Duration::from_millis(200);
+    let consumer = tokio::spawn(consume(queue, consumer_options, run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("SDK did not receive the native queue item")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    released.store(true, Ordering::Release);
+    release_notify.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), handled_rx)
+            .await
+            .expect("SDK reply was not handled")
+            .unwrap(),
+        "a successful lease renewal was reported as lease loss"
+    );
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    let steps = executor
+        .state
+        .load_steps(&source.identity.function_id, &source.identity.run_id)
+        .await
+        .unwrap();
+    assert_eq!(steps["result"], br#"{"data":{"ok":true}}"#);
+}
+
+#[tokio::test]
+async fn mismatched_persisted_pause_is_durably_blocked_before_state_mutation() {
+    let (_store, db, source, executor, queue) =
+        scheduled_run("127.0.0.1:3000".parse().unwrap(), 0).await;
+    let start = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    queue.dequeue(&start).await.unwrap();
+
+    let mut stored_pause = Pause {
+        id: "pause-for-direct-test".into(),
+        workspace_id: "10000000-0000-4000-8000-000000000099".into(),
+        identifier: PauseIdentifier {
+            run_id: source.identity.run_id.clone(),
+            function_id: source.identity.function_id.clone(),
+            account_id: source.identity.account_id.clone(),
+        },
+        outgoing: "next".into(),
+        incoming: "wait".into(),
+        step_name: "wait".into(),
+        opcode: Some("WaitForEvent".into()),
+        expires_ms: source.received_at_ms + 60_000,
+        data_key: "wait".into(),
+        ..Pause::default()
+    };
+    executor.pauses.save(stored_pause.clone()).await.unwrap();
+    stored_pause = executor
+        .pauses
+        .by_id(&stored_pause.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut payload_pause = stored_pause.clone();
+    payload_pause.workspace_id = source.identity.env_id.clone();
+    let payload = serde_json::value::to_raw_value(&PayloadPauseTimeout {
+        pause_id: payload_pause.id.clone(),
+        pause: payload_pause,
+    })
+    .unwrap();
+    let mut pause_item = start.data.clone();
+    pause_item.job_id = None;
+    pause_item.kind = KIND_PAUSE.into();
+    pause_item.payload = Some(payload);
+    let now = source.received_at_ms;
+    let queued = queue.enqueue(pause_item, now, now, None).await.unwrap();
+    let adapter = adapter(&db, executor.clone());
+    let (handled_tx, handled_rx) = oneshot::channel();
+    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let handled_tx = handled_tx.clone();
+        async move {
+            let result = adapter.handle(info, item).await;
+            if let Some(sender) = handled_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            match result? {
+                DirectRunOutcome::NoRequest => Ok(()),
+                _ => Err(RunError::new(
+                    Retry::Never,
+                    "mismatched pause unexpectedly reached the SDK",
+                )),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue.clone(), options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(8), handled_rx)
+        .await
+        .expect("mismatched pause was not processed")
+        .unwrap();
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+
+    let blocked: Option<String> =
+        sqlx::query_scalar("SELECT blocked_reason FROM native_run_status WHERE run_id = ?")
+            .bind(ulid(&source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(blocked.as_deref(), Some("direct_queue_integrity_failure"));
+    assert!(
+        executor
+            .state
+            .load_steps(&source.identity.function_id, &source.identity.run_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "mismatched pause wrote run state"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM native_recovery_blocks")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0,
+        "a single run integrity failure must not block a shared queue"
+    );
+    assert!(matches!(
+        queue.load(&queued.id).await,
+        Err(native_step_state::queue_store::QueueError::ItemNotFound)
+    ));
+}
+
+#[tokio::test]
+async fn invalid_retained_source_is_durably_blocked_before_queue_ack() {
+    let (_store, db, source, executor, queue) =
+        scheduled_run("127.0.0.1:3000".parse().unwrap(), 0).await;
+    sqlx::query("DROP TRIGGER native_outbox_source_immutable")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE native_outbox SET payload = '{invalid' WHERE dedupe_key = ?")
+        .bind(format!("schedule:{}", source.identity.run_id))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let adapter = adapter(&db, executor.clone());
+    let (handled_tx, handled_rx) = oneshot::channel();
+    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let handled_tx = handled_tx.clone();
+        async move {
+            let result = adapter.handle(info, item).await;
+            if let Some(sender) = handled_tx.lock().unwrap().take() {
+                let _ = sender.send(matches!(&result, Ok(DirectRunOutcome::NoRequest)));
+            }
+            match result? {
+                DirectRunOutcome::NoRequest => Ok(()),
+                _ => Err(RunError::new(
+                    Retry::Never,
+                    "invalid schedule source unexpectedly reached the SDK",
+                )),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue.clone(), options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), handled_rx)
+            .await
+            .expect("invalid source item was not processed")
+            .unwrap()
+    );
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+
+    let blocked: Option<String> =
+        sqlx::query_scalar("SELECT blocked_reason FROM native_run_status WHERE run_id = ?")
+            .bind(ulid(&source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(blocked.as_deref(), Some("direct_queue_integrity_failure"));
+    assert!(
+        executor
+            .state
+            .load_steps(&source.identity.function_id, &source.identity.run_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "invalid retained source wrote run state"
+    );
+}
+
+#[tokio::test]
+async fn native_consume_discards_sdk_reply_after_queue_lease_loss() {
+    let (started_tx, started_rx) = oneshot::channel();
+    let released = Arc::new(AtomicBool::new(false));
+    let release_notify = Arc::new(Notify::new());
+    let (address, server) = serve(Router::new().route("/serve", post(held_sdk)).with_state(
+        HeldState {
+            started: Arc::new(Mutex::new(Some(started_tx))),
+            released: released.clone(),
+            release_notify: release_notify.clone(),
+        },
+    ))
+    .await;
+    let (store, db, source, executor, queue) = scheduled_run(address, 1).await;
+    let item: QueueItem = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let adapter = adapter(&db, executor.clone());
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        async move {
+            match adapter.handle(info, item).await? {
+                DirectRunOutcome::Continued | DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
+                    RunError::new(Retry::Never, "test expected an abandoned SDK response"),
+                ),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let mut consumer_options = options();
+    consumer_options.lease_duration = Duration::from_millis(200);
+    let consumer = tokio::spawn(consume(queue, consumer_options, run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("SDK did not receive the native queue item")
+        .unwrap();
+
+    let mut connection = store.connection().await;
+    let deleted: i64 = redis::cmd("HDEL")
+        .arg(QueueKeys::default().queue_item())
+        .arg(&item.id)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1, "queue item must be removed to lose its lease");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    released.store(true, Ordering::Release);
+    release_notify.notify_one();
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop after lease loss")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    let steps = executor
+        .state
+        .load_steps(&source.identity.function_id, &source.identity.run_id)
+        .await
+        .unwrap();
+    assert!(steps.is_empty(), "late SDK response was written: {steps:?}");
+    let stack = executor
+        .state
+        .load_stack(&source.identity.run_id)
+        .await
+        .unwrap();
+    assert!(
+        stack.is_empty(),
+        "late SDK response advanced the stack: {stack:?}"
+    );
+}

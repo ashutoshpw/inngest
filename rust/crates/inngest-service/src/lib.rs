@@ -7,6 +7,7 @@ mod debounce;
 mod discovery;
 mod eventstream;
 pub mod executor;
+pub mod direct_worker;
 mod expression;
 pub mod finalize;
 mod flow;
