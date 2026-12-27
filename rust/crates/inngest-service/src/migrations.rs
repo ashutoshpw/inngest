@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 22] = [
+const NATIVE_MIGRATIONS: [Migration; 23] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -118,6 +118,10 @@ const NATIVE_MIGRATIONS: [Migration; 22] = [
     Migration {
         version: 22,
         source: include_str!("../native_migrations/000022_direct_trace_receipts.sql"),
+    },
+    Migration {
+        version: 23,
+        source: include_str!("../native_migrations/000023_native_outbox_lookup_indexes.sql"),
     },
 ];
 
@@ -655,6 +659,7 @@ fn goose_up(source: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{GOOSE_LEDGER, MIGRATIONS, NATIVE_MIGRATIONS, goose_up, migrate};
+    use sqlx::Row;
     use sqlx::sqlite::SqlitePoolOptions;
 
     #[test]
@@ -688,7 +693,7 @@ mod tests {
         assert_eq!(
             native_before,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             ]
         );
         assert_eq!(
@@ -735,6 +740,108 @@ mod tests {
         assert_eq!(native_after, native_before);
         assert_eq!(schemas_after, schemas_before);
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn lookup_indexes_cover_schedule_identity_and_global_halt_checks() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+
+        async fn plan(pool: &sqlx::SqlitePool, query: &'static str, binds: &[&str]) -> Vec<String> {
+            let mut statement = sqlx::query(query);
+            for bind in binds {
+                statement = statement.bind(*bind);
+            }
+            statement
+                .fetch_all(pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get::<String, _>(3))
+                .collect()
+        }
+
+        let schedule_plan = plan(
+            &pool,
+            "EXPLAIN QUERY PLAN
+             SELECT o.id, o.payload,
+                    (SELECT count(*) FROM native_outbox candidate
+                     WHERE candidate.kind = 'schedule_run'
+                       AND CASE WHEN json_valid(candidate.payload)
+                                THEN json_extract(candidate.payload, '$.identity.runId') END = ?) AS source_count
+             FROM native_run_owners ro
+             JOIN native_outbox o ON o.id = ro.outbox_id
+             WHERE ro.run_id = ? AND ro.owner = 'direct' AND o.kind = 'schedule_run'",
+            &["00000000000000000000000000", "00000000000000000000000000"],
+        )
+        .await;
+        assert!(
+            schedule_plan
+                .iter()
+                .any(|detail| detail.contains("native_outbox_schedule_run_id_expr")),
+            "duplicate check must use its partial expression index: {schedule_plan:?}"
+        );
+        assert!(
+            schedule_plan
+                .iter()
+                .any(|detail| detail.contains("SEARCH ro"))
+                && schedule_plan
+                    .iter()
+                    .any(|detail| detail.contains("SEARCH o")),
+            "retained source must use the owner key and row ID: {schedule_plan:?}"
+        );
+
+        let halt_plan = plan(
+            &pool,
+            "EXPLAIN QUERY PLAN
+             SELECT EXISTS(SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)",
+            &[],
+        )
+        .await;
+        assert!(
+            halt_plan
+                .iter()
+                .any(|detail| detail.contains("native_outbox_recovery_halt_idx")),
+            "global halt guard must use its partial index: {halt_plan:?}"
+        );
+
+        sqlx::query(
+            "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload)
+             VALUES ('account', 'workspace', 'malformed-index-fixture', 'schedule_run', '{broken')",
+        )
+        .execute(&pool)
+        .await
+        .expect("safe JSON expression index must accept malformed legacy payloads");
+        let malformed_matches: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_outbox
+             WHERE kind = 'schedule_run'
+               AND CASE WHEN json_valid(payload)
+                        THEN json_extract(payload, '$.identity.runId') END = ?",
+        )
+        .bind("outbox:1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(malformed_matches, 0);
+
+        sqlx::query(
+            "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload, recovery_halt)
+             VALUES ('account', 'workspace', 'halt-index-fixture', 'schedule_run', '{broken', 'blocked')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let globally_halted: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(globally_halted, 1);
     }
 
     #[tokio::test]
@@ -958,7 +1065,7 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             ]
         );
         let existing: (String, String, String) = sqlx::query_as(
@@ -1069,7 +1176,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, 23);
         for table in [
             "native_direct_event_deliveries",
             "native_direct_signal_receipts",
@@ -1376,7 +1483,7 @@ mod tests {
                 "native_operation_intents",
             ),
             (
-                "INSERT INTO native_schema_version (version) VALUES (23)",
+                "INSERT INTO native_schema_version (version) VALUES (24)",
                 "newer than this binary",
             ),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
@@ -1573,7 +1680,7 @@ mod tests {
         assert_eq!(
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             ]
         );
         assert_eq!(
@@ -1870,7 +1977,7 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             ]
         );
         let owner: (String, i64, String) = sqlx::query_as(

@@ -809,13 +809,18 @@ where
 
     async fn load_source(&self, item: &Item) -> Result<ScheduleSource, RunError> {
         let rows = sqlx::query(
-            "SELECT id, account_id, workspace_id, payload, prepared_payload, prepared_sha256
-             FROM native_outbox
-             WHERE kind = 'schedule_run'
-               AND CASE WHEN json_valid(payload)
-                        THEN json_extract(payload, '$.identity.runId') END = ?
-             ORDER BY id LIMIT 2",
+            "SELECT o.id, o.account_id, o.workspace_id, o.payload,
+                    o.prepared_payload, o.prepared_sha256,
+                    (SELECT count(*) FROM native_outbox candidate
+                     WHERE candidate.kind = 'schedule_run'
+                       AND CASE WHEN json_valid(candidate.payload)
+                                THEN json_extract(candidate.payload, '$.identity.runId') END = ?) AS source_count
+             FROM native_run_owners ro
+             JOIN native_outbox o ON o.id = ro.outbox_id
+             WHERE ro.run_id = ? AND ro.owner = 'direct'
+               AND o.kind = 'schedule_run'",
         )
+        .bind(&item.identifier.run_id)
         .bind(&item.identifier.run_id)
         .fetch_all(&self.pool)
         .await
@@ -824,6 +829,13 @@ where
             return Err(invariant("run has no unique retained schedule source"));
         }
         let row = &rows[0];
+        if row
+            .try_get::<i64, _>("source_count")
+            .map_err(|_| invariant("schedule source count is invalid"))?
+            != 1
+        {
+            return Err(invariant("run has no unique retained schedule source"));
+        }
         let outbox_id = row
             .try_get::<i64, _>("id")
             .map_err(|_| invariant("schedule source id is invalid"))?;

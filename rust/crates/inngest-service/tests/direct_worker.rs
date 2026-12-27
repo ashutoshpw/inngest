@@ -259,6 +259,61 @@ fn options() -> ConsumerOptions {
     }
 }
 
+async fn consume_source_integrity_failure(
+    db: &Database,
+    source: &ScheduleSourceV1,
+    executor: Exec,
+    queue: QueueStore<MultiplexedConnection>,
+) {
+    let adapter = adapter(db, executor);
+    let (handled_tx, handled_rx) = oneshot::channel();
+    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let handled_tx = handled_tx.clone();
+        async move {
+            let result = adapter.handle(info, item).await;
+            let rejected = matches!(&result, Ok(DirectRunOutcome::NoRequest));
+            if let Some(sender) = handled_tx.lock().unwrap().take() {
+                let _ = sender.send(rejected);
+            }
+            match result {
+                Ok(DirectRunOutcome::NoRequest | DirectRunOutcome::Cancelled) => Ok(()),
+                Ok(_) => Err(RunError::new(
+                    Retry::Never,
+                    "invalid schedule source reached SDK handling",
+                )),
+                Err(error) => Err(error),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue, options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), handled_rx)
+            .await
+            .expect("invalid source item was not processed")
+            .unwrap(),
+        "source integrity failure was not rejected before SDK handling"
+    );
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+
+    let blocked: Option<String> =
+        sqlx::query_scalar("SELECT blocked_reason FROM native_run_status WHERE run_id = ?")
+            .bind(ulid(&source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(blocked.as_deref(), Some("direct_queue_integrity_failure"));
+}
+
 #[tokio::test]
 async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -893,6 +948,43 @@ async fn invalid_retained_source_is_durably_blocked_before_queue_ack() {
             .is_empty(),
         "invalid retained source wrote run state"
     );
+}
+
+#[tokio::test]
+async fn missing_direct_run_owner_is_durably_blocked_before_sdk_handling() {
+    let (_store, db, source, executor, queue) =
+        scheduled_run("127.0.0.1:3000".parse().unwrap(), 0).await;
+    sqlx::query("DROP TRIGGER native_run_owners_delete_guard")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM native_run_owners WHERE run_id = ?")
+        .bind(&source.identity.run_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    consume_source_integrity_failure(&db, &source, executor, queue).await;
+}
+
+#[tokio::test]
+async fn duplicate_retained_source_is_durably_blocked_before_sdk_handling() {
+    let (_store, db, source, executor, queue) =
+        scheduled_run("127.0.0.1:3000".parse().unwrap(), 0).await;
+    let source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+    sqlx::query(
+        "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload)
+         VALUES (?, ?, ?, 'schedule_run', ?)",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(format!("duplicate:{}", source.identity.run_id))
+    .bind(source_payload)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    consume_source_integrity_failure(&db, &source, executor, queue).await;
 }
 
 #[tokio::test]
