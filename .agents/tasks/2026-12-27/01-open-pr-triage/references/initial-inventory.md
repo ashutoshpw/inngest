@@ -25,6 +25,19 @@ The following 12 are currently non-draft, approved, and marked passing. This is 
 
 PRs 5454 and 5455 form a stack rooted at 5404; PR 5321 is based on another non-main branch. Verify stack order and exact SHAs before any merge.
 
+## First review batch snapshot
+
+Captured with full bodies, diffs, threads, and check summaries on 2026-12-27 UTC. The review agents are assessing these exact head commits independently.
+
+| PR | Head SHA | Mergeability | Checks | Open review threads | Initial observation |
+|---|---|---|---|---:|---|
+| [#4454](https://github.com/inngest/inngest/pull/4454) | `37b3de13446d7f42a8054fc89b9f0a831214a531` | conflicting | 53 passed | 3 | Trace response attributes moved from execution span to finalization span; unresolved thread/conflict blocks merge. |
+| [#5404](https://github.com/inngest/inngest/pull/5404) | `aa599253569424705e62f4e5cb46d06cae06be1e` | mergeable | 15 passed | 0 | RBAC UI foundation; body cites monorepo PR #10054 and staged feature flag/design-review rollout. |
+| [#5454](https://github.com/inngest/inngest/pull/5454) | `311fb246270a711e97d90ec4e6e1021daa13421a` | mergeable | 8 passed | 0 | Role/member settings; stacked on #5404; body cites monorepo PR #10120 and staged rollout. |
+| [#5455](https://github.com/inngest/inngest/pull/5455) | `5090e4b0ae7583a4954713e612764a1d6c8ab2b4` | mergeable | 10 passed | 0 | Partial permission access; stacked on #5454; body cites monorepo PR #10128. |
+
+These are intake facts, not review verdicts. The T3 PR reader did not expose base commit SHAs in its response, so the captured identity is the base branch plus the exact head SHA. Refresh base/head and all gates before action.
+
 ## Snapshot limitations
 
 The list endpoint supplies summary metadata only. Base/head SHAs, full changed files, unresolved review threads, and exact check-run details remain to be collected for every PR during review. Refresh all state before disposition because this snapshot is not a merge guarantee.
