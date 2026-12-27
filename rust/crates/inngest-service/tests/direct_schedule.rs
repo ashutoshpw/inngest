@@ -64,6 +64,55 @@ async fn store_witness(
     witness
 }
 
+async fn reserve_foreign_queue_item(
+    store: &Store,
+    source: &ScheduleSourceV1,
+) -> redis::aio::MultiplexedConnection {
+    let connection = store.connection().await;
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let logical = format!(
+        "{}-{}",
+        hash_id(&source.identity.function_id),
+        hash_id(&source.event.id)
+    );
+    let foreign_id = "01JQDAE4RQF8MBCR55T5AK4KXV";
+    let foreign = Item {
+        job_id: Some(format!("{}:{logical}", source.identity.function_id)),
+        group_id: "00000000-0000-4000-8000-000000000001".into(),
+        env_id: source.identity.env_id.clone(),
+        kind: KIND_START.into(),
+        identifier: Identifier {
+            run_id: foreign_id.into(),
+            function_id: source.identity.function_id.clone(),
+            function_version: i64::from(source.function.version),
+            event_id: source.internal_event_id.clone(),
+            event_ids: vec![source.internal_event_id.clone()],
+            account_id: source.identity.account_id.clone(),
+            env_id: source.identity.env_id.clone(),
+            app_id: source.identity.app_id.clone(),
+            ..Identifier::default()
+        },
+        payload: Some(
+            serde_json::value::to_raw_value(&PayloadEdge {
+                edge: Edge {
+                    incoming: "$trigger".into(),
+                    outgoing: String::new(),
+                    ..Edge::default()
+                },
+            })
+            .unwrap(),
+        ),
+        ..Item::default()
+    };
+    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = client.server_time_ms().await.unwrap();
+    queue
+        .enqueue(foreign, source.scheduled_at_ms, now, None)
+        .await
+        .unwrap();
+    connection
+}
+
 #[tokio::test]
 async fn direct_schedule_creates_native_state_and_start_item_then_applies_outbox() {
     let store = Store::start().await;
@@ -190,50 +239,8 @@ async fn direct_schedule_refuses_foreign_queue_item_collision_and_skips_sql_run(
     let db = Database::open(&store).await;
     let outbox_id = db.seed(&store, "direct-collision").await;
     let source = source_for(&db, outbox_id).await;
-    let connection = store.connection().await;
+    let connection = reserve_foreign_queue_item(&store, &source).await;
     let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
-    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
-    let logical = format!(
-        "{}-{}",
-        hash_id(&source.identity.function_id),
-        hash_id(&source.event.id)
-    );
-    let foreign_id = "01JQDAE4RQF8MBCR55T5AK4KXV";
-    let foreign = Item {
-        job_id: Some(format!("{}:{logical}", source.identity.function_id)),
-        group_id: "00000000-0000-4000-8000-000000000001".into(),
-        env_id: source.identity.env_id.clone(),
-        kind: KIND_START.into(),
-        identifier: Identifier {
-            run_id: foreign_id.into(),
-            function_id: source.identity.function_id.clone(),
-            function_version: i64::from(source.function.version),
-            event_id: source.internal_event_id.clone(),
-            event_ids: vec![source.internal_event_id.clone()],
-            account_id: source.identity.account_id.clone(),
-            env_id: source.identity.env_id.clone(),
-            app_id: source.identity.app_id.clone(),
-            ..Identifier::default()
-        },
-        payload: Some(
-            serde_json::value::to_raw_value(&PayloadEdge {
-                edge: Edge {
-                    incoming: "$trigger".into(),
-                    outgoing: String::new(),
-                    ..Edge::default()
-                },
-            })
-            .unwrap(),
-        ),
-        ..Item::default()
-    };
-    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
-    let now = client.server_time_ms().await.unwrap();
-    queue
-        .enqueue(foreign, source.scheduled_at_ms, now, None)
-        .await
-        .unwrap();
-
     let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
         db.pool.clone(),
         connection,
@@ -256,4 +263,35 @@ async fn direct_schedule_refuses_foreign_queue_item_collision_and_skips_sql_run(
         .unwrap();
     assert_eq!(runs, 0);
     assert!(!state.exists(&source.identity.run_id).await.unwrap());
+}
+
+#[tokio::test]
+async fn direct_schedule_preserves_preexisting_unprogressed_state_on_foreign_queue_collision() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let outbox_id = db.seed(&store, "direct-preexisting-collision").await;
+    let source = source_for(&db, outbox_id).await;
+    let witness = store_witness(&db, &store, outbox_id, &source).await;
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    assert!(matches!(
+        state
+            .create(direct_inputs(&source, &witness))
+            .await
+            .unwrap(),
+        Created::New(_)
+    ));
+    drop(connection);
+
+    let connection = reserve_foreign_queue_item(&store, &source).await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+    );
+    assert!(state.exists(&source.identity.run_id).await.unwrap());
 }

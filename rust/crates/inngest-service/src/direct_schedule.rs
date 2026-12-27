@@ -192,14 +192,14 @@ where
             .create(create.clone())
             .await
             .map_err(DirectScheduleError::RunState)?;
-        let state_progressed = match created {
+        let (state_created, state_progressed) = match created {
             Created::New(state) => {
                 if verify_run_state(&state, &create).is_err() {
                     return self
                         .halt_invariant(&claim, "direct_schedule_new_state_mismatch")
                         .await;
                 }
-                false
+                (true, false)
             }
             Created::Exists { run_id, state: _ }
                 if run_id.as_str() != source.identity().run_id.as_str() =>
@@ -219,7 +219,7 @@ where
                         .halt_invariant(&claim, "direct_schedule_existing_state_mismatch")
                         .await;
                 }
-                progressed(&state)
+                (false, progressed(&state))
             }
             Created::Tombstone { run_id } if run_id == source.identity().run_id => {
                 return self.settle(&claim, &source, &witness, false).await;
@@ -258,7 +258,7 @@ where
                             .halt_invariant(&claim, "direct_schedule_same_run_queue_mismatch")
                             .await;
                     }
-                    if state_progressed {
+                    if state_progressed || !state_created {
                         return self.settle(&claim, &source, &witness, false).await;
                     }
                     self.state
@@ -272,10 +272,12 @@ where
                     return self.settle(&claim, &source, &witness, false).await;
                 }
                 if run_id.is_some() {
-                    self.state
-                        .delete(&create.identifier)
-                        .await
-                        .map_err(DirectScheduleError::RunState)?;
+                    if state_created {
+                        self.state
+                            .delete(&create.identifier)
+                            .await
+                            .map_err(DirectScheduleError::RunState)?;
+                    }
                     return self.settle(&claim, &source, &witness, true).await;
                 }
                 self.unresolved(
