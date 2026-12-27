@@ -500,16 +500,17 @@ outside service. A shell that predates its `docker` group membership needs
 `sg docker -c '...'`. A killed harness (SIGKILL) leaves containers, labelled
 `inngest.go_e2e`.
 
-**The baseline was not run with R022's binary**, which did not exist yet. It ran
+**Historical stand-in baseline:** this first run was not against R022's binary,
+which did not exist yet. It ran
 `inngest-service` (built from main at R021) through a throwaway `--binary`
 stand-in, outside the repository, that maps the `dev` flags to `INGEST_*`
 variables. The harness passes `dev --no-discovery --no-poll --redis-uri
 redis://127.0.0.1:6379 --sqlite-dir /data` (`SERVER_ARGS` in the script) and
-expects the default listener to answer on `127.0.0.1:8288`. Rerun once R022
-lands.
+expects the default listener to answer on `127.0.0.1:8288`. This historical
+run is superseded by the real CLI baseline below.
 
-Baseline 2026-12-27: 25/85 tests pass, 60 fail, none skipped or timed out; 7/42
-files pass. About 17 minutes of test time.
+Historical stand-in result, 2026-12-27: 25/85 tests pass, 60 fail, none
+skipped or timed out; 7/42 files pass. About 17 minutes of test time.
 
 - Files passing: `app_url_change`, `debounce`, `failure_handling`,
   `multi_trigger_expression`, `priority`, `rate_limit`, `step_error`.
@@ -528,7 +529,7 @@ First blocker of the 60 failures; later gaps can hide behind it:
 
 - 46: GraphQL (`/v0/gql` 404). Three of them also log `UnsupportedParallel`
   (R042).
-- 6: `/test/reset` 404 (R024), in the concurrency tests and
+- 6: `/test/reset` 404 in the stand-in run (R024), in the concurrency tests and
   `TestWaitForEvent_Timeout`.
 - Connect (`TestEndToEnd`), realtime (`TestRealtime`, R076–R078) and AIGateway
   (`TestStepInfer`, R044): one each.
@@ -544,24 +545,51 @@ Coordinator review: a fresh `--only TestDebounceWithSingleKey` run passed in
 24.65 s. The file report correctly says `PARTIAL` (1 of 4 top-level tests ran),
 so focused runs do not overstate a partial file as fully passing.
 
+**Real CLI baseline, 2026-12-27.** Ran the full suite with
+`sg docker -c 'python3 rust/scripts/go_e2e/run.py --binary rust/target/debug/inngest'`.
+Go compilation succeeded. The result was 25/85 top-level tests passed, 60
+failed, 0 skipped or timed out; 7/42 files passed fully and none were partial.
+The seven passing files match the stand-in run. There were 46 top-level
+GraphQL `/v0/gql` 404 blockers, six `/test/reset` callers now receiving the
+documented 501, and the Connect, realtime and AIGateway gaps. R111–R115 all
+reproduced; `TestManyWaitInvalidExpressions` reached 22/51 handlers in 20s.
+Results and logs are in `rust/target/go_e2e/20261227-071159-2909822/`. The
+harness removed its labelled containers; a post-run Docker label query was
+empty.
+
 ## 2026-12-27: R022–R025 integration update
 
-- **R022 CLI — partial.** The `inngest` binary exposes `dev`, `start` and
-  `version`; `cargo build -p inngest-service` succeeds. CLI and startup
-  behavior have not been behaviorally verified in this pass.
-- **R023 config — partial.** `settings.rs` implements config discovery,
-  `INNGEST_*` precedence and legacy `INGEST_*` fallback. The build succeeds;
-  Go config precedence and conversion cases have not been run.
+- **R022 CLI — done.** The `inngest` binary exposes `dev`, `start` and
+  `version`; parsing and startup have six unit and six startup tests, and five
+  CLI integration tests pass. The TypeScript SDK e2e suite passes with retries
+  enabled against the real binary.
+- **R023 config — done.** `settings.rs` covers nearest-parent/home discovery,
+  precedence, Go-compatible conversions, typed list handling and the legacy
+  `INGEST_*` fallback. Six settings tests and the five CLI integration tests
+  pass. Event keys and SDK URLs retain list element whitespace through server
+  preparation.
 - **R024 test API and timing — partial.** `/test` routes, pause-aware queue
   claims, queue size, run cancellation, `--tick` and `--retry-interval` are
   wired. `TEST_MODE=true` exposes these routes for both `dev` and `start`,
   outside signed middleware, matching Go's shared mount. `/test/reset` returns
-  501 because external Valkey and SQLite cannot be proven test-only. Endpoint,
-  pause/cancel and timing behavior still need verification.
-- **R025 real CLI baseline — pending.** The old baseline remains 25/85 tests
-  across 7/42 files and used a CLI stand-in. The real Rust binary now builds;
-  rerun the harness against it before updating those results. The old six
-  `/test/reset` 404s should now report the documented 501 limitation.
+  501 because external Valkey and SQLite cannot be proven test-only. The test
+  API test and retry-interval dispatch coverage pass; reset and complete
+  pause/cancel behavior remain open.
+- **R025 real CLI baseline — done.** The actual `inngest` binary ran all 85
+  tests: 25 passed, 60 failed, 0 skipped or timed out, across 7/42 fully
+  passing files. The run reproduces 46 GraphQL 404 blockers, six explicit
+  `/test/reset` 501s and R111–R115. The harness recorded every result and
+  cleaned up its containers; product failures remain assigned to R024, R042,
+  R044, R051–R053, R065, R067–R069, R076–R086, R088 and R111–R115. See the
+  baseline details above.
+
+Verification for the R022–R024 regression work: `cargo +1.94.0 fmt --all
+-- --check`, strict full-workspace clippy with all targets/features and
+`-D warnings`, and the four-thread full-workspace Rust test run all pass. The
+run includes `service_dispatch` 78/78, `test_api` 1/1, `pause_store` 4/4,
+settings 6/6, CLI unit 6/6, CLI integration 5/5, startup 6/6 and `redis_uri`
+2/2. `rust/scripts/ts_sdk_e2e/run.py --with-retry` also passes against the
+built `inngest` binary.
 
 ## 2026-12-27: R037 Redis pause-store substrate
 
@@ -573,7 +601,8 @@ RFC3339 creation time, optional-field behavior, and signal replacement input.
 It writes Go's capitalized `Metadata` field while accepting the older lower-case
 alias, and missing `ca` values default to Go's zero-time sentinel for index-score
 fallback.
-`cargo +1.94.0 check --offline -p native-step-state` passed; no tests were run.
+Real-Valkey pause-store coverage passes 4/4 tests as part of the four-thread
+full-workspace run. The same run passed fmt and strict full-workspace clippy.
 
 R037 remains partial. The service still uses `native_pauses`; this change does
 not switch worker matching or resume transactions. Pause timeout queue items

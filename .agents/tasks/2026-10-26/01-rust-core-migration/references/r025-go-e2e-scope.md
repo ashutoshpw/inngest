@@ -29,9 +29,24 @@ and 7/42 files passing. The run took about 17 minutes. First blockers were 46
 GraphQL 404s, six `/test/reset` 404s, three Connect/realtime/AIGateway gaps,
 and five reproducible runtime gaps. R111–R115 record those runtime gaps.
 
-The R022 `inngest` binary now builds, but the baseline has not yet been rerun
-through it. The stand-in run establishes that the harness works and the
-failures are reported per test; it is not acceptance against the real CLI.
+The stand-in run establishes that the harness works and failures are reported
+per test; it is not acceptance against the real CLI. The real-binary rerun is
+recorded below.
+
+## Real CLI baseline
+
+Ran the full suite with
+`sg docker -c 'python3 rust/scripts/go_e2e/run.py --binary rust/target/debug/inngest'`.
+Go compilation succeeded. Result: 25/85 tests passed, 60 failed, 0 skipped or
+timed out; 7/42 files passed fully, 0 partial. The per-test report is
+`rust/target/go_e2e/20261227-071159-2909822/results.tsv`; the per-file report
+and logs are beside it.
+
+The first blockers were 46 GraphQL `/v0/gql` 404s, six `/test/reset` 501s,
+missing Connect/realtime APIs and unsupported AIGateway. R111–R115 reproduced.
+The R024 reset response is intentionally 501 because the configured external
+Valkey and SQLite stores are not proven test-only. The harness removed its
+labelled containers; a post-run Docker label query found none.
 
 ## Harness design
 
@@ -82,8 +97,9 @@ to their own phases:
    but their cause is not yet isolated.
 4. The streaming test function is not scheduled and the service reports it as
    outside the M2 schedule profile; the exact rejection condition is unknown.
-5. `TestManyWaitInvalidExpressions` (`wait_test.go:476`) delivered only 18 and
-   24 of 51 handler calls within 20 seconds in two runs; the cause is unknown.
+5. `TestManyWaitInvalidExpressions` (`wait_test.go:476`) delivered 18/51 and
+   24/51 handler calls within 20 seconds in two earlier runs, then 22/51 with
+   the real CLI; the cause is unknown.
 
 `TestSingletonDifferentKeysBothRun` and `TestTimeoutFinish` failed in file
 runs but passed alone. One top-level test per process avoids state leakage.
@@ -95,5 +111,7 @@ runs but passed alone. One top-level test per process avoids state leakage.
   aborting the harness.
 - A full baseline run records exactly 85 top-level result rows.
 - No harness containers remain after exit.
-- The baseline so far used a CLI stand-in; R025 remains partial until the real
-  R022 binary passes through the harness.
+- The real CLI baseline and harness acceptance are complete: the full run
+  records 85 top-level results and cleans up its containers. R025 product
+  failures remain in their accepted backlog phases, including R024 reset and
+  R111–R115 runtime behavior.
