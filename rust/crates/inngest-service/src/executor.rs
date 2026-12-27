@@ -3,11 +3,11 @@
 //! `pkg/execution/executor/{executor,util,force_step_plan}.go` (`Execute`,
 //! `HandleGeneratorResponse`, `maybeEnqueueDiscoveryStep` and their job IDs).
 //!
-//! The worker does not run on this yet (backlog R008). WaitForEvent pause and
-//! timeout handling are available to direct callers, but event resumption,
-//! signal/invoke pauses, lifecycles, spans, run validation, cancellation
-//! checks and eager timeouts are not. A failed or completed run is returned to
-//! the caller, which ends it with `finalize`.
+//! The worker does not run on this yet (backlog R008). Ordinary WaitForEvent
+//! pause, event resumption and timeout handling are available to direct
+//! callers. Cancellation, signal/invoke pauses, lifecycles, spans, run
+//! validation, cancellation checks and eager timeouts are not. A failed or
+//! completed run is returned to the caller, which ends it with `finalize`.
 //!
 //! The direct WaitForEvent path has no OpenTelemetry carrier, so its pause
 //! metadata is null. The timeout payload follows Go's fields but does not
@@ -581,25 +581,28 @@ where
             error => Abort::Error(failed(format!("{error:?}"))),
         })?;
 
-        let expression =
-            wait.expression
-                .as_deref()
-                .map(|expression| {
-                    let trigger = run
-                        .events
-                        .first()
-                        .and_then(|event| crate::pause::trigger_event_map(event.as_bytes()));
-                    match trigger {
-                        Some(trigger) => crate::expression::interpolate(expression, &trigger)
-                            .map_err(|error| {
-                                failed(format!(
-                                    "error interpolating wait-for-event expression: {error}"
-                                ))
-                            }),
-                        None => Ok(expression.to_owned()),
+        let expression = wait
+            .expression
+            .as_deref()
+            .map(|expression| {
+                let trigger = run
+                    .events
+                    .first()
+                    .and_then(|event| crate::pause::trigger_event_map(event.as_bytes()));
+                match trigger {
+                    Some(trigger) => {
+                        crate::expression::interpolate(expression, &trigger).map_err(|error| {
+                            failed(format!(
+                                "error interpolating wait for event expression: {error}"
+                            ))
+                        })
                     }
-                })
-                .transpose()?;
+                    None => Err(failed(
+                        "error interpolating wait for event expression: trigger event is missing",
+                    )),
+                }
+            })
+            .transpose()?;
 
         let identifier = &run.metadata.identifier;
         let pause_id = Uuid::new_v5(
@@ -753,6 +756,172 @@ where
             Ok(()) | Err(PauseStoreError::NotInBuffer) => Ok(()),
             Err(error) => Err(retry_always_message(format!(
                 "error deleting timed-out pause: {error}"
+            ))),
+        }
+    }
+
+    /// Go `HandlePauses` for ordinary WaitForEvent pauses. `incoming` is the
+    /// normalized Event.Map; `received_at_ms` is the event's intake time, while
+    /// `now_ms` controls expiry as Go's processing clock does.
+    pub async fn handle_event(
+        &self,
+        workspace_id: &str,
+        incoming: &Value,
+        event_internal_id: &str,
+        received_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<usize, RunError> {
+        let Some(event_name) = incoming.get("name").and_then(Value::as_str) else {
+            return Ok(0);
+        };
+        let output = serde_json::to_vec(incoming).map_err(failed)?;
+        let pauses = self
+            .pauses
+            .by_event(workspace_id, event_name)
+            .await
+            .map_err(|error| {
+                retry_always_message(format!("error loading event pauses: {error}"))
+            })?;
+        let mut resumed = 0;
+
+        for pause in pauses {
+            // This route only resumes normal event waits. Cancellation,
+            // invoke, signal, and timeout records may share the event index.
+            if pause.workspace_id != workspace_id
+                || pause.event.as_deref() != Some(event_name)
+                || pause.opcode.as_deref() != Some("WaitForEvent")
+                || pause.cancel
+                || pause.on_timeout
+                || pause.invoke_correlation_id.is_some()
+                || pause.signal_id.is_some()
+                || pause
+                    .triggering_event_id
+                    .as_deref()
+                    .is_some_and(|id| id == event_internal_id)
+            {
+                continue;
+            }
+            let created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+                .map_err(|error| retry_always_message(format!("invalid pause createdAt: {error}")))?
+                .timestamp_millis();
+            if created_at_ms > received_at_ms || pause.expires_ms < now_ms {
+                continue;
+            }
+            if let Some(expression) = pause.expression.as_deref().filter(|text| !text.is_empty()) {
+                let result = crate::expression::Expression::parse(expression)
+                    .and_then(|parsed| parsed.matches(&Value::Null, incoming));
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        eprintln!(
+                            "inngest-service: run {} step {}: {error}",
+                            pause.identifier.run_id, pause.data_key
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            let metadata = match self.state.load_metadata(&pause.identifier.run_id).await {
+                Ok(metadata) => metadata,
+                Err(RunStateError::RunNotFound) => continue,
+                Err(error) => return Err(failed(error)),
+            };
+            let saved = self
+                .state
+                .save_step(
+                    &pause.identifier.function_id,
+                    &pause.identifier.run_id,
+                    &pause.data_key,
+                    &output,
+                    0,
+                )
+                .await;
+            let has_pending = match saved {
+                Ok(SavedStep::New { has_pending } | SavedStep::Idempotent { has_pending }) => {
+                    has_pending
+                }
+                // A different event or the timeout won the SaveStep race.
+                Err(RunStateError::DuplicateResponse | RunStateError::RunNotFound) => continue,
+                Err(error) => {
+                    return Err(retry_always_message(format!(
+                        "error saving event wait step: {error}"
+                    )));
+                }
+            };
+
+            let mode = pause_parallel_mode(&pause);
+            if should_enqueue_discovery(has_pending, mode) {
+                self.enqueue_event_discovery(&metadata, &pause, mode, now_ms)
+                    .await?;
+            }
+            match self.pauses.delete(&pause).await {
+                Ok(()) | Err(PauseStoreError::NotInBuffer) => {}
+                Err(error) => {
+                    return Err(retry_always_message(format!(
+                        "error deleting event pause: {error}"
+                    )));
+                }
+            }
+            resumed += 1;
+        }
+        Ok(resumed)
+    }
+
+    async fn enqueue_event_discovery(
+        &self,
+        metadata: &RunMetadata,
+        pause: &Pause,
+        mode: ParallelMode,
+        now_ms: i64,
+    ) -> Result<(), RunError> {
+        let run_item = Item {
+            kind: KIND_PAUSE.into(),
+            identifier: metadata.identifier.clone(),
+            priority_factor: metadata.identifier.priority_factor,
+            concurrency_keys: metadata.identifier.concurrency_keys.clone(),
+            max_attempts: pause.max_attempts,
+            parallel_mode: mode,
+            parallel_coalesce_key: (!pause.parallel_coalesce_key.is_empty())
+                .then(|| pause.parallel_coalesce_key.clone()),
+            ..Item::default()
+        };
+        let run = Run {
+            metadata: metadata.clone(),
+            item: run_item,
+            edge: Edge {
+                incoming: pause.incoming.clone(),
+                outgoing: pause.outgoing.clone(),
+                ..Edge::default()
+            },
+            stack_index: 0,
+            events: Vec::new(),
+        };
+        let identifier = &run.metadata.identifier;
+        let job_id = if !pause.parallel_coalesce_key.is_empty() && mode != ParallelMode::Race {
+            format!(
+                "{}-{}-discover",
+                identifier.run_id, pause.parallel_coalesce_key
+            )
+        } else {
+            format!("{}-{}-event", job_prefix(identifier), pause.data_key)
+        };
+        let mut item = next_item(&run, run.edge.clone())?;
+        item.job_id = Some(job_id);
+        item.semaphores = step_semaphores(identifier);
+        item.max_attempts = pause.max_attempts;
+        self.reset_force_step_plan(&run.metadata)
+            .await
+            .map_err(|error| {
+                retry_always_message(format!(
+                    "error resetting force step plan after event wait: {error}"
+                ))
+            })?;
+        match self.queue.enqueue(item, now_ms, now_ms, None).await {
+            Ok(_) | Err(QueueError::ItemExists { .. }) => Ok(()),
+            Err(error) => Err(retry_always_message(format!(
+                "error enqueueing after event wait: {error}"
             ))),
         }
     }

@@ -37,6 +37,16 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+fn incoming_event(name: &str, data: Value, id: &str) -> Value {
+    json!({
+        "name": name,
+        "data": data,
+        "user": {},
+        "id": id,
+        "ts": now_ms(),
+    })
+}
+
 fn executor(valkey: &Valkey) -> Exec {
     Executor {
         state: RunStateStore::new(valkey.connection.clone(), RunStateKeys::default()),
@@ -863,6 +873,342 @@ async fn wait_for_event_timeout_joins_parallel_discovery_coalescing() {
         .await
         .unwrap();
 
+    let discovery = queued(&executor, &format!("{run_id}-{coalesce}-discover")).await;
+    assert_eq!(
+        edge(&discovery),
+        json!({"incoming": "step", "outgoing": "planned"})
+    );
+    assert_eq!(queue_size(&valkey).await, 3);
+}
+
+#[tokio::test]
+async fn event_resumes_an_ordinary_wait_with_event_data_and_event_job_id() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let item = start(&executor).await;
+    let run = prepare(&executor, item).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let op = ops(json!([{
+        "op": "WaitForEvent",
+        "id": "wait",
+        "name": "svc/continue",
+        "opts": {
+            "timeout": "30s",
+            "if": "event.name == 'test/run' && async.data.ok == true"
+        }
+    }]));
+    executor.handle_response(&run, reply(&op)).await.unwrap();
+
+    // Cancellation pauses share the event index but this route must leave them
+    // to the cancellation handler.
+    let mut cancellation = executor
+        .pauses
+        .by_event(ENV, "svc/continue")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    cancellation.id = Uuid::new_v4().to_string();
+    cancellation.opcode = None;
+    cancellation.cancel = true;
+    cancellation.data_key = "cancel".into();
+    let cancellation_id = cancellation.id.clone();
+    executor.pauses.save(cancellation).await.unwrap();
+
+    let event = incoming_event("svc/continue", json!({"ok": true}), "event-1");
+    let resumed = executor
+        .handle_event(ENV, &event, &Ulid::new().to_string(), now_ms(), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(resumed, 1);
+    assert_eq!(
+        stored(&executor, &run_id, "wait").await,
+        Some(serde_json::to_string(&event).unwrap())
+    );
+
+    let successor = queued(&executor, &format!("{FUNCTION}:{run_id}-wait-event")).await;
+    assert_eq!(successor.kind, KIND_EDGE);
+    assert_eq!(
+        edge(&successor),
+        json!({"incoming": "step", "outgoing": "wait"})
+    );
+    assert_eq!(queue_size(&valkey).await, 2);
+    let pause_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("{run_id}wait").as_bytes());
+    assert!(
+        executor
+            .pauses
+            .by_id(&pause_id.to_string())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        executor
+            .pauses
+            .by_id(&cancellation_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn event_matching_filters_expression_and_received_at() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let item = start(&executor).await;
+    let run = prepare(&executor, item).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let op = ops(json!([{
+        "op": "WaitForEvent",
+        "id": "wait",
+        "name": "svc/continue",
+        "opts": {"timeout": "30s", "if": "async.data.ok == true"}
+    }]));
+    executor.handle_response(&run, reply(&op)).await.unwrap();
+
+    let mismatch = incoming_event("svc/continue", json!({"ok": false}), "event-1");
+    assert_eq!(
+        executor
+            .handle_event(ENV, &mismatch, &Ulid::new().to_string(), now_ms(), now_ms())
+            .await
+            .unwrap(),
+        0
+    );
+    let too_early = incoming_event("svc/continue", json!({"ok": true}), "event-2");
+    let now = now_ms();
+    assert_eq!(
+        executor
+            .handle_event(ENV, &too_early, &Ulid::new().to_string(), now - 1_000, now)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(stored(&executor, &run_id, "wait").await.is_none());
+    assert_eq!(
+        executor
+            .pauses
+            .event_pause_count(ENV, "svc/continue")
+            .await
+            .unwrap(),
+        1
+    );
+
+    let matching = incoming_event("svc/continue", json!({"ok": true}), "event-3");
+    assert_eq!(
+        executor
+            .handle_event(ENV, &matching, &Ulid::new().to_string(), now_ms(), now_ms())
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn event_and_timeout_race_saves_and_enqueues_one_resume() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let item = start(&executor).await;
+    let run = prepare(&executor, item).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let op = ops(json!([{
+        "op": "WaitForEvent", "id": "wait", "name": "svc/continue",
+        "opts": {"timeout": "30s"}
+    }]));
+    executor.handle_response(&run, reply(&op)).await.unwrap();
+    let timeout = queued(&executor, &format!("{FUNCTION}:{run_id}-wait")).await;
+    let event = incoming_event("svc/continue", json!({"ok": true}), "event-1");
+    let event_id = Ulid::new().to_string();
+    let now = now_ms();
+
+    let (event_result, timeout_result) = tokio::join!(
+        executor.handle_event(ENV, &event, &event_id, now, now),
+        executor.handle_pause_timeout(&timeout)
+    );
+    assert!(event_result.unwrap() <= 1);
+    timeout_result.unwrap();
+
+    let saved: Value =
+        serde_json::from_str(&stored(&executor, &run_id, "wait").await.unwrap()).unwrap();
+    assert!(saved == Value::Null || saved == event);
+    assert_eq!(queue_size(&valkey).await, 2);
+    let pause_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("{run_id}wait").as_bytes());
+    assert!(
+        executor
+            .pauses
+            .by_id(&pause_id.to_string())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn event_enqueue_failure_keeps_pause_for_redelivery() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let item = start(&executor).await;
+    let run = prepare(&executor, item).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let op = ops(json!([{
+        "op": "WaitForEvent", "id": "wait", "name": "svc/continue",
+        "opts": {"timeout": "30s"}
+    }]));
+    executor.handle_response(&run, reply(&op)).await.unwrap();
+    let event = incoming_event("svc/continue", json!({"ok": true}), "event-1");
+    let event_id = Ulid::new().to_string();
+    let received_at = now_ms();
+
+    // Force the queue script to fail before it can store its successor.
+    let _: () = redis::cmd("SET")
+        .arg("{queue}:queue:item")
+        .arg("wrong-type")
+        .query_async(&mut valkey.connection.clone())
+        .await
+        .unwrap();
+    let error = executor
+        .handle_event(ENV, &event, &event_id, received_at, now_ms())
+        .await
+        .unwrap_err();
+    assert_eq!(error.retry, Retry::Always);
+    assert_eq!(
+        executor
+            .pauses
+            .event_pause_count(ENV, "svc/continue")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        stored(&executor, &run_id, "wait").await,
+        Some(serde_json::to_string(&event).unwrap())
+    );
+
+    let _: i64 = redis::cmd("DEL")
+        .arg("{queue}:queue:item")
+        .query_async(&mut valkey.connection.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        executor
+            .handle_event(ENV, &event, &event_id, received_at, now_ms())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        edge(&queued(&executor, &format!("{FUNCTION}:{run_id}-wait-event")).await),
+        json!({"incoming": "step", "outgoing": "wait"})
+    );
+}
+
+#[tokio::test]
+async fn missing_trigger_event_retries_an_expression_wait() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let item = start(&executor).await;
+    let mut run = prepare(&executor, item).await;
+    run.events.clear();
+    let op = ops(json!([{
+        "op": "WaitForEvent", "id": "wait", "name": "svc/continue",
+        "opts": {"timeout": "30s", "if": "async.data.ok == true"}
+    }]));
+
+    let error = executor
+        .handle_response(&run, reply(&op))
+        .await
+        .unwrap_err();
+    assert_eq!(error.retry, Retry::Attempts);
+    assert!(error.message.contains("trigger event is missing"));
+    assert_eq!(queue_size(&valkey).await, 0);
+    assert_eq!(
+        executor
+            .pauses
+            .event_pause_count(ENV, "svc/continue")
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn residual_wait_interpolation_errors_retry_instead_of_failing_early() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let item = start(&executor).await;
+    let mut run = prepare(&executor, item).await;
+    run.events[0] = r#"{"name":"test/run","data":{"z":null}}"#.into();
+    let op = ops(json!([{
+        "op": "WaitForEvent", "id": "wait", "name": "svc/continue",
+        "opts": {"timeout": "30s", "if": "event.data.z > 5"}
+    }]));
+
+    let error = executor
+        .handle_response(&run, reply(&op))
+        .await
+        .unwrap_err();
+    assert_eq!(error.retry, Retry::Attempts);
+    assert!(
+        error
+            .message
+            .starts_with("error interpolating wait for event expression:")
+    );
+    assert_eq!(queue_size(&valkey).await, 0);
+    assert_eq!(
+        executor
+            .pauses
+            .event_pause_count(ENV, "svc/continue")
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn event_resume_joins_parallel_discovery_coalescing() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let item = start(&executor).await;
+    let run = prepare(&executor, item).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let batch = ops(json!([
+        {
+            "op": "WaitForEvent", "id": "wait", "name": "svc/continue",
+            "opts": {"timeout": "30s", "parallelMode": "wait"}
+        },
+        {
+            "op": "StepPlanned", "id": "planned", "name": "planned",
+            "opts": {"parallelMode": "wait"}
+        }
+    ]));
+    executor.handle_response(&run, reply(&batch)).await.unwrap();
+    let timeout = queued(&executor, &format!("{FUNCTION}:{run_id}-wait")).await;
+    let payload: PayloadPauseTimeout =
+        serde_json::from_str(timeout.payload.as_ref().unwrap().get()).unwrap();
+    let coalesce = payload.pause.parallel_coalesce_key;
+    let event = incoming_event("svc/continue", json!({"ok": true}), "event-1");
+
+    executor
+        .handle_event(ENV, &event, &Ulid::new().to_string(), now_ms(), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(queue_size(&valkey).await, 2);
+    assert_eq!(
+        executor
+            .state
+            .load_pending(FUNCTION, &run_id)
+            .await
+            .unwrap(),
+        vec!["planned"]
+    );
+
+    let planned = queued(&executor, &format!("{FUNCTION}:{run_id}-planned-plan")).await;
+    let planned_run = prepare(&executor, planned).await;
+    let output = ops(json!([{"op": "StepRun", "id": "planned", "data": true}]));
+    executor
+        .handle_response(&planned_run, reply(&output))
+        .await
+        .unwrap();
     let discovery = queued(&executor, &format!("{run_id}-{coalesce}-discover")).await;
     assert_eq!(
         edge(&discovery),
