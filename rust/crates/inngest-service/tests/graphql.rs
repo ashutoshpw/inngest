@@ -278,6 +278,202 @@ async fn app_and_function_queries_use_sqlite_and_match_the_go_client_shape() {
 }
 
 #[tokio::test]
+async fn event_graphql_queries_match_go_filter_pagination_and_run_associations() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-events.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO apps (id, name, sdk_language, sdk_version, framework, metadata, status,
+                           error, checksum, url, method, app_version)
+         VALUES (?, 'event-graphql-app', 'js', 'v3.0.0', 'test', '{}', 'connected', NULL,
+                 'checksum-event', 'http://localhost:3000/api/inngest', 'serve', NULL)",
+    )
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO functions (id, app_id, name, slug, config)
+         VALUES (?, ?, 'Event GraphQL Function', 'event-graphql-function', '{}')",
+    )
+    .bind(FUNCTION_ID)
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let first_event = Ulid::from_parts(1_704_067_201_000, 1);
+    let second_event = Ulid::from_parts(1_704_067_202_000, 2);
+    let internal_event = Ulid::from_parts(1_704_067_203_000, 3);
+    for (id, name, external_id, event_data, event_ts, received_at) in [
+        (
+            first_event,
+            "graphql/event.first",
+            "external-first",
+            r#"{"first":true}"#,
+            "2024-01-01 00:00:01.123",
+            "2024-01-01 00:00:01.500",
+        ),
+        (
+            second_event,
+            "graphql/event.second",
+            "external-second",
+            r#"{"second":true}"#,
+            "2024-01-01 00:00:02.250",
+            "2024-01-01 00:00:02.500",
+        ),
+        (
+            internal_event,
+            "inngest/internal",
+            "internal-id",
+            "{}",
+            "2024-01-01 00:00:03.000",
+            "2024-01-01 00:00:03.000",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO events
+             (internal_id, account_id, workspace_id, source, source_id, received_at,
+              event_id, event_name, event_data, event_user, event_v, event_ts)
+             VALUES (?, ?, ?, 'test-source', 'source-id', ?, ?, ?, ?, '{}', '1', ?)",
+        )
+        .bind(id.to_bytes().as_slice())
+        .bind("00000000-0000-4000-a000-000000000000")
+        .bind(APP_ID)
+        .bind(received_at)
+        .bind(external_id)
+        .bind(name)
+        .bind(event_data)
+        .bind(event_ts)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let run_id = Ulid::from_parts(1_704_067_204_000, 4);
+    sqlx::query(
+        "INSERT INTO trace_runs
+         (run_id, account_id, workspace_id, app_id, function_id, trace_id,
+          queued_at, started_at, ended_at, status, source_id, trigger_ids,
+          output, is_debounce, batch_id, cron_schedule, has_ai)
+         VALUES (?, '00000000-0000-4000-a000-000000000000', ?, ?, ?, ?,
+                 1704067202500, 1704067202600, 1704067202700, 300, '', ?, NULL, 0, NULL, NULL, 0)",
+    )
+    .bind(run_id.to_string())
+    .bind(APP_ID)
+    .bind(APP_ID)
+    .bind(FUNCTION_ID)
+    .bind(b"event-trace".as_slice())
+    .bind(second_event.to_string().as_bytes())
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+
+    let router = state.router();
+    let query = "query Events($after: String, $first: Int!) { eventsV2(first: $first, after: $after, filter: {from: \"2023-12-31T23:59:59Z\", until: \"2024-01-01T00:01:00Z\", eventNames: [\"graphql/event.first\", \"graphql/event.second\"]}) { edges { cursor node { id envID idempotencyKey name occurredAt receivedAt raw runs { id status function { name slug } } source { id name sourceKind } version } } totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } } }";
+    let first_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({"query":query,"variables":{"after":null,"first":1}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first_response.status(), 200);
+    let first = response_json(first_response).await;
+    assert!(first.get("errors").is_none(), "{first}");
+    let connection = &first["data"]["eventsV2"];
+    assert_eq!(connection["totalCount"], 2);
+    assert_eq!(connection["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(connection["pageInfo"]["hasNextPage"], true);
+    assert_eq!(connection["pageInfo"]["hasPreviousPage"], false);
+    let edge = &connection["edges"][0];
+    assert_eq!(edge["node"]["id"], second_event.to_string());
+    assert_eq!(edge["node"]["envID"], APP_ID);
+    assert_eq!(edge["node"]["idempotencyKey"], "external-second");
+    assert_eq!(edge["node"]["name"], "graphql/event.second");
+    assert_eq!(edge["node"]["runs"][0]["id"], run_id.to_string());
+    assert_eq!(edge["node"]["runs"][0]["status"], "COMPLETED");
+    assert_eq!(
+        edge["node"]["runs"][0]["function"]["name"],
+        "Event GraphQL Function"
+    );
+    assert_eq!(
+        edge["node"]["raw"],
+        r#"{"data":{"second":true},"id":"external-second","name":"graphql/event.second","ts":1704067202250,"v":"1"}"#
+    );
+    let cursor = edge["cursor"].as_str().unwrap();
+
+    let second_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({"query":query,"variables":{"after":cursor,"first":2}}),
+        ))
+        .await
+        .unwrap();
+    let second = response_json(second_response).await;
+    assert!(second.get("errors").is_none(), "{second}");
+    let connection = &second["data"]["eventsV2"];
+    assert_eq!(connection["totalCount"], 2);
+    assert_eq!(connection["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        connection["edges"][0]["node"]["id"],
+        first_event.to_string()
+    );
+    assert_eq!(connection["pageInfo"]["hasNextPage"], false);
+    assert_eq!(connection["pageInfo"]["hasPreviousPage"], true);
+
+    let event_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query Event($id: ULID!) { eventV2(id: $id) { id raw version } }",
+                "variables":{"id":second_event.to_string()}
+            }),
+        ))
+        .await
+        .unwrap();
+    let event = response_json(event_response).await;
+    assert!(event.get("errors").is_none(), "{event}");
+    assert_eq!(event["data"]["eventV2"]["id"], second_event.to_string());
+
+    state.close().await;
+}
+
+#[tokio::test]
 async fn graphql_rejects_oversized_and_non_json_post_bodies() {
     let store = Store::start().await;
     let dir = tempfile::tempdir().unwrap();

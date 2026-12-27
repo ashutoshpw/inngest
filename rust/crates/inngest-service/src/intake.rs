@@ -702,15 +702,25 @@ async fn schedule_runs(
                 .await?;
             continue;
         }
+        let batch_id = match origin {
+            RunOrigin::Batch(batch) => Some(
+                ulid::Ulid::from_string(&batch.id)
+                    .expect("batch IDs are generated as ULIDs")
+                    .to_bytes()
+                    .to_vec(),
+            ),
+            _ => None,
+        };
         sqlx::query(
             "INSERT INTO function_runs
-             (run_id, function_id, function_version, trigger_type, event_id, workspace_id, cron)
-             VALUES (?, ?, ?, 'event', ?, ?, ?)",
+             (run_id, function_id, function_version, trigger_type, event_id, batch_id, workspace_id, cron)
+             VALUES (?, ?, ?, 'event', ?, ?, ?, ?)",
         )
         .bind(run_id.as_slice())
         .bind(&schedule.function_id)
         .bind(schedule.function_version)
         .bind(internal_id.as_slice())
+        .bind(batch_id.as_deref())
         .bind(WORKSPACE_ID)
         .bind(match origin {
             RunOrigin::Cron(expression) => Some(expression),
@@ -719,6 +729,71 @@ async fn schedule_runs(
         .execute(&mut *transaction)
         .await
         .map_err(|_| error(500, "could not persist scheduled run"))?;
+        if let RunOrigin::Batch(batch) = origin {
+            let batch_ulid =
+                ulid::Ulid::from_string(&batch.id).expect("batch IDs are generated as ULIDs");
+            let event_ids = std::iter::once(ulid_string(internal_id))
+                .chain(
+                    batch
+                        .rest
+                        .iter()
+                        .map(|event| event.internal_event_id.clone()),
+                )
+                .collect::<Vec<_>>()
+                .join(",");
+            let inserted = sqlx::query(
+                "INSERT INTO event_batches
+                 (id, account_id, workspace_id, app_id, workflow_id, run_id,
+                  started_at, executed_at, event_ids)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO NOTHING",
+            )
+            .bind(batch_ulid.to_string())
+            .bind(ACCOUNT_ID)
+            .bind(WORKSPACE_ID)
+            .bind(&schedule.app_id)
+            .bind(&schedule.function_id)
+            .bind(&run_id_text)
+            .bind(crate::run_trace::sqlite_timestamp(
+                batch_ulid.timestamp_ms() as i64,
+            ))
+            .bind(crate::run_trace::sqlite_timestamp(
+                ulid::Ulid::from_bytes(run_id).timestamp_ms() as i64,
+            ))
+            .bind(event_ids.as_bytes())
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| error(500, "could not persist batch event association"))?;
+            if inserted.rows_affected() == 0 {
+                let existing = sqlx::query(
+                    "SELECT account_id, workspace_id, app_id, workflow_id, run_id, event_ids
+                     FROM event_batches WHERE id = ?",
+                )
+                .bind(batch_ulid.to_string())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|_| error(500, "could not verify existing batch association"))?;
+                let matches = existing.is_some_and(|row| {
+                    row.try_get::<String, _>("account_id").ok().as_deref() == Some(ACCOUNT_ID)
+                        && row.try_get::<String, _>("workspace_id").ok().as_deref()
+                            == Some(WORKSPACE_ID)
+                        && row.try_get::<String, _>("app_id").ok().as_deref()
+                            == Some(schedule.app_id.as_str())
+                        && row.try_get::<String, _>("workflow_id").ok().as_deref()
+                            == Some(schedule.function_id.as_str())
+                        && row.try_get::<String, _>("run_id").ok().as_deref()
+                            == Some(run_id_text.as_str())
+                        && row.try_get::<Vec<u8>, _>("event_ids").ok().as_deref()
+                            == Some(event_ids.as_bytes())
+                });
+                if !matches {
+                    return Err(error(
+                        500,
+                        "batch ID conflicts with a different persisted event association",
+                    ));
+                }
+            }
+        }
         sqlx::query(
             "INSERT INTO native_run_status (run_id, function_id, event_internal_id, status)
              VALUES (?, ?, ?, 'queued')",

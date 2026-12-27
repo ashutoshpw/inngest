@@ -12,7 +12,7 @@ use axum::{
 };
 use base64::Engine as _;
 use chrono::{DateTime, NaiveDateTime, Utc};
-use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
 use ulid::Ulid;
 use uuid::Uuid;
 
@@ -21,6 +21,8 @@ use crate::AppState;
 const MAX_QUERY_DEPTH: usize = 8;
 const MAX_QUERY_COMPLEXITY: usize = 256;
 const MAX_REQUEST_BYTES: usize = 1_048_576;
+const MAX_EVENTS: i32 = 51;
+const DEFAULT_EVENT_PAGE_SIZE: i32 = 40;
 
 pub(crate) type GraphSchema = Schema<QueryRoot, EmptyMutation, EmptySubscription>;
 
@@ -92,6 +94,95 @@ pub(crate) struct QueryRoot;
 
 #[Object(name = "Query")]
 impl QueryRoot {
+    #[graphql(name = "eventV2")]
+    async fn event_v2(&self, ctx: &Context<'_>, id: GraphqlUlid) -> async_graphql::Result<EventV2> {
+        let db = ctx.data::<SqlitePool>()?;
+        load_event(db, &id.0)
+            .await?
+            .ok_or_else(|| Error::new("event not found"))
+    }
+
+    #[graphql(name = "eventsV2")]
+    async fn events_v2(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(default = 40)] first: i32,
+        after: Option<String>,
+        filter: EventsFilter,
+    ) -> async_graphql::Result<EventsConnection> {
+        let db = ctx.data::<SqlitePool>()?;
+        let page_size = if first > 0 && first <= MAX_EVENTS {
+            first
+        } else {
+            DEFAULT_EVENT_PAGE_SIZE
+        };
+        let cursor = after
+            .as_deref()
+            .filter(|cursor| !cursor.is_empty())
+            .map(decode_event_cursor)
+            .transpose()?;
+        let newest = filter.until.clone().unwrap_or(GraphqlTime(Utc::now()));
+        let oldest_sql = sqlite_time(&filter.from_time.0);
+        let newest_sql = sqlite_time(&newest.0);
+
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT internal_id, workspace_id, source, source_id, received_at,
+                    event_id, event_name, event_data, event_v, event_ts
+             FROM events WHERE received_at >= ",
+        );
+        query
+            .push_bind(oldest_sql.clone())
+            .push(" AND received_at <= ")
+            .push_bind(newest_sql.clone());
+        append_event_filters(&mut query, &filter);
+        if let Some(cursor) = &cursor {
+            query
+                .push(" AND internal_id < ")
+                .push_bind(cursor.to_bytes().to_vec());
+        }
+        let rows = query
+            .push(" ORDER BY internal_id DESC LIMIT ")
+            .push_bind(page_size)
+            .build()
+            .fetch_all(db)
+            .await?;
+        let mut edges = Vec::with_capacity(rows.len());
+        for row in rows {
+            let event = event_from_row(row)?;
+            let cursor = encode_event_cursor(&event.id.0)?;
+            edges.push(EventsEdge {
+                node: event,
+                cursor,
+            });
+        }
+
+        let mut count_query =
+            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM events WHERE received_at >= ");
+        count_query
+            .push_bind(oldest_sql)
+            .push(" AND received_at <= ")
+            .push_bind(newest_sql);
+        append_event_filters(&mut count_query, &filter);
+        let total_count = count_query
+            .build_query_scalar::<i64>()
+            .fetch_one(db)
+            .await?;
+
+        let start_cursor = edges.first().map(|edge| edge.cursor.clone());
+        let end_cursor = edges.last().map(|edge| edge.cursor.clone());
+        let has_next_page = i32::try_from(edges.len()).unwrap_or(i32::MAX) == first;
+        Ok(EventsConnection {
+            edges,
+            page_info: EventsPageInfo {
+                has_next_page,
+                has_previous_page: after.is_some(),
+                start_cursor,
+                end_cursor,
+            },
+            total_count: i32::try_from(total_count).unwrap_or(i32::MAX),
+        })
+    }
+
     async fn apps(
         &self,
         ctx: &Context<'_>,
@@ -281,6 +372,18 @@ struct FunctionRunQuery {
     #[graphql(default_with = "local_workspace_id()")]
     workspace_id: ID,
     function_run_id: ID,
+}
+
+#[derive(InputObject)]
+struct EventsFilter {
+    event_names: Option<Vec<String>>,
+    #[graphql(name = "from")]
+    from_time: GraphqlTime,
+    #[graphql(default)]
+    include_internal_events: bool,
+    // The Go resolver accepts this field but does not apply it yet.
+    query: Option<String>,
+    until: Option<GraphqlTime>,
 }
 
 fn local_workspace_id() -> ID {
@@ -519,6 +622,7 @@ fn decode_stored_span_output(
 struct FunctionRunV2 {
     id: GraphqlUlid,
     trace_id: String,
+    function_id: String,
     queued_at: GraphqlTime,
     started_at: Option<GraphqlTime>,
     ended_at: Option<GraphqlTime>,
@@ -538,6 +642,12 @@ impl FunctionRunV2 {
     #[graphql(name = "traceID")]
     async fn trace_id(&self) -> &str {
         &self.trace_id
+    }
+
+    async fn function(&self, ctx: &Context<'_>) -> async_graphql::Result<Function> {
+        load_function_by_id(ctx.data::<SqlitePool>()?, &self.function_id)
+            .await?
+            .ok_or_else(|| Error::new("function run function not found"))
     }
 
     async fn queued_at(&self) -> GraphqlTime {
@@ -570,6 +680,174 @@ impl FunctionRunV2 {
 
     async fn trace(&self) -> Option<&RunTraceSpan> {
         self.trace.as_ref()
+    }
+}
+
+struct EventV2 {
+    workspace_id: Uuid,
+    id: GraphqlUlid,
+    idempotency_key: Option<String>,
+    name: String,
+    occurred_at: GraphqlTime,
+    raw: String,
+    received_at: GraphqlTime,
+    source: Option<EventSource>,
+    version: Option<String>,
+}
+
+#[Object(name = "EventV2")]
+impl EventV2 {
+    #[graphql(name = "envID")]
+    async fn env_id(&self) -> Uuid {
+        self.workspace_id
+    }
+
+    async fn id(&self) -> GraphqlUlid {
+        self.id.clone()
+    }
+
+    #[graphql(name = "idempotencyKey")]
+    async fn idempotency_key(&self) -> Option<&str> {
+        self.idempotency_key.as_deref()
+    }
+
+    async fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[graphql(name = "occurredAt")]
+    async fn occurred_at(&self) -> GraphqlTime {
+        self.occurred_at.clone()
+    }
+
+    async fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    #[graphql(name = "receivedAt")]
+    async fn received_at(&self) -> GraphqlTime {
+        self.received_at.clone()
+    }
+
+    async fn runs(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<FunctionRunV2>> {
+        let db = ctx.data::<SqlitePool>()?;
+        let rows = sqlx::query(
+            "SELECT run_id, status FROM trace_runs
+             WHERE INSTR(CAST(trigger_ids AS TEXT), ?) > 0",
+        )
+        .bind(&self.id.0)
+        .fetch_all(db)
+        .await?;
+        let mut runs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let run_id: String = row.try_get("run_id")?;
+            let status: i64 = row.try_get("status")?;
+            if trace_run_status(status).is_err() {
+                continue;
+            }
+            if let Some(run) = load_run(db, &run_id).await? {
+                runs.push(run);
+            }
+        }
+        Ok(runs)
+    }
+
+    async fn source(&self) -> Option<&EventSource> {
+        self.source.as_ref()
+    }
+
+    async fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+}
+
+struct EventSource {
+    id: String,
+    name: Option<String>,
+}
+
+#[Object(name = "EventSource")]
+impl EventSource {
+    async fn id(&self) -> ID {
+        ID::from(self.id.clone())
+    }
+
+    async fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    #[graphql(name = "sourceKind")]
+    async fn source_kind(&self) -> &str {
+        "TODO"
+    }
+}
+
+struct EventsConnection {
+    edges: Vec<EventsEdge>,
+    page_info: EventsPageInfo,
+    total_count: i32,
+}
+
+#[Object(name = "EventsConnection")]
+impl EventsConnection {
+    async fn edges(&self) -> &[EventsEdge] {
+        &self.edges
+    }
+
+    #[graphql(name = "pageInfo")]
+    async fn page_info(&self) -> &EventsPageInfo {
+        &self.page_info
+    }
+
+    #[graphql(name = "totalCount")]
+    async fn total_count(&self) -> i32 {
+        self.total_count
+    }
+}
+
+struct EventsEdge {
+    node: EventV2,
+    cursor: String,
+}
+
+#[Object(name = "EventsEdge")]
+impl EventsEdge {
+    async fn node(&self) -> &EventV2 {
+        &self.node
+    }
+
+    async fn cursor(&self) -> &str {
+        &self.cursor
+    }
+}
+
+struct EventsPageInfo {
+    has_next_page: bool,
+    has_previous_page: bool,
+    start_cursor: Option<String>,
+    end_cursor: Option<String>,
+}
+
+#[Object(name = "PageInfo")]
+impl EventsPageInfo {
+    #[graphql(name = "hasNextPage")]
+    async fn has_next_page(&self) -> bool {
+        self.has_next_page
+    }
+
+    #[graphql(name = "hasPreviousPage")]
+    async fn has_previous_page(&self) -> bool {
+        self.has_previous_page
+    }
+
+    #[graphql(name = "startCursor")]
+    async fn start_cursor(&self) -> Option<&str> {
+        self.start_cursor.as_deref()
+    }
+
+    #[graphql(name = "endCursor")]
+    async fn end_cursor(&self) -> Option<&str> {
+        self.end_cursor.as_deref()
     }
 }
 
@@ -870,7 +1148,7 @@ async fn load_run(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Option
     let parsed = Ulid::from_string(run_id)
         .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
     let row = sqlx::query(
-        "SELECT run_id, trace_id, queued_at, started_at, ended_at, status,
+        "SELECT run_id, trace_id, function_id, queued_at, started_at, ended_at, status,
                 batch_id, cron_schedule
          FROM trace_runs WHERE run_id = ? LIMIT 1",
     )
@@ -884,6 +1162,7 @@ async fn load_run(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Option
     let stored_status: i64 = row.try_get("status")?;
     let status = trace_run_status(stored_status)?;
     let run_id: String = row.try_get("run_id")?;
+    let function_id: String = row.try_get("function_id")?;
     let trace_id: Vec<u8> = row.try_get("trace_id")?;
     let trace_id =
         String::from_utf8(trace_id).map_err(|_| Error::new("run trace ID is not valid UTF-8"))?;
@@ -920,6 +1199,7 @@ async fn load_run(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Option
     Ok(Some(FunctionRunV2 {
         id: GraphqlUlid(run_id),
         trace_id,
+        function_id,
         queued_at,
         started_at,
         ended_at,
@@ -929,6 +1209,145 @@ async fn load_run(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Option
         cron_schedule,
         trace,
     }))
+}
+
+#[derive(serde::Deserialize)]
+struct EventCursor {
+    #[serde(default, rename = "ID")]
+    id: String,
+}
+
+fn decode_event_cursor(encoded: &str) -> async_graphql::Result<Ulid> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| Error::new(format!("error decoding eventsV2 cursor: {error}")))?;
+    let cursor: EventCursor = serde_json::from_slice(&bytes)
+        .map_err(|error| Error::new(format!("error decoding eventsV2 cursor: {error}")))?;
+    Ulid::from_string(&cursor.id)
+        .map_err(|error| Error::new(format!("error parsing eventsV2 cursor: {error}")))
+}
+
+fn encode_event_cursor(id: &str) -> async_graphql::Result<String> {
+    let cursor = serde_json::json!({"ID": id});
+    Ok(base64::engine::general_purpose::STANDARD.encode(
+        serde_json::to_vec(&cursor)
+            .map_err(|error| Error::new(format!("could not encode eventsV2 cursor: {error}")))?,
+    ))
+}
+
+fn append_event_filters(query: &mut QueryBuilder<Sqlite>, filter: &EventsFilter) {
+    if let Some(names) = filter
+        .event_names
+        .as_ref()
+        .filter(|names| !names.is_empty())
+    {
+        query.push(" AND event_name IN (");
+        let mut separated = query.separated(", ");
+        for name in names {
+            separated.push_bind(name);
+        }
+        separated.push_unseparated(")");
+    }
+    if !filter.include_internal_events {
+        query.push(" AND event_name NOT LIKE 'inngest/%'");
+    }
+}
+
+fn sqlite_time(value: &DateTime<Utc>) -> String {
+    value.naive_utc().format("%Y-%m-%d %H:%M:%S%.f").to_string()
+}
+
+async fn load_event(db: &SqlitePool, id: &str) -> async_graphql::Result<Option<EventV2>> {
+    let parsed =
+        Ulid::from_string(id).map_err(|error| Error::new(format!("invalid event ID: {error}")))?;
+    let row = sqlx::query(
+        "SELECT CAST(internal_id AS BLOB) AS internal_id,
+                CAST(workspace_id AS TEXT) AS workspace_id,
+                source, CAST(source_id AS TEXT) AS source_id,
+                CAST(received_at AS TEXT) AS received_at,
+                event_id, event_name, CAST(event_data AS TEXT) AS event_data,
+                event_v, CAST(event_ts AS TEXT) AS event_ts
+         FROM events WHERE internal_id = ? LIMIT 1",
+    )
+    .bind(parsed.to_bytes().as_slice())
+    .fetch_optional(db)
+    .await?;
+    row.map(event_from_row).transpose()
+}
+
+fn event_from_row(row: SqliteRow) -> async_graphql::Result<EventV2> {
+    let raw_id: Vec<u8> = row.try_get("internal_id")?;
+    let id = match <[u8; 16]>::try_from(raw_id.as_slice()) {
+        Ok(bytes) => Ulid::from_bytes(bytes),
+        Err(_) => {
+            let text = String::from_utf8(raw_id)
+                .map_err(|_| Error::new("event internal ID is not a ULID"))?;
+            Ulid::from_string(&text)
+                .map_err(|error| Error::new(format!("invalid event internal ID: {error}")))?
+        }
+    };
+    let workspace_id: Option<String> = row.try_get("workspace_id")?;
+    let workspace_id = workspace_id
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            Uuid::parse_str(&value)
+                .map_err(|error| Error::new(format!("invalid event workspace ID: {error}")))
+        })
+        .transpose()?
+        .unwrap_or_else(Uuid::nil);
+    let source_name: Option<String> = row.try_get("source")?;
+    let source_id: Option<String> = row.try_get("source_id")?;
+    let event_id: String = row.try_get("event_id")?;
+    let name: String = row.try_get("event_name")?;
+    let event_data: String = row.try_get("event_data")?;
+    let event_data: serde_json::Value = serde_json::from_str(&event_data)
+        .map_err(|error| Error::new(format!("invalid stored event data: {error}")))?;
+    let event_data = if event_data.is_null() {
+        serde_json::json!({})
+    } else {
+        event_data
+    };
+    let version: Option<String> = row.try_get("event_v")?;
+    let version = version.filter(|value| !value.is_empty());
+    let received_at: String = row.try_get("received_at")?;
+    let received_at = parse_event_time(&received_at)?;
+    let event_ts: String = row.try_get("event_ts")?;
+    let occurred_at = parse_event_time(&event_ts)?;
+    let raw_id = if event_id.is_empty() {
+        id.to_string()
+    } else {
+        event_id.clone()
+    };
+    let raw = serde_json::to_string(&serde_json::json!({
+        "data": event_data,
+        "id": raw_id,
+        "name": name,
+        "ts": occurred_at.timestamp_millis(),
+        "v": version,
+    }))
+    .map_err(|error| Error::new(format!("could not serialize raw event: {error}")))?;
+    Ok(EventV2 {
+        workspace_id,
+        id: GraphqlUlid(id.to_string()),
+        // The Go resolver exposes a pointer even when the external ID is empty.
+        idempotency_key: Some(event_id),
+        name,
+        occurred_at: GraphqlTime(occurred_at),
+        raw,
+        received_at: GraphqlTime(received_at),
+        source: source_id.map(|id| EventSource {
+            id,
+            name: Some(source_name.unwrap_or_default()),
+        }),
+        version,
+    })
+}
+
+fn parse_event_time(value: &str) -> async_graphql::Result<DateTime<Utc>> {
+    if let Ok(ms) = value.parse::<i64>() {
+        return time_from_ms(ms);
+    }
+    parse_db_time(value).ok_or_else(|| Error::new("stored event timestamp is invalid"))
 }
 
 async fn load_run_trigger(db: &SqlitePool, run_id: &str) -> async_graphql::Result<RunTraceTrigger> {
@@ -961,6 +1380,9 @@ async fn load_run_trigger(db: &SqlitePool, run_id: &str) -> async_graphql::Resul
     let events = if ids.is_empty() {
         Vec::new()
     } else {
+        // Go's GetEventsByInternalIDs uses an IN lookup without ORDER BY.
+        // Keep payload ordering unspecified while preserving the trigger's
+        // separate IDs list exactly.
         let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT event_name, event_data, event_user, event_v, event_ts, event_id
              FROM events WHERE internal_id IN (",
@@ -1395,6 +1817,15 @@ async fn load_app(db: &SqlitePool, id: &str) -> async_graphql::Result<Option<App
         .transpose()
 }
 
+async fn load_function_by_id(db: &SqlitePool, id: &str) -> async_graphql::Result<Option<Function>> {
+    sqlx::query("SELECT id, name, slug, app_id FROM functions WHERE id = ? LIMIT 1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .map(function_from_row)
+        .transpose()
+}
+
 async fn load_functions(
     db: &SqlitePool,
     app_id: Option<&str>,
@@ -1477,6 +1908,8 @@ mod tests {
                 "type",
                 "Query",
                 &[
+                    "eventV2",
+                    "eventsV2",
                     "apps",
                     "app",
                     "functions",
@@ -1502,6 +1935,45 @@ mod tests {
             ("input", "AppsFilterV1", &["method"][..]),
             (
                 "input",
+                "EventsFilter",
+                &[
+                    "eventNames",
+                    "from",
+                    "includeInternalEvents",
+                    "query",
+                    "until",
+                ][..],
+            ),
+            (
+                "type",
+                "EventV2",
+                &[
+                    "envID",
+                    "id",
+                    "idempotencyKey",
+                    "name",
+                    "occurredAt",
+                    "raw",
+                    "receivedAt",
+                    "runs",
+                    "source",
+                    "version",
+                ][..],
+            ),
+            ("type", "EventSource", &["id", "name", "sourceKind"][..]),
+            (
+                "type",
+                "EventsConnection",
+                &["edges", "pageInfo", "totalCount"][..],
+            ),
+            ("type", "EventsEdge", &["node", "cursor"][..]),
+            (
+                "type",
+                "PageInfo",
+                &["hasNextPage", "hasPreviousPage", "startCursor", "endCursor"][..],
+            ),
+            (
+                "input",
                 "FunctionQuery",
                 &["workspaceId", "functionSlug"][..],
             ),
@@ -1523,6 +1995,7 @@ mod tests {
                 "FunctionRunV2",
                 &[
                     "id",
+                    "function",
                     "traceID",
                     "queuedAt",
                     "startedAt",
@@ -1680,14 +2153,18 @@ mod tests {
             function_id: "00000000-0000-4000-8000-000000000004".into(),
         };
         let timestamp = 1_800_000_000_000;
+        // Insert in descending internal-ID order to ensure payload order is
+        // not accidentally made dependent on ULID generation. Go's SQLite
+        // `GetEventsByInternalIDs` query has no ORDER BY, so only trigger IDs
+        // have an API order guarantee.
         for (id, external_id, event_data, event_user) in [
+            (second, "batch-second", r#"{"order":2}"#, "{}"),
             (
                 first,
                 "batch-first",
                 r#"{"order":1}"#,
                 r#"{"region":"west"}"#,
             ),
-            (second, "batch-second", r#"{"order":2}"#, "{}"),
         ] {
             sqlx::query(
                 "INSERT INTO events
@@ -1750,20 +2227,19 @@ mod tests {
         assert_eq!(trigger["IDs"][1], missing.to_string());
         assert_eq!(trigger["IDs"][2], first.to_string());
         assert_eq!(trigger["payloads"].as_array().unwrap().len(), 2);
-        let first_payload: serde_json::Value =
-            serde_json::from_str(trigger["payloads"][0].as_str().unwrap()).unwrap();
-        let second_payload: serde_json::Value =
-            serde_json::from_str(trigger["payloads"][1].as_str().unwrap()).unwrap();
-        assert_eq!(first_payload["data"]["order"], 1);
-        assert_eq!(second_payload["data"]["order"], 2);
-        assert_eq!(
-            trigger["payloads"][0].as_str().unwrap(),
-            "{\"id\":\"batch-first\",\"name\":\"api/batch.event\",\"data\":{\"order\":1},\"ts\":1799999997000,\"user\":{\"region\":\"west\"}}"
-        );
-        assert_eq!(
-            trigger["payloads"][1].as_str().unwrap(),
-            "{\"id\":\"batch-second\",\"name\":\"api/batch.event\",\"data\":{\"order\":2},\"ts\":1799999998000}"
-        );
+        let mut payloads = trigger["payloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|payload| payload.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        payloads.sort();
+        let mut expected_payloads = vec![
+            "{\"id\":\"batch-first\",\"name\":\"api/batch.event\",\"data\":{\"order\":1},\"ts\":1799999997000,\"user\":{\"region\":\"west\"}}".to_owned(),
+            "{\"id\":\"batch-second\",\"name\":\"api/batch.event\",\"data\":{\"order\":2},\"ts\":1799999998000}".to_owned(),
+        ];
+        expected_payloads.sort();
+        assert_eq!(payloads, expected_payloads);
         assert_eq!(
             trigger["timestamp"],
             super::time_from_ms(missing.timestamp_ms() as i64)
@@ -2053,20 +2529,59 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {marker} in SDL:\n{sdl}"));
         let open = sdl[start..].find('{').unwrap() + start;
         let close = sdl[open..].find('}').unwrap() + open;
-        sdl[open + 1..close]
-            .lines()
-            .filter_map(|line| {
-                let line = line.split('#').next()?.trim();
-                if line.is_empty() {
-                    return None;
+        let body = &sdl[open + 1..close];
+        if kind == "enum" {
+            return body
+                .lines()
+                .filter_map(|line| {
+                    let line = line.split('#').next()?.trim();
+                    (!line.is_empty() && !line.starts_with('"'))
+                        .then(|| (line.to_owned(), String::new()))
+                })
+                .collect();
+        }
+
+        let mut result = BTreeMap::new();
+        let mut declaration = String::new();
+        let mut parens = 0_i32;
+        for raw_line in body.lines() {
+            let line = raw_line.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() || line.starts_with('"') {
+                continue;
+            }
+            if !declaration.is_empty() {
+                declaration.push(' ');
+            }
+            declaration.push_str(line);
+            for character in line.chars() {
+                match character {
+                    '(' => parens += 1,
+                    ')' => parens -= 1,
+                    _ => {}
                 }
-                if kind == "enum" {
-                    return Some((line.to_owned(), String::new()));
-                }
-                let (field, signature) = line.split_once(':')?;
-                let field = field.trim().split('(').next()?.trim();
-                Some((field.to_owned(), signature.trim().to_owned()))
-            })
-            .collect()
+            }
+            if parens != 0 {
+                continue;
+            }
+
+            let (field, signature) = declaration
+                .split_once(':')
+                .unwrap_or_else(|| panic!("malformed SDL field: {declaration}"));
+            let field = field.trim().split('(').next().unwrap().trim();
+            let signature = signature
+                .split(|character: char| character.is_whitespace() || character == ',')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace(" )", ")")
+                .replace("( ", "(");
+            result.insert(field.to_owned(), signature);
+            declaration.clear();
+        }
+        assert!(
+            declaration.is_empty(),
+            "unterminated SDL field: {declaration}"
+        );
+        result
     }
 }
