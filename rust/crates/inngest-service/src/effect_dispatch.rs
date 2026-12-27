@@ -38,6 +38,8 @@ pub use owned_sdk::{
 #[path = "terminal_dispatch.rs"]
 mod terminal_dispatch;
 pub use terminal_dispatch::TerminalDispatchResult;
+#[path = "direct_terminal.rs"]
+pub mod direct_terminal;
 
 const SQL_TIMEOUT: Duration = Duration::from_secs(2);
 // Includes mutex wait, inventories, preparation, send and classification. A cold
