@@ -646,3 +646,71 @@ both before and after conflicting rows. The real-binary Go e2e
 event bodies; the additional Rust regression changes data under a seeded ID to
 verify that row order cannot substitute a conflicting payload for the event
 already pinned to the run.
+
+**Updated full-suite observation after the R065 and R111 slices.** A real
+binary rerun recorded 37/85 top-level tests passing, 48 failing, 0 skipped or
+timed out; 14/42 files passed fully and none were partial. The run includes
+`TestSendIdempotentRetry` passing. Results are in
+`rust/target/go_e2e/r069-full/results.tsv` and `files.tsv`. This is a later
+progress snapshot; the original R025 25/85 baseline above remains the starting
+point for the migration.
+
+## 2026-12-27: R026 isolated direct schedule delivery
+
+`DirectScheduleConsumer` now claims persisted `schedule_run` intents, validates
+the schedule source and prepared-witness binding, then creates native run state
+and a start queue item through the real `RunStateStore` and `QueueStore`. It
+reuses the persisted witness on retry, so a crash after state creation can
+repair the state-to-queue gap without changing generated run metadata. A
+foreign queue-item collision records a queryable skipped run; same-run witness
+or item mismatches halt for repair.
+
+The focused real SQLite+Valkey integration target passes 3/3 tests for normal
+creation, replay after state creation, and a foreign queue-item collision.
+This consumer is isolated and not service-wired. SQLite remains the admission
+owner for function-event dedupe, rate limits, singleton, and cancellation
+pauses. Move singleton/cancel pause admission to Valkey and ensure only one
+admission path is active before a worker cutover. R026's full scheduling
+parity, skip reasons, and admission migration remain open.
+
+## 2026-12-27: R112 evidence and direct-worker prerequisites
+
+**R112 remains blocked on R008.** The Rust service still routes accepted runs
+through the journaled `EffectDispatcher` worker. A bounded service stress
+fixture matching Go's `TestSingletonCancelMode` parks the first singleton run
+at a ten-second sleep, then sends 49 same-key events concurrently. It checks
+the 50 run rows, 49 cancelled holders and cancellation events, plus one
+completed survivor within the Go 15-second window. On the journaled path, the
+first baseline settled only 19 of 49 cancelled terminals by 15.92 seconds; a
+later run after removing one repeated authorization/facts scan settled 20 of
+49 by 15.9 seconds. In both runs the latest run was still queued. Temporary
+timing showed wake scripts at 6–14 ms, while per-cancel terminal lock wait
+grew from about 159 ms to 1.15 seconds; T2 commit and cleanup took about
+52–129 ms and 67–223 ms respectively. This points to serialized terminal
+processing, not wake batching. A materialized-CTE validation prototype only
+reached 22/49 by 15.96 seconds and was discarded with its probes.
+
+The focused failing Rust stress test is preserved as
+`references/r112-singleton-cancel-stress.patch` for the direct worker cutover;
+the Go `TestSingletonCancelMode` gate is unchanged. The preferred resolution
+is R008's direct worker migration because R009 removes the journal machinery.
+That path is not service-wired yet: R026's isolated schedule consumer is not
+integrated, R036 delayed sleep/cancel/timeout jobs are open, R037's Redis
+pause-store substrate is not cut over, and the service consumer/readback still
+calls the journaled path.
+The separate direct invoke publisher work does not replace the general worker.
+
+**R037 event and signal status.** `native-step-state::pause_store` has four
+real-Valkey tests for Go-layout pause/event/invoke/signal keys and indexes.
+The existing service wait/event and signal tests exercise the current
+`native_pauses` implementation, not a Redis cutover. The service still needs
+R036 timeout queue items and an R008 consumer integration before those
+behaviors can use the Go pause store. The real-binary Go
+`TestPauseCancelFunction` passed 1/1 against the current service, but that
+verifies the test API cancellation flow and does not prove R037 Redis resume
+semantics.
+
+**R068 remains open.** No legacy `functionRun` history, `cancelRun`, or rerun
+resolver was added or validated here. The R069 work is a `FunctionRunV2` and
+run-trace slice; its trace readback and `TestPauseCancelFunction` coverage do
+not satisfy R068's seeded legacy resolver acceptance.

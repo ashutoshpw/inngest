@@ -1,0 +1,219 @@
+diff --git a/rust/crates/inngest-service/tests/service_dispatch.rs b/rust/crates/inngest-service/tests/service_dispatch.rs
+index dbe42cff3..fd54c2c39 100644
+--- a/rust/crates/inngest-service/tests/service_dispatch.rs
++++ b/rust/crates/inngest-service/tests/service_dispatch.rs
+@@ -1,12 +1,13 @@
+ //! The running service drains accepted outbox rows into Valkey, runs stepless
+ //! functions through the worker, and stops with both.
+-use axum::{Router, http::HeaderMap, routing::post};
++use axum::{Router, extract::RawQuery, http::HeaderMap, routing::post};
+ use inngest_service::{Config, ServiceSession, ShutdownContext, ValkeyConfig};
+ use native_step_state::schedule::ScheduleSourceV1;
+ use sdk_transport::sdk_http::AddressPolicy;
+ use serde_json::json;
+ use sqlx::sqlite::SqlitePoolOptions;
+ use std::{
++    collections::HashSet,
+     sync::{
+         Arc,
+         atomic::{AtomicUsize, Ordering},
+@@ -18,7 +19,7 @@ use tokio::{
+     net::{TcpListener, TcpStream},
+ };
+ mod support;
+-use support::Store;
++use support::{Store, ulid};
+
+ async fn http_post(addr: std::net::SocketAddr, path: &str, body: serde_json::Value) -> String {
+     let body = body.to_string();
+@@ -3818,6 +3819,190 @@ async fn singleton_locks(harness: &Harness) -> Vec<String> {
+         .unwrap()
+ }
+
++const SINGLETON_STORM_PLAN: &str = r#"[{"op":"StepPlanned","id":"counter1","name":"counter1"},{"op":"Sleep","id":"sleep","name":"10s","opts":{"duration":"10s"}}]"#;
++
++/// Each event run parks behind a ten-second sleep; lifecycle handlers complete
++/// immediately. This mirrors the Go cancel-mode storm while recording only
++/// step IDs and run IDs in memory.
++fn singleton_cancel_storm_stub(calls: Calls) -> Router {
++    let discoveries = Arc::new(std::sync::Mutex::new(HashSet::new()));
++    Router::new().route(
++        "/serve",
++        post(move |RawQuery(query): RawQuery, body: axum::body::Bytes| {
++            let (calls, discoveries) = (calls.clone(), discoveries.clone());
++            async move {
++                use axum::response::IntoResponse;
++                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
++                let run_id = request["ctx"]["run_id"].as_str().unwrap().to_owned();
++                let step_id = query
++                    .unwrap_or_default()
++                    .split('&')
++                    .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
++                    .unwrap_or_default();
++                let main_event = request["event"]["name"] == "svc/event";
++                let first_discovery = if main_event && step_id == "step" {
++                    discoveries.lock().unwrap().insert(run_id)
++                } else {
++                    false
++                };
++                calls.lock().unwrap().push((step_id.clone(), request));
++                let (status, text) = match (main_event, step_id.as_str(), first_discovery) {
++                    (true, "step", true) => (
++                        axum::http::StatusCode::PARTIAL_CONTENT,
++                        SINGLETON_STORM_PLAN,
++                    ),
++                    (true, "step", false) => (axum::http::StatusCode::OK, "true"),
++                    (true, "counter1", _) => (
++                        axum::http::StatusCode::PARTIAL_CONTENT,
++                        r#"[{"op":"StepRun","id":"counter1","name":"counter1","data":"done"}]"#,
++                    ),
++                    (false, _, _) => (axum::http::StatusCode::OK, "null"),
++                    (true, _, _) => (axum::http::StatusCode::OK, "true"),
++                };
++                let mut response = (status, text).into_response();
++                for (name, value) in [
++                    ("x-inngest-sdk", "js:v3.0.0"),
++                    ("x-inngest-req-version", "2"),
++                ] {
++                    response.headers_mut().insert(name, value.parse().unwrap());
++                }
++                response
++            }
++        }),
++    )
++}
++
++#[tokio::test]
++async fn singleton_cancel_storm_completes_the_latest_run_within_go_window() {
++    let calls: Calls = Default::default();
++    let harness = Harness::start_custom(
++        singleton_cancel_storm_stub(calls.clone()),
++        None,
++        1,
++        inngest_service::DEFAULT_QUEUE_WORKERS,
++        json!({"singleton": {"key": "event.data.user.id", "mode": "cancel"}}),
++        json!({"user": {"id": 42}}),
++        |sdk| {
++            let handler = |id: &str, event: &str, expression: &str| {
++                json!({"id": id, "name": id,
++                    "triggers": [{"event": event, "expression": expression}],
++                    "steps": {"step": {"id":"step", "name":"step",
++                        "runtime": {"url": format!("http://{sdk}/serve")}}}})
++            };
++            vec![
++                handler(
++                    "on-cancel",
++                    "inngest/function.cancelled",
++                    "event.data.function_id == 'svc-function'",
++                ),
++                handler(
++                    "on-finish",
++                    "inngest/function.finished",
++                    "event.data.function_id == 'svc-function' && event.data.result == true",
++                ),
++            ]
++        },
++    )
++    .await;
++
++    // Go sends one event before the 49 concurrent replacements. Wait until it
++    // has reached the ten-second sleep so the later events cancel a live run.
++    harness.wait_held(&harness.run_id).await;
++
++    let mut sends = tokio::task::JoinSet::new();
++    for _ in 0..49 {
++        let address = harness.addr;
++        sends.spawn(async move {
++            http_post(
++                address,
++                "/e/event-key",
++                json!({"name":"svc/event", "data":{"user":{"id":42}}}),
++            )
++            .await
++        });
++    }
++    let send_started = std::time::Instant::now();
++    while let Some(result) = sends.join_next().await {
++        result.unwrap();
++    }
++    let send_elapsed = send_started.elapsed();
++
++    let runs = wait_runs(&harness, 50).await;
++    assert_eq!(runs.len(), 50);
++    let survivor = runs.last().unwrap();
++    assert_eq!(singleton_locks(&harness).await, vec![survivor.clone()]);
++    let requested: i64 = sqlx::query_scalar(
++        "SELECT count(*) FROM native_pauses WHERE cancel = 1 AND state = 'consumed'",
++    )
++    .fetch_one(&harness.pool)
++    .await
++    .unwrap();
++    assert_eq!(requested, 49, "every earlier holder should be cancelled");
++
++    let finish_started = std::time::Instant::now();
++    let deadline = finish_started + Duration::from_secs(15);
++    let survivor_bytes = ulid(survivor);
++    let cancelled_finished = loop {
++        let cancelled_finished: i64 =
++            sqlx::query_scalar("SELECT count(*) FROM function_finishes WHERE status = 'Cancelled'")
++                .fetch_one(&harness.pool)
++                .await
++                .unwrap();
++        let status: String =
++            sqlx::query_scalar("SELECT status FROM native_run_status WHERE run_id = ?")
++                .bind(survivor_bytes.as_slice())
++                .fetch_one(&harness.pool)
++                .await
++                .unwrap();
++        if status == "completed" && cancelled_finished == requested {
++            break cancelled_finished;
++        }
++        assert!(
++            std::time::Instant::now() < deadline,
++            "cancel storm did not settle in the Go window: survivor_status={status}, sends={send_elapsed:?}, elapsed={:?}, requested={requested}, cancelled_terminals={cancelled_finished}, SDK calls={}",
++            finish_started.elapsed(),
++            calls.lock().unwrap().len()
++        );
++        tokio::time::sleep(Duration::from_millis(100)).await;
++    };
++    assert_eq!(cancelled_finished, 49, "all old holders must finalize");
++    assert_eq!(
++        harness
++            .events_named("inngest/function.cancelled")
++            .await
++            .len(),
++        49
++    );
++    assert_eq!(
++        harness
++            .events_named("inngest/function.finished")
++            .await
++            .iter()
++            .filter(|(_, data)| data["run_id"] == *survivor && data["result"] == true)
++            .count(),
++        1
++    );
++    assert_eq!(
++        sqlx::query_scalar::<_, i64>(
++            "SELECT count(*) FROM function_runs r JOIN functions f ON f.id = r.function_id WHERE f.slug = 'on-cancel'",
++        )
++        .fetch_one(&harness.pool)
++        .await
++        .unwrap(),
++        49
++    );
++    assert_eq!(
++        sqlx::query_scalar::<_, i64>(
++            "SELECT count(*) FROM function_runs r JOIN functions f ON f.id = r.function_id WHERE f.slug = 'on-finish'",
++        )
++        .fetch_one(&harness.pool)
++        .await
++        .unwrap(),
++        1
++    );
++    harness.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn singleton_skip_drops_events_while_a_run_holds_the_lock() {
+     // Go executor.schedule with Singleton mode skip: an event arriving while
