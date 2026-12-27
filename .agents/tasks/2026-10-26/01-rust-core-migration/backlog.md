@@ -178,9 +178,20 @@ oracles/e2e in a throwaway `golang:1.26` container.
 - [ ] R101 **Go persisted state compatibility**. Start Rust on Valkey+DB written by a Go server with in-flight runs, sleeps, pauses, queue items. Accept: script with a Go server container; runs finish.
 - [ ] R102 **Dev server persistence snapshot**. `devserver/service.go` export/import of `queue_snapshot_chunks`, `--persist`, `--sqlite-dir`. Import Go snapshots into Valkey. Accept: Go-format snapshot fixture restores runs.
 - [ ] R103 **Multi-process safety**. Two `inngest start` processes on one Valkey+Postgres. Fix remaining in-process locks (coordinator mutex, caches). Accept: load test with no duplicate step execution and limits honoured.
-- [ ] R104 **Recovery and shutdown**. `executor/service.go`, queue shutdown, retryable enqueue errors. Fault-injection at state/enqueue/save/discovery/finalize boundaries and kill -9. Accept: every run terminates.
+- [ ] R104 **Recovery and shutdown**. `executor/service.go`, queue shutdown, retryable enqueue errors. Use structured Tokio task supervision (for example, `CancellationToken` plus tracked task joins): stop intake before workers, bound graceful drain, and leave uncommitted work recoverable when the deadline expires. Inject faults at state/enqueue/save/discovery/finalize boundaries and kill -9/restart the service. Accept: every accepted run eventually terminates; confirmed effects are not repeated; leases are released or expire; no worker task is detached or silently abandoned; shutdown returns within its configured bound.
 - [ ] R105 **Valkey cluster support**. `redis_state/cluster.go`, key hash tags, redis cluster-async. Accept: tests against a throwaway cluster.
 - [ ] R106 **Throughput parity**. Load script running the same workload on Go and Rust; profile, pool connections, remove serialization. Accept: results recorded; Rust at least matches Go.
+
+## Cross-cutting deterministic validation and performance
+
+These are cross-cutting validation tasks, not prerequisites for continuing the
+feature parity slices above. Add the checks to each touched state transition as
+it is implemented; do not hold unrelated parity work for a broad test-harness or
+storage rewrite.
+
+- [ ] R116 **Deterministic simulation and replay seams**. Introduce injectable clock, storage, network/SDK transport, and randomness interfaces only at execution boundaries that need them. Add a scripted run driver that advances virtual time and records accepted inputs, durable transitions, leases, SDK replies, and outputs. Accept: the same recorded workload replays to the same transition/output transcript after restart; timer and timeout tests need no wall-clock sleeps; generated run/trace IDs are reproducible under a supplied seed; selected Go fixtures or oracle runs compare the externally visible transcript.
+- [ ] R117 **Property and concurrency invariant tests**. Use `proptest` for codecs and generated sequences of claim, lease expiry, resume, save, terminal receipt, and replay operations; use `loom` only for isolated in-process synchronization primitives where its model can cover the relevant race. Keep real SQLite/Valkey integration tests for cross-process semantics. Accept: generated sequences preserve single-owner claims, no duplicate committed SDK effect, idempotent terminal replay, lease fencing, and no loss of confirmed steps; failures print a reproducible seed and shrink to a minimal sequence.
+- [ ] R118 **Comparable Go/Rust workload benchmarks**. Run the same pinned event/run workload, SDK fixture, worker count, Valkey and SQLite/Postgres versions against both services. Report completed runs and steps per second, p50/p95/p99 end-to-end and SDK-call latency, CPU, peak RSS, and error/retry counts with workload and machine metadata. Accept: repeatable machine-readable results and a checked-in runner; performance thresholds are set only after a stable baseline, and parity correctness remains a prerequisite for interpreting throughput.
 
 ## O. Packaging and release files
 

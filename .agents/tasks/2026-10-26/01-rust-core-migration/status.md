@@ -717,3 +717,38 @@ semantics.
 resolver was added or validated here. The R069 work is a `FunctionRunV2` and
 run-trace slice; its trace readback and `TestPauseCancelFunction` coverage do
 not satisfy R068's seeded legacy resolver acceptance.
+
+## Cross-cutting validation inventory and next steps
+
+Current validation tools cover useful slices but do not yet form a general
+deterministic simulator or benchmark suite:
+
+- `rust/scripts/go_e2e/run.py` runs selected or full Go integration tests
+  against a real Rust CLI binary and records per-test results. It remains the
+  end-to-end parity gate.
+- `rust/scripts/ts_sdk_e2e/run.py` exercises the real TypeScript SDK against a
+  built Rust service, including retries.
+- Rust unit and integration targets use SQLite fixtures, SDK fixture servers,
+  and real isolated Valkey tests. `native-step-state/tests/common/mod.rs`
+  supplies the Valkey integration setup; service tests cover dispatch,
+  scheduling, finalization, queue ownership, pauses, GraphQL and injected
+  failures. `terminal_completion`, `direct_terminal`, and queue ownership tests
+  already exercise selected crash, lease and replay boundaries.
+- `rust/scripts/m2_sqlite_compatibility.py` checks Go/Rust SQLite reopen
+  compatibility. Checked Go-generated fixtures cover individual codecs,
+  scheduling, continuation, retry and terminal payloads, but do not replay a
+  complete run transcript.
+- No general virtual-time replay driver, `proptest`/`loom` dependency or model
+  suite, or comparable Go/Rust resource benchmark target was found in the Rust
+  manifests and scripts.
+
+The next useful implementation is a small deterministic run driver built from
+existing boundary seams: start with a scripted clock and SDK transport, record
+the schedule/claim/continuation/terminal transcript, and make storage and
+random-ID sources injectable where a test needs repeatable crash/replay. Extend
+it to storage seams and Go transcript comparison as active lifecycle work
+identifies real boundaries. In parallel, each active owner, lease, pause and
+terminal change should keep its focused crash/claim/replay tests; the larger
+R116–R118 backlog is not a reason to postpone parity fixes. R104 now explicitly
+requires structured Tokio task supervision and bounded shutdown in addition to
+fault injection and restart recovery.
