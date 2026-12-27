@@ -302,6 +302,22 @@ impl Harness {
         .await
     }
 
+    /// Runs retries with the service's fixed interval override.
+    async fn start_with_retry_interval(stub: Router, retry_interval_seconds: u64) -> Self {
+        Self::start_custom_kind_with_retry_interval(
+            stub,
+            None,
+            1,
+            inngest_service::DEFAULT_QUEUE_WORKERS,
+            json!({}),
+            json!({}),
+            inngest_service::ServerKind::Cloud,
+            Some(retry_interval_seconds),
+            |_| vec![],
+        )
+        .await
+    }
+
     /// `workers` bounds how many queue items execute at once.
     async fn start_full(
         stub: Router,
@@ -382,6 +398,32 @@ impl Harness {
         server_kind: inngest_service::ServerKind,
         extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
     ) -> Self {
+        Self::start_custom_kind_with_retry_interval(
+            stub,
+            retries,
+            backoff_divisor,
+            workers,
+            options,
+            trigger_data,
+            server_kind,
+            None,
+            extra,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_custom_kind_with_retry_interval(
+        stub: Router,
+        retries: Option<i64>,
+        backoff_divisor: u32,
+        workers: usize,
+        options: serde_json::Value,
+        trigger_data: serde_json::Value,
+        server_kind: inngest_service::ServerKind,
+        retry_interval_seconds: Option<u64>,
+        extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
+    ) -> Self {
         let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sdk_addr = sdk_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
@@ -417,6 +459,9 @@ impl Harness {
         // Also fires due debounces.
         session.start_cron_scheduler();
         session.set_retry_backoff_divisor(backoff_divisor);
+        if let Some(seconds) = retry_interval_seconds {
+            session.set_retry_interval_seconds(seconds);
+        }
         session.set_queue_workers(workers);
         session
             .start_worker(&config, AddressPolicy::AllowLoopback)
@@ -1124,8 +1169,34 @@ async fn step_error_opcode_is_retried_with_next_attempt() {
 }
 
 #[tokio::test]
+async fn fixed_retry_interval_overrides_default_backoff() {
+    let seen: Seen = Default::default();
+    let stub = recording_stub(seen.clone(), |n| {
+        if n == 0 {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                sdk_headers(),
+                r#"{"name":"Error","message":"retry"}"#,
+            )
+        } else {
+            (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
+        }
+    });
+    let harness = Harness::start_with_retry_interval(stub, 1).await;
+    harness.wait_status("completed").await;
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    let delay = calls[1].0 - calls[0].0;
+    assert!(
+        (1_000..5_000).contains(&delay),
+        "fixed one-second retry ran after {delay}ms instead of the default backoff"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn retry_after_header_delays_the_next_attempt() {
-    // Go: RetryAtError makes the queue honour Retry-After over the backoff.
+    // Retry-After takes precedence over the fixed retry interval.
     let seen: Seen = Default::default();
     let stub = recording_stub(seen.clone(), |n| {
         if n == 0 {
@@ -1140,7 +1211,7 @@ async fn retry_after_header_delays_the_next_attempt() {
             (axum::http::StatusCode::OK, sdk_headers(), r#"{"ok":true}"#)
         }
     });
-    let harness = Harness::start_with(stub, None, 1000).await;
+    let harness = Harness::start_with_retry_interval(stub, 1).await;
     harness.wait_status("completed").await;
     let calls = seen.lock().unwrap().clone();
     assert_eq!(calls.len(), 2);
@@ -1151,6 +1222,11 @@ async fn retry_after_header_delays_the_next_attempt() {
         calls[1].0 >= earliest,
         "retried at {} before Retry-After {earliest}",
         calls[1].0
+    );
+    assert!(
+        calls[1].0 - calls[0].0 < 5_000,
+        "retry did not use the two-second Retry-After value: {}ms",
+        calls[1].0 - calls[0].0
     );
     harness.shutdown().await;
 }
