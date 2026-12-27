@@ -503,7 +503,7 @@ async fn ignored_sql_insert_and_stale_owner_never_create_another_send() {
 }
 
 #[tokio::test]
-async fn malformed_source_and_duplicate_event_refuse_before_journal_or_eval() {
+async fn malformed_source_refuses_before_journal_or_eval() {
     async fn case(sql: &'static str) {
         let (store, db, _) = scheduled().await;
         sqlx::query(sql).execute(&db.pool).await.unwrap();
@@ -512,11 +512,101 @@ async fn malformed_source_and_duplicate_event_refuse_before_journal_or_eval() {
         assert!(journal(&db).await.is_empty());
     }
     tokio::join!(
-        case("INSERT INTO events SELECT * FROM events"),
         case("UPDATE events SET event_name = 'foreign'"),
         case("UPDATE function_runs SET function_version = 2"),
         case("UPDATE native_run_status SET event_internal_id = zeroblob(16)")
     );
+}
+
+#[tokio::test]
+async fn exact_replay_event_rows_still_allow_queue_claim() {
+    let (store, db, _) = scheduled().await;
+    sqlx::query("INSERT INTO events SELECT * FROM events")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let dispatcher = db.dispatcher(&store.config).await;
+    assert!(matches!(
+        dispatcher.claim_next().await,
+        Ok(OperationDispatchResult::Confirmed { owner: Some(_), .. })
+    ));
+    assert_eq!(journal(&db).await.len(), 1);
+}
+
+#[tokio::test]
+async fn mismatched_duplicate_event_does_not_replace_the_pinned_source() {
+    for pinned_row_last in [false, true] {
+        let (store, db, _) = scheduled().await;
+        let (event_id, event_name, event_data, event_user, event_v, event_ts): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT event_id, event_name, event_data, event_user, event_v, event_ts
+             FROM events ORDER BY rowid LIMIT 1",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let internal_id: Vec<u8> =
+            sqlx::query_scalar("SELECT event_internal_id FROM native_run_status")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+
+        if pinned_row_last {
+            sqlx::query("UPDATE events SET event_data = '{\"not\":\"pinned\"}'")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        for _ in 0..40 {
+            sqlx::query(
+                "INSERT INTO events (internal_id, event_id, event_name, event_data, event_user, event_v, event_ts)
+                 VALUES (?, ?, ?, '{\"not\":\"pinned\"}', ?, ?, ?)",
+            )
+            .bind(&internal_id)
+            .bind(&event_id)
+            .bind(&event_name)
+            .bind(&event_user)
+            .bind(&event_v)
+            .bind(&event_ts)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        if pinned_row_last {
+            sqlx::query(
+                "INSERT INTO events (internal_id, event_id, event_name, event_data, event_user, event_v, event_ts)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&internal_id)
+            .bind(&event_id)
+            .bind(&event_name)
+            .bind(&event_data)
+            .bind(&event_user)
+            .bind(&event_v)
+            .bind(&event_ts)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        let row_count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(row_count, if pinned_row_last { 42 } else { 41 });
+        let dispatcher = db.dispatcher(&store.config).await;
+        assert!(matches!(
+            dispatcher.claim_next().await,
+            Ok(OperationDispatchResult::Confirmed { owner: Some(_), .. })
+        ));
+        assert_eq!(journal(&db).await.len(), 1);
+    }
 }
 
 #[tokio::test]

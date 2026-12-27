@@ -495,6 +495,7 @@ pub(crate) async fn retained_source_in(
     connection: &mut SqliteConnection,
     run: [u8; 16],
 ) -> Result<RetainedSource, StoreError> {
+    use futures_util::TryStreamExt;
     use sha2::{Digest, Sha256};
     let locator = format!("schedule:{}", crate::intake::ulid_string(&run));
     let row = sqlx::query("SELECT id, payload, prepared_payload, prepared_sha256 FROM native_outbox WHERE dedupe_key = ?")
@@ -515,17 +516,6 @@ pub(crate) async fn retained_source_in(
     if retained.source.identity().run_id != crate::intake::ulid_string(&run) {
         return Err(StoreError::InvalidSource);
     }
-    // The legacy events table has no unique internal_id constraint. Require the
-    // real unique BLOB16 association, never whichever duplicate a LIMIT selects.
-    let events = sqlx::query("SELECT event_id, event_name, event_data, event_user, event_v,
-        strftime('%Y-%m-%dT%H:%M:%fZ', event_ts) AS event_time
-        FROM events WHERE internal_id = (SELECT event_internal_id FROM native_run_status WHERE run_id = ?)
-        AND typeof(internal_id) = 'blob' AND length(internal_id) = 16 LIMIT 2")
-        .bind(run.as_slice()).fetch_all(&mut *connection).await?;
-    if events.len() != 1 {
-        return Err(StoreError::InvalidSource);
-    }
-    let event = &events[0];
     let pinned = &retained
         .source
         .event()
@@ -535,18 +525,39 @@ pub(crate) async fn retained_source_in(
             .bind(pinned.ts)
             .fetch_one(&mut *connection)
             .await?;
-    if event.try_get::<String, _>("event_id")? != pinned.id
-        || event.try_get::<String, _>("event_name")? != pinned.name
-        || serde_json::from_str::<serde_json::Value>(&event.try_get::<String, _>("event_data")?)
-            .map_err(|_| StoreError::InvalidSource)?
-            != pinned.data
-        || serde_json::from_str::<serde_json::Value>(&event.try_get::<String, _>("event_user")?)
-            .map_err(|_| StoreError::InvalidSource)?
-            != pinned.user
-        || event.try_get::<Option<String>, _>("event_v")? != pinned.v
-        || event.try_get::<Option<String>, _>("event_time")?.as_deref()
-            != Some(expected_time.as_str())
-    {
+    // The legacy events table permits retries to append the same seeded
+    // internal ID more than once. Bind this run to a row matching its immutable
+    // source, rather than rejecting every replay or choosing an arbitrary row.
+    // Stream candidate rows so storage and replay count do not affect memory
+    // use. A conflicting retry may appear before or after the pinned row.
+    let mut candidates = sqlx::query(
+        "SELECT event_data, event_user FROM events
+         WHERE internal_id = (SELECT event_internal_id FROM native_run_status WHERE run_id = ?)
+           AND typeof(internal_id) = 'blob' AND length(internal_id) = 16
+           AND event_id = ? AND event_name = ? AND event_v IS ?
+           AND strftime('%Y-%m-%dT%H:%M:%fZ', event_ts) = ?
+         ORDER BY rowid",
+    )
+    .bind(run.as_slice())
+    .bind(&pinned.id)
+    .bind(&pinned.name)
+    .bind(&pinned.v)
+    .bind(&expected_time)
+    .fetch(&mut *connection);
+    let mut matched = false;
+    while let Some(candidate) = candidates.try_next().await? {
+        let data = serde_json::from_str::<serde_json::Value>(
+            &candidate.try_get::<String, _>("event_data")?,
+        );
+        let user = serde_json::from_str::<serde_json::Value>(
+            &candidate.try_get::<String, _>("event_user")?,
+        );
+        if matches!((data, user), (Ok(data), Ok(user)) if data == pinned.data && user == pinned.user)
+        {
+            matched = true;
+        }
+    }
+    if !matched {
         return Err(StoreError::InvalidSource);
     }
     Ok(retained)

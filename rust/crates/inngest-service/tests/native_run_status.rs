@@ -958,6 +958,119 @@ async fn retained_source_binding_corruption_fails_closed() {
 }
 
 #[tokio::test]
+async fn seeded_retry_rows_keep_the_original_schedule_source_bound() {
+    use inngest_service::schedule_dispatch::effect_dispatch::OperationDispatchResult;
+    use inngest_service::schedule_dispatch::effect_dispatch::{DispatchResult, EffectDispatcher};
+
+    let fixture = Fixture::new().await;
+    let first = fixture
+        .post(
+            "/e/event-key",
+            json!({"name":"status/event", "data":{"attempt":1}}),
+        )
+        .await;
+    let retry = fixture
+        .post(
+            "/e/event-key",
+            json!({"name":"status/event", "data":{"attempt":2}}),
+        )
+        .await;
+    assert_eq!(first["ids"][0], retry["ids"][0]);
+
+    let internal_id = ulid_bytes(first["ids"][0].as_str().unwrap());
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE internal_id = ? AND typeof(internal_id) = 'blob'",
+    )
+    .bind(&internal_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(event_count, 2, "both accepted attempts remain visible");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM function_runs")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap(),
+        1,
+        "the seeded retry must not schedule another run"
+    );
+
+    let outbox_id: i64 =
+        sqlx::query_scalar("SELECT id FROM native_outbox WHERE kind='schedule_run'")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    let dispatcher = EffectDispatcher::connect(fixture.pool.clone(), &fixture.store.config())
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatcher.dispatch_next().await.unwrap(),
+        DispatchResult::Proven { outbox_id }
+    );
+    assert!(matches!(
+        dispatcher.claim_next().await,
+        Ok(OperationDispatchResult::Confirmed { owner: Some(_), .. })
+    ));
+    drop(dispatcher);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn retained_source_rejects_mismatched_or_missing_event_rows() {
+    use inngest_service::schedule_dispatch::effect_dispatch::DispatchResult;
+    use inngest_service::schedule_dispatch::effect_dispatch::{DispatchError, EffectDispatcher};
+
+    for damage in ["mismatched", "missing"] {
+        let fixture = Fixture::new().await;
+        let source = fixture.intake(damage).await;
+        let internal_id = ulid_bytes(&source.internal_event_id);
+        let outbox_id: i64 =
+            sqlx::query_scalar("SELECT id FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        let dispatcher = EffectDispatcher::connect(fixture.pool.clone(), &fixture.store.config())
+            .await
+            .unwrap();
+        assert_eq!(
+            dispatcher.dispatch_next().await.unwrap(),
+            DispatchResult::Proven { outbox_id }
+        );
+        match damage {
+            "mismatched" => {
+                fixture
+                    .post(
+                        "/e/event-key",
+                        json!({"id":damage, "name":"status/event", "data":{"id":damage}}),
+                    )
+                    .await;
+                sqlx::query("UPDATE events SET event_data = ? WHERE internal_id = ?")
+                    .bind(r#"{"id":"not-the-pinned-event"}"#)
+                    .bind(&internal_id)
+                    .execute(&fixture.pool)
+                    .await
+                    .unwrap();
+            }
+            "missing" => {
+                sqlx::query("DELETE FROM events WHERE internal_id = ?")
+                    .bind(&internal_id)
+                    .execute(&fixture.pool)
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            matches!(dispatcher.claim_next().await, Err(DispatchError::Store)),
+            "{damage} source association must fail closed"
+        );
+        drop(dispatcher);
+        fixture.close().await;
+    }
+}
+
+#[tokio::test]
 async fn actual_schedule_receipts_read_applied_and_skipped_without_sdk_execution() {
     use inngest_service::schedule_dispatch::{
         PrepareResult,
