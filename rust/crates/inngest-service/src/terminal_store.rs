@@ -365,6 +365,19 @@ pub(crate) async fn commit_t2(
     let finishrow=sqlx::query("INSERT INTO function_finishes(run_id,status,completed_step_count,created_at,output) VALUES(?,?,0,?,?)").bind(run.as_slice()).bind(t.status.as_str()).bind(&t.finished_at).bind(&t.finish_output).execute(&mut *tx).await?;
     one(finishrow.rows_affected())?;
     one(sqlx::query("UPDATE native_run_status SET status=? WHERE run_id=? AND status IN ('queued','running') AND blocked_reason IS NULL").bind(t.status.native_status()).bind(run.as_slice()).execute(&mut *tx).await?.rows_affected())?;
+    let trace_status = match t.status {
+        native_step_state::terminal::TerminalStatus::Completed => crate::run_trace::RUN_COMPLETED,
+        native_step_state::terminal::TerminalStatus::Failed => crate::run_trace::RUN_FAILED,
+        native_step_state::terminal::TerminalStatus::Cancelled => crate::run_trace::RUN_CANCELLED,
+    };
+    crate::run_trace::finish_run_in(
+        &mut tx,
+        &crate::intake::ulid_string(&run),
+        trace_status,
+        t.finished_at_ms,
+        Some(t.finish_output.as_bytes()),
+    )
+    .await?;
     // The run's pauses end with it: its cancel pauses (Go deletes them when a
     // match finds the run gone) and, for a cancelled run, the waits/invokes
     // executor.Cancel consumes. A cancellation that matched while this run
