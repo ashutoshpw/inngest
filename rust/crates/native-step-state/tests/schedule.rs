@@ -1300,6 +1300,42 @@ fn independent_go_event_timestamp_bounds() {
 }
 
 #[test]
+fn function_finished_is_allowed_only_as_an_internal_event_name() {
+    let mut source = source();
+    source.event.name = native_step_state::schedule::FUNCTION_FINISHED_EVENT_NAME.into();
+    let bytes = source.to_bytes().unwrap();
+    assert!(ScheduleSourceV1::from_bytes(&bytes).is_ok());
+
+    source.event.name = "inngest/function.failed".into();
+    assert!(source.to_bytes().is_err());
+    source.event.name = "INNGEST/function.finished".into();
+    assert!(source.to_bytes().is_err());
+}
+
+#[test]
+fn invocation_batch_events_keep_executor_metadata() {
+    let mut source = source();
+    source.event.name = native_step_state::schedule::INVOKE_EVENT_NAME.into();
+    source.event.data = json!({"_inngest": {"correlation_id": "parent.step"}});
+    source.batch = Some(native_step_state::schedule::ScheduleBatch {
+        id: "01HF7YAT000000000000000003".into(),
+        events: vec![native_step_state::schedule::ScheduleBatchEvent {
+            internal_event_id: "01HF7YAT000000000000000004".into(),
+            event: native_step_state::schedule::ScheduleEvent {
+                id: "invoked-child-2".into(),
+                name: native_step_state::schedule::INVOKE_EVENT_NAME.into(),
+                data: json!({"_inngest": {"correlation_id": "parent-2.step"}}),
+                ts: 1_700_000_000_000,
+                v: None,
+                user: json!({}),
+                meta: None,
+            },
+        }],
+    });
+    assert!(source.to_bytes().is_ok());
+}
+
+#[test]
 fn independent_go_lua_schedule_timestamp_bytes() {
     let fixture = independent_go_fixture();
     for case in fixture["schedule_metadata"].as_array().unwrap() {
@@ -1510,7 +1546,7 @@ fn a_batch_run_stores_every_event_and_is_keyed_by_its_batch() {
     // Batch events are validated like the first event.
     for corrupt in [
         json!({"id": ""}),
-        json!({"name": "inngest/function.finished"}),
+        json!({"name": "inngest/function.failed"}),
         json!({"data": 1}),
         json!({"ts": 0}),
     ] {

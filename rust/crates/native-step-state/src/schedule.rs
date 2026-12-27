@@ -34,6 +34,9 @@ pub const INVOKE_EVENT_NAME: &str = "inngest/function.invoked";
 /// Go consts.FnCronName: the event a cron tick publishes (executor.handleCron).
 /// Like the invoke event, only the service creates it.
 pub const CRON_EVENT_NAME: &str = "inngest/scheduled.timer";
+/// Go `event.FnFinishedName`: internal completion events can trigger functions;
+/// authenticated public intake still rejects every `inngest/` name.
+pub const FUNCTION_FINISHED_EVENT_NAME: &str = "inngest/function.finished";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -364,7 +367,8 @@ impl ScheduleSourceV1 {
             || self.event.name.is_empty()
             || (self.event.name.to_ascii_lowercase().starts_with("inngest/")
                 && self.event.name != INVOKE_EVENT_NAME
-                && self.event.name != CRON_EVENT_NAME)
+                && self.event.name != CRON_EVENT_NAME
+                && self.event.name != FUNCTION_FINISHED_EVENT_NAME)
             || !self.event.data.is_object()
             || !self.event.user.is_object()
             || (self.event.data.get("_inngest").is_some() && self.event.name != INVOKE_EVENT_NAME)
@@ -387,10 +391,13 @@ impl ScheduleSourceV1 {
                     || self.scheduled_at_ms < e.ts
                     || e.id.is_empty()
                     || e.name.is_empty()
-                    || e.name.to_ascii_lowercase().starts_with("inngest/")
+                    || (e.name.to_ascii_lowercase().starts_with("inngest/")
+                        && e.name != INVOKE_EVENT_NAME
+                        && e.name != CRON_EVENT_NAME
+                        && e.name != FUNCTION_FINISHED_EVENT_NAME)
                     || !e.data.is_object()
                     || !e.user.is_object()
-                    || e.data.get("_inngest").is_some()
+                    || (e.data.get("_inngest").is_some() && e.name != INVOKE_EVENT_NAME)
                     || serde_json::to_vec(e).map_err(invalid)?.len() > 65536
                 {
                     return Err(ScheduleError::InvalidSource);

@@ -5,13 +5,14 @@
 //!
 //! The worker does not run on this yet (backlog R008). Ordinary WaitForEvent
 //! pause, event/signal resumption and timeout handling are available to direct
-//! callers. Cancellation, invoke pauses, lifecycles, spans, run validation,
-//! cancellation checks and eager timeouts are not. A failed or completed run
-//! is returned to the caller, which ends it with `finalize`.
+//! callers. Invoke pauses also have a direct publisher and durable completion
+//! bridge; the worker is not switched to this executor. Cancellation,
+//! lifecycles, spans, run validation, cancellation checks and eager timeouts
+//! are not. A failed or completed run is returned to the caller, which ends it
+//! with `finalize`.
 //!
-//! The direct WaitForEvent path has no OpenTelemetry carrier, so its pause
-//! metadata is null. The timeout payload follows Go's fields but does not
-//! reproduce a pause carrying trace context.
+//! The direct wait and invoke paths have no SDK-call OpenTelemetry carrier, so
+//! their pause metadata is null and invoke events omit Go's `tc` trace field.
 
 use native_step_state::pause_store::{Pause, PauseIdentifier, PauseStore, PauseStoreError};
 use native_step_state::queue_consumer::{Retry, RunError};
@@ -30,6 +31,8 @@ use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use xxhash_rust::xxh64::Xxh64;
+
+pub mod invoke_direct;
 
 /// Go `inngest.TriggerName`.
 const TRIGGER: &str = "$trigger";
@@ -311,14 +314,32 @@ where
     /// Go `HandleGeneratorResponse`: saves results and enqueues what follows.
     /// An `Err` goes back to the queue, which retries the item as it says.
     pub async fn handle_response(&self, run: &Run, reply: Reply<'_>) -> Result<Handled, RunError> {
-        match self.handle_ops(run, reply).await {
+        self.handle_response_with_invoke_publisher(run, reply, &MissingInvokePublisher)
+            .await
+    }
+
+    /// Handles `step.invoke` with an explicit publisher. Direct callers can
+    /// pair this with the SQLite publisher without routing the source pause
+    /// through SQLite's native pause journal.
+    pub async fn handle_response_with_invoke_publisher<P: invoke_direct::InvokePublisher>(
+        &self,
+        run: &Run,
+        reply: Reply<'_>,
+        publisher: &P,
+    ) -> Result<Handled, RunError> {
+        match self.handle_ops(run, reply, publisher).await {
             Ok(()) => Ok(Handled::Continued),
             Err(Abort::Fail { name, message }) => Ok(Handled::Failed { name, message }),
             Err(Abort::Error(error)) => Err(error),
         }
     }
 
-    async fn handle_ops(&self, run: &Run, reply: Reply<'_>) -> Result<(), Abort> {
+    async fn handle_ops<P: invoke_direct::InvokePublisher>(
+        &self,
+        run: &Run,
+        reply: Reply<'_>,
+        publisher: &P,
+    ) -> Result<(), Abort> {
         let ops = reply.ops;
         // Checked before any write, so an unsupported batch changes nothing.
         if let Some(op) = ops.iter().find(|op| {
@@ -333,6 +354,7 @@ where
                     | "Sleep"
                     | "WaitForEvent"
                     | "WaitForSignal"
+                    | "InvokeFunction"
             )
         }) {
             return Err(failed(format!("unsupported opcode: {}", op.op)).into());
@@ -353,6 +375,13 @@ where
         // steps, interpolation or pause writes can change the run.
         validate_wait_expressions(ops, &run.metadata.identifier.run_id)?;
         self.preflight_signal_conflicts(run, ops).await?;
+        if ops.iter().any(|op| op.op == "InvokeFunction") && !publisher.available() {
+            return Err(RunError::new(
+                Retry::Never,
+                "step.invoke requires an explicit direct invoke publisher",
+            )
+            .into());
+        }
 
         let metadata = &run.metadata;
         let run_id = &metadata.identifier.run_id;
@@ -381,7 +410,7 @@ where
             && ops.iter().any(|op| {
                 matches!(
                     op.op.as_str(),
-                    "StepPlanned" | "Sleep" | "WaitForEvent" | "WaitForSignal"
+                    "StepPlanned" | "Sleep" | "WaitForEvent" | "WaitForSignal" | "InvokeFunction"
                 )
             })
         {
@@ -396,7 +425,10 @@ where
         // Go runs a batch concurrently and reports its first error.
         let mut first = None;
         for op in ops {
-            if let Err(error) = self.handle_op(run, op, coalesce.as_deref()).await {
+            if let Err(error) = self
+                .handle_op(run, op, coalesce.as_deref(), publisher)
+                .await
+            {
                 first.get_or_insert(error);
             }
         }
@@ -421,6 +453,7 @@ where
         run: &Run,
         op: &GeneratorOpcode,
         coalesce: Option<&str>,
+        publisher: &impl invoke_direct::InvokePublisher,
     ) -> Result<(), Abort> {
         match op.op.as_str() {
             "Step" | "StepRun" => self.step(run, op).await,
@@ -430,6 +463,7 @@ where
             "Sleep" => self.sleep(run, op).await,
             "WaitForEvent" => self.wait_for_event(run, op, coalesce).await,
             "WaitForSignal" => self.wait_for_signal(run, op, coalesce).await,
+            "InvokeFunction" => self.invoke_function(run, op, coalesce, publisher).await,
             // OpcodeNone ends this branch of a parallel run.
             _ => Ok(()),
         }
@@ -806,11 +840,169 @@ where
         }
     }
 
-    /// Go `handlePauseTimeout` / `ResumePauseTimeout` for ordinary waits. The
-    /// saved state is raw `null`; Go's SDK request loader exposes it as
-    /// `{"data":null}`. A duplicate with different event data means the
-    /// event path won, while an identical timeout retry still enqueues after
-    /// a prior save succeeded.
+    /// Go `handleGeneratorInvokeFunction`: keep the invocation pause and
+    /// timeout in the direct Valkey executor, then publish the child event
+    /// through the caller-supplied durable adapter.
+    async fn invoke_function(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+        coalesce: Option<&str>,
+        publisher: &impl invoke_direct::InvokePublisher,
+    ) -> Result<(), Abort> {
+        use invoke_direct::{InvokePublication, InvokePublishError};
+
+        // A timeout or completion may have won while this opcode response was
+        // being retried. Do not recreate the pause or republish after the step
+        // output already exists.
+        if self
+            .state
+            .load_steps(
+                &run.metadata.identifier.function_id,
+                &run.metadata.identifier.run_id,
+            )
+            .await
+            .map_err(|error| {
+                retry_always_message(format!("error checking existing invoke step: {error}"))
+            })?
+            .contains_key(&op.id)
+        {
+            return Ok(());
+        }
+        let invoke = op
+            .invoke_function(now_ms())
+            .map_err(|error| failed(format!("unable to parse invoke function opts: {error:?}")))?;
+        let identifier = &run.metadata.identifier;
+        let correlation_id = format!("{}.{}", identifier.run_id, op.id);
+        let pause_id = Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("{}{}", identifier.run_id, op.id).as_bytes(),
+        )
+        .to_string();
+        let expression = format!(
+            "async.data.correlation_id == {}",
+            serde_json::to_string(&correlation_id).map_err(failed)?
+        );
+        let mode = parallel_mode(op);
+        let pause = Pause {
+            id: pause_id.clone(),
+            workspace_id: identifier.env_id.clone(),
+            identifier: PauseIdentifier {
+                run_id: identifier.run_id.clone(),
+                function_id: identifier.function_id.clone(),
+                account_id: identifier.account_id.clone(),
+            },
+            outgoing: op.id.clone(),
+            incoming: run.edge.incoming.clone(),
+            step_name: op.display_name.clone().unwrap_or_else(|| {
+                if op.name.is_empty() {
+                    op.id.clone()
+                } else {
+                    op.name.clone()
+                }
+            }),
+            opcode: Some("InvokeFunction".into()),
+            expires_ms: invoke.expires_at_ms,
+            event: Some(invoke_direct::FUNCTION_FINISHED.into()),
+            expression: Some(expression),
+            invoke_correlation_id: Some(correlation_id.clone()),
+            invoke_target_fn_id: Some(invoke.function_id.clone()),
+            data_key: op.id.clone(),
+            max_attempts: Some(max_attempts(&run.item)),
+            group_id: run.item.group_id.clone(),
+            metadata: Value::Null,
+            parallel_mode: parallel_mode_name(mode).map(Into::into),
+            parallel_coalesce_key: coalesce.unwrap_or_default().into(),
+            ..Pause::default()
+        };
+        match self.pauses.save(pause.clone()).await {
+            Ok(_) | Err(PauseStoreError::AlreadyExists) => {}
+            Err(error) => {
+                return Err(
+                    retry_always_message(format!("error saving invoke pause: {error}")).into(),
+                );
+            }
+        }
+        // The stored pause owns the first creation time and expiry. Retries
+        // must reuse both so publication identity and timestamps stay stable.
+        let pause = self
+            .pauses
+            .by_id(&pause_id)
+            .await
+            .map_err(|error| {
+                retry_always_message(format!("error reading persisted invoke pause: {error}"))
+            })?
+            .ok_or_else(|| retry_always_message("persisted invoke pause is missing"))?;
+
+        let timeout_item = Item {
+            job_id: Some(format!("{}-{}", job_prefix(identifier), op.id)),
+            group_id: pause.group_id.clone(),
+            env_id: identifier.env_id.clone(),
+            kind: KIND_PAUSE.into(),
+            identifier: v1_identifier(identifier),
+            priority_factor: run.item.priority_factor,
+            concurrency_keys: run.item.concurrency_keys.clone(),
+            parallel_mode: mode,
+            payload: Some(
+                serde_json::value::to_raw_value(&PayloadPauseTimeout {
+                    pause_id: pause_id.clone(),
+                    pause: pause.clone(),
+                })
+                .map_err(failed)?,
+            ),
+            ..Item::default()
+        };
+        match self
+            .queue
+            .enqueue(timeout_item, pause.expires_ms, now_ms(), None)
+            .await
+        {
+            Ok(_) | Err(QueueError::ItemExists { .. }) => {}
+            Err(error) => return Err(retry_always(error).into()),
+        }
+
+        let created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+            .map_err(|error| {
+                retry_always_message(format!("invalid invoke pause createdAt: {error}"))
+            })?
+            .timestamp_millis();
+        let publication = InvokePublication {
+            dedupe_key: pause.id.clone(),
+            run_id: identifier.run_id.clone(),
+            step_id: op.id.clone(),
+            function_id: identifier.function_id.clone(),
+            account_id: identifier.account_id.clone(),
+            workspace_id: identifier.env_id.clone(),
+            source_app_id: identifier.app_id.clone(),
+            source_function_version: identifier.function_version,
+            target_function_id: invoke.function_id,
+            correlation_id,
+            expires_at_ms: pause.expires_ms,
+            group_id: pause.group_id.clone(),
+            display_name: pause.step_name.clone(),
+            payload: invoke.payload,
+            receipt_at_ms: created_at_ms,
+        };
+        publisher
+            .publish(&publication)
+            .await
+            .map_err(|error| match error {
+                InvokePublishError::Unavailable(message)
+                | InvokePublishError::Retryable(message) => Abort::Error(retry_always_message(
+                    format!("error publishing invoke event: {message}"),
+                )),
+                InvokePublishError::Conflict(message) => Abort::Error(RunError::new(
+                    Retry::Never,
+                    format!("invoke publication conflict: {message}"),
+                )),
+            })?;
+        Ok(())
+    }
+
+    /// Go `handlePauseTimeout` / `ResumePauseTimeout`. Event and signal waits
+    /// save raw `null`; invoke waits save Go's standard timeout error. A
+    /// duplicate with different completion data means the event path won,
+    /// while an identical timeout retry still enqueues after a prior save.
     pub async fn handle_pause_timeout(&self, item: &Item) -> Result<(), RunError> {
         if item.kind != KIND_PAUSE {
             return Err(failed(format!("not a pause timeout item: {}", item.kind)));
@@ -828,7 +1020,7 @@ where
         }
         if !matches!(
             pause.opcode.as_deref(),
-            Some("WaitForEvent" | "WaitForSignal")
+            Some("WaitForEvent" | "WaitForSignal" | "InvokeFunction")
         ) {
             return Err(failed(format!(
                 "unsupported pause timeout opcode: {:?}",
@@ -840,13 +1032,18 @@ where
             .load_metadata(&pause.identifier.run_id)
             .await
             .map_err(failed)?;
+        let output = if pause.opcode.as_deref() == Some("InvokeFunction") {
+            native_step_state::continuation::INVOKE_TIMEOUT_OUTPUT.as_bytes()
+        } else {
+            b"null"
+        };
         let saved = self
             .state
             .save_step(
                 &pause.identifier.function_id,
                 &pause.identifier.run_id,
                 &pause.data_key,
-                b"null",
+                output,
                 0,
             )
             .await;
@@ -1006,6 +1203,133 @@ where
             resumed += 1;
         }
         Ok(resumed)
+    }
+
+    /// Fetches one durable function.finished receipt and resumes its exact
+    /// invoke pause. The bridge returns the stored event's receipt time so an
+    /// old completion cannot predate the pause that is waiting for it.
+    pub async fn handle_persisted_invoke_completion<B: invoke_direct::InvokeCompletionBridge>(
+        &self,
+        account_id: &str,
+        workspace_id: &str,
+        correlation_id: &str,
+        bridge: &B,
+        now_ms: i64,
+    ) -> Result<Option<String>, RunError> {
+        let completion = bridge
+            .find_completion(account_id, workspace_id, correlation_id)
+            .await
+            .map_err(|error| {
+                retry_always_message(format!("error reading invoke completion receipt: {error}"))
+            })?;
+        let Some(completion) = completion else {
+            return Ok(None);
+        };
+        self.handle_invoke_completion(workspace_id, &completion, now_ms)
+            .await
+    }
+
+    /// Go `HandleInvokeFinish` over one stored completion event. SaveStep and
+    /// queue dedupe make delivery retry-safe; the pause is removed only after
+    /// the continuation edge is durably enqueued.
+    pub async fn handle_invoke_completion(
+        &self,
+        workspace_id: &str,
+        completion: &invoke_direct::InvokeCompletion,
+        now_ms: i64,
+    ) -> Result<Option<String>, RunError> {
+        let event_name = completion.event.get("name").and_then(Value::as_str);
+        let correlation_id = completion
+            .event
+            .pointer("/data/correlation_id")
+            .and_then(Value::as_str);
+        if event_name != Some(invoke_direct::FUNCTION_FINISHED)
+            || correlation_id.is_none_or(str::is_empty)
+        {
+            return Ok(None);
+        }
+        let correlation_id = correlation_id.expect("checked above");
+        let Some(pause) = self
+            .pauses
+            .by_invoke_correlation_id(workspace_id, correlation_id)
+            .await
+            .map_err(|error| {
+                retry_always_message(format!("error loading invoke pause: {error}"))
+            })?
+        else {
+            return Ok(None);
+        };
+        if pause.workspace_id != workspace_id
+            || pause.event.as_deref() != Some(invoke_direct::FUNCTION_FINISHED)
+            || pause.opcode.as_deref() != Some("InvokeFunction")
+            || pause.invoke_correlation_id.as_deref() != Some(correlation_id)
+            || pause.cancel
+            || pause.on_timeout
+            || pause.signal_id.is_some()
+        {
+            return Ok(None);
+        }
+        let created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+            .map_err(|error| {
+                retry_always_message(format!("invalid invoke pause createdAt: {error}"))
+            })?
+            .timestamp_millis();
+        if created_at_ms > completion.received_at_ms {
+            return Ok(None);
+        }
+        if pause.expires_ms < now_ms {
+            // Go retains an expired pause for its ten-minute timeout-cleanup
+            // grace period and ignores failures from this opportunistic delete.
+            if pause.expires_ms.saturating_add(10 * 60 * 1000) < now_ms {
+                let _ = self.pauses.delete(&pause).await;
+            }
+            return Ok(None);
+        }
+
+        let output = crate::pause::resume_data("InvokeFunction", &completion.event);
+        let output = serde_json::to_vec(&output).map_err(failed)?;
+        let metadata = match self.state.load_metadata(&pause.identifier.run_id).await {
+            Ok(metadata) => metadata,
+            Err(RunStateError::RunNotFound) => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        };
+        let saved = self
+            .state
+            .save_step(
+                &pause.identifier.function_id,
+                &pause.identifier.run_id,
+                &pause.data_key,
+                &output,
+                0,
+            )
+            .await;
+        let has_pending = match saved {
+            Ok(SavedStep::New { has_pending } | SavedStep::Idempotent { has_pending }) => {
+                has_pending
+            }
+            Err(RunStateError::DuplicateResponse | RunStateError::RunNotFound) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(retry_always_message(format!(
+                    "error saving invoke completion step: {error}"
+                )));
+            }
+        };
+        let mode = pause_parallel_mode(&pause);
+        if should_enqueue_discovery(has_pending, mode) {
+            self.enqueue_resume_discovery(&metadata, &pause, mode, now_ms)
+                .await?;
+        }
+        match self.pauses.delete(&pause).await {
+            Ok(()) | Err(PauseStoreError::NotInBuffer) => {}
+            Err(error) => {
+                return Err(retry_always_message(format!(
+                    "error deleting completed invoke pause: {error}"
+                )));
+            }
+        }
+        Ok(Some(pause.identifier.run_id))
     }
 
     /// Go `ResumeSignal`: save the wrapped signal payload, wake the run, then
@@ -1274,6 +1598,23 @@ where
         self.state
             .update_metadata(&metadata.identifier.run_id, update)
             .await
+    }
+}
+
+struct MissingInvokePublisher;
+
+impl invoke_direct::InvokePublisher for MissingInvokePublisher {
+    fn available(&self) -> bool {
+        false
+    }
+
+    async fn publish(
+        &self,
+        _publication: &invoke_direct::InvokePublication,
+    ) -> Result<invoke_direct::InvokePublishOutcome, invoke_direct::InvokePublishError> {
+        Err(invoke_direct::InvokePublishError::Unavailable(
+            "no direct invoke publisher was supplied".into(),
+        ))
     }
 }
 

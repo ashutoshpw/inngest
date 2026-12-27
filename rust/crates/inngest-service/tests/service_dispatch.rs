@@ -1,9 +1,24 @@
 //! The running service drains accepted outbox rows into Valkey, runs stepless
 //! functions through the worker, and stops with both.
 use axum::{Router, http::HeaderMap, routing::post};
-use inngest_service::{Config, ServiceSession, ShutdownContext, ValkeyConfig};
-use native_step_state::schedule::ScheduleSourceV1;
-use sdk_transport::sdk_http::AddressPolicy;
+use inngest_service::{
+    Config, ServiceSession, ShutdownContext, ValkeyConfig,
+    executor::{
+        Executor,
+        invoke_direct::{
+            InvokeCompletionBridge, SqliteInvokeCompletionBridge, SqliteInvokePublisher,
+        },
+    },
+};
+use native_step_state::{
+    pause_store::{PauseKeys, PauseStore},
+    queue_item::Item,
+    queue_store::{QueueKeys, QueueStore},
+    run_state::{CreateState, Identifier, RunStateKeys, RunStateStore},
+    schedule::ScheduleSourceV1,
+};
+use sdk_transport::sdk_http::{AddressPolicy, SdkHttpResponse};
+use sdk_transport::sdk_response::{self, SdkDisposition};
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::{
@@ -2205,6 +2220,169 @@ async fn invoke_resumes_the_step_with_the_invoked_run_result() {
     assert_eq!(finished["correlation_id"], json!(correlation), "{finished}");
     assert_eq!(finished["result"], json!({"child":4}), "{finished}");
     assert_eq!(finished["run_id"], json!(child_run), "{finished}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_invoke_bridge_resumes_from_a_real_child_finish_event() {
+    let calls: InvokeCalls = Default::default();
+    let parent: Reply = Arc::new(|_, _| (200, false, r#"{"done":true}"#.to_owned()));
+    let child: Reply = Arc::new(|_, _| (200, false, r#"{"child":4}"#.to_owned()));
+    let stub = invoke_stub(calls, parent, child);
+    let harness = Harness::start_custom(
+        stub,
+        None,
+        1,
+        1,
+        json!({}),
+        serde_json::Value::Null,
+        move |sdk| {
+            vec![json!({"id":"svc-child", "name":"Svc Child",
+                "triggers":[{"event":"svc/child"}],
+                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk}/child")}}}})]
+        },
+    )
+    .await;
+
+    let connection = harness._store.connection().await;
+    let executor = Executor {
+        state: RunStateStore::new(
+            connection.clone(),
+            RunStateKeys {
+                prefix: "direct-invoke-parent".into(),
+                sharded: true,
+            },
+        ),
+        queue: QueueStore::new(
+            connection.clone(),
+            QueueKeys {
+                prefix: "direct-invoke-parent-queue".into(),
+            },
+        ),
+        pauses: PauseStore::new(
+            connection.clone(),
+            PauseKeys::new("direct-invoke-parent-pause"),
+        ),
+    };
+    let run_id = harness.trigger("direct-parent").await;
+    harness.wait_run_status(&run_id, "completed").await;
+    let (account_id, env_id): (String, String) = sqlx::query_as(
+        "SELECT account_id, workspace_id FROM native_outbox
+         WHERE kind = 'schedule_run'
+           AND json_extract(payload, '$.identity.runId') = ?",
+    )
+    .bind(&run_id)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    let (function_id, app_id): (String, String) = sqlx::query_as(
+        "SELECT functions.id, functions.app_id
+         FROM functions JOIN apps ON apps.id = functions.app_id
+         WHERE functions.slug = 'svc-function'",
+    )
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    let event_id = ulid::Ulid::new().to_string();
+    let identifier = Identifier {
+        run_id: run_id.clone(),
+        function_id: function_id.clone(),
+        function_version: 1,
+        account_id: account_id.clone(),
+        env_id: env_id.clone(),
+        app_id,
+        event_ids: vec![event_id],
+        ..Identifier::default()
+    };
+    executor
+        .state
+        .create(CreateState {
+            identifier: identifier.clone(),
+            events: vec![br#"{"name":"svc/direct"}"#.to_vec()],
+            ..CreateState::default()
+        })
+        .await
+        .unwrap();
+    let item = Item {
+        job_id: Some(format!("start-{run_id}")),
+        kind: "start".into(),
+        identifier,
+        payload: Some(
+            serde_json::value::to_raw_value(
+                &json!({"edge": {"incoming": "$trigger", "outgoing": "$trigger"}}),
+            )
+            .unwrap(),
+        ),
+        ..Item::default()
+    };
+    let run = executor.prepare(item, "step", 4).await.unwrap().unwrap();
+    let response = sdk_response::decode(SdkHttpResponse {
+        status: 206,
+        body: invoke_opcode("svc-child", "30s").into_bytes(),
+        sdk_version: None,
+        request_version: 2,
+        is_sdk: true,
+        no_retry: false,
+        retry_after: None,
+        retry_at_ms: None,
+        content_type: None,
+    })
+    .unwrap();
+    let opcode = match response.disposition {
+        SdkDisposition::InvokeFunction(opcode) => opcode,
+        other => panic!("expected direct invoke opcode, got {other:?}"),
+    };
+    let publisher = SqliteInvokePublisher::new(harness.pool.clone());
+    assert_eq!(
+        executor
+            .handle_response_with_invoke_publisher(
+                &run,
+                inngest_service::executor::Reply {
+                    ops: std::slice::from_ref(&opcode),
+                    request_version: 2,
+                    no_retry: false,
+                    retry_at_ms: None,
+                },
+                &publisher,
+            )
+            .await
+            .unwrap(),
+        inngest_service::executor::Handled::Continued
+    );
+
+    let child_run = harness.child_run().await;
+    harness.wait_run_status(&child_run, "completed").await;
+    let correlation_id = format!("{run_id}.inv");
+    let bridge = SqliteInvokeCompletionBridge::new(harness.pool.clone());
+    let persisted = bridge
+        .find_completion(&account_id, &env_id, &correlation_id)
+        .await
+        .unwrap()
+        .expect("the real child must persist its finish event");
+    assert_eq!(persisted.event["data"]["result"], json!({"child":4}));
+    assert_eq!(
+        executor
+            .handle_persisted_invoke_completion(
+                &account_id,
+                &env_id,
+                &correlation_id,
+                &bridge,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap(),
+        Some(run_id.clone())
+    );
+    let output = executor
+        .state
+        .load_steps(&function_id, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output["inv"]).unwrap(),
+        json!({"data":{"child":4}})
+    );
+    drop(connection);
     harness.shutdown().await;
 }
 

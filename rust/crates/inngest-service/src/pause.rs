@@ -352,7 +352,7 @@ pub(crate) async fn is_invoke(
 /// function.finished unwraps it to `{"error": error}` when the invoked run
 /// failed, else `{"data": result}`. With neither field (the run returned
 /// nothing) the event itself is the data, as in Go.
-fn resume_data(opcode: &str, incoming: &Value) -> Value {
+pub(crate) fn resume_data(opcode: &str, incoming: &Value) -> Value {
     if opcode == PauseOpcode::InvokeFunction.as_str()
         && incoming.get("name").and_then(Value::as_str) == Some(FUNCTION_FINISHED)
         && let Some(data) = incoming.get("data").and_then(Value::as_object)

@@ -4,7 +4,7 @@ use base64::{
 };
 use native_step_state::{
     RunIdentity,
-    schedule::{ScheduleEvent, ScheduleFunction, ScheduleSourceV1},
+    schedule::{ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceV1},
 };
 use serde::Serialize;
 use serde_json::{Map, Number, Value, json};
@@ -298,7 +298,7 @@ pub(crate) async fn invoke(
             )
             .await
             {
-                Ok(()) => {}
+                Ok(_) => {}
                 Err(failed) if failed.status == 501 => {
                     eprintln!(
                         "inngest-service: invocation {function_id}: target {target} skipped: {}",
@@ -330,8 +330,23 @@ async fn trigger_published(
     event: &EventInput,
     now_ms: i64,
 ) -> Result<(), IntakeError> {
+    trigger_published_except(transaction, internal_id, event, now_ms, None).await
+}
+
+/// Matches every subscriber except the explicit target of a step.invoke, which
+/// was already initialized through the same scheduler (including batching).
+async fn trigger_published_except(
+    transaction: &mut SqliteConnection,
+    internal_id: &[u8; 16],
+    event: &EventInput,
+    now_ms: i64,
+    excluded_function_id: Option<&str>,
+) -> Result<(), IntakeError> {
     let (schedules, _) = matching_functions(transaction, &event.name, &event_map(event)).await?;
     for schedule in schedules {
+        if excluded_function_id == Some(schedule.function_id.as_str()) {
+            continue;
+        }
         let function_id = schedule.function_id.clone();
         sqlx::query("SAVEPOINT published_trigger")
             .execute(&mut *transaction)
@@ -347,7 +362,7 @@ async fn trigger_published(
         )
         .await;
         match scheduled {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(failed) if failed.status == 501 => {
                 eprintln!(
                     "inngest-service: event {}: function {function_id} skipped: {}",
@@ -441,6 +456,11 @@ enum RunOrigin<'a> {
     /// A batch that started (Go RetrieveAndScheduleBatch: PreventRateLimit and
     /// a `<function>-<batch ID>` idempotency key instead of the event ID's).
     Batch(&'a BatchRun),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScheduleOutcome {
+    rate_limited: bool,
 }
 
 impl RunOrigin<'_> {
@@ -548,11 +568,12 @@ async fn schedule_runs(
     now_ms: i64,
     idempotency_now_ms: i64,
     origin: RunOrigin<'_>,
-) -> Result<(), IntakeError> {
+) -> Result<ScheduleOutcome, IntakeError> {
     // An outbox becomes eligible at receipt time. The immutable source keeps
     // future scheduling separately, so state can exist before its queue is due.
     let available_at = sqlite_timestamp(now_ms);
     let function_event_id = event.external_id.as_str();
+    let mut rate_limited = false;
     for schedule in schedules {
         // Go createCancellationPauses fails the schedule on a `cancel` timeout
         // it cannot parse, so that function's run never starts.
@@ -593,6 +614,7 @@ async fn schedule_runs(
                 .await
                 .map_err(|_| error(500, "could not check the function rate limit"))?
             {
+                rate_limited = true;
                 continue;
             }
             crate::debounce::debounce(
@@ -655,6 +677,7 @@ async fn schedule_runs(
         {
             release_function_event_key(&mut *transaction, &schedule.function_id, function_event_id)
                 .await?;
+            rate_limited = true;
             continue;
         }
         // Go executor.schedule: the singleton lock. `skip` drops the event
@@ -744,7 +767,7 @@ async fn schedule_runs(
         .map_err(|_| error(500, "could not persist function timeouts"))?;
     }
 
-    Ok(())
+    Ok(ScheduleOutcome { rate_limited })
 }
 
 /// Releases the function-scoped event ID key of an event that started no run,
@@ -859,6 +882,7 @@ pub(crate) async fn schedule_debounced(
         RunOrigin::Debounced,
     )
     .await
+    .map(|_| ())
 }
 
 /// Go `runner.handleEvent`: appends the event to the batch of each batching
@@ -871,7 +895,7 @@ async fn schedule_published(
     event: &EventInput,
     now_ms: i64,
     idempotency_now_ms: i64,
-) -> Result<(), IntakeError> {
+) -> Result<ScheduleOutcome, IntakeError> {
     let mut direct = Vec::with_capacity(schedules.len());
     let mut started = Vec::new();
     let map = event_map(event);
@@ -906,7 +930,7 @@ async fn schedule_published(
             crate::batch::Appended::Started(batch) => started.push((schedule, batch)),
         }
     }
-    schedule_runs(
+    let outcome = schedule_runs(
         &mut *transaction,
         direct,
         internal_id,
@@ -919,7 +943,7 @@ async fn schedule_published(
     for (schedule, batch) in started {
         schedule_batch(&mut *transaction, schedule, batch, now_ms).await?;
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Go `RetrieveAndScheduleBatch`: one run of the function with the events of a
@@ -966,6 +990,7 @@ async fn schedule_batch(
         RunOrigin::Batch(&run),
     )
     .await
+    .map(|_| ())
 }
 
 /// A batch whose timeout passed (`batch::fire_due`): runs the function as it
@@ -1138,7 +1163,7 @@ pub(crate) async fn publish_invoke(
             )
             .await
             {
-                Ok(()) => None,
+                Ok(_) => None,
                 Err(failed) if failed.status == 501 => {
                     sqlx::query("ROLLBACK TO invoke_schedule")
                         .execute(&mut *transaction)
@@ -1185,6 +1210,471 @@ pub(crate) async fn publish_invoke(
         .await
         .map_err(|_| error(500, "could not commit invoke transaction"))?;
     Ok(expires_at_ms)
+}
+
+/// Direct-executor publisher. The source pause lives in Valkey, so this
+/// adapter records the invocation receipt, target schedule, and schedules for
+/// other event subscribers here. It deliberately does not call `record_event`,
+/// which would match SQLite pauses owned by the live intake path.
+pub(crate) async fn publish_direct_step_invoke(
+    db: &SqlitePool,
+    publication: &crate::executor::invoke_direct::InvokePublication,
+) -> Result<crate::executor::invoke_direct::InvokePublishOutcome, IntakeError> {
+    use crate::executor::invoke_direct::InvokePublishOutcome;
+
+    let expected_key = uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_OID,
+        format!("{}{}", publication.run_id, publication.step_id).as_bytes(),
+    )
+    .to_string();
+    let expected_correlation = format!("{}.{}", publication.run_id, publication.step_id);
+    if publication.dedupe_key != expected_key || publication.correlation_id != expected_correlation
+    {
+        return Err(error(
+            409,
+            "direct invoke dedupe key does not match its immutable run and step",
+        ));
+    }
+    let invocation_timestamp_ms = publication.payload.ts.unwrap_or(publication.receipt_at_ms);
+    let internal_id = direct_invoke_internal_id(publication, invocation_timestamp_ms)?;
+    let internal_id_text = ulid_string(&internal_id);
+    let mut event_data = publication.payload.data.clone();
+    event_data.insert(
+        "_inngest".into(),
+        json!({
+            "source_app_id": publication.source_app_id,
+            "source_fn_id": publication.function_id,
+            "source_fn_v": publication.source_function_version,
+            "fn_id": publication.target_function_id,
+            "correlation_id": publication.correlation_id,
+            "expire": publication.expires_at_ms,
+            "gid": publication.group_id,
+            "name": publication.display_name,
+        }),
+    );
+    let mut data = Value::Object(event_data);
+    let mut user = Value::Object(publication.payload.user.clone().unwrap_or_default());
+    normalize_go_numbers(&mut data);
+    normalize_go_numbers(&mut user);
+    let event = EventInput {
+        external_id: publication
+            .payload
+            .id
+            .clone()
+            .unwrap_or_else(|| internal_id_text.clone()),
+        name: native_step_state::schedule::INVOKE_EVENT_NAME.to_owned(),
+        data,
+        user,
+        version: publication.payload.v.clone(),
+        timestamp_ms: invocation_timestamp_ms,
+        sessions: Default::default(),
+    };
+    let expected_received_at = sqlite_timestamp(publication.receipt_at_ms);
+    let data_json = serde_json::to_string(&event.data)
+        .map_err(|_| error(500, "could not encode invoke event data"))?;
+    let user_json = serde_json::to_string(&event.user)
+        .map_err(|_| error(500, "could not encode invoke event user"))?;
+    let event_timestamp = sqlite_timestamp(event.timestamp_ms);
+
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|_| error(500, "invoke event database is unavailable"))?;
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| error(500, "could not begin direct invoke transaction"))?;
+
+    let parent = retained_parent_schedule_source(&mut transaction, &publication.run_id)
+        .await?
+        .ok_or_else(|| error(409, "direct invoke parent run source is unavailable"))?;
+    if parent.account_id != publication.account_id
+        || parent.workspace_id != publication.workspace_id
+        || parent.source.identity().function_id != publication.function_id
+        || parent.source.identity().app_id != publication.source_app_id
+        || i64::from(parent.source.function().version) != publication.source_function_version
+    {
+        return Err(error(
+            409,
+            "direct invoke parent run source does not match immutable input",
+        ));
+    }
+
+    // `events.internal_id` is not unique. Hold SQLite's write reservation
+    // before looking up the durable receipt so concurrent retries cannot both
+    // observe absence and schedule two children.
+    let receipts = sqlx::query(
+        "SELECT internal_id, received_at, event_id, event_name,
+                event_data, event_user, event_v, event_ts
+         FROM events
+         WHERE event_name = ?
+           AND CASE WHEN json_valid(event_data)
+                    THEN json_extract(event_data, '$._inngest.correlation_id') END = ?
+         ORDER BY rowid LIMIT 2",
+    )
+    .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+    .bind(&publication.correlation_id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|_| error(500, "could not look up direct invoke receipt"))?;
+    if let Some(receipt) = receipts.first() {
+        if receipts.len() != 1 {
+            return Err(error(409, "direct invoke receipt key is not unique"));
+        }
+        let matches = receipt.try_get::<Vec<u8>, _>("internal_id").ok().as_deref()
+            == Some(internal_id.as_slice())
+            && receipt.try_get::<String, _>("received_at").ok().as_deref()
+                == Some(expected_received_at.as_str())
+            && receipt.try_get::<String, _>("event_id").ok().as_deref()
+                == Some(event.external_id.as_str())
+            && receipt.try_get::<String, _>("event_name").ok().as_deref()
+                == Some(event.name.as_str())
+            && receipt.try_get::<String, _>("event_data").ok().as_deref()
+                == Some(data_json.as_str())
+            && receipt.try_get::<String, _>("event_user").ok().as_deref()
+                == Some(user_json.as_str())
+            && receipt
+                .try_get::<Option<String>, _>("event_v")
+                .ok()
+                .flatten()
+                == event.version
+            && receipt.try_get::<String, _>("event_ts").ok().as_deref()
+                == Some(event_timestamp.as_str());
+        if !matches {
+            return Err(error(
+                409,
+                "direct invoke receipt key was reused with different immutable input",
+            ));
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|_| error(500, "could not finish direct invoke receipt lookup"))?;
+        return Ok(InvokePublishOutcome::AlreadyPublished);
+    }
+
+    insert_direct_event(
+        &mut transaction,
+        &internal_id,
+        &event,
+        &expected_received_at,
+    )
+    .await?;
+
+    let mut invoked_target_id = None;
+    let failure = match invoked_function(&mut transaction, &publication.target_function_id).await? {
+        Err(message) => Some(message),
+        Ok(schedule) => {
+            invoked_target_id = Some(schedule.function_id.clone());
+            sqlx::query("SAVEPOINT direct_invoke_schedule")
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| error(500, "could not begin direct invoke child schedule"))?;
+            match schedule_published(
+                &mut transaction,
+                vec![schedule],
+                &internal_id,
+                &event,
+                publication.receipt_at_ms,
+                publication.receipt_at_ms,
+            )
+            .await
+            {
+                Ok(outcome) if outcome.rate_limited => {
+                    Some("invoked function is rate limited".to_owned())
+                }
+                Ok(_) => None,
+                Err(failed) if failed.status == 501 => {
+                    sqlx::query("ROLLBACK TO direct_invoke_schedule")
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(|_| error(500, "could not undo direct invoke child schedule"))?;
+                    sqlx::query("RELEASE direct_invoke_schedule")
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(|_| error(500, "could not release direct invoke savepoint"))?;
+                    Some(format!(
+                        "could not invoke function with ID: {}: {}",
+                        publication.target_function_id, failed.message
+                    ))
+                }
+                Err(failed) => return Err(failed),
+            }
+        }
+    };
+    if let Some(message) = failure {
+        let finished_at_ms =
+            now_millis().ok_or_else(|| error(500, "could not read system clock"))?;
+        let failure_id = direct_invoke_failure_internal_id(publication, finished_at_ms)?;
+        let failure_id_text = ulid_string(&failure_id);
+        let finished = EventInput {
+            external_id: failure_id_text,
+            name: crate::pause::FUNCTION_FINISHED.to_owned(),
+            data: json!({
+                "function_id": publication.target_function_id,
+                "run_id": "",
+                "correlation_id": publication.correlation_id,
+                "error": {"name": "Error", "message": message},
+            }),
+            user: Value::Object(Map::new()),
+            version: None,
+            timestamp_ms: finished_at_ms,
+            sessions: Default::default(),
+        };
+        insert_direct_event(
+            &mut transaction,
+            &failure_id,
+            &finished,
+            &sqlite_timestamp(finished_at_ms),
+        )
+        .await?;
+        trigger_published(&mut transaction, &failure_id, &finished, finished_at_ms).await?;
+    }
+    trigger_published_except(
+        &mut transaction,
+        &internal_id,
+        &event,
+        publication.receipt_at_ms,
+        invoked_target_id.as_deref(),
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| error(500, "could not commit direct invoke publication"))?;
+    Ok(InvokePublishOutcome::Published)
+}
+
+struct RetainedParentScheduleSource {
+    account_id: String,
+    workspace_id: String,
+    source: ScheduleSource,
+}
+
+/// Reads the canonical source row that owns a direct invocation's parent run.
+/// It binds the retry key to its tenant without adding noncanonical tenant
+/// columns to the ordinary `events` row.
+async fn retained_parent_schedule_source(
+    connection: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<Option<RetainedParentScheduleSource>, IntakeError> {
+    let rows = sqlx::query(
+        "SELECT account_id, workspace_id, payload FROM native_outbox
+         WHERE kind = 'schedule_run'
+           AND CASE WHEN json_valid(payload)
+                    THEN json_extract(payload, '$.identity.runId') END = ?
+         ORDER BY id LIMIT 2",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|_| error(500, "could not read direct invoke parent source"))?;
+    if rows.len() > 1 {
+        return Err(error(500, "direct invoke parent source is not unique"));
+    }
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let account_id = row
+        .try_get::<String, _>("account_id")
+        .map_err(|_| error(500, "invalid direct invoke parent account"))?;
+    let workspace_id = row
+        .try_get::<String, _>("workspace_id")
+        .map_err(|_| error(500, "invalid direct invoke parent workspace"))?;
+    let payload = row
+        .try_get::<String, _>("payload")
+        .map_err(|_| error(500, "invalid direct invoke parent payload"))?;
+    let source = ScheduleSource::from_bytes(payload.as_bytes())
+        .map_err(|_| error(500, "invalid direct invoke parent source"))?;
+    let canonical = source
+        .to_bytes()
+        .map_err(|_| error(500, "invalid direct invoke parent source"))?;
+    if canonical.as_slice() != payload.as_bytes()
+        || source.identity().run_id != run_id
+        || source.identity().account_id != account_id
+        || source.identity().env_id != workspace_id
+    {
+        return Err(error(500, "direct invoke parent source binding is invalid"));
+    }
+    Ok(Some(RetainedParentScheduleSource {
+        account_id,
+        workspace_id,
+        source,
+    }))
+}
+
+async fn insert_direct_event(
+    transaction: &mut SqliteConnection,
+    internal_id: &[u8; 16],
+    event: &EventInput,
+    received_at: &str,
+) -> Result<(), IntakeError> {
+    let data_json = serde_json::to_string(&event.data)
+        .map_err(|_| error(500, "could not encode direct event data"))?;
+    let user_json = serde_json::to_string(&event.user)
+        .map_err(|_| error(500, "could not encode direct event user"))?;
+    // Tenant identity is bound by the source/outbox. Keep the event row shape
+    // used by record_event and terminal generated events so source validation
+    // can authenticate its canonical event contents.
+    sqlx::query(
+        "INSERT INTO events
+         (internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(internal_id.as_slice())
+    .bind(received_at)
+    .bind(&event.external_id)
+    .bind(&event.name)
+    .bind(data_json)
+    .bind(user_json)
+    .bind(&event.version)
+    .bind(sqlite_timestamp(event.timestamp_ms))
+    .execute(&mut *transaction)
+    .await
+    .map_err(|_| error(500, "could not persist direct invoke event"))?;
+    Ok(())
+}
+
+fn direct_invoke_internal_id(
+    publication: &crate::executor::invoke_direct::InvokePublication,
+    timestamp_ms: i64,
+) -> Result<[u8; 16], IntakeError> {
+    deterministic_invoke_event_id(&publication.dedupe_key, timestamp_ms)
+}
+
+fn direct_invoke_failure_internal_id(
+    publication: &crate::executor::invoke_direct::InvokePublication,
+    timestamp_ms: i64,
+) -> Result<[u8; 16], IntakeError> {
+    let key = format!("{}:function-finished", publication.dedupe_key);
+    deterministic_invoke_event_id(&key, timestamp_ms)
+}
+
+fn deterministic_invoke_event_id(key: &str, timestamp_ms: i64) -> Result<[u8; 16], IntakeError> {
+    let timestamp = u64::try_from(timestamp_ms)
+        .ok()
+        .filter(|timestamp| *timestamp <= ULID_MAX_TIMESTAMP)
+        .ok_or_else(|| error(500, "event timestamp is outside the ULID range"))?;
+    let entropy = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
+    let mut id = [0_u8; 16];
+    id[0] = (timestamp >> 40) as u8;
+    id[1] = (timestamp >> 32) as u8;
+    id[2] = (timestamp >> 24) as u8;
+    id[3] = (timestamp >> 16) as u8;
+    id[4] = (timestamp >> 8) as u8;
+    id[5] = timestamp as u8;
+    id[6..].copy_from_slice(&entropy.as_bytes()[6..]);
+    Ok(id)
+}
+
+/// Reads a persisted finish event by its exact invocation correlation ID.
+/// Event time (`ts`) and receipt time are decoded independently.
+pub(crate) async fn find_invoke_completion(
+    db: &SqlitePool,
+    account_id: &str,
+    workspace_id: &str,
+    correlation_id: &str,
+) -> Result<Option<crate::executor::invoke_direct::InvokeCompletion>, IntakeError> {
+    let Some((parent_run_id, step_id)) = correlation_id.split_once('.') else {
+        return Ok(None);
+    };
+    if parent_run_id.is_empty() || step_id.is_empty() {
+        return Ok(None);
+    }
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|_| error(500, "invoke completion database is unavailable"))?;
+    let mut transaction = connection
+        .begin()
+        .await
+        .map_err(|_| error(500, "could not begin invoke completion lookup"))?;
+    let Some(parent) = retained_parent_schedule_source(&mut transaction, parent_run_id).await?
+    else {
+        return Ok(None);
+    };
+    if parent.account_id != account_id || parent.workspace_id != workspace_id {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT internal_id, event_id, event_name, event_data, event_user, event_v,
+                event_ts, received_at
+         FROM events
+         WHERE event_name = ?
+           AND CASE WHEN json_valid(event_data)
+                    THEN json_extract(event_data, '$.correlation_id') END = ?
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(crate::pause::FUNCTION_FINISHED)
+    .bind(correlation_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| error(500, "could not read persisted invoke completion"))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let internal: Vec<u8> = row
+        .try_get("internal_id")
+        .map_err(|_| error(500, "invalid completion internal ID"))?;
+    let internal: [u8; 16] = internal
+        .try_into()
+        .map_err(|_| error(500, "invalid completion internal ID"))?;
+    let event_id: String = row
+        .try_get("event_id")
+        .map_err(|_| error(500, "invalid completion event ID"))?;
+    let event_name: String = row
+        .try_get("event_name")
+        .map_err(|_| error(500, "invalid completion event name"))?;
+    let event_data: Value = serde_json::from_str(
+        &row.try_get::<String, _>("event_data")
+            .map_err(|_| error(500, "invalid completion event data"))?,
+    )
+    .map_err(|_| error(500, "invalid completion event data"))?;
+    let event_user: Value = serde_json::from_str(
+        &row.try_get::<String, _>("event_user")
+            .map_err(|_| error(500, "invalid completion event user"))?,
+    )
+    .map_err(|_| error(500, "invalid completion event user"))?;
+    let event_timestamp = parse_sqlite_timestamp_millis(
+        &row.try_get::<String, _>("event_ts")
+            .map_err(|_| error(500, "invalid completion event timestamp"))?,
+    )
+    .ok_or_else(|| error(500, "invalid completion event timestamp"))?;
+    let received_at_ms = parse_sqlite_timestamp_millis(
+        &row.try_get::<String, _>("received_at")
+            .map_err(|_| error(500, "invalid completion receipt timestamp"))?,
+    )
+    .ok_or_else(|| error(500, "invalid completion receipt timestamp"))?;
+    let version: Option<String> = row
+        .try_get("event_v")
+        .map_err(|_| error(500, "invalid completion event version"))?;
+    let mut event = Map::new();
+    event.insert("id".into(), Value::String(event_id));
+    event.insert("name".into(), Value::String(event_name));
+    event.insert("data".into(), event_data);
+    event.insert("user".into(), event_user);
+    event.insert("ts".into(), event_timestamp.into());
+    if let Some(version) = version {
+        event.insert("v".into(), Value::String(version));
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|_| error(500, "could not finish invoke completion lookup"))?;
+    Ok(Some(crate::executor::invoke_direct::InvokeCompletion {
+        event: Value::Object(event),
+        internal_id: ulid_string(&internal),
+        received_at_ms,
+    }))
+}
+
+fn parse_sqlite_timestamp_millis(timestamp: &str) -> Option<i64> {
+    if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(timestamp) {
+        return Some(timestamp.timestamp_millis());
+    }
+    chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f")
+        .ok()
+        .map(|timestamp| timestamp.and_utc().timestamp_millis())
 }
 
 /// Go runner.FindInvokedFunction: the active function whose ID or slug is the
@@ -1708,7 +2198,172 @@ pub(crate) fn error(status: u16, message: impl Into<Cow<'static, str>>) -> Intak
 
 #[cfg(test)]
 mod tests {
-    use super::{matching_patterns, seeded_ulid, sqlite_timestamp, ulid_string};
+    use super::{
+        RunIdentity, ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceV1,
+        matching_patterns, publish_direct_step_invoke, seeded_ulid, sqlite_timestamp, ulid_string,
+    };
+    use crate::executor::invoke_direct::{InvokePublication, InvokePublishOutcome};
+    use serde_json::json;
+    use sqlx::SqlitePool;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::{path::PathBuf, time::Duration};
+
+    async fn migrated_pool() -> (tempfile::TempDir, SqlitePool) {
+        let directory = tempfile::tempdir().unwrap();
+        let path: PathBuf = directory.path().join("invoke.sqlite");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true)
+                    .busy_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        (directory, pool)
+    }
+
+    fn publication() -> InvokePublication {
+        InvokePublication {
+            dedupe_key: uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_OID,
+                b"01JQDAE4RQF8MBCR55T5AK4KXSinvoke-child",
+            )
+            .to_string(),
+            run_id: "01JQDAE4RQF8MBCR55T5AK4KXS".into(),
+            step_id: "invoke-child".into(),
+            function_id: "10000000-0000-4000-8000-000000000001".into(),
+            account_id: "10000000-0000-4000-8000-000000000002".into(),
+            workspace_id: "10000000-0000-4000-8000-000000000003".into(),
+            source_app_id: "10000000-0000-4000-8000-000000000004".into(),
+            source_function_version: 3,
+            target_function_id: "child".into(),
+            correlation_id: "01JQDAE4RQF8MBCR55T5AK4KXS.invoke-child".into(),
+            expires_at_ms: 1_800_000_030_000,
+            group_id: "direct-invoke-group".into(),
+            display_name: "child call".into(),
+            payload: sdk_transport::invoke::InvokePayload {
+                id: None,
+                data: json!({"value": 9}).as_object().unwrap().clone(),
+                user: None,
+                ts: None,
+                v: Some("2".into()),
+            },
+            receipt_at_ms: 1_800_000_000_123,
+        }
+    }
+
+    async fn seed_invoked_function(
+        pool: &SqlitePool,
+        rate_limit: Option<serde_json::Value>,
+        batch: Option<serde_json::Value>,
+        triggers: Vec<serde_json::Value>,
+    ) {
+        sqlx::query(
+            "INSERT INTO apps
+             (id, name, sdk_language, sdk_version, status, checksum, url, method)
+             VALUES (?, 'child-app', 'ts', '1.0.0', 'ready', 'checksum', 'http://localhost', 'serve')",
+        )
+        .bind("10000000-0000-4000-8000-000000000004")
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut config = json!({
+            "fv": 1,
+            "name": "child",
+            "slug": "child",
+            "steps": [{
+                "id": "step",
+                "name": "step",
+                "uri": "http://localhost:3000/serve",
+                "retries": 1
+            }]
+        });
+        if let Some(rate_limit) = rate_limit {
+            config
+                .as_object_mut()
+                .unwrap()
+                .insert("rateLimit".into(), rate_limit);
+        }
+        if let Some(batch) = batch {
+            config
+                .as_object_mut()
+                .unwrap()
+                .insert("batchEvents".into(), batch);
+        }
+        if !triggers.is_empty() {
+            config
+                .as_object_mut()
+                .unwrap()
+                .insert("triggers".into(), serde_json::Value::Array(triggers));
+        }
+        sqlx::query(
+            "INSERT INTO functions (id, app_id, name, slug, config)
+             VALUES (?, ?, 'child', 'child', ?)",
+        )
+        .bind("10000000-0000-4000-8000-000000000005")
+        .bind("10000000-0000-4000-8000-000000000004")
+        .bind(config.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_parent_source(pool: &SqlitePool, publication: &InvokePublication) {
+        let source = ScheduleSource::PublicV1(ScheduleSourceV1 {
+            v: 1,
+            identity: RunIdentity {
+                run_id: publication.run_id.clone(),
+                function_id: publication.function_id.clone(),
+                account_id: publication.account_id.clone(),
+                env_id: publication.workspace_id.clone(),
+                app_id: publication.source_app_id.clone(),
+            },
+            internal_event_id: publication.run_id.clone(),
+            function: ScheduleFunction {
+                version: publication.source_function_version as u32,
+                name: "source function".into(),
+                slug: "source-function".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://localhost:3000/serve".into(),
+                retries: 1,
+                priority_factor: None,
+            },
+            event: ScheduleEvent {
+                id: format!("parent-event-{}", publication.run_id),
+                name: "svc/parent".into(),
+                data: json!({}),
+                ts: publication.receipt_at_ms,
+                v: None,
+                user: json!({}),
+                meta: None,
+            },
+            received_at_ms: publication.receipt_at_ms,
+            scheduled_at_ms: publication.receipt_at_ms,
+            batch: None,
+        });
+        let payload = String::from_utf8(source.to_bytes().unwrap_or_else(|error| {
+            panic!(
+                "parent source for {} must serialize: {error:?}",
+                publication.run_id
+            )
+        }))
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload)
+             VALUES (?, ?, ?, 'schedule_run', ?)",
+        )
+        .bind(&publication.account_id)
+        .bind(&publication.workspace_id)
+        .bind(format!("parent-run-{}", publication.run_id))
+        .bind(payload)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
 
     /// Go `pkg/event_trigger_patterns/patterns_test.go`.
     #[test]
@@ -1775,5 +2430,364 @@ mod tests {
             sqlite_timestamp(1_700_000_000_123),
             "2023-11-14 22:13:20.123"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_invoke_receipt_and_child_outbox_commit_once_and_validate_retries() {
+        let (_directory, pool) = migrated_pool().await;
+        seed_invoked_function(&pool, None, None, vec![]).await;
+        let request = publication();
+        seed_parent_source(&pool, &request).await;
+
+        let (first, second) = tokio::join!(
+            publish_direct_step_invoke(&pool, &request),
+            publish_direct_step_invoke(&pool, &request),
+        );
+        let mut outcomes = [first.unwrap(), second.unwrap()];
+        outcomes.sort_by_key(|outcome| match outcome {
+            InvokePublishOutcome::Published => 0,
+            InvokePublishOutcome::AlreadyPublished => 1,
+        });
+        assert_eq!(
+            outcomes,
+            [
+                InvokePublishOutcome::Published,
+                InvokePublishOutcome::AlreadyPublished
+            ]
+        );
+        assert_eq!(
+            publish_direct_step_invoke(&pool, &request).await.unwrap(),
+            InvokePublishOutcome::AlreadyPublished
+        );
+        let mut changed = request.clone();
+        changed
+            .payload
+            .data
+            .insert("value".into(), serde_json::json!(10));
+        let conflict = publish_direct_step_invoke(&pool, &changed)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.status, 409);
+        let mut changed_timestamp = request.clone();
+        changed_timestamp.payload.ts = Some(request.receipt_at_ms + 1);
+        let conflict = publish_direct_step_invoke(&pool, &changed_timestamp)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.status, 409);
+        let mut changed_tenant = request.clone();
+        changed_tenant.workspace_id = "10000000-0000-4000-8000-000000000099".into();
+        let conflict = publish_direct_step_invoke(&pool, &changed_tenant)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.status, 409);
+
+        let invoked_events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_name = ?")
+                .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let scheduled_runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let scheduled_outbox: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM native_outbox
+             WHERE kind = 'schedule_run'
+               AND json_extract(payload, '$.identity.functionId') = ?",
+        )
+        .bind("10000000-0000-4000-8000-000000000005")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let source_pauses: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM native_pauses WHERE run_id = ?")
+                .bind(&request.run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(invoked_events, 1);
+        assert_eq!(scheduled_runs, 1);
+        assert_eq!(scheduled_outbox, 1);
+        assert_eq!(source_pauses, 0);
+        let receipt: String =
+            sqlx::query_scalar("SELECT received_at FROM events WHERE event_name = ?")
+                .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let event_ts: String =
+            sqlx::query_scalar("SELECT event_ts FROM events WHERE event_name = ?")
+                .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(receipt, sqlite_timestamp(request.receipt_at_ms));
+        assert_eq!(event_ts, sqlite_timestamp(request.receipt_at_ms));
+        let tenant_columns: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT account_id, workspace_id FROM events WHERE event_name = ?")
+                .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(tenant_columns, (None, None));
+        let internal_id: Vec<u8> =
+            sqlx::query_scalar("SELECT internal_id FROM events WHERE event_name = ?")
+                .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let internal_timestamp = ((internal_id[0] as u64) << 40)
+            | ((internal_id[1] as u64) << 32)
+            | ((internal_id[2] as u64) << 24)
+            | ((internal_id[3] as u64) << 16)
+            | ((internal_id[4] as u64) << 8)
+            | internal_id[5] as u64;
+        assert_eq!(internal_timestamp as i64, request.receipt_at_ms);
+        let parent_id = crate::run_status::ulid_bytes(&request.run_id).unwrap();
+        let parent_timestamp = ((parent_id[0] as u64) << 40)
+            | ((parent_id[1] as u64) << 32)
+            | ((parent_id[2] as u64) << 24)
+            | ((parent_id[3] as u64) << 16)
+            | ((parent_id[4] as u64) << 8)
+            | parent_id[5] as u64;
+        assert!(internal_timestamp > parent_timestamp);
+    }
+
+    #[tokio::test]
+    async fn direct_invoke_rate_limit_persists_correlated_failure() {
+        let (_directory, pool) = migrated_pool().await;
+        seed_invoked_function(
+            &pool,
+            Some(json!({"limit": 1, "period": "1h"})),
+            None,
+            vec![],
+        )
+        .await;
+        let first = publication();
+        seed_parent_source(&pool, &first).await;
+        assert_eq!(
+            publish_direct_step_invoke(&pool, &first).await.unwrap(),
+            InvokePublishOutcome::Published
+        );
+
+        let mut second = publication();
+        second.step_id = "invoke-child-again".into();
+        second.correlation_id = format!("{}.{}", second.run_id, second.step_id);
+        second.dedupe_key = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!("{}{}", second.run_id, second.step_id).as_bytes(),
+        )
+        .to_string();
+        second.receipt_at_ms += 1;
+        assert_eq!(
+            publish_direct_step_invoke(&pool, &second).await.unwrap(),
+            InvokePublishOutcome::Published
+        );
+
+        let completion = super::find_invoke_completion(
+            &pool,
+            &second.account_id,
+            &second.workspace_id,
+            &second.correlation_id,
+        )
+        .await
+        .unwrap()
+        .expect("rate-limited invocation must persist a finish event");
+        assert_eq!(
+            completion
+                .event
+                .pointer("/data/error/message")
+                .and_then(serde_json::Value::as_str),
+            Some("invoked function is rate limited")
+        );
+        let finish_tenant_columns: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT account_id, workspace_id FROM events
+             WHERE event_name = 'inngest/function.finished'
+               AND json_extract(event_data, '$.correlation_id') = ?",
+        )
+        .bind(&second.correlation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(finish_tenant_columns, (None, None));
+        assert!(
+            super::find_invoke_completion(
+                &pool,
+                "10000000-0000-4000-8000-000000000099",
+                &second.workspace_id,
+                &second.correlation_id,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        let child_runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let invoked_events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_name = ?")
+                .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(child_runs, 1);
+        assert_eq!(invoked_events, 2);
+    }
+
+    #[tokio::test]
+    async fn direct_invoke_uses_target_batch_once_and_triggers_other_functions() {
+        let (_directory, pool) = migrated_pool().await;
+        seed_invoked_function(
+            &pool,
+            None,
+            Some(json!({"maxSize": 2, "timeout": "30s"})),
+            vec![json!({"event": native_step_state::schedule::INVOKE_EVENT_NAME})],
+        )
+        .await;
+        let request = publication();
+        seed_parent_source(&pool, &request).await;
+        assert_eq!(
+            publish_direct_step_invoke(&pool, &request).await.unwrap(),
+            InvokePublishOutcome::Published
+        );
+
+        let batches: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_batches")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let batch_items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_batch_items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let child_runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(batches, 1);
+        assert_eq!(
+            batch_items, 1,
+            "the generic trigger path must not append twice"
+        );
+        assert_eq!(child_runs, 0, "the target is waiting for its batch");
+
+        seed_trigger_subscriber(&pool).await;
+        let mut next = publication();
+        next.run_id = "01JQDAE4RQF8MBCR55T5AK4KXT".into();
+        next.step_id = "invoke-child-subscriber".into();
+        next.correlation_id = format!("{}.{}", next.run_id, next.step_id);
+        next.dedupe_key = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!("{}{}", next.run_id, next.step_id).as_bytes(),
+        )
+        .to_string();
+        next.payload.data.insert("value".into(), json!(10));
+        next.receipt_at_ms += 1;
+        seed_parent_source(&pool, &next).await;
+        assert_eq!(
+            publish_direct_step_invoke(&pool, &next).await.unwrap(),
+            InvokePublishOutcome::Published
+        );
+        let observer_runs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM function_runs WHERE function_id = '10000000-0000-4000-8000-000000000006'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let observer_events: Vec<(String, String)> = sqlx::query_as(
+            "SELECT events.event_name, events.event_data
+             FROM function_runs JOIN events ON events.internal_id = function_runs.event_id
+             WHERE function_runs.function_id = '10000000-0000-4000-8000-000000000006'
+             ORDER BY events.rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            observer_runs, 1,
+            "other invoked-event subscribers must run once: {observer_events:?}"
+        );
+        let target_runs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM function_runs WHERE function_id = '10000000-0000-4000-8000-000000000005'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let target_batches: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM native_batches WHERE function_id = '10000000-0000-4000-8000-000000000005'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            target_runs, 1,
+            "the full batch should schedule one target run"
+        );
+        assert_eq!(
+            target_batches, 0,
+            "generic matching must not append the invoke twice"
+        );
+        let mut missing = publication();
+        missing.run_id = "01JQDAE4RQF8MBCR55T5AK4KXW".into();
+        missing.step_id = "invoke-missing-child".into();
+        missing.target_function_id = "missing-child".into();
+        missing.correlation_id = format!("{}.{}", missing.run_id, missing.step_id);
+        missing.dedupe_key = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!("{}{}", missing.run_id, missing.step_id).as_bytes(),
+        )
+        .to_string();
+        missing.receipt_at_ms += 2;
+        seed_parent_source(&pool, &missing).await;
+        assert_eq!(
+            publish_direct_step_invoke(&pool, &missing).await.unwrap(),
+            InvokePublishOutcome::Published
+        );
+        let completion = super::find_invoke_completion(
+            &pool,
+            &missing.account_id,
+            &missing.workspace_id,
+            &missing.correlation_id,
+        )
+        .await
+        .unwrap()
+        .expect("missing target must persist a finish event");
+        assert!(completion.event.pointer("/data/error").is_some());
+        let observer_runs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM function_runs WHERE function_id = '10000000-0000-4000-8000-000000000006'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            observer_runs, 3,
+            "invoked-event and failed-finish subscribers must both run"
+        );
+    }
+
+    async fn seed_trigger_subscriber(pool: &SqlitePool) {
+        let config = json!({
+            "fv": 1,
+            "name": "observer",
+            "slug": "observer",
+            "triggers": [
+                {"event": native_step_state::schedule::INVOKE_EVENT_NAME},
+                {"event": crate::pause::FUNCTION_FINISHED}
+            ],
+            "steps": [{
+                "id": "step",
+                "name": "step",
+                "uri": "http://localhost:3000/observe",
+                "retries": 1
+            }]
+        });
+        sqlx::query(
+            "INSERT INTO functions (id, app_id, name, slug, config)
+             VALUES ('10000000-0000-4000-8000-000000000006', ?, 'observer', 'observer', ?)",
+        )
+        .bind("10000000-0000-4000-8000-000000000004")
+        .bind(config.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
     }
 }

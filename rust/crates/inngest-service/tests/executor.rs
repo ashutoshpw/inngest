@@ -1,17 +1,24 @@
 //! The executor over Go's run state and queue on a real Valkey, driven by the
 //! queue consumer and answered with decoded SDK responses.
-use inngest_service::executor::{Executor, Handled, Reply, Run};
+use inngest_service::executor::{
+    Executor, Handled, Reply, Run,
+    invoke_direct::{InvokeCompletionBridge, SqliteInvokeCompletionBridge, SqliteInvokePublisher},
+};
 use native_step_state::pause_store::{PauseKeys, PauseStore};
 use native_step_state::queue_consumer::{ConsumerOptions, Retry, consume};
 use native_step_state::queue_item::{
     Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_PAUSE, KIND_SLEEP, PayloadPauseTimeout, hash_id,
 };
 use native_step_state::queue_store::{QueueKeys, QueueStore};
-use native_step_state::run_state::{CreateState, Identifier, RunStateKeys, RunStateStore};
+use native_step_state::{
+    RunIdentity,
+    run_state::{CreateState, Identifier, RunStateKeys, RunStateStore},
+    schedule::{ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceV1},
+};
 use redis::aio::MultiplexedConnection;
 use sdk_transport::sdk_http::SdkHttpResponse;
 use sdk_transport::sdk_response::{self, GeneratorOpcode, SdkDisposition};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -27,6 +34,7 @@ use common::{Valkey, valkey};
 const FUNCTION: &str = "11222222-2222-4222-8222-222222222222";
 const ACCOUNT: &str = "33333333-3333-4333-8333-333333333333";
 const ENV: &str = "44444444-4444-4444-8444-444444444444";
+const APP: &str = "55555555-5555-4555-8555-555555555555";
 const MAX_RESUME_DATA: usize = 65_000;
 
 type Exec = Executor<MultiplexedConnection>;
@@ -36,6 +44,13 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+fn sqlite_timestamp_ms(timestamp: &str) -> i64 {
+    chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f")
+        .unwrap()
+        .and_utc()
+        .timestamp_millis()
 }
 
 fn incoming_event(name: &str, data: Value, id: &str) -> Value {
@@ -72,6 +87,35 @@ fn executor(valkey: &Valkey) -> Exec {
     }
 }
 
+async fn invoke_database() -> sqlx::SqlitePool {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE apps (id TEXT PRIMARY KEY, method TEXT NOT NULL, archived_at TEXT);
+         CREATE TABLE functions (
+           id TEXT, app_id TEXT, slug TEXT, config TEXT, archived_at TEXT
+         );
+         CREATE TABLE events (
+           internal_id BLOB, account_id TEXT, workspace_id TEXT,
+           received_at TEXT NOT NULL, event_id TEXT NOT NULL, event_name TEXT NOT NULL,
+           event_data TEXT NOT NULL DEFAULT '{}', event_user TEXT NOT NULL DEFAULT '{}',
+           event_v TEXT, event_ts TEXT NOT NULL
+         );
+         CREATE TABLE native_outbox (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL,
+           workspace_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, kind TEXT NOT NULL,
+           payload TEXT NOT NULL
+         );",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool
+}
+
 /// Creates a run and returns its start item, as Go's `schedule` enqueues it.
 async fn start(executor: &Exec) -> Item {
     let identifier = Identifier {
@@ -80,6 +124,7 @@ async fn start(executor: &Exec) -> Item {
         function_version: 1,
         account_id: ACCOUNT.into(),
         env_id: ENV.into(),
+        app_id: APP.into(),
         event_ids: vec![Ulid::new().to_string()],
         ..Identifier::default()
     };
@@ -104,6 +149,57 @@ async fn start(executor: &Exec) -> Item {
         ),
         ..Item::default()
     }
+}
+
+async fn seed_invoke_parent_source(pool: &sqlx::SqlitePool, run: &Run) {
+    let identifier = &run.metadata.identifier;
+    let event_id = identifier.event_ids[0].clone();
+    let timestamp = now_ms();
+    let source = ScheduleSource::PublicV1(ScheduleSourceV1 {
+        v: 1,
+        identity: RunIdentity {
+            run_id: identifier.run_id.clone(),
+            function_id: identifier.function_id.clone(),
+            account_id: identifier.account_id.clone(),
+            env_id: identifier.env_id.clone(),
+            app_id: identifier.app_id.clone(),
+        },
+        internal_event_id: event_id.clone(),
+        function: ScheduleFunction {
+            version: u32::try_from(identifier.function_version).unwrap(),
+            name: "test function".into(),
+            slug: "test-function".into(),
+            step_id: "step".into(),
+            step_name: "step".into(),
+            step_uri: "http://localhost:3000/serve".into(),
+            retries: 1,
+            priority_factor: None,
+        },
+        event: ScheduleEvent {
+            id: event_id,
+            name: "test/run".into(),
+            data: json!({}),
+            ts: timestamp,
+            v: None,
+            user: json!({}),
+            meta: None,
+        },
+        received_at_ms: timestamp,
+        scheduled_at_ms: timestamp,
+        batch: None,
+    });
+    let payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+    sqlx::query(
+        "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload)
+         VALUES (?, ?, ?, 'schedule_run', ?)",
+    )
+    .bind(identifier.account_id.as_str())
+    .bind(identifier.env_id.as_str())
+    .bind(format!("parent-run-{}", identifier.run_id))
+    .bind(payload)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// The opcodes of a `206` response body, through the SDK transport's decoder.
@@ -138,6 +234,19 @@ fn reply(ops: &[GeneratorOpcode]) -> Reply<'_> {
         request_version: 2,
         no_retry: false,
         retry_at_ms: None,
+    }
+}
+
+fn unchecked_op(op: &str, id: &str) -> GeneratorOpcode {
+    GeneratorOpcode {
+        op: op.into(),
+        id: id.into(),
+        name: String::new(),
+        display_name: None,
+        data: None,
+        opts: None,
+        error: None,
+        raw: RawValue::from_string(json!({"op": op, "id": id}).to_string()).unwrap(),
     }
 }
 
@@ -444,15 +553,13 @@ async fn limits_and_unsupported_opcodes_change_nothing() {
     let mut run = prepare(&executor, item).await;
     let step = ops(json!([{"op": "StepRun", "id": "one", "data": 1}]));
 
-    let wait = ops(json!([
-        {"op": "Sleep", "id": "nap", "name": "1s"},
-        {"op": "InvokeFunction", "id": "invoke", "opts": {"function_id": "other"}},
-    ]));
+    let mut wait = ops(json!([{"op": "Sleep", "id": "nap", "name": "1s"}]));
+    wait.push(unchecked_op("NotSupported", "unsupported"));
     let error = executor
         .handle_response(&run, reply(&wait))
         .await
         .unwrap_err();
-    assert_eq!(error.message, "unsupported opcode: InvokeFunction");
+    assert_eq!(error.message, "unsupported opcode: NotSupported");
     assert_eq!(queue_size(&valkey).await, 0);
 
     run.metadata.state_size = 32 * 1024 * 1024;
@@ -465,6 +572,216 @@ async fn limits_and_unsupported_opcodes_change_nothing() {
         }
     ));
     assert_eq!(queue_size(&valkey).await, 0);
+}
+
+#[tokio::test]
+async fn invoke_publishes_once_and_resumes_from_a_persisted_finish_receipt() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let pool = invoke_database().await;
+    let publisher = SqliteInvokePublisher::new(pool.clone());
+    let bridge = SqliteInvokeCompletionBridge::new(pool.clone());
+    let run = prepare(&executor, start(&executor).await).await;
+    seed_invoke_parent_source(&pool, &run).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let correlation_id = format!("{run_id}.invoke");
+    let invoke = ops(json!([{
+        "op": "InvokeFunction",
+        "id": "invoke",
+        "name": "child call",
+        "opts": {
+            "function_id": "missing-child",
+            "payload": {"data": {"input": 7}},
+            "timeout": "30s"
+        }
+    }]));
+
+    assert_eq!(
+        executor
+            .handle_response_with_invoke_publisher(&run, reply(&invoke), &publisher)
+            .await
+            .unwrap(),
+        Handled::Continued
+    );
+    let pause = executor
+        .pauses
+        .by_invoke_correlation_id(ENV, &correlation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let pause_created_at = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+        .unwrap()
+        .timestamp_millis();
+    let timeout = queued(&executor, &format!("{FUNCTION}:{run_id}-invoke")).await;
+    assert_eq!(timeout.kind, KIND_PAUSE);
+
+    // Replaying the same SDK response loads the original pause timestamp and
+    // finds the durable event receipt instead of duplicating either event.
+    executor
+        .handle_response_with_invoke_publisher(&run, reply(&invoke), &publisher)
+        .await
+        .unwrap();
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_name IN (?, ?)")
+            .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+            .bind("inngest/function.finished")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(event_count, 2);
+    let receipt: String = sqlx::query_scalar(
+        "SELECT received_at FROM events WHERE event_name = ? ORDER BY rowid LIMIT 1",
+    )
+    .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let stored_event_ts: String = sqlx::query_scalar(
+        "SELECT event_ts FROM events WHERE event_name = ? ORDER BY rowid LIMIT 1",
+    )
+    .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sqlite_timestamp_ms(&receipt), pause_created_at);
+    assert_eq!(sqlite_timestamp_ms(&stored_event_ts), pause_created_at);
+
+    let finished_receipt: String = sqlx::query_scalar(
+        "SELECT received_at FROM events WHERE event_name = ? ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind("inngest/function.finished")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let finished_event_ts: String = sqlx::query_scalar(
+        "SELECT event_ts FROM events WHERE event_name = ? ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind("inngest/function.finished")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let completion = bridge
+        .find_completion(ACCOUNT, ENV, &correlation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        bridge
+            .find_completion(ACCOUNT, "other-workspace", &correlation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(completion.received_at_ms >= pause_created_at);
+    assert_eq!(
+        completion.received_at_ms,
+        sqlite_timestamp_ms(&finished_receipt)
+    );
+    assert_eq!(
+        completion.event["ts"].as_i64().unwrap(),
+        sqlite_timestamp_ms(&finished_event_ts)
+    );
+    assert_eq!(completion.event["name"], "inngest/function.finished");
+    assert_eq!(completion.event["data"]["correlation_id"], correlation_id);
+    assert_eq!(
+        executor
+            .handle_persisted_invoke_completion(ACCOUNT, ENV, &correlation_id, &bridge, now_ms())
+            .await
+            .unwrap(),
+        Some(run_id.clone())
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored(&executor, &run_id, "invoke").await.unwrap())
+            .unwrap(),
+        json!({
+            "error": {
+                "name": "Error",
+                "message": "could not find function with ID: missing-child"
+            }
+        })
+    );
+    assert!(
+        executor
+            .pauses
+            .by_invoke_correlation_id(ENV, &correlation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        executor
+            .handle_response_with_invoke_publisher(&run, reply(&invoke), &publisher)
+            .await
+            .unwrap(),
+        Handled::Continued
+    );
+    assert!(
+        executor
+            .pauses
+            .by_invoke_correlation_id(ENV, &correlation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    queued(&executor, &format!("{FUNCTION}:{run_id}-invoke-event")).await;
+}
+
+#[tokio::test]
+async fn invoke_timeout_saves_the_go_timeout_error() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let pool = invoke_database().await;
+    let publisher = SqliteInvokePublisher::new(pool.clone());
+    let run = prepare(&executor, start(&executor).await).await;
+    seed_invoke_parent_source(&pool, &run).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let invoke = ops(json!([{
+        "op": "InvokeFunction",
+        "id": "invoke",
+        "opts": {"function_id": "missing-child", "timeout": "30s"}
+    }]));
+    executor
+        .handle_response_with_invoke_publisher(&run, reply(&invoke), &publisher)
+        .await
+        .unwrap();
+    let timeout = queued(&executor, &format!("{FUNCTION}:{run_id}-invoke")).await;
+
+    executor.handle_pause_timeout(&timeout).await.unwrap();
+
+    assert_eq!(
+        stored(&executor, &run_id, "invoke").await.unwrap(),
+        native_step_state::continuation::INVOKE_TIMEOUT_OUTPUT
+    );
+}
+
+#[tokio::test]
+async fn invoke_without_a_publisher_fails_before_writing_pause_or_timeout() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let run = prepare(&executor, start(&executor).await).await;
+    let run_id = run.metadata.identifier.run_id.clone();
+    let invoke = ops(json!([{
+        "op": "InvokeFunction",
+        "id": "invoke",
+        "opts": {"function_id": "child", "timeout": "30s"}
+    }]));
+
+    let error = executor
+        .handle_response(&run, reply(&invoke))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.retry, Retry::Never);
+    assert_eq!(queue_size(&valkey).await, 0);
+    let correlation_id = format!("{run_id}.invoke");
+    assert!(
+        executor
+            .pauses
+            .by_invoke_correlation_id(ENV, &correlation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Go `shouldFailEarly`: `ErrTimeoutTooLong` fails the run without a retry.
