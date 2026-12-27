@@ -54,6 +54,7 @@ oracles/e2e in a throwaway `golang:1.26` container.
 - [ ] R023 **Config files and env**. `cmd/internal/config`, `pkg/config`. INNGEST_* env, inngest.{json,yaml} discovery, precedence. Accept: ported `config_test.go`.
 - [ ] R024 **Test API**. `pkg/testapi` (`/test`), retry-interval linear backoff, `--tick`, `--queue-workers`. Accept: endpoint tests.
 - [ ] R025 **Run Go e2e suite against the Rust binary**. `tests/golang/*.go`, `.github/workflows/e2e.yml`. Script that runs it in a golang container against `inngest dev`; record pass/fail per file in status.md; fix only trivial gaps, append new items for the rest. Accept: script committed and runs.
+  - Preflight (2026-12-27): current baseline is 7/42 files passing; most failures stop at missing `/v0/gql`. R022's `inngest` binary and R024's `/test` API precede the harness. Four reproducible runtime gaps are recorded in [r025-go-e2e-scope.md](references/r025-go-e2e-scope.md).
 
 ## D. Flow control and scheduling
 

@@ -70,4 +70,5 @@ Detail and current status are in the [roadmap](references/full-rust-backend-road
 - [R022 CLI scope](references/r022-cli-scope.md) — accepted command, flag, and validation boundaries for the Rust CLI.
 - [R023 config scope](references/r023-config-scope.md) — Go config precedence, discovery, defaults, and Rust environment compatibility.
 - [R024 test API scope](references/r024-test-api-scope.md) — test routes, timing flags, and safe reset/pause boundaries.
+- [R025 Go e2e scope](references/r025-go-e2e-scope.md) — isolated Go test harness, baseline, and known gaps.
 - [Status](status.md) — one dated note per ported feature, newest first.
