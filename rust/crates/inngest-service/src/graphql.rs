@@ -11,6 +11,7 @@ use axum::{
     response::{Html, IntoResponse, Response as HttpResponse},
 };
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
+use ulid::Ulid;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -144,6 +145,37 @@ impl QueryRoot {
         .await?;
         row.map(function_from_row).transpose()
     }
+
+    async fn function_run(
+        &self,
+        ctx: &Context<'_>,
+        query: FunctionRunQuery,
+    ) -> async_graphql::Result<Option<FunctionRun>> {
+        let _workspace_id = query.workspace_id;
+        let run_id = query
+            .function_run_id
+            .to_string()
+            .parse::<Ulid>()
+            .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
+        let db = ctx.data::<SqlitePool>()?;
+        let row = sqlx::query(
+            "SELECT finish.status AS finish_status, finish.output AS finish_output
+             FROM function_runs run
+             LEFT JOIN function_finishes finish ON finish.run_id = run.run_id
+             WHERE run.run_id = ? LIMIT 1",
+        )
+        .bind(run_id.to_bytes().as_slice())
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| Error::new("function run not found"))?;
+        let stored_status: Option<String> = row.try_get("finish_status")?;
+        let output: Option<String> = row.try_get("finish_output")?;
+        let status = function_run_status(stored_status.as_deref())?;
+        Ok(Some(FunctionRun {
+            status: Some(status),
+            output,
+        }))
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Enum)]
@@ -176,6 +208,13 @@ struct FunctionQuery {
     #[graphql(default_with = "local_workspace_id()")]
     workspace_id: ID,
     function_slug: String,
+}
+
+#[derive(InputObject)]
+struct FunctionRunQuery {
+    #[graphql(default_with = "local_workspace_id()")]
+    workspace_id: ID,
+    function_run_id: ID,
 }
 
 fn local_workspace_id() -> ID {
@@ -212,6 +251,56 @@ struct Function {
     name: String,
     slug: String,
     app_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum FunctionRunStatus {
+    #[graphql(name = "COMPLETED")]
+    Completed,
+    #[graphql(name = "FAILED")]
+    Failed,
+    #[graphql(name = "CANCELLED")]
+    Cancelled,
+    #[graphql(name = "RUNNING")]
+    Running,
+    #[graphql(name = "QUEUED")]
+    Queued,
+    #[graphql(name = "SKIPPED")]
+    Skipped,
+}
+
+struct FunctionRun {
+    status: Option<FunctionRunStatus>,
+    output: Option<String>,
+}
+
+#[Object]
+impl FunctionRun {
+    async fn status(&self) -> Option<FunctionRunStatus> {
+        self.status
+    }
+
+    async fn output(&self) -> Option<&str> {
+        self.output.as_deref()
+    }
+}
+
+/// An unfinished row is `RUNNING`; stored status labels are case-insensitive.
+fn function_run_status(status: Option<&str>) -> async_graphql::Result<FunctionRunStatus> {
+    let Some(status) = status else {
+        return Ok(FunctionRunStatus::Running);
+    };
+    match status.to_ascii_lowercase().as_str() {
+        "running" => Ok(FunctionRunStatus::Running),
+        "scheduled" => Ok(FunctionRunStatus::Queued),
+        "completed" => Ok(FunctionRunStatus::Completed),
+        "failed" => Ok(FunctionRunStatus::Failed),
+        "cancelled" => Ok(FunctionRunStatus::Cancelled),
+        "skipped" => Ok(FunctionRunStatus::Skipped),
+        _ => Err(Error::new(format!(
+            "unsupported function run status: {status}"
+        ))),
+    }
 }
 
 #[Object]
@@ -297,12 +386,40 @@ async fn load_functions(
 
 #[cfg(test)]
 mod tests {
-    use super::{GraphSchema, schema};
+    use super::{FunctionRunStatus, GraphSchema, function_run_status, schema};
     use sqlx::sqlite::SqlitePoolOptions;
     use std::collections::BTreeMap;
 
     const GO_QUERY_SDL: &str = include_str!("../../../../pkg/coreapi/gql.query.graphql");
     const GO_SCHEMA_SDL: &str = include_str!("../../../../pkg/coreapi/gql.schema.graphql");
+
+    #[test]
+    fn function_run_status_accepts_known_labels_case_insensitively() {
+        assert_eq!(
+            function_run_status(None).unwrap(),
+            FunctionRunStatus::Running
+        );
+        for (stored, expected) in [
+            ("cOmPlEtEd", FunctionRunStatus::Completed),
+            ("FAILED", FunctionRunStatus::Failed),
+            ("cancelled", FunctionRunStatus::Cancelled),
+            ("rUnNiNg", FunctionRunStatus::Running),
+            ("SCHEDULED", FunctionRunStatus::Queued),
+            ("Skipped", FunctionRunStatus::Skipped),
+        ] {
+            assert_eq!(function_run_status(Some(stored)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn function_run_status_rejects_unknown_and_corrupt_labels() {
+        for stored in ["Unknown", "Overflowed", "corrupt", ""] {
+            assert!(
+                function_run_status(Some(stored)).is_err(),
+                "status {stored:?} should be rejected"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn app_and_function_sdl_matches_the_go_slice() {
@@ -318,7 +435,7 @@ mod tests {
             (
                 "type",
                 "Query",
-                &["apps", "app", "functions", "functionBySlug"][..],
+                &["apps", "app", "functions", "functionBySlug", "functionRun"][..],
             ),
             (
                 "type",
@@ -336,6 +453,24 @@ mod tests {
                 "input",
                 "FunctionQuery",
                 &["workspaceId", "functionSlug"][..],
+            ),
+            ("type", "FunctionRun", &["status", "output"][..]),
+            (
+                "enum",
+                "FunctionRunStatus",
+                &[
+                    "COMPLETED",
+                    "FAILED",
+                    "CANCELLED",
+                    "RUNNING",
+                    "QUEUED",
+                    "SKIPPED",
+                ][..],
+            ),
+            (
+                "input",
+                "FunctionRunQuery",
+                &["workspaceId", "functionRunId"][..],
             ),
         ] {
             let expected = fields(&go, kind, name);

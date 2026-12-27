@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use sqlx::sqlite::SqlitePoolOptions;
 use std::time::Duration;
 use tower::ServiceExt;
+use ulid::Ulid;
 mod support;
 use support::Store;
 
@@ -98,6 +99,44 @@ async fn app_and_function_queries_use_sqlite_and_match_the_go_client_shape() {
         .execute(&db)
         .await
         .unwrap();
+
+    let running_run = Ulid::new();
+    let failed_run = Ulid::new();
+    let completed_run = Ulid::new();
+    let cancelled_run = Ulid::new();
+    for run_id in [&running_run, &failed_run, &completed_run, &cancelled_run] {
+        let run_bytes = run_id.to_bytes();
+        let event_bytes = Ulid::new().to_bytes();
+        sqlx::query(
+            "INSERT INTO function_runs (run_id, function_id, function_version, event_id, workspace_id)
+             VALUES (?, ?, 1, ?, ?)",
+        )
+        .bind(run_bytes.as_slice())
+        .bind(FUNCTION_ID)
+        .bind(event_bytes.as_slice())
+        .bind(APP_ID)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let overflow_output = "{\"error\":{\"error\":\"function has too many steps\",\"name\":\"InngestErrFunctionOverflowed\",\"message\":\"The function run exceeded the step limit of 1 steps.\"}}";
+    for (run_id, status, output) in [
+        (&failed_run, "Failed", overflow_output),
+        (&completed_run, "Completed", "{\"data\":true}"),
+        (&cancelled_run, "Cancelled", "{}"),
+    ] {
+        let run_bytes = run_id.to_bytes();
+        sqlx::query(
+            "INSERT INTO function_finishes (run_id, status, output)
+             VALUES (?, ?, ?)",
+        )
+        .bind(run_bytes.as_slice())
+        .bind(status)
+        .bind(output)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
     db.close().await;
 
     let router = state.router();
@@ -150,6 +189,50 @@ async fn app_and_function_queries_use_sqlite_and_match_the_go_client_shape() {
         ARCHIVED_APP_ID
     );
     assert!(body["data"]["archivedFunction"].is_null());
+
+    let run_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query": "query RunStatuses($runningID: ID!, $failedID: ID!, $completedID: ID!, $cancelledID: ID!) { running: functionRun(query: {functionRunId: $runningID}) { status output } failed: functionRun(query: {functionRunId: $failedID}) { status output } completed: functionRun(query: {functionRunId: $completedID}) { status output } cancelled: functionRun(query: {functionRunId: $cancelledID}) { status output } }",
+                "variables": {
+                    "runningID": running_run.to_string(),
+                    "failedID": failed_run.to_string(),
+                    "completedID": completed_run.to_string(),
+                    "cancelledID": cancelled_run.to_string()
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(run_response).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["running"]["status"], "RUNNING");
+    assert!(body["data"]["running"]["output"].is_null());
+    assert_eq!(body["data"]["failed"]["status"], "FAILED");
+    assert_eq!(body["data"]["failed"]["output"], overflow_output);
+    assert_eq!(body["data"]["completed"]["status"], "COMPLETED");
+    assert_eq!(body["data"]["completed"]["output"], "{\"data\":true}");
+    assert_eq!(body["data"]["cancelled"]["status"], "CANCELLED");
+    assert_eq!(body["data"]["cancelled"]["output"], "{}");
+
+    let invalid_run_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query": "query Run($runID: ID!) { functionRun(query: {functionRunId: $runID}) { status output } }",
+                "variables": {"runID": "not-a-ulid"}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(response_json(invalid_run_response).await["errors"].is_array());
 
     let connect_filter = router
         .clone()
