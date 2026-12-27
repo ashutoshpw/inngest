@@ -9,7 +9,8 @@ use native_step_state::{
     terminal::{InternalSourceV2, TerminalBinding, TerminalPayload},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, sqlite::SqliteRow};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +162,441 @@ pub(crate) struct MatchEvidenceV1 {
     pub matches: Vec<MatchDecision>,
 }
 
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct RetainedLink {
+    kind: String,
+    role: String,
+    target_rowid: Option<i64>,
+    target_id: Option<Vec<u8>>,
+}
+
+fn expected_terminal_links(
+    terminal: &TerminalPayload,
+    evidence: &MatchEvidenceV1,
+) -> Result<Vec<RetainedLink>, StoreError> {
+    let mut links = Vec::new();
+    let mut push =
+        |kind: &str, role: String, target_rowid: Option<i64>, target_id: Option<[u8; 16]>| {
+            links.push(RetainedLink {
+                kind: kind.to_owned(),
+                role,
+                target_rowid,
+                target_id: target_id.map(|id| id.to_vec()),
+            });
+        };
+
+    let t = terminal.payload();
+    let outbox_id = match &t.source.authority {
+        operation::SourceAuthority::Schedule { outbox_id } if *outbox_id > 0 => *outbox_id,
+        _ => return Err(StoreError::InvalidSource),
+    };
+    push("source", "parent".to_owned(), Some(outbox_id), None);
+    push("status", "parent".to_owned(), None, Some(t.source.run_id));
+    push(
+        "run",
+        "parent".to_owned(),
+        Some(evidence.parent_run.rowid),
+        Some(evidence.parent_run.run_id),
+    );
+    push(
+        "event",
+        "parent".to_owned(),
+        Some(evidence.parent_event.rowid),
+        Some(evidence.parent_event.internal_id),
+    );
+    push(
+        "finish",
+        "finish".to_owned(),
+        Some(evidence.finish.rowid),
+        Some(evidence.finish.run_id),
+    );
+
+    for event in &evidence.generated_events {
+        let index = event.generated_index.ok_or(StoreError::InvalidSource)?;
+        push(
+            "event",
+            format!("generated:{index}"),
+            Some(event.rowid),
+            Some(event.internal_id),
+        );
+    }
+    for decision in &evidence.matches {
+        let MatchDisposition::Scheduled {
+            run_association,
+            outbox,
+            ..
+        } = &decision.disposition
+        else {
+            continue;
+        };
+        let role = format!(
+            "child:{}:{}",
+            decision.generated_index, decision.function_id
+        );
+        push("source", role.clone(), Some(outbox.id), None);
+        push("status", role.clone(), None, Some(run_association.run_id));
+        push(
+            "run",
+            role,
+            Some(run_association.rowid),
+            Some(run_association.run_id),
+        );
+    }
+    links.sort();
+    Ok(links)
+}
+
+async fn validate_terminal_links(
+    c: &mut SqliteConnection,
+    receipt_run_id: &[u8; 16],
+    terminal: &TerminalPayload,
+    evidence: &MatchEvidenceV1,
+) -> Result<(), StoreError> {
+    let expected = expected_terminal_links(terminal, evidence)?;
+    let rows = sqlx::query(
+        "SELECT kind, role, target_rowid, target_id,
+                typeof(target_rowid) AS target_rowid_type,
+                typeof(target_id) AS target_id_type
+         FROM native_terminal_links WHERE receipt_run_id = ? ORDER BY kind, role",
+    )
+    .bind(receipt_run_id.as_slice())
+    .fetch_all(&mut *c)
+    .await?;
+    let mut actual = Vec::with_capacity(rows.len());
+    for row in rows {
+        let kind: String = row.try_get("kind").map_err(|_| StoreError::InvalidSource)?;
+        let role: String = row.try_get("role").map_err(|_| StoreError::InvalidSource)?;
+        let target_rowid: Option<i64> = row
+            .try_get("target_rowid")
+            .map_err(|_| StoreError::InvalidSource)?;
+        let target_id: Option<Vec<u8>> = row
+            .try_get("target_id")
+            .map_err(|_| StoreError::InvalidSource)?;
+        let rowid_type: String = row
+            .try_get("target_rowid_type")
+            .map_err(|_| StoreError::InvalidSource)?;
+        let id_type: String = row
+            .try_get("target_id_type")
+            .map_err(|_| StoreError::InvalidSource)?;
+        if rowid_type
+            != if target_rowid.is_some() {
+                "integer"
+            } else {
+                "null"
+            }
+            || id_type != if target_id.is_some() { "blob" } else { "null" }
+            || target_id.as_ref().is_some_and(|id| id.len() != 16)
+        {
+            return Err(StoreError::InvalidSource);
+        }
+        actual.push(RetainedLink {
+            kind,
+            role,
+            target_rowid,
+            target_id,
+        });
+    }
+    if actual != expected {
+        return Err(StoreError::InvalidSource);
+    }
+    Ok(())
+}
+
+fn sqlite_type(row: &SqliteRow, column: &str) -> Result<String, StoreError> {
+    row.try_get(format!("{column}_type").as_str())
+        .map_err(|_| StoreError::InvalidSource)
+}
+
+fn required_text(row: &SqliteRow, column: &str) -> Result<String, StoreError> {
+    if sqlite_type(row, column)? != "text" {
+        return Err(StoreError::InvalidSource);
+    }
+    row.try_get(column).map_err(|_| StoreError::InvalidSource)
+}
+
+fn optional_text(row: &SqliteRow, column: &str) -> Result<Option<String>, StoreError> {
+    let value: Option<String> = row.try_get(column).map_err(|_| StoreError::InvalidSource)?;
+    if sqlite_type(row, column)? != if value.is_some() { "text" } else { "null" } {
+        return Err(StoreError::InvalidSource);
+    }
+    Ok(value)
+}
+
+fn required_id(row: &SqliteRow, column: &str) -> Result<[u8; 16], StoreError> {
+    if sqlite_type(row, column)? != "blob" {
+        return Err(StoreError::InvalidSource);
+    }
+    let value: Vec<u8> = row.try_get(column).map_err(|_| StoreError::InvalidSource)?;
+    value.try_into().map_err(|_| StoreError::InvalidSource)
+}
+
+fn optional_id(row: &SqliteRow, column: &str) -> Result<Option<[u8; 16]>, StoreError> {
+    let value: Option<Vec<u8>> = row.try_get(column).map_err(|_| StoreError::InvalidSource)?;
+    if sqlite_type(row, column)? != if value.is_some() { "blob" } else { "null" } {
+        return Err(StoreError::InvalidSource);
+    }
+    value
+        .map(|bytes| bytes.try_into().map_err(|_| StoreError::InvalidSource))
+        .transpose()
+}
+
+fn run_snapshot_from_row(row: &SqliteRow) -> Result<RunSnapshot, StoreError> {
+    let version_type = sqlite_type(row, "function_version")?;
+    if version_type != "integer" {
+        return Err(StoreError::InvalidSource);
+    }
+    let mut snapshot = RunSnapshot {
+        rowid: row
+            .try_get("rowid")
+            .map_err(|_| StoreError::InvalidSource)?,
+        run_id: required_id(row, "run_id")?,
+        run_started_at: required_text(row, "run_started_at")?,
+        function_id: required_text(row, "function_id")?,
+        function_version: row
+            .try_get("function_version")
+            .map_err(|_| StoreError::InvalidSource)?,
+        trigger_type: required_text(row, "trigger_type")?,
+        event_id: required_id(row, "event_id")?,
+        batch_id: optional_id(row, "batch_id")?,
+        original_run_id: optional_id(row, "original_run_id")?,
+        cron: optional_text(row, "cron")?,
+        workspace_id: required_text(row, "workspace_id")?,
+        original_row_json: String::new(),
+    };
+    snapshot.original_row_json = serde_json::json!([
+        snapshot.run_id,
+        snapshot.run_started_at,
+        snapshot.function_id,
+        snapshot.function_version,
+        snapshot.trigger_type,
+        snapshot.event_id,
+        snapshot.batch_id,
+        snapshot.original_run_id,
+        snapshot.cron,
+        snapshot.workspace_id
+    ])
+    .to_string();
+    Ok(snapshot)
+}
+
+fn same_run_snapshot(actual: &RunSnapshot, expected: &RunSnapshot) -> bool {
+    actual.rowid == expected.rowid
+        && actual.run_id == expected.run_id
+        && actual.run_started_at == expected.run_started_at
+        && actual.function_id == expected.function_id
+        && actual.function_version == expected.function_version
+        && actual.trigger_type == expected.trigger_type
+        && actual.event_id == expected.event_id
+        && actual.batch_id == expected.batch_id
+        && actual.original_run_id == expected.original_run_id
+        && actual.cron == expected.cron
+        && actual.workspace_id == expected.workspace_id
+        && actual.original_row_json == expected.original_row_json
+}
+
+fn event_snapshot_from_row(row: &SqliteRow) -> Result<EventSnapshot, StoreError> {
+    let mut snapshot = EventSnapshot {
+        rowid: row
+            .try_get("rowid")
+            .map_err(|_| StoreError::InvalidSource)?,
+        internal_id: required_id(row, "internal_id")?,
+        account_id: optional_text(row, "account_id")?,
+        workspace_id: optional_text(row, "workspace_id")?,
+        source: optional_text(row, "source")?,
+        source_id: optional_text(row, "source_id")?,
+        received_at: required_text(row, "received_at")?,
+        event_id: required_text(row, "event_id")?,
+        event_name: required_text(row, "event_name")?,
+        event_data: required_text(row, "event_data")?,
+        event_user: required_text(row, "event_user")?,
+        event_v: optional_text(row, "event_v")?,
+        event_ts: required_text(row, "event_ts")?,
+        original_row_json: String::new(),
+        generated_index: None,
+        publication_json: None,
+        delivery_event_json: None,
+    };
+    snapshot.original_row_json = serde_json::json!([
+        snapshot.internal_id,
+        snapshot.account_id,
+        snapshot.workspace_id,
+        snapshot.source,
+        snapshot.source_id,
+        snapshot.received_at,
+        snapshot.event_id,
+        snapshot.event_name,
+        snapshot.event_data,
+        snapshot.event_user,
+        snapshot.event_v,
+        snapshot.event_ts
+    ])
+    .to_string();
+    Ok(snapshot)
+}
+
+fn same_event_snapshot(actual: &EventSnapshot, expected: &EventSnapshot) -> bool {
+    actual.rowid == expected.rowid
+        && actual.internal_id == expected.internal_id
+        && actual.account_id == expected.account_id
+        && actual.workspace_id == expected.workspace_id
+        && actual.source == expected.source
+        && actual.source_id == expected.source_id
+        && actual.received_at == expected.received_at
+        && actual.event_id == expected.event_id
+        && actual.event_name == expected.event_name
+        && actual.event_data == expected.event_data
+        && actual.event_user == expected.event_user
+        && actual.event_v == expected.event_v
+        && actual.event_ts == expected.event_ts
+        && actual.original_row_json == expected.original_row_json
+}
+
+fn finish_snapshot_from_row(row: &SqliteRow) -> Result<FinishSnapshot, StoreError> {
+    if sqlite_type(row, "completed_step_count")? != "integer" {
+        return Err(StoreError::InvalidSource);
+    }
+    Ok(FinishSnapshot {
+        rowid: row
+            .try_get("rowid")
+            .map_err(|_| StoreError::InvalidSource)?,
+        run_id: required_id(row, "run_id")?,
+        status: required_text(row, "status")?,
+        completed_step_count: row
+            .try_get("completed_step_count")
+            .map_err(|_| StoreError::InvalidSource)?,
+        created_at: required_text(row, "created_at")?,
+        output: required_text(row, "output")?,
+    })
+}
+
+fn same_finish_snapshot(actual: &FinishSnapshot, expected: &FinishSnapshot) -> bool {
+    actual.rowid == expected.rowid
+        && actual.run_id == expected.run_id
+        && actual.status == expected.status
+        && actual.completed_step_count == expected.completed_step_count
+        && actual.created_at == expected.created_at
+        && actual.output == expected.output
+}
+
+async fn validate_terminal_snapshots(
+    c: &mut SqliteConnection,
+    receipt_run_id: &[u8; 16],
+    evidence: &MatchEvidenceV1,
+) -> Result<(), StoreError> {
+    let skipped_roles: HashSet<String> =
+        sqlx::query_scalar("SELECT role FROM native_terminal_skipped WHERE receipt_run_id = ?")
+            .bind(receipt_run_id.as_slice())
+            .fetch_all(&mut *c)
+            .await?
+            .into_iter()
+            .collect();
+
+    let mut expected_runs = vec![("parent".to_owned(), &evidence.parent_run)];
+    for decision in &evidence.matches {
+        if let MatchDisposition::Scheduled {
+            run_association, ..
+        } = &decision.disposition
+        {
+            expected_runs.push((
+                format!(
+                    "child:{}:{}",
+                    decision.generated_index, decision.function_id
+                ),
+                run_association,
+            ));
+        }
+    }
+    let wanted_rowids: Vec<i64> = expected_runs
+        .iter()
+        .filter(|(role, _)| !skipped_roles.contains(role))
+        .map(|(_, snapshot)| snapshot.rowid)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut actual_runs = HashMap::with_capacity(wanted_rowids.len());
+    for chunk in wanted_rowids.chunks(500) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT rowid, *, typeof(run_id) AS run_id_type,
+                    typeof(run_started_at) AS run_started_at_type,
+                    typeof(function_id) AS function_id_type,
+                    typeof(function_version) AS function_version_type,
+                    typeof(trigger_type) AS trigger_type_type,
+                    typeof(event_id) AS event_id_type,
+                    typeof(batch_id) AS batch_id_type,
+                    typeof(original_run_id) AS original_run_id_type,
+                    typeof(cron) AS cron_type,
+                    typeof(workspace_id) AS workspace_id_type
+             FROM function_runs WHERE rowid IN (",
+        );
+        for (index, rowid) in chunk.iter().enumerate() {
+            if index != 0 {
+                query.push(", ");
+            }
+            query.push_bind(*rowid);
+        }
+        query.push(")");
+        for row in query.build().fetch_all(&mut *c).await? {
+            let actual = run_snapshot_from_row(&row)?;
+            actual_runs.insert(actual.rowid, actual);
+        }
+    }
+    for (role, expected) in expected_runs {
+        if skipped_roles.contains(&role) {
+            continue;
+        }
+        let Some(actual) = actual_runs.get(&expected.rowid) else {
+            return Err(StoreError::InvalidSource);
+        };
+        if !same_run_snapshot(actual, expected) {
+            return Err(StoreError::InvalidSource);
+        }
+    }
+
+    let mut expected_events = vec![&evidence.parent_event];
+    expected_events.extend(evidence.generated_events.iter());
+    for expected in expected_events {
+        let row = sqlx::query(
+            "SELECT rowid, *, typeof(internal_id) AS internal_id_type,
+                    typeof(account_id) AS account_id_type,
+                    typeof(workspace_id) AS workspace_id_type,
+                    typeof(source) AS source_type,
+                    typeof(source_id) AS source_id_type,
+                    typeof(received_at) AS received_at_type,
+                    typeof(event_id) AS event_id_type,
+                    typeof(event_name) AS event_name_type,
+                    typeof(event_data) AS event_data_type,
+                    typeof(event_user) AS event_user_type,
+                    typeof(event_v) AS event_v_type,
+                    typeof(event_ts) AS event_ts_type
+             FROM events WHERE rowid = ?",
+        )
+        .bind(expected.rowid)
+        .fetch_optional(&mut *c)
+        .await?
+        .ok_or(StoreError::InvalidSource)?;
+        if !same_event_snapshot(&event_snapshot_from_row(&row)?, expected) {
+            return Err(StoreError::InvalidSource);
+        }
+    }
+
+    let row = sqlx::query(
+        "SELECT rowid, *, typeof(run_id) AS run_id_type,
+                typeof(status) AS status_type,
+                typeof(completed_step_count) AS completed_step_count_type,
+                typeof(created_at) AS created_at_type,
+                typeof(output) AS output_type
+         FROM function_finishes WHERE rowid = ?",
+    )
+    .bind(evidence.finish.rowid)
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or(StoreError::InvalidSource)?;
+    if !same_finish_snapshot(&finish_snapshot_from_row(&row)?, &evidence.finish) {
+        return Err(StoreError::InvalidSource);
+    }
+    Ok(())
+}
+
 // Explicit SQL/read profile for the COMPLETE retained decision set. This is
 // not an outer-operation escaping guarantee. The future sole T2 writer must
 // preflight bounded_bytes() before its atomic receipt/evidence commit; overflow
@@ -299,9 +735,11 @@ pub(crate) async fn load(
     {
         return Err(StoreError::UnsupportedSource);
     }
-    // Physical seal, both directions of typed links, full snapshots and the
-    // historical A-skipped exception are rechecked at the real read boundary.
-    let row=sqlx::query("SELECT f.payload, f.match_evidence FROM native_finalizations f JOIN native_terminal_anchors a ON a.run_id IS f.run_id AND a.receipt_rowid=f.rowid WHERE f.run_id=? AND a.sealed=1 AND a.legacy_unknown=0 AND NOT EXISTS(SELECT 1 FROM native_terminal_invalid_associations WHERE run_id=f.run_id) AND NOT EXISTS(SELECT 1 FROM native_terminal_invalid_snapshots x WHERE x.run_id=f.run_id AND NOT (x.kind='run' AND EXISTS(SELECT 1 FROM native_terminal_skipped d WHERE d.receipt_run_id=x.run_id AND d.role=x.role)))")
+    // Keep the receipt selection indexed by its parent run. The two global
+    // invalidity views expand every retained receipt before an outer run_id
+    // predicate, so equivalent per-run link and snapshot checks run below on
+    // this bounded row and its indexed physical dependencies.
+    let row=sqlx::query("SELECT f.payload, f.match_evidence FROM native_finalizations f JOIN native_terminal_anchors a ON a.run_id IS f.run_id AND a.receipt_rowid=f.rowid WHERE f.run_id=? AND a.sealed=1 AND a.legacy_unknown=0")
         .bind(parent.as_slice()).fetch_optional(&mut *c).await?.ok_or_else(bad)?;
     let missing_inventory:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_terminal_links l WHERE l.receipt_run_id=? AND ((l.target_rowid IS NOT NULL AND NOT (l.kind='run' AND EXISTS(SELECT 1 FROM native_terminal_skipped d WHERE d.receipt_run_id=l.receipt_run_id AND d.role=l.role AND d.run_rowid=l.target_rowid)) AND NOT EXISTS(SELECT 1 FROM native_terminal_inventory i WHERE i.kind=l.kind AND i.target_rowid=l.target_rowid)) OR (l.kind='status' AND NOT EXISTS(SELECT 1 FROM native_run_status n JOIN native_terminal_inventory i ON i.kind='status' AND i.target_rowid=n.rowid WHERE n.run_id IS l.target_id))))")
         .bind(parent.as_slice()).fetch_one(&mut *c).await?;
@@ -377,6 +815,8 @@ pub(crate) async fn load(
             .map_err(|_| bad())?;
     let terminal = TerminalPayload::from_bytes(raw.as_bytes(), &p.terminal_sha256, &binding)
         .map_err(|_| bad())?;
+    validate_terminal_links(c, &parent, &terminal, &evidence).await?;
+    validate_terminal_snapshots(c, &parent, &evidence).await?;
     let t = terminal.payload();
     let generated = t
         .generated_events

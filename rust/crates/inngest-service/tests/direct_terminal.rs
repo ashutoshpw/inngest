@@ -1198,6 +1198,89 @@ async fn generated_child_rejects_parent_owner_mismatch_before_native_effects() {
 }
 
 #[tokio::test]
+async fn generated_child_rejects_tampered_parent_link_before_native_effects() {
+    let (store, db, source, child_outbox_id, child_run_id) =
+        cancel_parent_with_generated_child().await;
+    sqlx::query("DROP TRIGGER native_terminal_link_update")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE native_terminal_links SET target_id = ?
+         WHERE receipt_run_id = ? AND kind = 'status' AND role = 'parent'",
+    )
+    .bind(vec![0_u8; 16])
+    .bind(ulid(&source.identity.run_id).as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let child_consumer = DirectScheduleConsumer::new(db.pool.clone(), connection);
+    let outcome = child_consumer.dispatch_next().await;
+    assert!(
+        matches!(
+            &outcome,
+            Ok(inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Blocked {
+                outbox_id
+            }) if *outbox_id == child_outbox_id
+        ) || outcome.is_err(),
+        "tampered parent link must stop child admission: {outcome:?}"
+    );
+    assert!(matches!(
+        state.load_state(&child_run_id).await,
+        Err(native_step_state::run_state::RunStateError::RunNotFound)
+    ));
+    assert!(
+        queue
+            .run_jobs(&child_run_id, &source.identity.env_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn generated_child_checks_only_its_parent_but_keeps_global_audit() {
+    let (store, db, source, child_outbox_id, child_run_id) =
+        cancel_parent_with_generated_child().await;
+    let unrelated = [0x99_u8; 16];
+    sqlx::query("INSERT INTO native_finalizations(run_id, payload) VALUES (?, 'not-json')")
+        .bind(unrelated.as_slice())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
+    let mut redis = store.connection().await;
+    redis::cmd("ZADD")
+        .arg("{queue}:direct:terminal:pending")
+        .arg(0)
+        .arg(&source.identity.run_id)
+        .query_async::<i64>(&mut redis)
+        .await
+        .unwrap();
+    assert!(
+        finalizer.recover_pending_page(8).await.is_err(),
+        "the global retention audit must still reject unrelated malformed storage"
+    );
+
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let child_consumer = DirectScheduleConsumer::new(db.pool.clone(), connection);
+    assert_eq!(
+        child_consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
+            outbox_id: child_outbox_id,
+        },
+        "run-scoped source admission must not expand an unrelated malformed receipt"
+    );
+    assert!(state.load_state(&child_run_id).await.is_ok());
+}
+
+#[tokio::test]
 async fn generated_child_rejects_tampered_parent_event_before_native_effects() {
     let (store, db, source, child_outbox_id, child_run_id) =
         cancel_parent_with_generated_child().await;
