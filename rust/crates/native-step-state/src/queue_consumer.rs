@@ -39,6 +39,8 @@ const MIN_WORKERS_FREE: usize = 5;
 const ROLE_LEASE: Duration = Duration::from_secs(10);
 /// Go `queue.PartitionLookahead`, in milliseconds.
 const PARTITION_LOOKAHEAD_MS: i64 = 1_000;
+/// Bound the time a leased future run waits to notice a durable cancel marker.
+const CANCEL_WAKE_POLL_MS: u64 = 250;
 /// Go `queue.PartitionRequeueExtension` and `PartitionRequeueMaxJitter`.
 const PARTITION_REQUEUE_MS: i64 = 30_000;
 const PARTITION_REQUEUE_JITTER_MS: i64 = 30_000;
@@ -557,8 +559,34 @@ where
         let mut running = JoinSet::new();
         let (inner, data, at_ms) = (self.clone(), item.data.clone(), item.at_ms);
         running.spawn(async move {
-            let early = u64::try_from(at_ms - now_ms()).unwrap_or(0);
-            tokio::time::sleep(Duration::from_millis(early)).await;
+            // Future items are the only jobs that can be held here. Check the
+            // durable run marker throughout the bounded wait so a cancellation
+            // arriving after the first read cannot leave this lease asleep to
+            // its original deadline. The loop ends at `at_ms` even if no
+            // marker arrives.
+            loop {
+                let early = u64::try_from(at_ms.saturating_sub(now_ms())).unwrap_or(0);
+                if early == 0 {
+                    break;
+                }
+                match inner
+                    .store
+                    .cancel_wake_requested(&data.identifier.run_id)
+                    .await
+                {
+                    Ok(true) => break,
+                    Ok(false) => {
+                        tokio::time::sleep(Duration::from_millis(early.min(CANCEL_WAKE_POLL_MS)))
+                            .await;
+                    }
+                    Err(error) => {
+                        return Err(RunError::new(
+                            Retry::Always,
+                            format!("native cancellation wake check failed: {error}"),
+                        ));
+                    }
+                }
+            }
             (inner.run)(info, data).await
         });
         let every = self.options.lease_duration / 2;

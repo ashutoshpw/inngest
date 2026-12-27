@@ -32,6 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use xxhash_rust::xxh64::Xxh64;
 
+pub mod direct_cancel;
 pub mod invoke_direct;
 
 /// Go `inngest.TriggerName`.

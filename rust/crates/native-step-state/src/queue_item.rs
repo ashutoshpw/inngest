@@ -18,6 +18,8 @@ pub const KIND_EDGE: &str = "edge";
 pub const KIND_EDGE_ERROR: &str = "edge-error";
 pub const KIND_SLEEP: &str = "sleep";
 pub const KIND_PAUSE: &str = "pause";
+/// Go queue.KindCancel, used by delayed start/finish timeout jobs.
+pub const KIND_CANCEL: &str = "cancel";
 
 pub const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 

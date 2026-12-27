@@ -207,6 +207,12 @@ impl QueueKeys {
     pub fn run_index(&self, run: &str) -> String {
         self.key(&format!("idx:run:{run}"))
     }
+    /// Native-only cancellation signal observed by queue consumers before
+    /// they sleep on an item's stored `at`. It leaves witnessed item bytes
+    /// untouched.
+    pub fn run_cancel_wake(&self, run: &str) -> String {
+        self.key(&format!("cancel-wake:{run}"))
+    }
     pub fn status(&self, status: &str, function: &str) -> String {
         self.key(&format!("queue:status:{function}:{status}"))
     }
@@ -496,6 +502,16 @@ where
             }
         }
         Ok(items)
+    }
+
+    /// Returns whether a native cancellation wake signal exists for this run.
+    pub async fn cancel_wake_requested(&self, run_id: &str) -> Result<bool, QueueError> {
+        let mut connection = self.connection.clone();
+        let present: bool = redis::cmd("EXISTS")
+            .arg(self.keys.run_cancel_wake(run_id))
+            .query_async(&mut connection)
+            .await?;
+        Ok(present)
     }
 
     /// Go `Lease`: takes the item off its ready queue until the returned lease
