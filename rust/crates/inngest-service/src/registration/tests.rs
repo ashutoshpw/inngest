@@ -92,3 +92,62 @@ fn registration_matches_the_go_fixtures() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn direct_mode_accepts_function_semaphores_without_changing_legacy_validation() {
+    let request = json!({
+        "v": "1",
+        "url": "http://localhost:3000/api/inngest",
+        "sdk": "js:v3.0.0",
+        "appName": "direct-concurrency-app",
+        "functions": [{
+            "id": "direct-concurrency-function",
+            "name": "Direct concurrency function",
+            "triggers": [{"event": "example/event"}],
+            "concurrency": {
+                "fn": [{"limit": 2, "key": "event.data.customer"}],
+                "step": []
+            },
+            "steps": {
+                "step": {
+                    "id": "step",
+                    "name": "step",
+                    "runtime": {"url": "http://localhost:3000/api/inngest"}
+                }
+            }
+        }]
+    });
+    let body = serde_json::to_vec(&request).unwrap();
+    let direct = parse_direct(&body).unwrap();
+    let direct_function = direct.functions.unwrap().remove(0);
+    assert_eq!(
+        direct_function.config["concurrency"],
+        json!({
+            "fn": [{
+                "limit": 2,
+                "key": "event.data.customer",
+                "id": crate::flow::xxhash36("event.data.customer")
+            }]
+        })
+    );
+
+    let legacy = parse(&body).unwrap();
+    assert!(
+        matches!(legacy.functions, Err(errors) if errors.iter().any(|e| e.contains("semaphores are not supported")))
+    );
+
+    for unsupported in [
+        json!({"step": [{"limit": 2, "key": "event.data.customer"}]}),
+        json!({
+            "fn": [{"limit": 2}],
+            "step": [{"limit": 1, "key": "event.data.customer"}]
+        }),
+        json!([{"limit": 2, "key": "event.data.customer"}]),
+    ] {
+        let mut unsupported_request = request.clone();
+        unsupported_request["functions"][0]["concurrency"] = unsupported;
+        let body = serde_json::to_vec(&unsupported_request).unwrap();
+        let direct = parse_direct(&body).unwrap();
+        assert!(matches!(direct.functions, Err(errors) if !errors.is_empty()));
+    }
+}

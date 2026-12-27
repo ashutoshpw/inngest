@@ -42,6 +42,8 @@ const DIRECT_KEYSPACE_PREFIX: &str = "rust-direct";
 const SESSION_LEASE_MS: i64 = 30_000;
 const SESSION_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 const SESSION_SQL_DEADLINE: Duration = Duration::from_secs(2);
+/// Go `constraintapi.ConcurrencyLimitRetryAfter`.
+const DIRECT_FN_CONCURRENCY_RETRY_MS: i64 = 2_000;
 const OWNER_SCAN_PAGE: i64 = 128;
 const TRACE_RECEIPT_RECOVERY_PAGE: usize = 16;
 
@@ -1019,12 +1021,18 @@ async fn direct_dispatch_loop(
                     connection.clone(),
                     keyspace.queue.clone(),
                 );
+            let fn_concurrency = crate::direct_fn_concurrency::DirectFnConcurrency::new(
+                pool.clone(),
+                connection.clone(),
+                keyspace.queue.clone(),
+            );
             let mut resumer = Resumer::new_direct(
                 pool.clone(),
                 schedule_config.clone(),
                 keyspace.queue.clone(),
             );
             let mut trace_receipt_after: Option<String> = None;
+            let mut fn_concurrency_cursor = 0;
 
             loop {
                 let mut reconnect = false;
@@ -1050,6 +1058,16 @@ async fn direct_dispatch_loop(
                 if let Err(error) = finalizer.recover_pending_page(64).await {
                     eprintln!("inngest-service: direct terminal recovery: {error}");
                     reconnect = true;
+                }
+                match fn_concurrency
+                    .recover_terminal_releases(&finalizer, fn_concurrency_cursor, 64)
+                    .await
+                {
+                    Ok((cursor, _)) => fn_concurrency_cursor = cursor,
+                    Err(error) => {
+                        eprintln!("inngest-service: direct function concurrency recovery: {error}");
+                        reconnect = true;
+                    }
                 }
                 match crate::run_trace::pending_trace_receipt_run_page(
                     &pool,
@@ -1144,6 +1162,11 @@ async fn direct_worker_loop(
                     connection.clone(),
                     keyspace.queue.clone(),
                 );
+            let fn_concurrency = crate::direct_fn_concurrency::DirectFnConcurrency::new(
+                pool.clone(),
+                connection.clone(),
+                keyspace.queue.clone(),
+            );
             let callback = {
                 let pool = pool.clone();
                 let keyspace = keyspace.clone();
@@ -1152,6 +1175,7 @@ async fn direct_worker_loop(
                     let keyspace = keyspace.clone();
                     let adapter = adapter.clone();
                     let finalizer = finalizer.clone();
+                    let fn_concurrency = fn_concurrency.clone();
                     let mut connection = connection.clone();
                     async move {
                         direct_worker_item(
@@ -1160,6 +1184,7 @@ async fn direct_worker_loop(
                             &mut connection,
                             &adapter,
                             &finalizer,
+                            &fn_concurrency,
                             info,
                             item,
                         )
@@ -1204,6 +1229,7 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
     finalizer: &crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer<
         C,
     >,
+    fn_concurrency: &crate::direct_fn_concurrency::DirectFnConcurrency<C>,
     info: native_step_state::queue_consumer::RunInfo,
     item: native_step_state::queue_item::Item,
 ) -> Result<(), native_step_state::queue_consumer::RunError> {
@@ -1238,54 +1264,127 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
         }
     }
 
-    if crate::executor::direct_cancel::finalize_claimed(pool, finalizer, &info, &item)
-        .await
-        .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
-        .is_some()
-    {
-        return Ok(());
+    // Cancel finalization is authorized by a consumed pause on a leased run
+    // item. KIND_PAUSE carries the timeout itself and must reach the adapter's
+    // timeout handler; direct_cancel::finalize_claimed deliberately rejects it.
+    if matches!(
+        item.kind.as_str(),
+        native_step_state::queue_item::KIND_START
+            | native_step_state::queue_item::KIND_EDGE
+            | native_step_state::queue_item::KIND_EDGE_ERROR
+            | native_step_state::queue_item::KIND_SLEEP
+    ) {
+        if let Some(result) =
+            crate::executor::direct_cancel::finalize_claimed(pool, finalizer, &info, &item)
+                .await
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
+        {
+            fn_concurrency
+                .release_after_terminal(&result.terminal)
+                .await
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+            return Ok(());
+        }
+    }
+
+    if item.kind == native_step_state::queue_item::KIND_START {
+        match fn_concurrency.acquire_claimed_start(&info, &item).await {
+            Ok(
+                crate::direct_fn_concurrency::AcquireOutcome::NoFunctionLimit
+                | crate::direct_fn_concurrency::AcquireOutcome::Acquired
+                | crate::direct_fn_concurrency::AcquireOutcome::AlreadyHeld,
+            ) => {}
+            Ok(crate::direct_fn_concurrency::AcquireOutcome::Limited) => {
+                let mut error = RunError::new(Retry::Always, "function concurrency limit reached");
+                error.retry_at_ms = Some(now_ms().saturating_add(DIRECT_FN_CONCURRENCY_RETRY_MS));
+                return Err(error);
+            }
+            Ok(crate::direct_fn_concurrency::AcquireOutcome::Terminal) => {
+                let result = finalizer
+                    .recover_run(&item.identifier.run_id)
+                    .await
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
+                    .ok_or_else(|| {
+                        RunError::new(
+                            Retry::Always,
+                            "terminal receipt disappeared during function concurrency admission",
+                        )
+                    })?;
+                fn_concurrency
+                    .release_after_terminal(&result.terminal)
+                    .await
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+                return Ok(());
+            }
+            Err(error) => {
+                let retry = if error.retries_without_attempt() {
+                    Retry::Always
+                } else {
+                    Retry::Attempts
+                };
+                return Err(RunError::new(retry, error.to_string()));
+            }
+        }
     }
 
     match adapter.handle(info.clone(), item.clone()).await? {
         crate::direct_worker::DirectRunOutcome::NoRequest
         | crate::direct_worker::DirectRunOutcome::Continued => Ok(()),
-        crate::direct_worker::DirectRunOutcome::Cancelled => finalizer
-            .finish_claimed(
-                &info,
-                &item,
-                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Cancelled,
-            )
-            .await
-            .map(|_| ())
-            .map_err(|error| RunError::new(Retry::Always, error.to_string())),
+        crate::direct_worker::DirectRunOutcome::Cancelled => finish_direct_terminal(
+            finalizer,
+            fn_concurrency,
+            &info,
+            &item,
+            crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Cancelled,
+        )
+        .await,
         crate::direct_worker::DirectRunOutcome::Completed { output, .. } => {
             let output = terminal_output(output)?;
-            finalizer
-                .finish_claimed(
-                    &info,
-                    &item,
-                    crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Completed(output),
-                )
-                .await
-                .map(|_| ())
-                .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+            finish_direct_terminal(
+                finalizer,
+                fn_concurrency,
+                &info,
+                &item,
+                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Completed(output),
+            )
+            .await
         }
         crate::direct_worker::DirectRunOutcome::Failed { failure, .. } => {
             let (output, error_json) = terminal_failure(&failure);
-            finalizer
-                .finish_claimed(
-                    &info,
-                    &item,
-                    crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Failed {
-                        output,
-                        error_json,
-                    },
-                )
-                .await
-                .map(|_| ())
-                .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+            finish_direct_terminal(
+                finalizer,
+                fn_concurrency,
+                &info,
+                &item,
+                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Failed {
+                    output,
+                    error_json,
+                },
+            )
+            .await
         }
     }
+}
+
+async fn finish_direct_terminal<C: redis::aio::ConnectionLike + Clone + Send + Sync>(
+    finalizer: &crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer<
+        C,
+    >,
+    fn_concurrency: &crate::direct_fn_concurrency::DirectFnConcurrency<C>,
+    info: &native_step_state::queue_consumer::RunInfo,
+    item: &native_step_state::queue_item::Item,
+    end: crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd,
+) -> Result<(), native_step_state::queue_consumer::RunError> {
+    use native_step_state::queue_consumer::{Retry, RunError};
+    let result = finalizer
+        .finish_claimed(info, item, end)
+        .await
+        .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+    fn_concurrency
+        .release_after_terminal(&result.terminal)
+        .await
+        .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+    Ok(())
 }
 
 fn terminal_output(

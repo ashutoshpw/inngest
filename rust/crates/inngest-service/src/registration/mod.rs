@@ -158,6 +158,16 @@ fn text<'a>(object: &'a Map<String, Value>, field: &str) -> &'a str {
 
 /// Decodes and validates a registration request body.
 pub(crate) fn parse(body: &[u8]) -> Result<ParsedRegistration, Rejection> {
+    parse_with_mode(body, false)
+}
+
+/// Direct mode can enforce the new function-scoped semaphore shape. The
+/// legacy parser remains byte-for-byte on its existing step-concurrency path.
+pub(crate) fn parse_direct(body: &[u8]) -> Result<ParsedRegistration, Rejection> {
+    parse_with_mode(body, true)
+}
+
+fn parse_with_mode(body: &[u8], direct: bool) -> Result<ParsedRegistration, Rejection> {
     // As Go's decoder, only the first JSON value of the body is read.
     let invalid = Rejection::Decode;
     let raw: Box<RawValue> = serde_json::Deserializer::from_slice(body)
@@ -192,7 +202,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<ParsedRegistration, Rejection> {
         .flatten()
         .filter_map(Value::as_object)
     {
-        match parse_function(function) {
+        match parse_function(function, direct) {
             Ok(function) => {
                 // Go's unique (app, slug) index refuses the second one.
                 if !slugs.insert(function.slug.clone()) {
@@ -308,7 +318,10 @@ fn batch_config(conf: &Value) -> Result<Value, String> {
 }
 
 /// Go `SDKFunction.Function` then `Function.Validate`.
-fn parse_function(function: &Map<String, Value>) -> Result<ParsedFunction, Vec<String>> {
+fn parse_function(
+    function: &Map<String, Value>,
+    direct: bool,
+) -> Result<ParsedFunction, Vec<String>> {
     let name = text(function, "name");
     let slug = match text(function, "id") {
         "" => slug::make(name),
@@ -365,7 +378,13 @@ fn parse_function(function: &Map<String, Value>) -> Result<ParsedFunction, Vec<S
     };
     keep(
         "concurrency",
-        flow::parse_concurrency(function.get("concurrency")),
+        if direct {
+            crate::direct_fn_concurrency::parse_registration_concurrency(
+                function.get("concurrency"),
+            )
+        } else {
+            flow::parse_concurrency(function.get("concurrency"))
+        },
     );
     keep("batchEvents", batch::parse(batch_events.as_ref()));
     let priority = flow::parse_priority(function.get("priority"));

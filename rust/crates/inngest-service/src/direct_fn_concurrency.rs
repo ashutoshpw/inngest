@@ -1,0 +1,2170 @@
+//! Durable function-scoped semaphore holds for the isolated direct worker.
+//!
+//! Go attaches function concurrency to the start queue item and releases it
+//! only when the run finishes. This module keeps the equivalent hold in one
+//! direct keyspace hash, with a run record that makes acquire/release replay
+//! safe. Direct-mode registration, start admission and terminal recovery all
+//! use this owner; the legacy scheduler does not.
+
+use native_step_state::{
+    queue_consumer::RunInfo,
+    queue_item::{Item, KIND_START},
+    queue_store::{QueueKeys, QueueStore},
+    schedule::ScheduleSource,
+    terminal::TerminalPayload,
+};
+use redis::{Script, aio::ConnectionLike};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+use ulid::Ulid;
+
+const MAX_FUNCTION_SEMAPHORES: usize = 8;
+const MAX_CAPACITY: i64 = i32::MAX as i64;
+const MAX_CONFIG_VERSION: i64 = (1_i64 << 53) - 1;
+const MAX_RECOVERY_SCAN: usize = 64;
+const MAX_RECORD_BYTES: usize = 16 * 1024;
+
+static SET_CAPACITIES: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("direct_fn_concurrency_capacities.lua")));
+static ACQUIRE: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("direct_fn_concurrency_acquire.lua")));
+static RELEASE: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("direct_fn_concurrency_release.lua")));
+
+#[derive(Debug)]
+pub(crate) enum DirectFnConcurrencyError {
+    Invalid(&'static str),
+    Sql(sqlx::Error),
+    RetainedSource(crate::operation_store::StoreError),
+    Retryable(&'static str),
+    Redis(redis::RedisError),
+    Script(String),
+    Injected(DirectFnConcurrencyFaultPoint),
+}
+
+impl std::fmt::Display for DirectFnConcurrencyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => formatter.write_str(message),
+            Self::Sql(error) => write!(formatter, "direct function concurrency SQL: {error}"),
+            Self::RetainedSource(error) => {
+                write!(formatter, "direct function concurrency source: {error}")
+            }
+            Self::Retryable(message) => formatter.write_str(message),
+            Self::Redis(error) => write!(formatter, "direct function concurrency Valkey: {error}"),
+            Self::Script(message) => write!(formatter, "direct function concurrency: {message}"),
+            Self::Injected(point) => {
+                write!(formatter, "injected function concurrency fault: {point:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DirectFnConcurrencyError {}
+
+impl DirectFnConcurrencyError {
+    pub(crate) fn retries_without_attempt(&self) -> bool {
+        matches!(
+            self,
+            Self::Sql(_)
+                | Self::RetainedSource(crate::operation_store::StoreError::Sqlite(_))
+                | Self::Retryable(_)
+                | Self::Redis(_)
+                | Self::Injected(_)
+        )
+    }
+}
+
+impl From<sqlx::Error> for DirectFnConcurrencyError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+impl From<redis::RedisError> for DirectFnConcurrencyError {
+    fn from(error: redis::RedisError) -> Self {
+        Self::Redis(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum DirectFnConcurrencyFaultPoint {
+    AfterAcquireWrite = 1,
+    AfterReleaseWrite = 2,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DirectFnConcurrencyFaults(Arc<AtomicU8>);
+
+impl DirectFnConcurrencyFaults {
+    #[cfg(test)]
+    pub(crate) fn fail_once(&self, point: DirectFnConcurrencyFaultPoint) {
+        self.0.store(point as u8, Ordering::SeqCst);
+    }
+
+    fn take(&self, point: DirectFnConcurrencyFaultPoint) -> bool {
+        self.0
+            .compare_exchange(point as u8, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AcquireOutcome {
+    NoFunctionLimit,
+    Acquired,
+    AlreadyHeld,
+    Limited,
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReleaseOutcome {
+    Released,
+    AlreadyReleased,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Bucket {
+    usage: String,
+    capacity: String,
+    limit: i64,
+    weight: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct RunHold {
+    version: u8,
+    account_id: String,
+    function_id: String,
+    buckets: Vec<Bucket>,
+}
+
+#[derive(Clone, Debug)]
+struct FunctionLimit {
+    limit: i64,
+    sem_id: String,
+    evaluated_key_hash: String,
+}
+
+#[derive(Clone, Debug)]
+struct FunctionLimitSpec {
+    limit: i64,
+    sem_id: String,
+    key_expression: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct CapacityEntry {
+    field: String,
+    limit: i64,
+}
+
+/// A constructed, inactive native function-concurrency owner. It shares the
+/// direct queue's Redis cluster tag, while SQL still binds each acquired run
+/// to its exact direct schedule owner and retained source.
+#[derive(Clone)]
+pub(crate) struct DirectFnConcurrency<C> {
+    pool: SqlitePool,
+    connection: C,
+    queue_keys: QueueKeys,
+    faults: DirectFnConcurrencyFaults,
+}
+
+impl<C> DirectFnConcurrency<C>
+where
+    C: ConnectionLike + Clone + Send + Sync,
+{
+    pub(crate) fn new(pool: SqlitePool, connection: C, queue_keys: QueueKeys) -> Self {
+        Self {
+            pool,
+            connection,
+            queue_keys,
+            faults: DirectFnConcurrencyFaults::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_faults(mut self, faults: DirectFnConcurrencyFaults) -> Self {
+        self.faults = faults;
+        self
+    }
+
+    /// Synchronizes the fn-scoped capacities from the just-stored function
+    /// registration. A start claim will fail closed until this exact capacity
+    /// is present in the direct Redis namespace.
+    pub(crate) async fn sync_registration(
+        &self,
+        account_id: &str,
+        function_id: &str,
+        version: i64,
+        config: &Value,
+    ) -> Result<(), DirectFnConcurrencyError> {
+        if !(0..=MAX_CONFIG_VERSION).contains(&version) {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "direct fn concurrency registration version is invalid",
+            ));
+        }
+        let limits = parse_function_limit_specs(function_id, config)?;
+        let entries = limits
+            .iter()
+            .map(|limit| CapacityEntry {
+                field: capacity_field(account_id, &limit.sem_id),
+                limit: limit.limit,
+            })
+            .collect::<Vec<_>>();
+        self.set_capacities(account_id, function_id, version, &entries)
+            .await
+    }
+
+    /// Acquires the current registered fn semaphore for one live `start` item.
+    /// The SQL check is a source/tenant/direct-owner fence; the Valkey script
+    /// then atomically checks every bucket and writes the per-run hold.
+    pub(crate) async fn acquire_claimed_start(
+        &self,
+        info: &RunInfo,
+        item: &Item,
+    ) -> Result<AcquireOutcome, DirectFnConcurrencyError> {
+        if item.kind != KIND_START {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "function concurrency applies only to a start item",
+            ));
+        }
+        self.verify_claim(info, item).await?;
+        let run = Ulid::from_string(&item.identifier.run_id)
+            .map_err(|_| DirectFnConcurrencyError::Invalid("start item run ID is malformed"))?;
+        if self.has_terminal_receipt(&item.identifier.run_id).await? {
+            return Ok(AcquireOutcome::Terminal);
+        }
+        let (source, config) = match self.load_direct_run(run.to_bytes(), item).await {
+            Ok(loaded) => loaded,
+            Err(error @ DirectFnConcurrencyError::Invalid("start item run is not active")) => {
+                // A different queue item may have finalized this run after the
+                // first receipt check. Recheck the receipt before classifying
+                // the stale start as a policy failure.
+                if self.has_terminal_receipt(&item.identifier.run_id).await? {
+                    return Ok(AcquireOutcome::Terminal);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let event = source
+            .event()
+            .map_err(|_| DirectFnConcurrencyError::Invalid("retained trigger event is invalid"))?;
+        let limits = function_limits_for_event(&source.identity().function_id, &config, &event)?;
+        let version = config
+            .get("fv")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| i64::from(source.function().version));
+        self.sync_registration(
+            &source.identity().account_id,
+            &source.identity().function_id,
+            version,
+            &config,
+        )
+        .await?;
+        if limits.is_empty() {
+            return Ok(AcquireOutcome::NoFunctionLimit);
+        }
+        let buckets = limits
+            .iter()
+            .map(|limit| Bucket {
+                usage: usage_field(
+                    &source.identity().account_id,
+                    &limit.sem_id,
+                    &limit.evaluated_key_hash,
+                ),
+                capacity: capacity_field(&source.identity().account_id, &limit.sem_id),
+                limit: limit.limit,
+                weight: 1,
+            })
+            .collect();
+        let record = normalized_hold(
+            &source.identity().account_id,
+            &source.identity().function_id,
+            buckets,
+        )?;
+        self.acquire_record(&source.identity().run_id, &record)
+            .await
+    }
+
+    /// Releases the run's fn hold after its durable terminal receipt and SQL
+    /// projection have both succeeded. The terminal receipt is checked again
+    /// in Lua, so a caller cannot release a still-running run by mistake.
+    pub(crate) async fn release_after_terminal(
+        &self,
+        terminal: &TerminalPayload,
+    ) -> Result<ReleaseOutcome, DirectFnConcurrencyError> {
+        let payload = terminal.payload();
+        let run_id = crate::intake::ulid_string(&payload.source.run_id);
+        let source = ScheduleSource::from_bytes(payload.source.source_payload.as_bytes())
+            .map_err(|_| DirectFnConcurrencyError::Invalid("terminal source is malformed"))?;
+        if source.identity().run_id != run_id
+            || source.identity().function_id.is_empty()
+            || source.identity().account_id.is_empty()
+            || source.identity().env_id.is_empty()
+        {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "terminal source identity is invalid",
+            ));
+        }
+        let outbox_id = match payload.source.authority {
+            native_step_state::operation::SourceAuthority::Schedule { outbox_id } => outbox_id,
+            native_step_state::operation::SourceAuthority::Adoption { .. } => {
+                return Err(DirectFnConcurrencyError::Invalid(
+                    "terminal source has no schedule owner",
+                ));
+            }
+        };
+        self.verify_terminal_projection(terminal, &source, outbox_id)
+            .await?;
+        self.release_record(
+            &run_id,
+            &source.identity().account_id,
+            &source.identity().function_id,
+            terminal.as_bytes(),
+        )
+        .await
+    }
+
+    /// Reconcile terminal receipts for held runs after queue callback recovery
+    /// has left the normal path. The HSCAN request is bounded by `limit`; its
+    /// cursor is retained by the caller until Valkey wraps back to zero.
+    pub(crate) async fn recover_terminal_releases(
+        &self,
+        finalizer: &crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer<C>,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<(u64, usize), DirectFnConcurrencyError> {
+        if !(1..=MAX_RECOVERY_SCAN).contains(&limit) {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "direct function concurrency recovery page is outside its bound",
+            ));
+        }
+        let mut connection = self.connection.clone();
+        let (next_cursor, fields): (u64, Vec<(String, String)>) = redis::cmd("HSCAN")
+            .arg(self.state_key())
+            .arg(cursor)
+            .arg("MATCH")
+            .arg("run:*")
+            .arg("COUNT")
+            .arg(limit as i64)
+            .query_async(&mut connection)
+            .await?;
+
+        let mut released = 0;
+        for (field, _hold) in fields {
+            let Some(run_id) = field.strip_prefix("run:") else {
+                continue;
+            };
+            if Ulid::from_string(run_id).is_err() {
+                eprintln!(
+                    "inngest-service: skip malformed direct fn concurrency run field during terminal recovery"
+                );
+                continue;
+            }
+            let mut connection = self.connection.clone();
+            let receipt: Option<Vec<u8>> = redis::cmd("HGET")
+                .arg(self.terminal_receipts_key())
+                .arg(run_id)
+                .query_async(&mut connection)
+                .await?;
+            if receipt.is_none() {
+                continue;
+            }
+
+            let terminal = match finalizer.recover_run(run_id).await {
+                Ok(Some(result)) => result.terminal,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!(
+                        "inngest-service: run {run_id}: recover terminal before function concurrency release: {error}"
+                    );
+                    continue;
+                }
+            };
+            match self.release_after_terminal(&terminal).await {
+                Ok(ReleaseOutcome::Released | ReleaseOutcome::AlreadyReleased) => released += 1,
+                Err(error) => {
+                    eprintln!(
+                        "inngest-service: run {run_id}: reconcile function concurrency release: {error}"
+                    );
+                }
+            }
+        }
+        Ok((next_cursor, released))
+    }
+
+    async fn release_record(
+        &self,
+        run_id: &str,
+        account_id: &str,
+        function_id: &str,
+        terminal_bytes: &[u8],
+    ) -> Result<ReleaseOutcome, DirectFnConcurrencyError> {
+        Ulid::from_string(run_id)
+            .map_err(|_| DirectFnConcurrencyError::Invalid("terminal run ID is malformed"))?;
+        let mut connection = self.connection.clone();
+        let result: String = RELEASE
+            .key(self.state_key())
+            .key(self.terminal_receipts_key())
+            .arg(run_field(run_id))
+            .arg(run_id)
+            .arg(account_id)
+            .arg(function_id)
+            .arg(terminal_bytes)
+            .invoke_async(&mut connection)
+            .await?;
+        let outcome = match result.as_str() {
+            "RELEASED" => ReleaseOutcome::Released,
+            "ALREADY_RELEASED" => ReleaseOutcome::AlreadyReleased,
+            "NOT_TERMINAL" => {
+                return Err(DirectFnConcurrencyError::Script(
+                    "terminal receipt is missing at release".into(),
+                ));
+            }
+            "BINDING_MISMATCH" => {
+                return Err(DirectFnConcurrencyError::Script(
+                    "terminal release does not match the held run".into(),
+                ));
+            }
+            "TERMINAL_RECEIPT_MISMATCH" => {
+                return Err(DirectFnConcurrencyError::Script(
+                    "terminal release receipt bytes changed".into(),
+                ));
+            }
+            _ => {
+                return Err(DirectFnConcurrencyError::Script(
+                    "release script returned an unknown result".into(),
+                ));
+            }
+        };
+        if outcome == ReleaseOutcome::Released
+            && self
+                .faults
+                .take(DirectFnConcurrencyFaultPoint::AfterReleaseWrite)
+        {
+            return Err(DirectFnConcurrencyError::Injected(
+                DirectFnConcurrencyFaultPoint::AfterReleaseWrite,
+            ));
+        }
+        Ok(outcome)
+    }
+
+    async fn has_terminal_receipt(&self, run_id: &str) -> Result<bool, DirectFnConcurrencyError> {
+        Ulid::from_string(run_id)
+            .map_err(|_| DirectFnConcurrencyError::Invalid("terminal run ID is malformed"))?;
+        let mut connection = self.connection.clone();
+        let exists: i64 = redis::cmd("HEXISTS")
+            .arg(self.terminal_receipts_key())
+            .arg(run_id)
+            .query_async(&mut connection)
+            .await?;
+        Ok(exists == 1)
+    }
+
+    async fn verify_terminal_projection(
+        &self,
+        terminal: &TerminalPayload,
+        source: &ScheduleSource,
+        outbox_id: i64,
+    ) -> Result<(), DirectFnConcurrencyError> {
+        let payload = terminal.payload();
+        if outbox_id <= 0
+            || source.identity().run_id != crate::intake::ulid_string(&payload.source.run_id)
+            || source.identity().account_id.is_empty()
+            || source.identity().env_id.is_empty()
+        {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "terminal source binding is invalid",
+            ));
+        }
+        let mut connection = self.pool.acquire().await?;
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+        let retained =
+            crate::operation_store::retained_source_in(&mut transaction, payload.source.run_id)
+                .await
+                .map_err(DirectFnConcurrencyError::RetainedSource)?;
+        let retained_source_bytes = retained.source.to_bytes().map_err(|_| {
+            DirectFnConcurrencyError::Invalid("retained terminal source is invalid")
+        })?;
+        let source_bytes = source
+            .to_bytes()
+            .map_err(|_| DirectFnConcurrencyError::Invalid("terminal source is invalid"))?;
+        if retained.facts != payload.source || retained_source_bytes != source_bytes {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "terminal source differs from its retained schedule",
+            ));
+        }
+        let native_status = payload.status.native_status();
+        let source_event_id = Ulid::from_string(source.internal_event_id())
+            .map_err(|_| DirectFnConcurrencyError::Invalid("terminal event ID is malformed"))?
+            .to_bytes();
+        // Owner keys are canonical ULID text; run-state tables store the same
+        // identity as its 16-byte ULID encoding, so bind both forms explicitly.
+        let projected: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM native_run_owners ro
+                 JOIN native_outbox o ON o.id = ro.outbox_id
+                 JOIN native_run_status n ON n.run_id = ?
+                 JOIN function_runs fr ON fr.run_id = n.run_id AND fr.function_id = n.function_id
+                 JOIN functions f ON f.id = n.function_id
+                 JOIN native_finalizations nf ON nf.run_id = n.run_id
+                 JOIN function_finishes ff ON ff.run_id = n.run_id
+                 WHERE ro.run_id = ? AND ro.outbox_id = ? AND ro.owner = 'direct'
+                   AND o.kind = 'schedule_run' AND o.payload = ?
+                   AND o.account_id = ? AND o.workspace_id = ?
+                   AND n.function_id = ? AND n.status = ?
+                   AND n.event_internal_id = ?
+                   AND fr.workspace_id = ? AND fr.event_id = n.event_internal_id
+                   AND f.app_id = ?
+                   AND nf.payload = ? AND nf.match_evidence IS NOT NULL
+                   AND ff.status = ?
+             )",
+        )
+        .bind(payload.source.run_id.as_slice())
+        .bind(crate::intake::ulid_string(&payload.source.run_id))
+        .bind(outbox_id)
+        .bind(&payload.source.source_payload)
+        .bind(&source.identity().account_id)
+        .bind(&source.identity().env_id)
+        .bind(&source.identity().function_id)
+        .bind(native_status)
+        .bind(source_event_id.as_slice())
+        .bind(&source.identity().env_id)
+        .bind(&source.identity().app_id)
+        .bind(
+            std::str::from_utf8(terminal.as_bytes())
+                .map_err(|_| DirectFnConcurrencyError::Invalid("terminal payload is not UTF-8"))?,
+        )
+        .bind(payload.status.as_str())
+        .fetch_one(&mut *transaction)
+        .await?;
+        if projected != 1 {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "terminal projection does not match the direct run binding",
+            ));
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn acquire_record(
+        &self,
+        run_id: &str,
+        record: &RunHold,
+    ) -> Result<AcquireOutcome, DirectFnConcurrencyError> {
+        let json = serde_json::to_string(record)
+            .map_err(|_| DirectFnConcurrencyError::Invalid("run hold could not be encoded"))?;
+        if json.len() > MAX_RECORD_BYTES {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "run hold exceeds its storage bound",
+            ));
+        }
+        let mut connection = self.connection.clone();
+        let result: String = ACQUIRE
+            .key(self.state_key())
+            .key(self.terminal_receipts_key())
+            .arg(run_field(run_id))
+            .arg(run_id)
+            .arg(json)
+            .invoke_async(&mut connection)
+            .await?;
+        let outcome = match result.as_str() {
+            "ACQUIRED" => AcquireOutcome::Acquired,
+            "ALREADY_HELD" => AcquireOutcome::AlreadyHeld,
+            "LIMITED" => AcquireOutcome::Limited,
+            "TERMINAL" => AcquireOutcome::Terminal,
+            "CAPACITY_MISMATCH" => {
+                return Err(DirectFnConcurrencyError::Retryable(
+                    "registered function capacity is not synchronized",
+                ));
+            }
+            "RUN_BINDING_MISMATCH" => {
+                return Err(DirectFnConcurrencyError::Script(
+                    "run already has a different function concurrency binding".into(),
+                ));
+            }
+            "INVALID_RECORD" => {
+                return Err(DirectFnConcurrencyError::Script(
+                    "stored function concurrency state is malformed".into(),
+                ));
+            }
+            _ => {
+                return Err(DirectFnConcurrencyError::Script(
+                    "acquire script returned an unknown result".into(),
+                ));
+            }
+        };
+        if outcome == AcquireOutcome::Acquired
+            && self
+                .faults
+                .take(DirectFnConcurrencyFaultPoint::AfterAcquireWrite)
+        {
+            return Err(DirectFnConcurrencyError::Injected(
+                DirectFnConcurrencyFaultPoint::AfterAcquireWrite,
+            ));
+        }
+        Ok(outcome)
+    }
+
+    async fn set_capacities(
+        &self,
+        account_id: &str,
+        function_id: &str,
+        version: i64,
+        entries: &[CapacityEntry],
+    ) -> Result<(), DirectFnConcurrencyError> {
+        if account_id.is_empty()
+            || function_id.is_empty()
+            || entries.len() > MAX_FUNCTION_SEMAPHORES
+        {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "direct fn concurrency registration is invalid",
+            ));
+        }
+        let bytes = serde_json::to_string(entries)
+            .map_err(|_| DirectFnConcurrencyError::Invalid("capacities could not be encoded"))?;
+        let mut connection = self.connection.clone();
+        let result: String = SET_CAPACITIES
+            .key(self.state_key())
+            .arg(config_field(account_id, function_id))
+            .arg(bytes)
+            .arg(version)
+            .invoke_async(&mut connection)
+            .await?;
+        match result.as_str() {
+            "OK" => Ok(()),
+            "STALE" => Err(DirectFnConcurrencyError::Retryable(
+                "function concurrency registration changed during admission",
+            )),
+            "CONFLICT" => Err(DirectFnConcurrencyError::Script(
+                "function concurrency registration version has conflicting capacities".into(),
+            )),
+            "CORRUPT_REGISTRATION" => Err(DirectFnConcurrencyError::Script(
+                "stored function concurrency registration is malformed".into(),
+            )),
+            _ => Err(DirectFnConcurrencyError::Script(
+                "capacity script returned an unknown result".into(),
+            )),
+        }
+    }
+
+    async fn load_direct_run(
+        &self,
+        run: [u8; 16],
+        item: &Item,
+    ) -> Result<(ScheduleSource, Value), DirectFnConcurrencyError> {
+        let mut connection = self.pool.acquire().await?;
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+        let retained = crate::operation_store::retained_source_in(&mut transaction, run)
+            .await
+            .map_err(DirectFnConcurrencyError::RetainedSource)?;
+        let source = &retained.source;
+        let outbox_id = match retained.facts.authority {
+            native_step_state::operation::SourceAuthority::Schedule { outbox_id } => outbox_id,
+            native_step_state::operation::SourceAuthority::Adoption { .. } => {
+                return Err(DirectFnConcurrencyError::Invalid(
+                    "direct fn concurrency requires a schedule source",
+                ));
+            }
+        };
+        if source.identity().run_id != item.identifier.run_id
+            || source.identity().function_id != item.identifier.function_id
+            || source.identity().account_id != item.identifier.account_id
+            || source.identity().env_id != item.env_id
+            || source.identity().app_id != item.identifier.app_id
+            || source.function().version as i64 != item.identifier.function_version
+            || source.internal_event_id() != &item.identifier.event_id
+        {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "start item does not match its retained schedule source",
+            ));
+        }
+        if !direct_owner_in(
+            &mut transaction,
+            &source.identity().run_id,
+            outbox_id,
+            &source.identity().account_id,
+            &source.identity().env_id,
+        )
+        .await?
+        {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "start item has no matching direct schedule owner",
+            ));
+        }
+        let active: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM native_run_status n
+                 WHERE n.run_id = ? AND n.function_id = ?
+                   AND n.status IN ('queued', 'running') AND n.blocked_reason IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM native_finalizations t WHERE t.run_id = n.run_id)
+                   AND NOT EXISTS(SELECT 1 FROM function_finishes f WHERE f.run_id = n.run_id)
+             )",
+        )
+        .bind(run.as_slice())
+        .bind(&source.identity().function_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if active != 1 {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "start item run is not active",
+            ));
+        }
+        let row = sqlx::query("SELECT config, app_id FROM functions WHERE id = ?")
+            .bind(&source.identity().function_id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(DirectFnConcurrencyError::Invalid(
+                "direct function registration is missing",
+            ))?;
+        let config: String = row.try_get("config")?;
+        let app_id: Option<String> = row.try_get("app_id")?;
+        if app_id.as_deref() != Some(source.identity().app_id.as_str()) {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "direct function registration app does not match the run source",
+            ));
+        }
+        let config: Value = serde_json::from_str(&config).map_err(|_| {
+            DirectFnConcurrencyError::Invalid("registered function config is invalid")
+        })?;
+        transaction.commit().await?;
+        Ok((source.clone(), config))
+    }
+
+    async fn verify_claim(
+        &self,
+        info: &RunInfo,
+        item: &Item,
+    ) -> Result<(), DirectFnConcurrencyError> {
+        let before = info
+            .current_lease_id()
+            .await
+            .ok_or(DirectFnConcurrencyError::Invalid(
+                "start item has no current lease",
+            ))?;
+        let queue = QueueStore::new(self.connection.clone(), self.queue_keys.clone());
+        let stored = queue
+            .load(&info.job_id)
+            .await
+            .map_err(|_| DirectFnConcurrencyError::Invalid("start item queue lease is missing"))?;
+        let after = info
+            .current_lease_id()
+            .await
+            .ok_or(DirectFnConcurrencyError::Invalid(
+                "start item lease was lost",
+            ))?;
+        let now_ms = now_ms();
+        if before != after
+            || stored.id != info.job_id
+            || stored.generation_id != info.generation_id
+            || stored.lease_id.as_deref() != Some(after.as_str())
+            || !stored.is_leased(now_ms)
+            || serde_json::to_value(&stored.data).ok() != serde_json::to_value(item).ok()
+        {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "start item queue claim changed before concurrency admission",
+            ));
+        }
+        Ok(())
+    }
+
+    fn state_key(&self) -> String {
+        format!("{{{}}}:direct:fn-concurrency", self.queue_keys.prefix)
+    }
+
+    fn terminal_receipts_key(&self) -> String {
+        format!("{{{}}}:direct:terminal:receipts", self.queue_keys.prefix)
+    }
+}
+
+async fn direct_owner_in(
+    connection: &mut SqliteConnection,
+    run_id: &str,
+    outbox_id: i64,
+    account_id: &str,
+    workspace_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let matches: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM native_run_owners ro
+             JOIN native_outbox o ON o.id = ro.outbox_id
+             WHERE ro.run_id = ? AND ro.outbox_id = ? AND ro.owner = 'direct'
+               AND o.kind = 'schedule_run' AND o.account_id = ? AND o.workspace_id = ?
+         )",
+    )
+    .bind(run_id)
+    .bind(outbox_id)
+    .bind(account_id)
+    .bind(workspace_id)
+    .fetch_one(connection)
+    .await?;
+    Ok(matches == 1)
+}
+
+fn parse_function_limit_specs(
+    function_id: &str,
+    config: &Value,
+) -> Result<Vec<FunctionLimitSpec>, DirectFnConcurrencyError> {
+    let Some(concurrency) = config.get("concurrency").filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(concurrency) = concurrency.as_object() else {
+        // Legacy numeric and array forms are StepConcurrency. They remain
+        // supported by the legacy queue, but the direct queue has no step
+        // semaphore admission yet and must not silently skip them.
+        return Err(DirectFnConcurrencyError::Invalid(
+            "direct worker does not enforce step-scoped concurrency",
+        ));
+    };
+    if !concurrency.contains_key("fn") && !concurrency.contains_key("step") {
+        // A legacy object such as {limit, key, scope} is also StepConcurrency.
+        return Err(DirectFnConcurrencyError::Invalid(
+            "direct worker does not enforce step-scoped concurrency",
+        ));
+    }
+    if let Some(step_limits) = concurrency.get("step") {
+        match step_limits {
+            Value::Null => {}
+            Value::Array(limits) if limits.is_empty() => {}
+            Value::Array(_) => {
+                return Err(DirectFnConcurrencyError::Invalid(
+                    "direct worker does not enforce step-scoped concurrency",
+                ));
+            }
+            _ => {
+                return Err(DirectFnConcurrencyError::Invalid(
+                    "registered function concurrency step field is not an array",
+                ));
+            }
+        }
+    }
+    let Some(fn_limits) = concurrency.get("fn") else {
+        return Ok(Vec::new());
+    };
+    let fn_limits = fn_limits
+        .as_array()
+        .ok_or(DirectFnConcurrencyError::Invalid(
+            "registered function concurrency fn field is not an array",
+        ))?;
+    if fn_limits.len() > 1 {
+        return Err(DirectFnConcurrencyError::Invalid(
+            "Go permits only one function-scoped concurrency limit",
+        ));
+    }
+    let Some(limit) = fn_limits.first() else {
+        return Ok(Vec::new());
+    };
+    let limit = limit.as_object().ok_or(DirectFnConcurrencyError::Invalid(
+        "registered function concurrency entry is not an object",
+    ))?;
+    let capacity = limit
+        .get("limit")
+        .and_then(Value::as_i64)
+        .filter(|value| (1..=MAX_CAPACITY).contains(value))
+        .ok_or(DirectFnConcurrencyError::Invalid(
+            "registered function concurrency limit is invalid",
+        ))?;
+    match limit.get("scope").and_then(Value::as_str).unwrap_or("fn") {
+        "fn" => {}
+        _ => {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "direct function concurrency supports only fn scope",
+            ));
+        }
+    }
+    let key_expression = match limit.get("key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(expression)) => {
+            crate::expression::Expression::parse(expression).map_err(|_| {
+                DirectFnConcurrencyError::Invalid("registered function concurrency key is invalid")
+            })?;
+            Some(expression.clone())
+        }
+        Some(_) => {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "registered function concurrency key is not a string",
+            ));
+        }
+    };
+    let sem_id = key_expression.as_ref().map_or_else(
+        || format!("fn:{function_id}"),
+        |expression| {
+            format!(
+                "fnkey:{}",
+                crate::flow::xxhash36(&format!("{function_id}{expression}"))
+            )
+        },
+    );
+    Ok(vec![FunctionLimitSpec {
+        limit: capacity,
+        sem_id,
+        key_expression,
+    }])
+}
+
+/// Direct registrations accept only the new function-scoped semaphore shape.
+/// The legacy parser remains unchanged because numeric, object, and array
+/// forms are step-scoped constraints in Go's registration model.
+pub(crate) fn parse_registration_concurrency(
+    value: Option<&Value>,
+) -> Result<Option<Value>, &'static str> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(fields) = value.as_object() else {
+        return Err("direct worker does not enforce step-scoped concurrency");
+    };
+    if !fields.contains_key("fn") && !fields.contains_key("step") {
+        return Err("direct worker does not enforce step-scoped concurrency");
+    }
+    let fn_limits = match fields.get("fn") {
+        Some(Value::Array(limits)) => limits,
+        Some(Value::Null) | None => {
+            if fields
+                .get("step")
+                .and_then(Value::as_array)
+                .is_some_and(|limits| limits.is_empty())
+            {
+                return Ok(None);
+            }
+            return Err("direct worker does not enforce step-scoped concurrency");
+        }
+        Some(_) => return Err("function concurrency fn field is not an array"),
+    };
+    if fields
+        .get("step")
+        .is_some_and(|step| !step.is_null() && !step.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err("direct worker does not enforce step-scoped concurrency");
+    }
+    if fn_limits.len() > 1 {
+        return Err("Only one function concurrency limit is allowed");
+    }
+    let Some(limit) = fn_limits.first() else {
+        return Ok(None);
+    };
+    let Some(limit_fields) = limit.as_object() else {
+        return Err("function concurrency entry is not an object");
+    };
+    let capacity = limit_fields
+        .get("limit")
+        .and_then(Value::as_i64)
+        .filter(|value| (1..=MAX_CAPACITY).contains(value))
+        .ok_or("function concurrency limit is invalid")?;
+    let scope = limit_fields
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("fn");
+    if scope != "fn" {
+        return Err("direct function concurrency supports only fn scope");
+    }
+    let mut canonical_limit = Map::new();
+    canonical_limit.insert("limit".to_owned(), json!(capacity));
+    if limit_fields.get("scope").and_then(Value::as_str) == Some("fn") {
+        canonical_limit.insert("scope".to_owned(), json!("fn"));
+    }
+    if let Some(key) = limit_fields.get("key") {
+        let Some(key) = key.as_str() else {
+            return Err("function concurrency key is not a string");
+        };
+        crate::expression::Expression::parse(key)
+            .map_err(|_| "function concurrency key is invalid")?;
+        canonical_limit.insert("key".to_owned(), json!(key));
+        canonical_limit.insert("id".to_owned(), json!(crate::flow::xxhash36(key)));
+    }
+    Ok(Some(json!({"fn": [Value::Object(canonical_limit)]})))
+}
+
+fn normalized_hold(
+    account_id: &str,
+    function_id: &str,
+    buckets: Vec<Bucket>,
+) -> Result<RunHold, DirectFnConcurrencyError> {
+    if account_id.is_empty() || function_id.is_empty() || buckets.is_empty() {
+        return Err(DirectFnConcurrencyError::Invalid("run hold is empty"));
+    }
+    let mut by_usage = BTreeMap::<String, Bucket>::new();
+    for bucket in buckets {
+        if bucket.usage.is_empty()
+            || bucket.capacity.is_empty()
+            || !(1..=MAX_CAPACITY).contains(&bucket.limit)
+            || !(1..=MAX_CAPACITY).contains(&bucket.weight)
+        {
+            return Err(DirectFnConcurrencyError::Invalid(
+                "function semaphore bucket is invalid",
+            ));
+        }
+        match by_usage.get_mut(&bucket.usage) {
+            Some(existing)
+                if existing.capacity == bucket.capacity && existing.limit == bucket.limit =>
+            {
+                existing.weight = existing
+                    .weight
+                    .checked_add(bucket.weight)
+                    .filter(|weight| *weight <= MAX_CAPACITY)
+                    .ok_or(DirectFnConcurrencyError::Invalid(
+                        "function semaphore weight overflowed",
+                    ))?;
+            }
+            Some(_) => {
+                return Err(DirectFnConcurrencyError::Invalid(
+                    "duplicate function semaphore bucket has conflicting capacity",
+                ));
+            }
+            None => {
+                by_usage.insert(bucket.usage.clone(), bucket);
+            }
+        }
+    }
+    if by_usage.len() > MAX_FUNCTION_SEMAPHORES {
+        return Err(DirectFnConcurrencyError::Invalid(
+            "function semaphore count exceeds its bound",
+        ));
+    }
+    Ok(RunHold {
+        version: 1,
+        account_id: account_id.to_owned(),
+        function_id: function_id.to_owned(),
+        buckets: by_usage.into_values().collect(),
+    })
+}
+
+fn capacity_field(account_id: &str, sem_id: &str) -> String {
+    format!("cap:{account_id}:{sem_id}")
+}
+
+fn usage_field(account_id: &str, sem_id: &str, evaluated_key_hash: &str) -> String {
+    format!("usage:{account_id}:{sem_id}:{evaluated_key_hash}")
+}
+
+fn config_field(account_id: &str, function_id: &str) -> String {
+    format!("config:{account_id}:{function_id}")
+}
+
+fn run_field(run_id: &str) -> String {
+    format!("run:{run_id}")
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn event_map(event: &native_step_state::schedule::ScheduleEvent) -> Value {
+    let empty_map = || Value::Object(Map::new());
+    let mut fields = Map::new();
+    fields.insert("name".into(), Value::String(event.name.clone()));
+    fields.insert(
+        "data".into(),
+        if event.data.is_null() {
+            empty_map()
+        } else {
+            event.data.clone()
+        },
+    );
+    fields.insert(
+        "user".into(),
+        if event.user.is_null() {
+            empty_map()
+        } else {
+            event.user.clone()
+        },
+    );
+    fields.insert("id".into(), Value::String(event.id.clone()));
+    fields.insert("ts".into(), json!(event.ts as f64));
+    if let Some(version) = &event.v {
+        fields.insert("v".into(), Value::String(version.clone()));
+    }
+    if let Some(sessions) = event
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("sessions"))
+        .and_then(Value::as_object)
+        .filter(|sessions| !sessions.is_empty())
+    {
+        fields.insert("meta".into(), json!({"sessions": sessions}));
+    }
+    Value::Object(fields)
+}
+
+fn evaluate_function_limit(
+    limit: &FunctionLimitSpec,
+    event: &native_step_state::schedule::ScheduleEvent,
+) -> Result<FunctionLimit, DirectFnConcurrencyError> {
+    let evaluated_key_hash = match &limit.key_expression {
+        None => String::new(),
+        Some(raw) => {
+            let expression = crate::expression::Expression::parse(raw).map_err(|_| {
+                DirectFnConcurrencyError::Invalid("registered function concurrency key is invalid")
+            })?;
+            let value = expression
+                .value(&event_map(event))
+                .unwrap_or(Value::String(String::new()));
+            crate::flow::xxhash36(&crate::expression::display_value(&value))
+        }
+    };
+    Ok(FunctionLimit {
+        limit: limit.limit,
+        sem_id: limit.sem_id.clone(),
+        evaluated_key_hash,
+    })
+}
+
+fn function_limits_for_event(
+    function_id: &str,
+    config: &Value,
+    event: &native_step_state::schedule::ScheduleEvent,
+) -> Result<Vec<FunctionLimit>, DirectFnConcurrencyError> {
+    parse_function_limit_specs(function_id, config)?
+        .iter()
+        .map(|limit| evaluate_function_limit(limit, event))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::{
+        net::TcpListener,
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    struct TestValkey {
+        child: Child,
+        _directory: tempfile::TempDir,
+        address: std::net::SocketAddr,
+        password: String,
+    }
+
+    impl Drop for TestValkey {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl TestValkey {
+        async fn start() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let password = uuid::Uuid::new_v4().to_string();
+            let binary = std::env::var_os("NATIVE_SCHEDULE_VALKEY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from("/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server")
+                });
+            let child = Command::new(binary)
+                .args([
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    &address.port().to_string(),
+                    "--requirepass",
+                    &password,
+                    "--appendonly",
+                    "yes",
+                    "--appendfsync",
+                    "always",
+                    "--save",
+                    "",
+                    "--dir",
+                    directory.path().to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let store = Self {
+                child,
+                _directory: directory,
+                address,
+                password,
+            };
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                if store.connection().await.is_ok() {
+                    return store;
+                }
+                assert!(Instant::now() < end, "Valkey did not start");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        async fn connection(&self) -> redis::RedisResult<redis::aio::MultiplexedConnection> {
+            redis::Client::open(format!("redis://:{}@{}/", self.password, self.address))?
+                .get_multiplexed_async_connection()
+                .await
+        }
+    }
+
+    async fn test_owner() -> (
+        TestValkey,
+        DirectFnConcurrency<redis::aio::MultiplexedConnection>,
+    ) {
+        let valkey = TestValkey::start().await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let keys = QueueKeys {
+            prefix: "direct-fn-test".into(),
+        };
+        let owner = DirectFnConcurrency::new(pool, valkey.connection().await.unwrap(), keys);
+        (valkey, owner)
+    }
+
+    fn bucket(name: &str, limit: i64) -> Bucket {
+        Bucket {
+            usage: format!("usage:account:{name}"),
+            capacity: format!("cap:account:{name}"),
+            limit,
+            weight: 1,
+        }
+    }
+
+    fn hold(function_id: &str, buckets: Vec<Bucket>) -> RunHold {
+        normalized_hold("account", function_id, buckets).unwrap()
+    }
+
+    async fn set_caps(
+        owner: &DirectFnConcurrency<redis::aio::MultiplexedConnection>,
+        caps: &[(&str, i64)],
+    ) {
+        let entries = caps
+            .iter()
+            .map(|(name, limit)| CapacityEntry {
+                field: format!("cap:account:{name}"),
+                limit: *limit,
+            })
+            .collect::<Vec<_>>();
+        owner
+            .set_capacities("account", "function", 1, &entries)
+            .await
+            .unwrap();
+    }
+
+    async fn usage(
+        owner: &DirectFnConcurrency<redis::aio::MultiplexedConnection>,
+        name: &str,
+    ) -> i64 {
+        let mut connection = owner.connection.clone();
+        redis::cmd("HGET")
+            .arg(owner.state_key())
+            .arg(format!("usage:account:{name}"))
+            .query_async::<Option<i64>>(&mut connection)
+            .await
+            .unwrap()
+            .unwrap_or(0)
+    }
+
+    fn terminal_test_source(now_ms: i64) -> native_step_state::schedule::ScheduleSourceV1 {
+        native_step_state::schedule::ScheduleSourceV1 {
+            v: 1,
+            identity: native_step_state::RunIdentity {
+                run_id: Ulid::new().to_string(),
+                function_id: "10000000-0000-4000-8000-000000000001".into(),
+                account_id: "10000000-0000-4000-8000-000000000002".into(),
+                env_id: "10000000-0000-4000-8000-000000000003".into(),
+                app_id: "10000000-0000-4000-8000-000000000004".into(),
+            },
+            internal_event_id: Ulid::new().to_string(),
+            function: native_step_state::schedule::ScheduleFunction {
+                version: 1,
+                name: "direct-fn-test".into(),
+                slug: "direct-fn-test".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://localhost:3000/serve".into(),
+                retries: 0,
+                priority_factor: None,
+            },
+            event: native_step_state::schedule::ScheduleEvent {
+                id: "direct-fn-test-event".into(),
+                name: "direct-fn-test/event".into(),
+                data: json!({}),
+                ts: now_ms,
+                v: None,
+                user: json!({}),
+                meta: None,
+            },
+            received_at_ms: now_ms,
+            scheduled_at_ms: now_ms,
+            batch: None,
+        }
+    }
+
+    async fn persist_terminal_test_source(
+        pool: &SqlitePool,
+        source: &native_step_state::schedule::ScheduleSourceV1,
+    ) -> i64 {
+        let run_id = Ulid::from_string(&source.identity.run_id)
+            .unwrap()
+            .to_bytes();
+        let event_internal_id = Ulid::from_string(&source.internal_event_id)
+            .unwrap()
+            .to_bytes();
+        sqlx::query(
+            "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id)
+             VALUES(?,?,?,?,?)",
+        )
+        .bind(run_id.as_slice())
+        .bind(&source.identity.function_id)
+        .bind(i64::from(source.function.version))
+        .bind(event_internal_id.as_slice())
+        .bind(&source.identity.env_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+             VALUES(?,?,?,'queued')",
+        )
+        .bind(run_id.as_slice())
+        .bind(&source.identity.function_id)
+        .bind(event_internal_id.as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts)
+             VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0,'unixepoch'))",
+        )
+        .bind(event_internal_id.as_slice())
+        .bind(&source.event.id)
+        .bind(&source.event.name)
+        .bind(source.event.data.to_string())
+        .bind(source.event.user.to_string())
+        .bind(&source.event.v)
+        .bind(source.event.ts)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url)
+             VALUES(?,'direct-fn-test','js','3.0.0','ok','direct-fn-test',?)",
+        )
+        .bind(&source.identity.app_id)
+        .bind(&source.function.step_uri)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO functions(id,app_id,name,slug,config)
+             VALUES(?,?,'direct-fn-test','direct-fn-test',?)",
+        )
+        .bind(&source.identity.function_id)
+        .bind(&source.identity.app_id)
+        .bind(
+            json!({
+                "fv": source.function.version,
+                "concurrency": {"fn": [{"limit": 1}]}
+            })
+            .to_string(),
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+             VALUES(?,?,?,'schedule_run',?)",
+        )
+        .bind(&source.identity.account_id)
+        .bind(&source.identity.env_id)
+        .bind(format!("schedule:{}", source.identity.run_id))
+        .bind(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+    }
+
+    #[tokio::test]
+    async fn multi_bucket_acquire_is_all_or_nothing() {
+        let (_valkey, owner) = test_owner().await;
+        set_caps(&owner, &[("a", 1), ("b", 1)]).await;
+        assert_eq!(
+            owner
+                .acquire_record("run-a", &hold("fn-a", vec![bucket("b", 1)]))
+                .await
+                .unwrap(),
+            AcquireOutcome::Acquired
+        );
+        assert_eq!(
+            owner
+                .acquire_record("run-b", &hold("fn-b", vec![bucket("a", 1), bucket("b", 1)]),)
+                .await
+                .unwrap(),
+            AcquireOutcome::Limited
+        );
+        assert_eq!(usage(&owner, "a").await, 0);
+        assert_eq!(usage(&owner, "b").await, 1);
+        assert_eq!(
+            owner
+                .acquire_record("run-c", &hold("fn-c", vec![bucket("a", 1)]))
+                .await
+                .unwrap(),
+            AcquireOutcome::Acquired
+        );
+        assert_eq!(usage(&owner, "a").await, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_acquires_serialize_on_the_capacity_hash() {
+        let (_valkey, owner) = test_owner().await;
+        set_caps(&owner, &[("one", 1)]).await;
+        let first_hold = hold("fn-a", vec![bucket("one", 1)]);
+        let second_hold = hold("fn-b", vec![bucket("one", 1)]);
+        let first = owner.acquire_record("run-a", &first_hold);
+        let second = owner.acquire_record("run-b", &second_hold);
+        let (first, second) = tokio::join!(first, second);
+        let outcomes = [first.unwrap(), second.unwrap()];
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| **o == AcquireOutcome::Acquired)
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| **o == AcquireOutcome::Limited)
+                .count(),
+            1
+        );
+        assert_eq!(usage(&owner, "one").await, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_retries_for_one_run_create_one_hold() {
+        let (_valkey, owner) = test_owner().await;
+        set_caps(&owner, &[("one", 2)]).await;
+        let record = hold("fn-a", vec![bucket("one", 2)]);
+        let first = owner.acquire_record("run-a", &record);
+        let second = owner.acquire_record("run-a", &record);
+        let (first, second) = tokio::join!(first, second);
+        let outcomes = [first.unwrap(), second.unwrap()];
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == AcquireOutcome::Acquired)
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == AcquireOutcome::AlreadyHeld)
+                .count(),
+            1
+        );
+        assert_eq!(usage(&owner, "one").await, 1);
+    }
+
+    #[tokio::test]
+    async fn registration_sync_removes_old_capacity_and_keeps_new_limit() {
+        let (_valkey, owner) = test_owner().await;
+        let function_id = "00000000-0000-4000-8000-000000000123";
+        owner
+            .sync_registration(
+                "account",
+                function_id,
+                1,
+                &json!({"concurrency":{"fn":[{"limit":3,"key":"event.data.customer"}]}}),
+            )
+            .await
+            .unwrap();
+        let old_field = capacity_field(
+            "account",
+            &format!(
+                "fnkey:{}",
+                crate::flow::xxhash36(&format!("{function_id}event.data.customer"))
+            ),
+        );
+        let mut connection = owner.connection.clone();
+        let old: Option<String> = redis::cmd("HGET")
+            .arg(owner.state_key())
+            .arg(&old_field)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(old.as_deref(), Some("3"));
+
+        owner
+            .sync_registration(
+                "account",
+                function_id,
+                2,
+                &json!({"concurrency":{"fn":[{"limit":1}]}}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            owner
+                .sync_registration(
+                    "account",
+                    function_id,
+                    1,
+                    &json!({"concurrency":{"fn":[{"limit":3,"key":"event.data.customer"}]}}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            owner
+                .sync_registration(
+                    "account",
+                    function_id,
+                    2,
+                    &json!({"concurrency":{"fn":[{"limit":2}]}}),
+                )
+                .await
+                .is_err()
+        );
+        let old: Option<String> = redis::cmd("HGET")
+            .arg(owner.state_key())
+            .arg(&old_field)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let new_field = capacity_field("account", &format!("fn:{function_id}"));
+        let new: Option<String> = redis::cmd("HGET")
+            .arg(owner.state_key())
+            .arg(new_field)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(old, None);
+        assert_eq!(new.as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn lost_acquire_reply_replays_without_double_counting() {
+        let (_valkey, owner) = test_owner().await;
+        set_caps(&owner, &[("one", 2)]).await;
+        let faults = DirectFnConcurrencyFaults::default();
+        faults.fail_once(DirectFnConcurrencyFaultPoint::AfterAcquireWrite);
+        let owner = owner.with_faults(faults);
+        let record = hold("fn-a", vec![bucket("one", 2)]);
+        assert!(matches!(
+            owner.acquire_record("run-a", &record).await,
+            Err(DirectFnConcurrencyError::Injected(
+                DirectFnConcurrencyFaultPoint::AfterAcquireWrite
+            ))
+        ));
+        assert_eq!(
+            owner.acquire_record("run-a", &record).await.unwrap(),
+            AcquireOutcome::AlreadyHeld
+        );
+        assert_eq!(usage(&owner, "one").await, 1);
+    }
+
+    #[tokio::test]
+    async fn terminal_receipt_fences_reacquire_and_release_replays() {
+        let (_valkey, owner) = test_owner().await;
+        set_caps(&owner, &[("one", 1)]).await;
+        let record = hold("fn-a", vec![bucket("one", 1)]);
+        assert_eq!(
+            owner
+                .acquire_record("01ARZ3NDEKTSV4RRFFQ69G5FAV", &record)
+                .await
+                .unwrap(),
+            AcquireOutcome::Acquired
+        );
+        let mut connection = owner.connection.clone();
+        redis::cmd("HSET")
+            .arg(owner.terminal_receipts_key())
+            .arg("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .arg("immutable-terminal-receipt")
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        let faults = DirectFnConcurrencyFaults::default();
+        faults.fail_once(DirectFnConcurrencyFaultPoint::AfterReleaseWrite);
+        let owner = owner.with_faults(faults);
+        assert!(matches!(
+            owner
+                .release_record(
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    "account",
+                    "fn-a",
+                    b"immutable-terminal-receipt",
+                )
+                .await,
+            Err(DirectFnConcurrencyError::Injected(
+                DirectFnConcurrencyFaultPoint::AfterReleaseWrite
+            ))
+        ));
+        assert_eq!(
+            owner
+                .release_record(
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    "account",
+                    "fn-a",
+                    b"immutable-terminal-receipt",
+                )
+                .await
+                .unwrap(),
+            ReleaseOutcome::AlreadyReleased
+        );
+        assert_eq!(usage(&owner, "one").await, 0);
+        assert_eq!(
+            owner
+                .acquire_record("01ARZ3NDEKTSV4RRFFQ69G5FAV", &record)
+                .await
+                .unwrap(),
+            AcquireOutcome::Terminal
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_release_requires_matching_run_binding_and_receipt() {
+        let (_valkey, owner) = test_owner().await;
+        assert!(matches!(
+            owner
+                .release_record("01ARZ3NDEKTSV4RRFFQ69G5FAV", "account", "fn-a", b"receipt",)
+                .await,
+            Err(DirectFnConcurrencyError::Script(_))
+        ));
+        set_caps(&owner, &[("one", 1)]).await;
+        let record = hold("fn-a", vec![bucket("one", 1)]);
+        owner
+            .acquire_record("01ARZ3NDEKTSV4RRFFQ69G5FAV", &record)
+            .await
+            .unwrap();
+        let mut connection = owner.connection.clone();
+        redis::cmd("HSET")
+            .arg(owner.terminal_receipts_key())
+            .arg("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .arg("receipt")
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        assert!(matches!(
+            owner
+                .release_record(
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    "wrong-account",
+                    "fn-a",
+                    b"receipt",
+                )
+                .await,
+            Err(DirectFnConcurrencyError::Script(_))
+        ));
+        assert_eq!(usage(&owner, "one").await, 1);
+    }
+
+    #[tokio::test]
+    async fn capacity_retry_uses_explicit_time_without_spending_the_only_attempt() {
+        use native_step_state::{
+            queue_consumer::{ConsumerOptions, Retry, RunError, consume},
+            queue_item::{Item, KIND_START},
+            queue_store::QueueStore,
+            run_state::Identifier,
+        };
+        use tokio::sync::{mpsc, oneshot};
+
+        let (_valkey, owner) = test_owner().await;
+        set_caps(&owner, &[("one", 1)]).await;
+        let holder_run = Ulid::new().to_string();
+        let waiting_run = Ulid::new().to_string();
+        let record = hold("function", vec![bucket("one", 1)]);
+        assert_eq!(
+            owner.acquire_record(&holder_run, &record).await.unwrap(),
+            AcquireOutcome::Acquired
+        );
+
+        let queue = QueueStore::new(owner.connection.clone(), owner.queue_keys.clone());
+        let item = Item {
+            job_id: Some("fn-capacity-waiter".into()),
+            kind: KIND_START.into(),
+            env_id: "workspace".into(),
+            max_attempts: Some(1),
+            identifier: Identifier {
+                run_id: waiting_run.clone(),
+                function_id: "00000000-0000-4000-8000-000000000123".into(),
+                account_id: "account".into(),
+                env_id: "workspace".into(),
+                ..Identifier::default()
+            },
+            ..Item::default()
+        };
+        queue.enqueue(item, now_ms(), now_ms(), None).await.unwrap();
+
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let callback_owner = owner.clone();
+        let callback_record = record.clone();
+        let callback = move |_, item: Item| {
+            let owner = callback_owner.clone();
+            let record = callback_record.clone();
+            let observed = observed_tx.clone();
+            async move {
+                let outcome = owner
+                    .acquire_record(&item.identifier.run_id, &record)
+                    .await
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+                match outcome {
+                    AcquireOutcome::Limited => {
+                        let retry_at_ms = now_ms().saturating_add(100);
+                        let _ = observed.send((item.attempt, outcome, retry_at_ms));
+                        let mut error = RunError::new(Retry::Always, "function capacity is full");
+                        error.retry_at_ms = Some(retry_at_ms);
+                        Err(error)
+                    }
+                    AcquireOutcome::Acquired | AcquireOutcome::AlreadyHeld => {
+                        let _ = observed.send((item.attempt, outcome, now_ms()));
+                        Ok(())
+                    }
+                    _ => Err(RunError::new(
+                        Retry::Always,
+                        "unexpected function capacity result in queue test",
+                    )),
+                }
+            }
+        };
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let consumer = tokio::spawn(async move {
+            consume(
+                queue,
+                ConsumerOptions {
+                    workers: 5,
+                    poll_tick: std::time::Duration::from_millis(10),
+                    sequential: false,
+                    scavenger: false,
+                    retry_interval: Some(std::time::Duration::from_millis(10)),
+                    ..ConsumerOptions::default()
+                },
+                callback,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let (first_attempt, first_outcome, retry_at_ms) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), observed_rx.recv())
+                .await
+                .expect("capacity-limited queue callback did not run")
+                .expect("capacity result channel closed");
+        assert_eq!(first_attempt, 0);
+        assert_eq!(first_outcome, AcquireOutcome::Limited);
+
+        let holder_receipt = b"terminal-receipt-for-holder";
+        let mut connection = owner.connection.clone();
+        redis::cmd("HSET")
+            .arg(owner.terminal_receipts_key())
+            .arg(&holder_run)
+            .arg(holder_receipt)
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            owner
+                .release_record(&holder_run, "account", "function", holder_receipt)
+                .await
+                .unwrap(),
+            ReleaseOutcome::Released
+        );
+
+        let (second_attempt, second_outcome, second_at_ms) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), observed_rx.recv())
+                .await
+                .expect("capacity-limited start did not retry")
+                .expect("capacity result channel closed");
+        assert_eq!(second_attempt, 0, "Retry::Always must preserve the attempt");
+        assert_eq!(second_outcome, AcquireOutcome::Acquired);
+        assert!(second_at_ms >= retry_at_ms, "retry_at_ms was not respected");
+        assert_eq!(usage(&owner, "one").await, 1);
+
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), consumer)
+            .await
+            .expect("queue consumer did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_release_scan_recovers_a_real_projected_receipt() {
+        use native_step_state::{
+            queue_consumer::{ConsumerOptions, Retry, RunError, consume},
+            queue_store::{QueueKeys, QueueStore},
+            schedule::ScheduleSource,
+            terminal::TerminalOutputV1,
+        };
+        use tokio::sync::{mpsc, oneshot};
+
+        let valkey = TestValkey::start().await;
+        let connection = valkey.connection().await.unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+
+        let source = terminal_test_source(now_ms());
+        let outbox_id = persist_terminal_test_source(&pool, &source).await;
+        let scheduler = crate::schedule_dispatch::direct::DirectScheduleConsumer::new(
+            pool.clone(),
+            connection.clone(),
+        );
+        assert_eq!(
+            scheduler.dispatch_next().await.unwrap(),
+            crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+        );
+
+        let queue_keys = QueueKeys::default();
+        let owner = DirectFnConcurrency::new(pool.clone(), connection.clone(), queue_keys.clone());
+        let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
+            DirectTerminalFinalizer::new_with_queue_keys(
+                pool.clone(),
+                connection.clone(),
+                queue_keys.clone(),
+            );
+        let queue = QueueStore::new(connection, queue_keys);
+        assert_eq!(
+            queue
+                .run_jobs(&source.identity.run_id, &source.identity.env_id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "direct scheduler should leave one start item for the consumer"
+        );
+        let (receipt_tx, mut receipt_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, String>>();
+        let callback_owner = owner.clone();
+        let callback_finalizer = finalizer.clone();
+        let callback = move |info, item| {
+            let owner = callback_owner.clone();
+            let finalizer = callback_finalizer.clone();
+            let receipts = receipt_tx.clone();
+            async move {
+                match owner.acquire_claimed_start(&info, &item).await {
+                    Ok(AcquireOutcome::Acquired | AcquireOutcome::AlreadyHeld) => {}
+                    Ok(outcome) => {
+                        let error = format!("unexpected concurrency outcome: {outcome:?}");
+                        let _ = receipts.send(Err(error.clone()));
+                        return Err(RunError::new(Retry::Always, error));
+                    }
+                    Err(error) => {
+                        let error = format!("acquire: {error}");
+                        let _ = receipts.send(Err(error.clone()));
+                        return Err(RunError::new(Retry::Always, error));
+                    }
+                }
+                let result = match finalizer
+                    .finish_claimed(
+                        &info,
+                        &item,
+                        crate::schedule_dispatch::effect_dispatch::direct_terminal::
+                            DirectTerminalEnd::Completed(TerminalOutputV1::Object(
+                                "{\"done\":true}".into(),
+                            )),
+                    )
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let error = format!("finish: {error}");
+                        let _ = receipts.send(Err(error.clone()));
+                        return Err(RunError::new(Retry::Always, error));
+                    }
+                };
+                let _ = receipts.send(Ok(result.terminal.as_bytes().to_vec()));
+                // Simulate process loss after SQL projection and before the
+                // independent function-capacity release write.
+                Ok(())
+            }
+        };
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let consumer = tokio::spawn(async move {
+            consume(
+                queue,
+                ConsumerOptions {
+                    workers: 5,
+                    poll_tick: std::time::Duration::from_millis(10),
+                    sequential: false,
+                    scavenger: false,
+                    ..ConsumerOptions::default()
+                },
+                callback,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let written_receipt =
+            tokio::time::timeout(std::time::Duration::from_secs(8), receipt_rx.recv())
+                .await
+                .expect("direct start did not write its terminal receipt")
+                .expect("terminal receipt channel closed");
+        let written_receipt = written_receipt.unwrap_or_else(|error| panic!("{error}"));
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), consumer)
+            .await
+            .expect("native queue consumer did not stop")
+            .unwrap();
+
+        let mut connection = owner.connection.clone();
+        let retained_receipt: Option<Vec<u8>> = redis::cmd("HGET")
+            .arg(owner.terminal_receipts_key())
+            .arg(&source.identity.run_id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            retained_receipt.as_deref(),
+            Some(written_receipt.as_slice())
+        );
+        let terminal = finalizer
+            .recover_run(&source.identity.run_id)
+            .await
+            .unwrap()
+            .expect("projected terminal receipt should remain recoverable");
+        assert_eq!(terminal.terminal.as_bytes(), written_receipt.as_slice());
+
+        let (_, released) = owner
+            .recover_terminal_releases(&finalizer, 0, MAX_RECOVERY_SCAN)
+            .await
+            .unwrap();
+        assert_eq!(released, 1);
+        let sem_id = format!("fn:{}", source.identity.function_id);
+        let usage_key = usage_field(&source.identity.account_id, &sem_id, "");
+        let usage: Option<i64> = redis::cmd("HGET")
+            .arg(owner.state_key())
+            .arg(&usage_key)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(usage.unwrap_or(0), 0);
+
+        let retained_source = ScheduleSource::from_bytes(&source.to_bytes().unwrap()).unwrap();
+        let record = normalized_hold(
+            &source.identity.account_id,
+            &source.identity.function_id,
+            vec![Bucket {
+                usage: usage_key,
+                capacity: capacity_field(&source.identity.account_id, &sem_id),
+                limit: 1,
+                weight: 1,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            owner
+                .acquire_record(retained_source.identity().run_id.as_str(), &record)
+                .await
+                .unwrap(),
+            AcquireOutcome::Terminal
+        );
+    }
+
+    #[test]
+    fn function_key_uses_go_semaphore_name_and_event_map_value() {
+        let config = json!({
+            "concurrency": {
+                "fn": [{ "limit": 2, "key": "event.data.customer" }]
+            }
+        });
+        let specs =
+            parse_function_limit_specs("00000000-0000-4000-8000-000000000123", &config).unwrap();
+        assert_eq!(
+            specs[0].sem_id,
+            format!(
+                "fnkey:{}",
+                crate::flow::xxhash36("00000000-0000-4000-8000-000000000123event.data.customer")
+            )
+        );
+        let event = native_step_state::schedule::ScheduleEvent {
+            id: "event-id".into(),
+            name: "example.event".into(),
+            data: json!({"customer": "north"}),
+            ts: 1_700_000_000_000,
+            v: None,
+            user: Value::Null,
+            meta: None,
+        };
+        let limit = evaluate_function_limit(&specs[0], &event).unwrap();
+        assert_eq!(limit.evaluated_key_hash, crate::flow::xxhash36("north"));
+    }
+
+    #[test]
+    fn rejects_step_only_and_mixed_fn_step_concurrency_until_enforced() {
+        let function_id = "00000000-0000-4000-8000-000000000123";
+        for config in [
+            json!({"concurrency":{"step":[{"limit":2,"key":"event.data.id"}]}}),
+            json!({"concurrency":{
+                "fn":[{"limit":2}],
+                "step":[{"limit":2,"key":"event.data.id"}]
+            }}),
+        ] {
+            assert!(matches!(
+                parse_function_limit_specs(function_id, &config),
+                Err(DirectFnConcurrencyError::Invalid(
+                    "direct worker does not enforce step-scoped concurrency"
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn allows_empty_step_shape_but_rejects_unenforced_legacy_step_limits() {
+        let function_id = "00000000-0000-4000-8000-000000000123";
+        let config = json!({"concurrency":{
+            "fn":[{"limit":2}],
+            "step":[]
+        }});
+        assert_eq!(
+            parse_function_limit_specs(function_id, &config)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        for config in [
+            json!({"concurrency":[{"limit":2,"key":"event.data.id"}]}),
+            json!({"concurrency":{"limit":2,"key":"event.data.id"}}),
+            json!({"concurrency":2}),
+        ] {
+            assert!(matches!(
+                parse_function_limit_specs(function_id, &config),
+                Err(DirectFnConcurrencyError::Invalid(
+                    "direct worker does not enforce step-scoped concurrency"
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_registration_accepts_only_fn_semaphores_and_keeps_legacy_rejection_separate() {
+        let direct = parse_registration_concurrency(Some(&json!({
+            "fn": [{ "limit": 2, "key": "event.data.customer" }],
+            "step": []
+        })))
+        .unwrap()
+        .unwrap();
+        assert_eq!(direct["fn"][0]["limit"], 2);
+        assert_eq!(direct["fn"][0]["key"], "event.data.customer");
+        assert_eq!(
+            direct["fn"][0]["id"],
+            crate::flow::xxhash36("event.data.customer")
+        );
+        assert_eq!(direct.get("step"), None);
+
+        for unsupported in [
+            json!(2),
+            json!([{"limit": 2, "key": "event.data.customer"}]),
+            json!({"limit": 2, "key": "event.data.customer"}),
+            json!({"fn": [{"limit": 2}], "step": [{"limit": 1}]}),
+            json!({"fn": [{"limit": 2, "scope": "app"}]}),
+        ] {
+            assert!(
+                parse_registration_concurrency(Some(&unsupported)).is_err(),
+                "direct registration should reject {unsupported}"
+            );
+        }
+        assert_eq!(parse_registration_concurrency(None).unwrap(), None);
+        assert_eq!(
+            parse_registration_concurrency(Some(&json!({"fn": []}))).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_owner_check_binds_account_workspace_and_outbox() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        let run_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let outbox_id = sqlx::query(
+            "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+             VALUES ('account-a','workspace-a',?,'schedule_run',?)",
+        )
+        .bind(format!("schedule:{run_id}"))
+        .bind(format!(r#"{{"identity":{{"runId":"{run_id}"}}}}"#))
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        assert!(
+            !direct_owner_in(
+                &mut pool.acquire().await.unwrap(),
+                run_id,
+                outbox_id,
+                "account-a",
+                "workspace-a",
+            )
+            .await
+            .unwrap()
+        );
+        sqlx::query("UPDATE native_run_owners SET owner='direct' WHERE outbox_id=?")
+            .bind(outbox_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        assert!(
+            direct_owner_in(
+                &mut connection,
+                run_id,
+                outbox_id,
+                "account-a",
+                "workspace-a",
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !direct_owner_in(
+                &mut connection,
+                run_id,
+                outbox_id,
+                "account-b",
+                "workspace-a",
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !direct_owner_in(
+                &mut connection,
+                run_id,
+                outbox_id,
+                "account-a",
+                "workspace-b",
+            )
+            .await
+            .unwrap()
+        );
+    }
+}

@@ -112,7 +112,11 @@ pub(crate) async fn register(
         let got = String::from_utf8_lossy(expected.as_bytes());
         return plain_error(format!("Expected server kind {server_kind}, got {got}"));
     }
-    let parsed = match registration::parse(&body) {
+    let parsed = match if state.direct_keyspace.is_some() {
+        registration::parse_direct(&body)
+    } else {
+        registration::parse(&body)
+    } {
         Ok(parsed) => parsed,
         Err(Rejection::Decode(error)) => return plain_error(format!("Invalid request: {error}")),
         Err(Rejection::AppIdRequired) => {
