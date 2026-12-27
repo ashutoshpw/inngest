@@ -1,0 +1,575 @@
+//! Isolated direct-native delivery of persisted `schedule_run` intents.
+//!
+//! This owner writes run state and a start queue item through the native
+//! stores. It does not evaluate scheduling policy: SQLite intake remains the
+//! sole owner of singleton admission and cancellation pauses until a later
+//! cutover moves those admissions to Valkey. Do not run this beside the legacy
+//! schedule effect dispatcher for the same outbox rows.
+
+use crate::schedule_store::{self, Claim, OutcomeEvidence, PreparedWitness};
+use native_step_state::{
+    queue_item::{Item, QueueItem, hash_id},
+    queue_store::{QueueError, QueueKeys, QueueStore},
+    run_state::{
+        CreateState, Created, Identifier, RUN_STATUS_SCHEDULED, RunState, RunStateError,
+        RunStateKeys, RunStateStore,
+    },
+    schedule::{PreparedScheduleV1, ScheduleSource},
+};
+use redis::aio::ConnectionLike;
+use serde_json::{Value, value::RawValue};
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, SqlitePool};
+use std::{future::Future, time::Duration};
+
+const SQL_DEADLINE: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+pub enum DirectScheduleError {
+    Sql(schedule_store::StoreError),
+    Redis(redis::RedisError),
+    RunState(RunStateError),
+    Queue(QueueError),
+    SqlDeadline,
+    InvalidSource,
+    InvalidWitness,
+    Invariant,
+}
+impl std::fmt::Display for DirectScheduleError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sql(_) => formatter.write_str("direct schedule SQL operation failed"),
+            Self::Redis(_) => formatter.write_str("direct schedule Valkey time is unavailable"),
+            Self::RunState(_) => formatter.write_str("direct schedule run-state operation failed"),
+            Self::Queue(_) => formatter.write_str("direct schedule queue operation failed"),
+            Self::SqlDeadline => formatter.write_str("direct schedule SQL deadline exceeded"),
+            Self::InvalidSource => formatter.write_str("direct schedule source is invalid"),
+            Self::InvalidWitness => formatter.write_str("direct schedule witness is invalid"),
+            Self::Invariant => formatter.write_str("direct schedule invariant failed"),
+        }
+    }
+}
+impl std::error::Error for DirectScheduleError {}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirectScheduleOutcome {
+    Idle,
+    LostClaim,
+    UnsupportedSource,
+    Blocked { outbox_id: i64 },
+    Applied { outbox_id: i64 },
+    Skipped { outbox_id: i64 },
+    Unresolved { outbox_id: i64 },
+}
+
+/// Direct delivery uses the same durable schedule witness and outbox claim as
+/// the inactive effect dispatcher, then owns only run-state creation and queue
+/// enqueue. Constructing the value starts no worker.
+#[derive(Clone)]
+pub struct DirectScheduleConsumer<C> {
+    pool: SqlitePool,
+    clock: C,
+    state: RunStateStore<C>,
+    queue: QueueStore<C>,
+}
+
+impl<C> DirectScheduleConsumer<C>
+where
+    C: ConnectionLike + Clone + Send + Sync,
+{
+    pub fn new(pool: SqlitePool, connection: C) -> Self {
+        Self {
+            pool,
+            clock: connection.clone(),
+            state: RunStateStore::new(connection.clone(), RunStateKeys::default()),
+            queue: QueueStore::new(connection, QueueKeys::default()),
+        }
+    }
+
+    /// Claims one due intent and repairs the state-to-queue gap by replaying
+    /// the exact source identity through idempotent native stores.
+    pub async fn dispatch_next(&self) -> Result<DirectScheduleOutcome, DirectScheduleError> {
+        let now = self.server_time_ms().await?;
+        let claim = match sql(schedule_store::claim_next(&self.pool, now)).await? {
+            Some(claim) => claim,
+            None => return Ok(DirectScheduleOutcome::Idle),
+        };
+        self.dispatch_claim(claim).await
+    }
+
+    async fn dispatch_claim(
+        &self,
+        claim: Claim,
+    ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
+        let source = match ScheduleSource::from_bytes(claim.source_payload.as_bytes()) {
+            Ok(source) => source,
+            Err(_) if claim.prepared.is_none() => {
+                return self
+                    .known_blocked(&claim, "unsupported_schedule_source")
+                    .await;
+            }
+            Err(_) => {
+                return self
+                    .halt_invariant(&claim, "unsupported_prepared_schedule_source")
+                    .await;
+            }
+        };
+        let canonical = source
+            .to_bytes()
+            .map_err(|_| DirectScheduleError::InvalidSource)?;
+        if canonical != claim.source_payload.as_bytes()
+            || source.identity().account_id != claim.account_id
+            || source.identity().env_id != claim.workspace_id
+        {
+            if claim.prepared.is_none() {
+                return self
+                    .known_blocked(&claim, "schedule_source_binding_mismatch")
+                    .await;
+            }
+            return self
+                .halt_invariant(&claim, "schedule_source_binding_mismatch")
+                .await;
+        }
+        if let Some(internal) = source.internal() {
+            if !self.verify_internal_source(internal, &claim).await? {
+                return self
+                    .halt_invariant(&claim, "invalid_internal_schedule_source")
+                    .await;
+            }
+        }
+
+        let source_sha256 = format!("{:x}", Sha256::digest(&canonical));
+        let stored = if let Some(stored) = claim.prepared.clone() {
+            stored
+        } else {
+            let prepared_at = self.server_time_ms().await?;
+            let candidate = match native_step_state::schedule::prepare_source(&source, prepared_at)
+            {
+                Ok(candidate) => candidate,
+                Err(_) => {
+                    return self
+                        .known_blocked(&claim, "unsupported_schedule_source")
+                        .await;
+                }
+            };
+            let candidate = PreparedWitness::new(
+                String::from_utf8(candidate.as_bytes().to_vec())
+                    .map_err(|_| DirectScheduleError::InvalidWitness)?,
+            );
+            let now = self.server_time_ms().await?;
+            let Some(stored) = sql(schedule_store::persist_prepared_classified(
+                &self.pool, &claim, now, &candidate,
+            ))
+            .await?
+            else {
+                return Ok(DirectScheduleOutcome::LostClaim);
+            };
+            match stored {
+                schedule_store::PersistedPrepared::Inserted(stored)
+                | schedule_store::PersistedPrepared::Existing(stored) => stored,
+            }
+        };
+        let witness =
+            match PreparedScheduleV1::from_bytes(stored.payload().as_bytes(), stored.sha256()) {
+                Ok(witness) if witness.source_digest() == source_sha256 => witness,
+                _ => {
+                    return self
+                        .halt_invariant(&claim, "schedule_witness_binding_mismatch")
+                        .await;
+                }
+            };
+
+        let (create, expected_item, job_id) = match build_direct_inputs(&source, &witness) {
+            Ok(inputs) => inputs,
+            Err(_) => {
+                return self
+                    .halt_invariant(&claim, "direct_schedule_prepared_witness_mismatch")
+                    .await;
+            }
+        };
+        let created = self
+            .state
+            .create(create.clone())
+            .await
+            .map_err(DirectScheduleError::RunState)?;
+        let state_progressed = match created {
+            Created::New(state) => {
+                if verify_run_state(&state, &create).is_err() {
+                    return self
+                        .halt_invariant(&claim, "direct_schedule_new_state_mismatch")
+                        .await;
+                }
+                false
+            }
+            Created::Exists { run_id, state: _ }
+                if run_id.as_str() != source.identity().run_id.as_str() =>
+            {
+                return self.settle(&claim, &source, &witness, true).await;
+            }
+            Created::Exists { state: None, .. } => {
+                return self
+                    .unresolved(&claim, "run-state idempotency owner has no readable state")
+                    .await;
+            }
+            Created::Exists {
+                state: Some(state), ..
+            } => {
+                if verify_run_state(&state, &create).is_err() {
+                    return self
+                        .halt_invariant(&claim, "direct_schedule_existing_state_mismatch")
+                        .await;
+                }
+                progressed(&state)
+            }
+            Created::Tombstone { run_id } if run_id == source.identity().run_id => {
+                return self.settle(&claim, &source, &witness, false).await;
+            }
+            Created::Tombstone { .. } => {
+                return self.settle(&claim, &source, &witness, true).await;
+            }
+        };
+
+        let now = self.server_time_ms().await?;
+        match self
+            .queue
+            .enqueue(expected_item.clone(), source.scheduled_at_ms(), now, None)
+            .await
+        {
+            Ok(item) => {
+                if !queue_item_matches(&item, &expected_item, &job_id, witness.item_id())? {
+                    return self
+                        .halt_invariant(&claim, "direct_schedule_queue_receipt_mismatch")
+                        .await;
+                }
+                self.settle(&claim, &source, &witness, false).await
+            }
+            Err(QueueError::ItemExists { run_id, .. }) => {
+                let existing = match self.queue.load(witness.item_id()).await {
+                    Ok(item) => Some(item),
+                    Err(QueueError::ItemNotFound) => None,
+                    Err(error) => return Err(DirectScheduleError::Queue(error)),
+                };
+                if let Some(item) = existing {
+                    if queue_item_matches(&item, &expected_item, &job_id, witness.item_id())? {
+                        return self.settle(&claim, &source, &witness, false).await;
+                    }
+                    if item.data.identifier.run_id == source.identity().run_id {
+                        return self
+                            .halt_invariant(&claim, "direct_schedule_same_run_queue_mismatch")
+                            .await;
+                    }
+                    if state_progressed {
+                        return self.settle(&claim, &source, &witness, false).await;
+                    }
+                    self.state
+                        .delete(&create.identifier)
+                        .await
+                        .map_err(DirectScheduleError::RunState)?;
+                    return self.settle(&claim, &source, &witness, true).await;
+                }
+                if run_id.as_deref() == Some(source.identity().run_id.as_str()) || state_progressed
+                {
+                    return self.settle(&claim, &source, &witness, false).await;
+                }
+                if run_id.is_some() {
+                    self.state
+                        .delete(&create.identifier)
+                        .await
+                        .map_err(DirectScheduleError::RunState)?;
+                    return self.settle(&claim, &source, &witness, true).await;
+                }
+                self.unresolved(
+                    &claim,
+                    "queue idempotency reservation has no verifiable owner",
+                )
+                .await
+            }
+            Err(QueueError::SingletonExists) => {
+                self.halt_invariant(&claim, "unexpected_direct_schedule_singleton_conflict")
+                    .await
+            }
+            Err(error) => Err(DirectScheduleError::Queue(error)),
+        }
+    }
+
+    async fn settle(
+        &self,
+        claim: &Claim,
+        source: &ScheduleSource,
+        witness: &PreparedScheduleV1,
+        skipped: bool,
+    ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
+        let now = self.server_time_ms().await?;
+        match sql(schedule_store::reconcile_receipt(
+            &self.pool,
+            claim,
+            now,
+            witness.digest(),
+            source,
+            skipped,
+        ))
+        .await?
+        {
+            schedule_store::CasResult::Written if skipped => Ok(DirectScheduleOutcome::Skipped {
+                outbox_id: claim.id,
+            }),
+            schedule_store::CasResult::Written => Ok(DirectScheduleOutcome::Applied {
+                outbox_id: claim.id,
+            }),
+            schedule_store::CasResult::NotWritten => Ok(DirectScheduleOutcome::LostClaim),
+        }
+    }
+
+    async fn known_blocked(
+        &self,
+        claim: &Claim,
+        reason: &'static str,
+    ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
+        let now = self.server_time_ms().await?;
+        match sql(schedule_store::record_outcome(
+            &self.pool,
+            claim,
+            now,
+            OutcomeEvidence::KnownNoEffects { reason },
+        ))
+        .await?
+        {
+            schedule_store::CasResult::Written => Ok(DirectScheduleOutcome::Blocked {
+                outbox_id: claim.id,
+            }),
+            schedule_store::CasResult::NotWritten => Ok(DirectScheduleOutcome::LostClaim),
+        }
+    }
+
+    async fn unresolved(
+        &self,
+        claim: &Claim,
+        diagnostic: &'static str,
+    ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
+        let now = self.server_time_ms().await?;
+        match sql(schedule_store::record_unknown(
+            &self.pool, claim, now, diagnostic,
+        ))
+        .await?
+        {
+            schedule_store::CasResult::Written => Ok(DirectScheduleOutcome::Unresolved {
+                outbox_id: claim.id,
+            }),
+            schedule_store::CasResult::NotWritten => Ok(DirectScheduleOutcome::LostClaim),
+        }
+    }
+
+    async fn halt_invariant(
+        &self,
+        claim: &Claim,
+        diagnostic: &'static str,
+    ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
+        let now = self.server_time_ms().await?;
+        match sql(schedule_store::halt_recovery(
+            &self.pool, claim, now, diagnostic,
+        ))
+        .await?
+        {
+            schedule_store::CasResult::Written => Err(DirectScheduleError::Invariant),
+            schedule_store::CasResult::NotWritten => Ok(DirectScheduleOutcome::LostClaim),
+        }
+    }
+
+    async fn server_time_ms(&self) -> Result<i64, DirectScheduleError> {
+        let mut connection = self.clock.clone();
+        let (seconds, micros): (i64, i64) = redis::cmd("TIME")
+            .query_async(&mut connection)
+            .await
+            .map_err(DirectScheduleError::Redis)?;
+        if !(0..1_000_000).contains(&micros) {
+            return Err(DirectScheduleError::Invariant);
+        }
+        seconds
+            .checked_mul(1000)
+            .and_then(|millis| millis.checked_add(micros / 1000))
+            .ok_or(DirectScheduleError::Invariant)
+    }
+
+    async fn verify_internal_source(
+        &self,
+        internal: &native_step_state::terminal::InternalSourceV2,
+        claim: &Claim,
+    ) -> Result<bool, DirectScheduleError> {
+        let operation = async {
+            let mut connection = self.pool.acquire().await.map_err(|error| {
+                DirectScheduleError::Sql(schedule_store::StoreError::Sqlite(error))
+            })?;
+            let mut transaction = connection.begin().await.map_err(|error| {
+                DirectScheduleError::Sql(schedule_store::StoreError::Sqlite(error))
+            })?;
+            let loaded = crate::internal_source::load(
+                &mut transaction,
+                internal,
+                &claim.source_payload,
+                claim.id,
+            )
+            .await;
+            let valid = match loaded {
+                Ok(_) => true,
+                Err(crate::operation_store::StoreError::Sqlite(error)) => {
+                    return Err(DirectScheduleError::Sql(
+                        schedule_store::StoreError::Sqlite(error),
+                    ));
+                }
+                Err(_) => false,
+            };
+            transaction.rollback().await.map_err(|error| {
+                DirectScheduleError::Sql(schedule_store::StoreError::Sqlite(error))
+            })?;
+            Ok(valid)
+        };
+        tokio::time::timeout(SQL_DEADLINE, operation)
+            .await
+            .map_err(|_| DirectScheduleError::SqlDeadline)?
+    }
+}
+
+async fn sql<T>(
+    operation: impl Future<Output = Result<T, schedule_store::StoreError>>,
+) -> Result<T, DirectScheduleError> {
+    tokio::time::timeout(SQL_DEADLINE, operation)
+        .await
+        .map_err(|_| DirectScheduleError::SqlDeadline)?
+        .map_err(DirectScheduleError::Sql)
+}
+
+fn build_direct_inputs(
+    source: &ScheduleSource,
+    witness: &PreparedScheduleV1,
+) -> Result<(CreateState, Item, String), DirectScheduleError> {
+    let metadata = witness.metadata();
+    let identifier: Identifier = serde_json::from_str(
+        metadata
+            .get("id")
+            .ok_or(DirectScheduleError::InvalidWitness)?,
+    )
+    .map_err(|_| DirectScheduleError::InvalidWitness)?;
+    let context_value: Value = serde_json::from_str(
+        metadata
+            .get("ctx")
+            .ok_or(DirectScheduleError::InvalidWitness)?,
+    )
+    .map_err(|_| DirectScheduleError::InvalidWitness)?;
+    let context = context_value
+        .as_object()
+        .cloned()
+        .ok_or(DirectScheduleError::InvalidWitness)?;
+    let span_id = metadata
+        .get("sid")
+        .cloned()
+        .ok_or(DirectScheduleError::InvalidWitness)?;
+    let request_version = metadata
+        .get("rv")
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or(DirectScheduleError::InvalidWitness)?;
+    let events: Vec<Box<RawValue>> =
+        serde_json::from_str(witness.events()).map_err(|_| DirectScheduleError::InvalidWitness)?;
+    if events.is_empty() {
+        return Err(DirectScheduleError::InvalidWitness);
+    }
+    let create = CreateState {
+        identifier: identifier.clone(),
+        events: events
+            .iter()
+            .map(|event| event.get().as_bytes().to_vec())
+            .collect(),
+        steps: Vec::new(),
+        step_inputs: Vec::new(),
+        request_version,
+        context: Some(context),
+        span_id,
+        scheduled_at_ms: source.scheduled_at_ms(),
+    };
+    let queue_item: QueueItem = serde_json::from_str(witness.queue_item())
+        .map_err(|_| DirectScheduleError::InvalidWitness)?;
+    let effective_event_id = match source {
+        ScheduleSource::PublicV1(public) => public
+            .batch
+            .as_ref()
+            .map_or_else(|| public.event.id.clone(), |batch| batch.id.clone()),
+        ScheduleSource::InternalV2(_) => {
+            source
+                .event()
+                .map_err(|_| DirectScheduleError::InvalidSource)?
+                .id
+        }
+    };
+    let logical = format!(
+        "{}-{}",
+        hash_id(&source.identity().function_id),
+        hash_id(&effective_event_id)
+    );
+    let job_id = format!("{}:{logical}", source.identity().function_id);
+    let expected_item_id = hash_id(&job_id);
+    // The run-state metadata identifier retains Go's logical idempotency key;
+    // the initial queue payload omits that field and recomputes its job key.
+    let mut queue_identifier = identifier.clone();
+    queue_identifier.key.clear();
+    if expected_item_id != witness.item_id()
+        || queue_item.id != witness.item_id()
+        || identifier.run_id != source.identity().run_id
+        || identifier.function_id != source.identity().function_id
+        || identifier.account_id != source.identity().account_id
+        || identifier.env_id != source.identity().env_id
+        || identifier.app_id != source.identity().app_id
+        || identifier.function_version != i64::from(source.function().version)
+        || identifier.event_id != *source.internal_event_id()
+        || queue_item.data.identifier != queue_identifier
+        || queue_item.data.kind != native_step_state::queue_item::KIND_START
+        || queue_item.function_id != source.identity().function_id
+        || queue_item.env_id != source.identity().env_id
+    {
+        return Err(DirectScheduleError::InvalidWitness);
+    }
+    let mut item = queue_item.data;
+    item.job_id = Some(job_id.clone());
+    Ok((create, item, job_id))
+}
+
+fn verify_run_state(state: &RunState, expected: &CreateState) -> Result<(), DirectScheduleError> {
+    let events_match = state.events.len() == expected.events.len()
+        && state
+            .events
+            .iter()
+            .zip(&expected.events)
+            .all(|(stored, wanted)| stored.as_bytes() == wanted.as_slice());
+    if state.metadata.identifier != expected.identifier
+        || state.metadata.context != expected.context
+        || state.metadata.span_id != expected.span_id
+        || state.metadata.request_version != expected.request_version
+        || state.metadata.scheduled_at_ms != expected.scheduled_at_ms
+        || !events_match
+    {
+        return Err(DirectScheduleError::Invariant);
+    }
+    Ok(())
+}
+
+fn progressed(state: &RunState) -> bool {
+    state.metadata.status != RUN_STATUS_SCHEDULED
+        || !state.metadata.stack.is_empty()
+        || !state.steps.is_empty()
+}
+
+fn queue_item_matches(
+    stored: &QueueItem,
+    expected: &Item,
+    job_id: &str,
+    expected_item_id: &str,
+) -> Result<bool, DirectScheduleError> {
+    let mut expected = expected.clone();
+    expected.job_id = Some(job_id.to_owned());
+    expected.attempt = stored.data.attempt;
+    let same_data = serde_json::to_value(&expected)
+        .map_err(|_| DirectScheduleError::InvalidWitness)?
+        == serde_json::to_value(&stored.data).map_err(|_| DirectScheduleError::InvalidWitness)?;
+    Ok(stored.id == expected_item_id
+        && stored.function_id == expected.identifier.function_id
+        && stored.env_id == expected.env_id
+        && same_data)
+}

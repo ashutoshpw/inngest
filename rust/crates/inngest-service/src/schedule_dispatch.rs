@@ -11,6 +11,11 @@ use std::{future::Future, time::Duration};
 #[path = "effect_dispatch.rs"]
 pub mod effect_dispatch;
 
+/// Direct-native outbox delivery is isolated from the inactive legacy effect
+/// dispatcher. Constructing it does not activate a worker or change ownership.
+#[path = "direct_schedule.rs"]
+pub mod direct;
+
 const SQL_DEADLINE: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]

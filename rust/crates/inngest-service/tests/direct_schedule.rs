@@ -1,0 +1,259 @@
+//! Isolated direct schedule delivery against the real native run-state and
+//! queue stores. These tests do not activate the service worker or the legacy
+//! schedule effect dispatcher.
+mod support;
+
+use native_step_state::{
+    queue_item::{Edge, Item, KIND_START, PayloadEdge, hash_id},
+    queue_store::{QueueKeys, QueueStore},
+    run_state::{CreateState, Created, Identifier, RunStateKeys, RunStateStore},
+    schedule::{PreparedScheduleV1, ScheduleClient, ScheduleSource, ScheduleSourceV1},
+};
+use serde_json::{Value, value::RawValue};
+use support::{Database, Store};
+
+fn direct_inputs(source: &ScheduleSourceV1, witness: &PreparedScheduleV1) -> CreateState {
+    let metadata = witness.metadata();
+    let identifier: Identifier = serde_json::from_str(metadata.get("id").unwrap()).unwrap();
+    let context: Value = serde_json::from_str(metadata.get("ctx").unwrap()).unwrap();
+    let context = context.as_object().unwrap().clone();
+    let events: Vec<Box<RawValue>> = serde_json::from_str(witness.events()).unwrap();
+    CreateState {
+        identifier,
+        events: events
+            .iter()
+            .map(|event| event.get().as_bytes().to_vec())
+            .collect(),
+        steps: Vec::new(),
+        step_inputs: Vec::new(),
+        request_version: metadata.get("rv").unwrap().parse().unwrap(),
+        context: Some(context),
+        span_id: metadata.get("sid").unwrap().clone(),
+        scheduled_at_ms: source.scheduled_at_ms,
+    }
+}
+
+async fn source_for(db: &Database, id: i64) -> ScheduleSourceV1 {
+    let payload: String = sqlx::query_scalar("SELECT payload FROM native_outbox WHERE id = ?")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    ScheduleSourceV1::from_bytes(payload.as_bytes()).unwrap()
+}
+
+async fn store_witness(
+    db: &Database,
+    store: &Store,
+    id: i64,
+    source: &ScheduleSourceV1,
+) -> PreparedScheduleV1 {
+    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = client.server_time_ms().await.unwrap();
+    let witness =
+        native_step_state::schedule::prepare_source(&ScheduleSource::PublicV1(source.clone()), now)
+            .unwrap();
+    let payload = String::from_utf8(witness.as_bytes().to_vec()).unwrap();
+    sqlx::query("UPDATE native_outbox SET prepared_payload = ?, prepared_sha256 = ? WHERE id = ?")
+        .bind(payload)
+        .bind(witness.digest())
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    witness
+}
+
+#[tokio::test]
+async fn direct_schedule_creates_native_state_and_start_item_then_applies_outbox() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let outbox_id = db.seed(&store, "direct-created").await;
+    let source = source_for(&db, outbox_id).await;
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+    );
+    let run = state.load_state(&source.identity.run_id).await.unwrap();
+    assert_eq!(
+        run.metadata.identifier.function_id,
+        source.identity.function_id
+    );
+    assert_eq!(run.events.len(), 1);
+    let jobs = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].data.kind, KIND_START);
+    assert_eq!(jobs[0].data.identifier.run_id, source.identity.run_id);
+
+    let outcome: Option<String> =
+        sqlx::query_scalar("SELECT outcome FROM native_outbox WHERE id = ?")
+            .bind(outbox_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(outcome.as_deref(), Some("applied"));
+}
+
+#[tokio::test]
+async fn direct_schedule_replays_state_to_queue_gap_from_persisted_witness() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let outbox_id = db.seed(&store, "direct-gap").await;
+    let source = source_for(&db, outbox_id).await;
+    let witness = store_witness(&db, &store, outbox_id, &source).await;
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let created = state
+        .create(direct_inputs(&source, &witness))
+        .await
+        .unwrap();
+    assert!(matches!(created, Created::New(_)));
+
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection.clone(),
+    );
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+    );
+    let queue = QueueStore::new(connection, QueueKeys::default());
+    let jobs = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].data.identifier.run_id, source.identity.run_id);
+}
+
+#[tokio::test]
+async fn direct_schedule_halts_when_existing_run_state_disagrees_with_witness() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let outbox_id = db.seed(&store, "direct-state-mismatch").await;
+    let source = source_for(&db, outbox_id).await;
+    let witness = store_witness(&db, &store, outbox_id, &source).await;
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let mut conflicting = direct_inputs(&source, &witness);
+    conflicting
+        .context
+        .as_mut()
+        .unwrap()
+        .insert("out-of-band".into(), serde_json::Value::Bool(true));
+    assert!(matches!(
+        state.create(conflicting).await.unwrap(),
+        Created::New(_)
+    ));
+
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+    assert!(matches!(
+        consumer.dispatch_next().await,
+        Err(inngest_service::schedule_dispatch::direct::DirectScheduleError::Invariant)
+    ));
+    let recovery_halt: Option<String> =
+        sqlx::query_scalar("SELECT recovery_halt FROM native_outbox WHERE id = ?")
+            .bind(outbox_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        recovery_halt.as_deref(),
+        Some("direct_schedule_existing_state_mismatch")
+    );
+    let outcome: Option<String> =
+        sqlx::query_scalar("SELECT outcome FROM native_outbox WHERE id = ?")
+            .bind(outbox_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(outcome, None);
+}
+
+#[tokio::test]
+async fn direct_schedule_refuses_foreign_queue_item_collision_and_skips_sql_run() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let outbox_id = db.seed(&store, "direct-collision").await;
+    let source = source_for(&db, outbox_id).await;
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let logical = format!(
+        "{}-{}",
+        hash_id(&source.identity.function_id),
+        hash_id(&source.event.id)
+    );
+    let foreign_id = "01JQDAE4RQF8MBCR55T5AK4KXV";
+    let foreign = Item {
+        job_id: Some(format!("{}:{logical}", source.identity.function_id)),
+        group_id: "00000000-0000-4000-8000-000000000001".into(),
+        env_id: source.identity.env_id.clone(),
+        kind: KIND_START.into(),
+        identifier: Identifier {
+            run_id: foreign_id.into(),
+            function_id: source.identity.function_id.clone(),
+            function_version: i64::from(source.function.version),
+            event_id: source.internal_event_id.clone(),
+            event_ids: vec![source.internal_event_id.clone()],
+            account_id: source.identity.account_id.clone(),
+            env_id: source.identity.env_id.clone(),
+            app_id: source.identity.app_id.clone(),
+            ..Identifier::default()
+        },
+        payload: Some(
+            serde_json::value::to_raw_value(&PayloadEdge {
+                edge: Edge {
+                    incoming: "$trigger".into(),
+                    outgoing: String::new(),
+                    ..Edge::default()
+                },
+            })
+            .unwrap(),
+        ),
+        ..Item::default()
+    };
+    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = client.server_time_ms().await.unwrap();
+    queue
+        .enqueue(foreign, source.scheduled_at_ms, now, None)
+        .await
+        .unwrap();
+
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Skipped { outbox_id }
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM native_run_status WHERE run_id = ?")
+            .bind(support::ulid(&source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "skipped");
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_runs WHERE run_id = ?")
+        .bind(support::ulid(&source.identity.run_id).as_slice())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0);
+    assert!(!state.exists(&source.identity.run_id).await.unwrap());
+}
