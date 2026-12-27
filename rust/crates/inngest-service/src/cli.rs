@@ -469,7 +469,7 @@ fn validate_start_keys(signing_key: &str, event_keys: &[String]) -> Result<(), S
     if signing_key.is_empty() {
         return Err("Error: signing-key is required".to_owned());
     }
-    if signing_key.len() % 2 != 0 {
+    if !signing_key.len().is_multiple_of(2) {
         return Err("Error: signing-key must be hex string with even number of chars".to_owned());
     }
     if !signing_key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -603,4 +603,197 @@ pub fn cleanup(invocation: &CliInvocation) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command, ServerArgs, prepare_server};
+    use crate::{
+        ServerKind,
+        settings::{Command as SettingsCommand, LoadInput, Settings},
+    };
+    use clap::Parser;
+    use std::net::TcpListener;
+    use tempfile::TempDir;
+
+    #[test]
+    fn global_flags_parse_before_and_after_subcommands() {
+        let before = Cli::try_parse_from([
+            "inngest",
+            "--json",
+            "--log-level",
+            "debug",
+            "dev",
+            "--verbose",
+        ])
+        .unwrap();
+        assert!(before.json && before.verbose);
+        assert_eq!(before.log_level, "debug");
+        assert!(matches!(before.command, Some(Command::Dev(_))));
+
+        let after =
+            Cli::try_parse_from(["inngest", "start", "--json", "-l", "warn", "--verbose"]).unwrap();
+        assert!(after.json && after.verbose);
+        assert_eq!(after.log_level, "warn");
+        assert!(matches!(after.command, Some(Command::Start(_))));
+    }
+
+    #[test]
+    fn repeated_list_flags_split_commas_and_bools_accept_explicit_false() {
+        let cli = Cli::try_parse_from([
+            "inngest",
+            "dev",
+            "-u",
+            "http://one,http://two",
+            "--sdk-url",
+            "http://three",
+            "--no-discovery=false",
+            "--no-poll",
+            "--persist=false",
+        ])
+        .unwrap();
+        let Some(Command::Dev(args)) = cli.command else {
+            panic!("expected dev command");
+        };
+        assert_eq!(
+            args.sdk_url.unwrap(),
+            ["http://one", "http://two", "http://three"]
+        );
+        assert_eq!(args.no_discovery, Some(false));
+        assert_eq!(args.no_poll, Some(true));
+        assert_eq!(args.persist, Some(false));
+    }
+
+    #[test]
+    fn start_flags_keep_repeatable_event_keys_and_postgres_values() {
+        let cli = Cli::try_parse_from([
+            "inngest",
+            "start",
+            "--signing-key",
+            "0123456789abcdef",
+            "--event-key",
+            "one,two",
+            "--event-key",
+            "three",
+            "--postgres-uri",
+            "postgres://example/db",
+            "--postgres-max-open-conns",
+            "55",
+        ])
+        .unwrap();
+        let Some(Command::Start(args)) = cli.command else {
+            panic!("expected start command");
+        };
+        assert_eq!(args.signing_key.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(args.event_key.unwrap(), ["one", "two", "three"]);
+        assert_eq!(args.postgres_uri.as_deref(), Some("postgres://example/db"));
+        assert_eq!(args.postgres_max_open_conns, Some(55));
+    }
+
+    #[test]
+    fn resolved_cli_list_values_reach_config_and_polling_without_normalization() {
+        let temp = TempDir::new().unwrap();
+        let env = vec![(
+            "INNGEST_REDIS_URI".to_owned(),
+            "redis://127.0.0.1".to_owned(),
+        )];
+        let settings = Settings::load(LoadInput {
+            explicit_path: None,
+            cwd: temp.path(),
+            home: None,
+            env: &env,
+            command: SettingsCommand::Start,
+        })
+        .unwrap();
+        let invocation = prepare_server(
+            &settings,
+            ServerKind::Cloud,
+            ServerArgs {
+                host: None,
+                port: None,
+                sdk_url: Some(vec![" http://one".to_owned(), "http://two ".to_owned()]),
+                sqlite_dir: None,
+                redis_uri: None,
+                queue_workers: None,
+                poll_interval: None,
+                retry_interval: None,
+                tick: None,
+                postgres_uri: None,
+                postgres_max_idle_conns: None,
+                postgres_max_open_conns: None,
+                postgres_conn_max_idle_time: None,
+                postgres_conn_max_lifetime: None,
+                signing_key: Some("0123456789abcdef".to_owned()),
+                event_key: Some(vec![" event-key ".to_owned()]),
+                no_discovery: None,
+                no_poll: None,
+                persist: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(invocation.config.event_keys, [" event-key "]);
+        assert_eq!(invocation.polling.urls, [" http://one", "http://two "]);
+    }
+
+    #[test]
+    fn dev_prepares_without_signing_or_event_keys_with_external_valkey() {
+        let temp = TempDir::new().unwrap();
+        let env = vec![(
+            "INNGEST_REDIS_URI".to_owned(),
+            "redis://127.0.0.1:6379".to_owned(),
+        )];
+        let settings = Settings::load(LoadInput {
+            explicit_path: None,
+            cwd: temp.path(),
+            home: None,
+            env: &env,
+            command: SettingsCommand::Dev,
+        })
+        .unwrap();
+        let invocation = prepare_server(
+            &settings,
+            ServerKind::Dev,
+            ServerArgs {
+                host: None,
+                port: None,
+                sdk_url: None,
+                sqlite_dir: None,
+                redis_uri: None,
+                queue_workers: None,
+                poll_interval: None,
+                retry_interval: None,
+                tick: None,
+                postgres_uri: None,
+                postgres_max_idle_conns: None,
+                postgres_max_open_conns: None,
+                postgres_conn_max_idle_time: None,
+                postgres_conn_max_lifetime: None,
+                signing_key: None,
+                event_key: None,
+                no_discovery: None,
+                no_poll: None,
+                persist: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(invocation.config.signing_key.is_empty());
+        assert!(invocation.config.event_keys.is_empty());
+        assert!(invocation.cleanup_sqlite.is_some());
+    }
+
+    #[test]
+    fn dev_port_conflict_uses_the_next_available_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied = listener.local_addr().unwrap();
+        if occupied.port() == u16::MAX {
+            return;
+        }
+        let resolved = super::resolve_dev_port(occupied).unwrap();
+        assert_eq!(resolved.ip(), occupied.ip());
+        assert!(resolved.port() > occupied.port());
+    }
 }

@@ -356,7 +356,7 @@ fn go_port(value: &Value) -> i64 {
     let Some(number) = number else { return 0 };
     const I64_MIN_AS_F64: f64 = -9_223_372_036_854_775_808.0;
     const I64_UPPER_EXCLUSIVE_AS_F64: f64 = 9_223_372_036_854_775_808.0;
-    if !number.is_finite() || number < I64_MIN_AS_F64 || number >= I64_UPPER_EXCLUSIVE_AS_F64 {
+    if !number.is_finite() || !(I64_MIN_AS_F64..I64_UPPER_EXCLUSIVE_AS_F64).contains(&number) {
         return i64::MAX;
     }
     number.trunc() as i64
@@ -400,5 +400,291 @@ fn go_bool(value: &Value) -> Option<bool> {
             _ => None,
         },
         Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, LoadInput, Settings};
+    use std::{fs, path::Path};
+    use tempfile::TempDir;
+
+    fn load(
+        cwd: &Path,
+        home: Option<&Path>,
+        explicit_path: Option<&Path>,
+        entries: &[(&str, &str)],
+        command: Command,
+    ) -> Result<Settings, String> {
+        let env: Vec<(String, String)> = entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        Settings::load(LoadInput {
+            explicit_path,
+            cwd,
+            home,
+            env: &env,
+            command,
+        })
+    }
+
+    #[test]
+    fn discovers_nearest_parent_then_home_config() {
+        let temp = TempDir::new().unwrap();
+        let parent = temp.path().join("workspace");
+        let cwd = parent.join("app");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(home.join(".config/inngest")).unwrap();
+        fs::write(parent.join("inngest.json"), r#"{"host":"parent"}"#).unwrap();
+        fs::write(cwd.join("inngest.yaml"), "host: nearest\n").unwrap();
+        fs::write(
+            home.join(".config/inngest/inngest.json"),
+            r#"{"host":"home"}"#,
+        )
+        .unwrap();
+
+        let settings = load(&cwd, Some(&home), None, &[], Command::Dev).unwrap();
+        assert_eq!(settings.get_string("host", None, "default"), "nearest");
+        fs::remove_file(cwd.join("inngest.yaml")).unwrap();
+        let settings = load(&cwd, Some(&home), None, &[], Command::Dev).unwrap();
+        assert_eq!(settings.get_string("host", None, "default"), "parent");
+        fs::remove_file(parent.join("inngest.json")).unwrap();
+        let settings = load(&cwd, Some(&home), None, &[], Command::Dev).unwrap();
+        assert_eq!(settings.get_string("host", None, "default"), "home");
+    }
+
+    #[test]
+    fn config_environment_and_cli_precedence_and_port_float_conversion() {
+        let temp = TempDir::new().unwrap();
+        let discovered = temp.path().join("inngest.json");
+        let explicit = temp.path().join("explicit.yaml");
+        let env_config = temp.path().join("environment.json");
+        fs::write(&discovered, r#"{"host":"discovered"}"#).unwrap();
+        fs::write(
+            &explicit,
+            "host: explicit\nport: 8288.9\nqueue-workers: 42\n",
+        )
+        .unwrap();
+        fs::write(&env_config, r#"{"host":"env-file","queue-workers":99}"#).unwrap();
+
+        let settings = load(
+            temp.path(),
+            None,
+            Some(&explicit),
+            &[
+                ("INNGEST_CONFIG", env_config.to_str().unwrap()),
+                ("INNGEST_HOST", "environment"),
+                ("INNGEST_PORT", "9123.9"),
+                ("INGEST_HOST", "legacy-environment"),
+                ("INGEST_QUEUE_WORKERS", "77"),
+            ],
+            Command::Dev,
+        )
+        .unwrap();
+        assert_eq!(settings.get_string("host", None, "default"), "environment");
+        assert_eq!(settings.get_string("host", Some("cli"), "default"), "cli");
+        assert_eq!(settings.get_int("port", None, 8288), 9123);
+        assert_eq!(settings.get_int("port", Some(9876), 8288), 9876);
+        assert_eq!(settings.get_int("queue-workers", None, 100), 42);
+        assert!(settings.is_set("host"));
+
+        let env_path_wins_discovery = load(
+            temp.path(),
+            None,
+            None,
+            &[("INNGEST_CONFIG", env_config.to_str().unwrap())],
+            Command::Dev,
+        )
+        .unwrap();
+        assert_eq!(
+            env_path_wins_discovery.get_string("host", None, "default"),
+            "env-file"
+        );
+        assert_eq!(
+            env_path_wins_discovery.get_int("queue-workers", None, 100),
+            99
+        );
+
+        let overflow = load(
+            temp.path(),
+            None,
+            None,
+            &[("INNGEST_PORT", "9.223372036854776e18")],
+            Command::Dev,
+        )
+        .unwrap();
+        assert_eq!(overflow.get_int("port", None, 8288), i64::MAX);
+    }
+
+    #[test]
+    fn list_aliases_preserve_go_values_and_cli_arrays_override_sources() {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join("config.yaml");
+        fs::write(
+            &config,
+            "sdk-url: [http://config]\nevent-key: [config-key]\npersist: true\n",
+        )
+        .unwrap();
+        let file_settings = load(temp.path(), None, Some(&config), &[], Command::Start).unwrap();
+        assert_eq!(
+            file_settings.get_string_list("sdk-url", None),
+            ["http://config"]
+        );
+        assert_eq!(
+            file_settings.get_string_list("event-key", None),
+            ["config-key"]
+        );
+        assert!(file_settings.get_bool("persist", None, false));
+
+        let settings = load(
+            temp.path(),
+            None,
+            Some(&config),
+            &[
+                ("INNGEST_EVENT_KEY", "first, second,"),
+                ("INNGEST_SDK_URL", "http://one, http://two,"),
+                ("INGEST_EVENT_KEYS", "legacy-key,ignored-key"),
+            ],
+            Command::Start,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.get_string_list("event-key", None),
+            ["first", " second", ""]
+        );
+        assert_eq!(
+            settings.get_string_list("sdk-url", None),
+            ["http://one", " http://two", ""]
+        );
+        assert_eq!(
+            settings.get_string_list("event-key", Some(&["cli-key".to_owned()])),
+            ["cli-key"]
+        );
+        assert!(!settings.get_bool("persist", Some(false), true));
+
+        let legacy_does_not_replace_config = load(
+            temp.path(),
+            None,
+            Some(&config),
+            &[("INGEST_EVENT_KEYS", "legacy-key,ignored-key")],
+            Command::Start,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_does_not_replace_config.get_string_list("event-key", None),
+            ["config-key"]
+        );
+
+        let legacy = load(
+            temp.path(),
+            None,
+            None,
+            &[
+                ("INGEST_EVENT_KEYS", " legacy-one, legacy-two, "),
+                ("INGEST_SDK_URLS", "http://legacy-one, http://legacy-two,"),
+            ],
+            Command::Start,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.get_string_list("event-key", None),
+            ["legacy-one", "legacy-two"]
+        );
+        assert_eq!(
+            legacy.get_string_list("sdk-url", None),
+            ["http://legacy-one", "http://legacy-two"]
+        );
+    }
+
+    #[test]
+    fn settings_ignore_fields_for_the_other_command_and_validate_types() {
+        let temp = TempDir::new().unwrap();
+        let dev = load(
+            temp.path(),
+            None,
+            None,
+            &[
+                ("INNGEST_SIGNING_KEY", "0123456789abcdef"),
+                ("INNGEST_EVENT_KEY", "event"),
+                ("INNGEST_NO_POLL", "true"),
+            ],
+            Command::Dev,
+        )
+        .unwrap();
+        assert!(!dev.is_set("signing-key"));
+        assert!(!dev.is_set("event-key"));
+        assert!(dev.get_bool("no-poll", None, false));
+
+        let start = load(
+            temp.path(),
+            None,
+            None,
+            &[("INNGEST_NO_POLL", "true")],
+            Command::Start,
+        )
+        .unwrap();
+        assert!(!start.is_set("no-poll"));
+        assert!(!start.get_bool("no-poll", None, false));
+
+        let invalid = load(
+            temp.path(),
+            None,
+            None,
+            &[("INNGEST_NO_POLL", "sometimes")],
+            Command::Dev,
+        );
+        assert_eq!(invalid.unwrap_err(), "invalid no-poll: expected a boolean");
+    }
+
+    #[test]
+    fn invalid_discovered_files_warn_and_continue_but_explicit_files_fail() {
+        let temp = TempDir::new().unwrap();
+        let parent = temp.path().join("workspace");
+        let cwd = parent.join("app");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(cwd.join("inngest.json"), "{invalid json").unwrap();
+        fs::write(parent.join("inngest.yaml"), "host: parent-config\n").unwrap();
+
+        let discovered = load(&cwd, None, None, &[], Command::Dev).unwrap();
+        assert_eq!(
+            discovered.get_string("host", None, "default"),
+            "parent-config"
+        );
+        assert_eq!(discovered.warnings().len(), 1);
+        assert!(discovered.warnings()[0].contains("inngest.json"));
+
+        let explicit_error = load(
+            &cwd,
+            None,
+            Some(&cwd.join("inngest.json")),
+            &[],
+            Command::Dev,
+        )
+        .unwrap_err();
+        assert!(explicit_error.contains("error reading config file"));
+        assert!(explicit_error.contains("inngest.json"));
+    }
+
+    #[test]
+    fn go_getter_conversion_quirks_are_preserved() {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join("config.yaml");
+        fs::write(
+            &config,
+            "host: ''\nport: not-a-port\npoll-interval: null\nno-poll: null\nsdk-url: scalar-value\n",
+        )
+        .unwrap();
+        let settings = load(temp.path(), None, Some(&config), &[], Command::Dev).unwrap();
+
+        assert_eq!(
+            settings.get_string("host", None, "default-host"),
+            "default-host"
+        );
+        assert_eq!(settings.get_int("port", None, 8288), 0);
+        assert_eq!(settings.get_int("poll-interval", None, 5), 0);
+        assert!(!settings.get_bool("no-poll", None, true));
+        assert!(settings.get_string_list("sdk-url", None).is_empty());
     }
 }
