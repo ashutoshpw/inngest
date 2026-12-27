@@ -473,7 +473,11 @@ async fn run_jobs(
     run_id: &str,
 ) -> Result<Vec<JobView>, String> {
     let mut connection = crate::valkey::data_connection(&state.valkey_config).await?;
-    let index = format!("{{queue}}:idx:run:{run_id}");
+    let keys = state.direct_keyspace.as_ref().map_or_else(
+        native_step_state::queue_store::QueueKeys::default,
+        |keyspace| keyspace.queue.clone(),
+    );
+    let index = keys.run_index(run_id);
     let (_cursor, elements): (String, Vec<String>) = redis::cmd("ZSCAN")
         .arg(&index)
         .arg(0)
@@ -488,7 +492,7 @@ async fn run_jobs(
         return Ok(Vec::new());
     }
     let mut command = redis::cmd("HMGET");
-    command.arg("{queue}:queue:item");
+    command.arg(keys.queue_item());
     for member in &members {
         command.arg(member.as_str());
     }
@@ -509,7 +513,7 @@ async fn run_jobs(
         }
         let id = value.get("id").and_then(Value::as_str).unwrap_or_default();
         let position: Option<i64> = redis::cmd("ZRANK")
-            .arg(format!("{{queue}}:queue:sorted:{function_id}"))
+            .arg(keys.ready_queue(function_id))
             .arg(id)
             .query_async(&mut connection)
             .await

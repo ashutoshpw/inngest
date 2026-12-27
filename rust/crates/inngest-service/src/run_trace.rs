@@ -15,7 +15,7 @@ pub(crate) const RUN_COMPLETED: i64 = 300;
 pub(crate) const RUN_FAILED: i64 = 400;
 pub(crate) const RUN_CANCELLED: i64 = 500;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RunIdentity {
     pub run_id: String,
     pub account_id: String,
@@ -270,6 +270,473 @@ pub(crate) async fn record_step(
     .bind(&identity.run_id)
     .bind(&identity.workspace_id)
     .bind(output)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepErrorStatus {
+    Errored,
+    Failed,
+}
+
+// Every admitted opcode field, including step metadata, comes from an SDK body
+// capped at 8 MiB. The receipt serializes selected fields into attributes and
+// then serializes that JSON as a string, so reserve a second full body budget;
+// the final MiB covers receipt framing and output wrappers (outputs are capped
+// at 4 MiB before this JSON-string escaping).
+const MAX_TRACE_RECEIPT_PAYLOAD_BYTES: usize = sdk_transport::sdk_http::MAX_SDK_RESPONSE_BODY_SIZE
+    + sdk_transport::sdk_http::MAX_SDK_RESPONSE_BODY_SIZE
+    + 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TraceProjectionReceipt {
+    receipt_key: String,
+    identity: RunIdentity,
+    span_id: String,
+    trace_id: String,
+    parent_span_id: String,
+    name: String,
+    start_time_ms: i64,
+    end_time_ms: i64,
+    attributes: String,
+    output: Option<String>,
+    input: Option<String>,
+    status: String,
+}
+
+impl StepErrorStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Errored => "Errored",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// Persist the exact completed StepRun span facts after state acceptance.
+/// A retrying adapter can project the receipt without rerunning the SDK.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enqueue_step_run_trace_receipt(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+    step_id: &str,
+    step_name: &str,
+    step_op: &str,
+    attempt: u32,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+    output: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let output = Some(output.unwrap_or("null"));
+    enqueue_trace_receipt(
+        db,
+        step_trace_receipt(
+            identity,
+            step_id,
+            step_name,
+            step_op,
+            attempt,
+            started_at_ms,
+            ended_at_ms,
+            "Completed",
+            output,
+            None,
+        ),
+        ended_at_ms,
+    )
+    .await
+}
+
+/// Persist a real StepError/StepFailed response with Go's retry or finalized
+/// span identity. Replaying a response for the same attempt is idempotent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enqueue_step_error_trace_receipt(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+    step_id: &str,
+    step_name: &str,
+    step_op: &str,
+    attempt: u32,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+    status: StepErrorStatus,
+    output: &str,
+) -> Result<(), sqlx::Error> {
+    enqueue_trace_receipt(
+        db,
+        step_trace_receipt(
+            identity,
+            step_id,
+            step_name,
+            step_op,
+            attempt,
+            started_at_ms,
+            ended_at_ms,
+            status.as_str(),
+            Some(output),
+            None,
+        ),
+        ended_at_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_trace_receipt(
+    identity: &RunIdentity,
+    step_id: &str,
+    step_name: &str,
+    step_op: &str,
+    attempt: u32,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+    status: &str,
+    output: Option<&str>,
+    input: Option<&str>,
+) -> TraceProjectionReceipt {
+    let trace_id = trace_id(&identity.run_id);
+    let parent_span_id = root_span_id(&identity.run_id);
+    let span_id = match status {
+        "Errored" => retry_step_span_id(step_id, attempt),
+        _ => step_span_id(step_id, 0, false),
+    };
+    let output_id = output.map(|_| span_output_id(&identity.run_id, &trace_id, &span_id));
+    let attributes = serde_json::json!({
+        "dynamic.status": status,
+        "run.id": identity.run_id,
+        "function.id": identity.function_id,
+        "app.id": identity.app_id,
+        "account.id": identity.account_id,
+        "env.id": identity.workspace_id,
+        "step.id": step_id,
+        "step.name": step_name,
+        "step.op": step_op,
+        "step.attempt": attempt,
+        "started_at": started_at_ms,
+        "ended_at": ended_at_ms,
+        "output.id": output_id
+    })
+    .to_string();
+    TraceProjectionReceipt {
+        receipt_key: span_id.clone(),
+        identity: identity.clone(),
+        span_id,
+        trace_id,
+        parent_span_id,
+        name: "executor.step".to_owned(),
+        start_time_ms: started_at_ms,
+        end_time_ms: ended_at_ms,
+        attributes,
+        output: output.map(str::to_owned),
+        input: input.map(str::to_owned),
+        status: status.to_owned(),
+    }
+}
+
+async fn enqueue_trace_receipt(
+    db: &SqlitePool,
+    receipt: TraceProjectionReceipt,
+    created_at_ms: i64,
+) -> Result<(), sqlx::Error> {
+    let payload =
+        serde_json::to_string(&receipt).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    if payload.len() > MAX_TRACE_RECEIPT_PAYLOAD_BYTES {
+        return Err(sqlx::Error::Protocol(
+            "serialized trace receipt exceeds the accepted SDK response bound".into(),
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO native_run_trace_receipts (run_id, receipt_key, payload, created_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(run_id, receipt_key) DO UPDATE SET
+           payload=excluded.payload, created_at_ms=excluded.created_at_ms
+         WHERE native_run_trace_receipts.created_at_ms <= excluded.created_at_ms",
+    )
+    .bind(&receipt.identity.run_id)
+    .bind(&receipt.receipt_key)
+    .bind(payload)
+    .bind(created_at_ms)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Project a bounded batch of pending exact span receipts for one run. Each
+/// span write and its receipt deletion commit in the same SQLite transaction.
+pub(crate) async fn project_pending_trace_receipts(
+    db: &SqlitePool,
+    run_id: &str,
+) -> Result<usize, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let mut projected = 0;
+    for _ in 0..128 {
+        // Keep only one potentially large (up to 17 MiB) receipt in memory at
+        // a time while preserving one transaction for span write + receipt ack.
+        let Some(row) = sqlx::query(
+            "SELECT receipt_key, payload FROM native_run_trace_receipts
+             WHERE run_id = ? ORDER BY created_at_ms, receipt_key LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            break;
+        };
+        let receipt_key: String = row.try_get("receipt_key")?;
+        let payload: String = row.try_get("payload")?;
+        let receipt: TraceProjectionReceipt =
+            serde_json::from_str(&payload).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        validate_trace_receipt(&mut tx, run_id, &receipt_key, &receipt).await?;
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id, trace_id, parent_span_id, name, start_time, end_time,
+              attributes, links, dynamic_span_id, account_id, app_id, function_id,
+              run_id, env_id, output, status, input, event_ids)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+             ON CONFLICT(trace_id, span_id) DO UPDATE SET
+               parent_span_id=excluded.parent_span_id,
+               name=excluded.name,
+               start_time=excluded.start_time,
+               end_time=excluded.end_time,
+               attributes=excluded.attributes,
+               dynamic_span_id=excluded.dynamic_span_id,
+               account_id=excluded.account_id,
+               app_id=excluded.app_id,
+               function_id=excluded.function_id,
+               run_id=excluded.run_id,
+               env_id=excluded.env_id,
+               output=excluded.output,
+               status=excluded.status
+             WHERE spans.status IS NULL OR spans.status IN ('Queued','Waiting','Running','Sleeping','Invoking')
+                OR spans.status=excluded.status",
+        )
+        .bind(&receipt.span_id)
+        .bind(&receipt.trace_id)
+        .bind(&receipt.parent_span_id)
+        .bind(&receipt.name)
+        .bind(sqlite_timestamp(receipt.start_time_ms))
+        .bind(sqlite_timestamp(receipt.end_time_ms))
+        .bind(&receipt.attributes)
+        .bind(&receipt.span_id)
+        .bind(&receipt.identity.account_id)
+        .bind(&receipt.identity.app_id)
+        .bind(&receipt.identity.function_id)
+        .bind(&receipt.identity.run_id)
+        .bind(&receipt.identity.workspace_id)
+        .bind(&receipt.output)
+        .bind(&receipt.status)
+        .bind(receipt.input)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM native_run_trace_receipts
+             WHERE run_id = ? AND receipt_key = ? AND payload = ?",
+        )
+        .bind(run_id)
+        .bind(receipt_key)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await?;
+        projected += 1;
+    }
+    tx.commit().await?;
+    Ok(projected)
+}
+
+async fn validate_trace_receipt(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    row_run_id: &str,
+    row_receipt_key: &str,
+    receipt: &TraceProjectionReceipt,
+) -> Result<(), sqlx::Error> {
+    if receipt.identity.run_id != row_run_id || receipt.receipt_key != row_receipt_key {
+        return Err(sqlx::Error::Protocol(
+            "trace receipt identity or key does not match its stored row".into(),
+        ));
+    }
+
+    let canonical = sqlx::query(
+        "SELECT account_id, workspace_id, app_id, function_id, trace_id
+         FROM trace_runs WHERE run_id = ?",
+    )
+    .bind(row_run_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| sqlx::Error::Protocol("trace receipt has no canonical trace run".into()))?;
+    let account_id: String = canonical.try_get("account_id")?;
+    let workspace_id: String = canonical.try_get("workspace_id")?;
+    let app_id: String = canonical.try_get("app_id")?;
+    let function_id: String = canonical.try_get("function_id")?;
+    let canonical_trace_id: Vec<u8> = canonical.try_get("trace_id")?;
+    let run_ulid = Ulid::from_string(row_run_id).map_err(|error| {
+        sqlx::Error::Protocol(format!("trace receipt run ID is not a ULID: {error}"))
+    })?;
+    let (expected_trace_id, expected_root_span_id) =
+        deterministic_span_config(&run_ulid.to_bytes());
+    if receipt.identity.account_id != account_id
+        || receipt.identity.workspace_id != workspace_id
+        || receipt.identity.app_id != app_id
+        || receipt.identity.function_id != function_id
+        || canonical_trace_id.as_slice() != expected_trace_id.as_bytes()
+        || receipt.trace_id != expected_trace_id
+        || receipt.parent_span_id != expected_root_span_id
+    {
+        return Err(sqlx::Error::Protocol(
+            "trace receipt identity does not match its canonical trace run".into(),
+        ));
+    }
+
+    let attributes: serde_json::Value = serde_json::from_str(&receipt.attributes)
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let step_id = receipt_string_attribute(&attributes, "step.id")?;
+    let step_name = receipt_string_attribute(&attributes, "step.name")?;
+    let step_op = receipt_string_attribute(&attributes, "step.op")?;
+    let attempt = attributes
+        .get("step.attempt")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|attempt| u32::try_from(attempt).ok())
+        .ok_or_else(|| sqlx::Error::Protocol("trace receipt attempt is invalid".into()))?;
+    let status_matches_op = matches!(
+        (receipt.status.as_str(), step_op),
+        ("Completed", "Step" | "StepRun") | ("Errored", "StepError") | ("Failed", "StepFailed")
+    );
+    if !status_matches_op {
+        return Err(sqlx::Error::Protocol(
+            "trace receipt status does not match its step operation".into(),
+        ));
+    }
+
+    let expected = step_trace_receipt(
+        &receipt.identity,
+        step_id,
+        step_name,
+        step_op,
+        attempt,
+        receipt.start_time_ms,
+        receipt.end_time_ms,
+        &receipt.status,
+        receipt.output.as_deref(),
+        receipt.input.as_deref(),
+    );
+    if receipt != &expected {
+        return Err(sqlx::Error::Protocol(
+            "trace receipt fields or deterministic span ID are inconsistent".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn receipt_string_attribute<'a>(
+    attributes: &'a serde_json::Value,
+    key: &str,
+) -> Result<&'a str, sqlx::Error> {
+    attributes
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| sqlx::Error::Protocol(format!("trace receipt has no {key} attribute")))
+}
+
+const MAX_TRACE_RECEIPT_RUN_PAGE: usize = 128;
+
+/// Return a bounded, keyset-paged list of runs with pending span receipts.
+/// The direct session can sweep these IDs after terminal work has left its
+/// normal recovery index, so a failed final projection is retried later.
+pub(crate) async fn pending_trace_receipt_run_page(
+    db: &SqlitePool,
+    after_run_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>, sqlx::Error> {
+    if !(1..=MAX_TRACE_RECEIPT_RUN_PAGE).contains(&limit) {
+        return Err(sqlx::Error::Protocol(
+            "trace receipt run page is outside its bound".into(),
+        ));
+    }
+    let rows = if let Some(after_run_id) = after_run_id {
+        sqlx::query_scalar(
+            "SELECT DISTINCT run_id FROM native_run_trace_receipts
+             WHERE run_id > ? ORDER BY run_id LIMIT ?",
+        )
+        .bind(after_run_id)
+        .bind(limit as i64)
+        .fetch_all(db)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT run_id FROM native_run_trace_receipts
+             ORDER BY run_id LIMIT ?",
+        )
+        .bind(limit as i64)
+        .fetch_all(db)
+        .await?
+    };
+    Ok(rows)
+}
+
+/// Persist a real StepError/StepFailed response with Go's retry or finalized
+/// span identity. Replaying a response for the same attempt is idempotent.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_error_step(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+    step_id: &str,
+    step_name: &str,
+    step_op: &str,
+    attempt: u32,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+    status: StepErrorStatus,
+    output: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let trace_id = trace_id(&identity.run_id);
+    let root_span_id = root_span_id(&identity.run_id);
+    let span_id = match status {
+        StepErrorStatus::Errored => retry_step_span_id(step_id, attempt),
+        StepErrorStatus::Failed => step_span_id(step_id, 0, false),
+    };
+    let output_id = output.map(|_| span_output_id(&identity.run_id, &trace_id, &span_id));
+    let span_status = status.as_str();
+    let attributes = serde_json::json!({
+        "dynamic.status": span_status,
+        "run.id": identity.run_id,
+        "function.id": identity.function_id,
+        "app.id": identity.app_id,
+        "account.id": identity.account_id,
+        "env.id": identity.workspace_id,
+        "step.id": step_id,
+        "step.name": step_name,
+        "step.op": step_op,
+        "step.attempt": attempt,
+        "started_at": started_at_ms,
+        "ended_at": ended_at_ms,
+        "output.id": output_id
+    })
+    .to_string();
+
+    sqlx::query(
+        "INSERT INTO spans
+         (span_id, trace_id, parent_span_id, name, start_time, end_time,
+          attributes, links, dynamic_span_id, account_id, app_id, function_id,
+          run_id, env_id, output, status, input, event_ids)
+         VALUES (?, ?, ?, 'executor.step', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+         ON CONFLICT(trace_id, span_id) DO NOTHING",
+    )
+    .bind(&span_id)
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .bind(sqlite_timestamp(started_at_ms))
+    .bind(sqlite_timestamp(ended_at_ms))
+    .bind(attributes)
+    .bind(&span_id)
+    .bind(&identity.account_id)
+    .bind(&identity.app_id)
+    .bind(&identity.function_id)
+    .bind(&identity.run_id)
+    .bind(&identity.workspace_id)
+    .bind(output)
+    .bind(span_status)
     .execute(db)
     .await?;
     Ok(())
@@ -944,12 +1411,24 @@ pub(crate) async fn finish_run(
     tx.commit().await
 }
 
+#[cfg(test)]
 pub(crate) async fn finish_run_in(
     tx: &mut SqliteConnection,
     run_id: &str,
     status: i64,
     ended_at_ms: i64,
     output: Option<&[u8]>,
+) -> Result<(), sqlx::Error> {
+    finish_run_with_error_in(tx, run_id, status, ended_at_ms, output, None).await
+}
+
+pub(crate) async fn finish_run_with_error_in(
+    tx: &mut SqliteConnection,
+    run_id: &str,
+    status: i64,
+    ended_at_ms: i64,
+    output: Option<&[u8]>,
+    error_output: Option<&[u8]>,
 ) -> Result<(), sqlx::Error> {
     let trace_id = trace_id(run_id);
     let timestamp = sqlite_timestamp(ended_at_ms);
@@ -999,7 +1478,135 @@ pub(crate) async fn finish_run_in(
     .bind(&root_span_id)
     .execute(&mut *tx)
     .await?;
+    finish_finalization_span_in(tx, run_id, status, ended_at_ms, output, error_output).await?;
     Ok(())
+}
+
+/// Persist the terminal output child only when the run actually finished with
+/// a function result. Completion and failure are the Go Finalization
+/// lifecycle; cancellation leaves its real waiting/cancelled step children in
+/// place and does not invent an output span.
+async fn finish_finalization_span_in(
+    tx: &mut SqliteConnection,
+    run_id: &str,
+    status: i64,
+    ended_at_ms: i64,
+    output: Option<&[u8]>,
+    error_output: Option<&[u8]>,
+) -> Result<(), sqlx::Error> {
+    if !matches!(status, RUN_COMPLETED | RUN_FAILED) {
+        return Ok(());
+    }
+    let Some(output) = output else {
+        return Ok(());
+    };
+    let status_name = if status == RUN_COMPLETED {
+        "Completed"
+    } else {
+        "Failed"
+    };
+    let output = finalization_output(status, output, error_output)?;
+    let trace_id = trace_id(run_id);
+    let root_span_id = root_span_id(run_id);
+    let root: Option<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT account_id, app_id, function_id, workspace_id, queued_at
+         FROM trace_runs WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((account_id, app_id, function_id, env_id, queued_at_ms)) = root else {
+        return Ok(());
+    };
+    let root_span_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spans WHERE trace_id = ? AND span_id = ?)")
+            .bind(&trace_id)
+            .bind(&root_span_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !root_span_exists {
+        return Ok(());
+    }
+
+    // A real SDK output span may already exist from response handling. Reuse
+    // it instead of creating a second visible Finalization group on replay.
+    let existing_output: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS(
+               SELECT 1 FROM spans
+               WHERE run_id = ? AND trace_id = ?
+                 AND (name = 'Finalization' OR
+                      (json_valid(attributes)
+                       AND json_extract(attributes, '$."is.function.output"') = 1))
+           )"#,
+    )
+    .bind(run_id)
+    .bind(&trace_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if existing_output {
+        return Ok(());
+    }
+
+    // The source queue's random GroupID is not retained in SQLite, so use a
+    // stable run-scoped seed for this terminal projection identity.
+    let span_id = deterministic_span_config(format!("finalization:{run_id}").as_bytes()).1;
+    let output_id = span_output_id(run_id, &trace_id, &span_id);
+    let attributes = serde_json::json!({
+        "dynamic.status": status_name,
+        "run.id": run_id,
+        "function.id": function_id,
+        "app.id": app_id,
+        "account.id": account_id,
+        "env.id": env_id,
+        "is.function.output": true,
+        "step.attempt": 0,
+        "queued_at": queued_at_ms,
+        "started_at": queued_at_ms,
+        "ended_at": ended_at_ms,
+        "output.id": output_id
+    })
+    .to_string();
+    sqlx::query(
+        "INSERT INTO spans
+         (span_id, trace_id, parent_span_id, name, start_time, end_time,
+          attributes, links, dynamic_span_id, account_id, app_id, function_id,
+          run_id, env_id, output, status, input, event_ids)
+         VALUES (?, ?, ?, 'Finalization', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+         ON CONFLICT(trace_id, span_id) DO NOTHING",
+    )
+    .bind(&span_id)
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .bind(sqlite_timestamp(queued_at_ms))
+    .bind(sqlite_timestamp(ended_at_ms))
+    .bind(attributes)
+    .bind(&span_id)
+    .bind(account_id)
+    .bind(app_id)
+    .bind(function_id)
+    .bind(run_id)
+    .bind(env_id)
+    .bind(output)
+    .bind(status_name)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+fn finalization_output(
+    status: i64,
+    output: &[u8],
+    error_output: Option<&[u8]>,
+) -> Result<String, sqlx::Error> {
+    let (key, value) = if status == RUN_FAILED {
+        ("error", error_output.unwrap_or(output))
+    } else {
+        ("data", output)
+    };
+    let value = std::str::from_utf8(value).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    serde_json::from_slice::<serde_json::Value>(value.as_bytes())
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    Ok(format!("{{\"{key}\":{value}}}"))
 }
 
 fn step_span_id(step_id: &str, attempt: u32, sleep: bool) -> String {
@@ -1011,6 +1618,10 @@ fn step_span_id(step_id: &str, attempt: u32, sleep: bool) -> String {
         format!("{step_id}:{attempt}")
     };
     deterministic_span_config(seed.as_bytes()).1
+}
+
+fn retry_step_span_id(step_id: &str, attempt: u32) -> String {
+    deterministic_span_config(format!("{step_id}:{attempt}").as_bytes()).1
 }
 
 /// Go's tracing.DeterministicSpanConfig hashes the seed and feeds that digest
@@ -1218,6 +1829,558 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn error_step_trace_uses_go_retry_and_finalized_identities() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        start_run(&db, &identity, started_at - 10, started_at)
+            .await
+            .unwrap();
+        let retry_output = r#"{"error":{"name":"Error","message":"retry"}}"#;
+        let failed_output = r#"{"error":{"name":"Error","message":"failed"}}"#;
+
+        record_error_step(
+            &db,
+            &identity,
+            "retry-step",
+            "retry step",
+            "StepError",
+            0,
+            started_at + 1,
+            started_at + 2,
+            StepErrorStatus::Errored,
+            Some(retry_output),
+        )
+        .await
+        .unwrap();
+        // A replay of this response keeps one attempt span and its output.
+        record_error_step(
+            &db,
+            &identity,
+            "retry-step",
+            "retry step",
+            "StepError",
+            0,
+            started_at + 1,
+            started_at + 2,
+            StepErrorStatus::Errored,
+            Some(retry_output),
+        )
+        .await
+        .unwrap();
+        record_error_step(
+            &db,
+            &identity,
+            "failed-step",
+            "failed step",
+            "StepFailed",
+            3,
+            started_at + 3,
+            started_at + 4,
+            StepErrorStatus::Failed,
+            Some(failed_output),
+        )
+        .await
+        .unwrap();
+
+        let rows: Vec<(String, String, String, String, Option<String>, String)> = sqlx::query_as(
+            r#"SELECT span_id, status,
+                      json_extract(attributes, '$."step.id"'),
+                      json_extract(attributes, '$."step.op"'), output,
+                      json_extract(attributes, '$."output.id"')
+               FROM spans WHERE run_id = ? AND parent_span_id IS NOT NULL
+               ORDER BY start_time, span_id"#,
+        )
+        .bind(&run_id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        let retry_span = retry_step_span_id("retry-step", 0);
+        assert_eq!(rows[0].0, retry_span);
+        assert_eq!(rows[0].1, "Errored");
+        assert_eq!(rows[0].2, "retry-step");
+        assert_eq!(rows[0].3, "StepError");
+        assert_eq!(rows[0].4.as_deref(), Some(retry_output));
+        assert_eq!(
+            rows[0].5,
+            span_output_id(&run_id, &trace_id(&run_id), &retry_span)
+        );
+
+        let finalized_span = step_span_id("failed-step", 0, false);
+        assert_eq!(rows[1].0, finalized_span);
+        assert_eq!(rows[1].1, "Failed");
+        assert_eq!(rows[1].2, "failed-step");
+        assert_eq!(rows[1].3, "StepFailed");
+        assert_eq!(rows[1].4.as_deref(), Some(failed_output));
+        assert_eq!(
+            rows[1].5,
+            span_output_id(&run_id, &trace_id(&run_id), &finalized_span)
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_receipt_survives_projection_failure_and_replays_idempotently() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        start_run(&db, &identity, started_at - 10, started_at)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            enqueue_step_run_trace_receipt(
+                &db,
+                &identity,
+                "durable-step",
+                "durable step",
+                "StepRun",
+                2,
+                started_at + 10,
+                started_at + 20,
+                Some(r#"{"answer":42}"#),
+            )
+            .await
+            .unwrap();
+        }
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_run_trace_receipts WHERE run_id = ?")
+                .bind(&run_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(receipts, 1, "replayed accepted output has one receipt");
+
+        let other_run_id = Ulid::new().to_string();
+        let other_identity = RunIdentity {
+            run_id: other_run_id.clone(),
+            ..identity.clone()
+        };
+        enqueue_step_run_trace_receipt(
+            &db,
+            &other_identity,
+            "other-step",
+            "other step",
+            "StepRun",
+            0,
+            started_at + 30,
+            started_at + 40,
+            Some(r#"{"answer":43}"#),
+        )
+        .await
+        .unwrap();
+        let mut expected_runs = [run_id.clone(), other_run_id].to_vec();
+        expected_runs.sort();
+        let first_page = pending_trace_receipt_run_page(&db, None, 1).await.unwrap();
+        assert_eq!(first_page, [expected_runs[0].clone()]);
+        let second_page = pending_trace_receipt_run_page(&db, Some(&first_page[0]), 1)
+            .await
+            .unwrap();
+        assert_eq!(second_page, [expected_runs[1].clone()]);
+        assert!(
+            pending_trace_receipt_run_page(&db, Some(&second_page[0]), 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        sqlx::query(
+            "CREATE TRIGGER reject_trace_receipt_span BEFORE INSERT ON spans
+             WHEN NEW.name = 'executor.step'
+             BEGIN SELECT RAISE(ABORT, 'injected span projection failure'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(project_pending_trace_receipts(&db, &run_id).await.is_err());
+        let retained: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_run_trace_receipts WHERE run_id = ?")
+                .bind(&run_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(retained, 1, "failed projection must keep its receipt");
+        sqlx::query("DROP TRIGGER reject_trace_receipt_span")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            project_pending_trace_receipts(&db, &run_id).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            project_pending_trace_receipts(&db, &run_id).await.unwrap(),
+            0
+        );
+        let row: (String, String, String, Option<String>, String) = sqlx::query_as(
+            r#"SELECT span_id, status, json_extract(attributes, '$."step.op"'), output,
+                      json_extract(attributes, '$."output.id"')
+               FROM spans WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = 'durable-step'"#,
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(row.0, step_span_id("durable-step", 0, false));
+        assert_eq!(row.1, "Completed");
+        assert_eq!(row.2, "StepRun");
+        assert_eq!(row.3.as_deref(), Some(r#"{"answer":42}"#));
+        assert_eq!(row.4, span_output_id(&run_id, &trace_id(&run_id), &row.0));
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_run_trace_receipts WHERE run_id = ?")
+                .bind(&run_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[tokio::test]
+    async fn trace_receipts_cover_sdk_body_and_four_mib_output_bounds() {
+        use sdk_transport::sdk_http::{MAX_SDK_RESPONSE_BODY_SIZE, SdkHttpResponse};
+        use sdk_transport::sdk_response::{SdkDisposition, decode};
+
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let now_ms = 1_800_000_000_000;
+        start_run(&db, &identity, now_ms - 10, now_ms)
+            .await
+            .unwrap();
+
+        // The name is admitted as part of the bounded SDK response and is
+        // copied into the persisted span attributes. The old 1.1 MB receipt
+        // check rejected otherwise valid executions with large metadata.
+        // JSON string escaping consumes two source bytes per backslash and the
+        // receipt stores the serialized attributes inside another JSON string.
+        let display_name = "\\".repeat(3_900_000);
+        let display_json = serde_json::to_string(&display_name).unwrap();
+        let metadata_body = format!(
+            r#"{{"op":"StepRun","id":"metadata-step","name":"short","displayName":{display_json},"data":null}}"#
+        );
+        assert!(metadata_body.len() <= MAX_SDK_RESPONSE_BODY_SIZE);
+        let decoded = decode(SdkHttpResponse {
+            status: 206,
+            body: metadata_body.into_bytes(),
+            sdk_version: Some("inngest-js:v3.0.0".into()),
+            request_version: 2,
+            is_sdk: true,
+            no_retry: false,
+            retry_after: None,
+            retry_at_ms: None,
+            content_type: Some("application/json".into()),
+        })
+        .unwrap();
+        let SdkDisposition::StepRun(metadata_op) = decoded.disposition else {
+            panic!("expected a real StepRun response");
+        };
+        enqueue_step_run_trace_receipt(
+            &db,
+            &identity,
+            &metadata_op.id,
+            metadata_op
+                .display_name
+                .as_deref()
+                .unwrap_or(&metadata_op.name),
+            &metadata_op.op,
+            0,
+            now_ms + 1,
+            now_ms + 2,
+            metadata_op.data.as_ref().map(|data| data.get()),
+        )
+        .await
+        .unwrap();
+        let metadata_bytes: i64 = sqlx::query_scalar(
+            "SELECT length(CAST(payload AS BLOB)) FROM native_run_trace_receipts
+             WHERE run_id = ? AND receipt_key = ?",
+        )
+        .bind(&run_id)
+        .bind(step_span_id("metadata-step", 0, false))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(metadata_bytes > 15_000_000);
+        assert!(metadata_bytes as usize <= MAX_TRACE_RECEIPT_PAYLOAD_BYTES);
+
+        // Build a real accepted StepRun whose wrapped output lands exactly on
+        // the 4 MiB Go/native output limit. The raw JSON value is backslash
+        // heavy so receipt JSON string escaping expands it close to 2x.
+        let output_limit = native_step_state::MAX_STEP_OUTPUT;
+        let output_prefix = b"{\"data\":".len();
+        let data_len = output_limit - output_prefix - 1;
+        let data_inner_len = data_len - 2;
+        let data = format!(
+            "\"{}{}\"",
+            "\\\\".repeat(data_inner_len / 2),
+            "x".repeat(data_inner_len % 2)
+        );
+        assert_eq!(data.len(), data_len);
+        let exact_body = format!(
+            r#"{{"op":"StepRun","id":"max-output-step","name":"max output","data":{data}}}"#
+        );
+        assert!(exact_body.len() <= MAX_SDK_RESPONSE_BODY_SIZE);
+        let decoded = decode(SdkHttpResponse {
+            status: 206,
+            body: exact_body.into_bytes(),
+            sdk_version: Some("inngest-js:v3.0.0".into()),
+            request_version: 2,
+            is_sdk: true,
+            no_retry: false,
+            retry_after: None,
+            retry_at_ms: None,
+            content_type: Some("application/json".into()),
+        })
+        .unwrap();
+        let SdkDisposition::StepRun(max_output_op) = decoded.disposition else {
+            panic!("expected a real StepRun response at the output boundary");
+        };
+        assert_eq!(max_output_op.output().len(), output_limit);
+        enqueue_step_run_trace_receipt(
+            &db,
+            &identity,
+            &max_output_op.id,
+            &max_output_op.name,
+            &max_output_op.op,
+            0,
+            now_ms + 3,
+            now_ms + 4,
+            max_output_op.data.as_ref().map(|data| data.get()),
+        )
+        .await
+        .unwrap();
+        let escaped_bytes: i64 = sqlx::query_scalar(
+            "SELECT length(CAST(payload AS BLOB)) FROM native_run_trace_receipts
+             WHERE run_id = ? AND receipt_key = ?",
+        )
+        .bind(&run_id)
+        .bind(step_span_id("max-output-step", 0, false))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(escaped_bytes as usize > output_limit * 2 - 1024);
+        assert!(escaped_bytes as usize <= MAX_TRACE_RECEIPT_PAYLOAD_BYTES);
+
+        // StepError has the same output admission bound. Its generated error
+        // wrapper is persisted in the receipt, so exercise its marshalled
+        // shape at the exact limit as well.
+        let error_prefix = b"{\"error\":{\"name\":\"Error\",\"message\":\"".len();
+        let error_suffix = b"\"}}".len();
+        let message_bytes = output_limit - error_prefix - error_suffix;
+        let message = format!(
+            "{}{}",
+            "\\".repeat(message_bytes / 2),
+            "x".repeat(message_bytes % 2)
+        );
+        let message_json = serde_json::to_string(&message).unwrap();
+        let error_body = format!(
+            r#"{{"op":"StepError","id":"max-error-step","name":"max error","error":{{"name":"Error","message":{message_json}}}}}"#
+        );
+        assert!(error_body.len() <= MAX_SDK_RESPONSE_BODY_SIZE);
+        let decoded = decode(SdkHttpResponse {
+            status: 206,
+            body: error_body.into_bytes(),
+            sdk_version: Some("inngest-js:v3.0.0".into()),
+            request_version: 2,
+            is_sdk: true,
+            no_retry: false,
+            retry_after: None,
+            retry_at_ms: None,
+            content_type: Some("application/json".into()),
+        })
+        .unwrap();
+        let SdkDisposition::StepError(max_error_op) = decoded.disposition else {
+            panic!("expected a real StepError response at the output boundary");
+        };
+        let error_output = String::from_utf8(max_error_op.output()).unwrap();
+        assert_eq!(error_output.len(), output_limit);
+        enqueue_step_error_trace_receipt(
+            &db,
+            &identity,
+            &max_error_op.id,
+            &max_error_op.name,
+            &max_error_op.op,
+            0,
+            now_ms + 5,
+            now_ms + 6,
+            StepErrorStatus::Errored,
+            &error_output,
+        )
+        .await
+        .unwrap();
+        let escaped_error_bytes: i64 = sqlx::query_scalar(
+            "SELECT length(CAST(payload AS BLOB)) FROM native_run_trace_receipts
+             WHERE run_id = ? AND receipt_key = ?",
+        )
+        .bind(&run_id)
+        .bind(retry_step_span_id("max-error-step", 0))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(escaped_error_bytes as usize > output_limit * 2 - 1024);
+        assert!(escaped_error_bytes as usize <= MAX_TRACE_RECEIPT_PAYLOAD_BYTES);
+
+        assert_eq!(
+            project_pending_trace_receipts(&db, &run_id).await.unwrap(),
+            3
+        );
+        let outputs: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT json_extract(attributes, '$.\"step.id\"'), output FROM spans
+             WHERE run_id = ? AND name = 'executor.step' ORDER BY start_time",
+        )
+        .bind(&run_id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0].0, "metadata-step");
+        assert_eq!(outputs[1].0, "max-output-step");
+        assert_eq!(
+            outputs[1].1.as_deref(),
+            max_output_op.data.as_ref().map(|d| d.get())
+        );
+        assert_eq!(outputs[2].0, "max-error-step");
+        assert_eq!(outputs[2].1.as_deref(), Some(error_output.as_str()));
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_receipts_with_tampered_identity_or_span_seed() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let now_ms = 1_800_000_000_000;
+        start_run(&db, &identity, now_ms - 10, now_ms)
+            .await
+            .unwrap();
+        enqueue_step_run_trace_receipt(
+            &db,
+            &identity,
+            "receipt-step",
+            "receipt step",
+            "StepRun",
+            0,
+            now_ms + 1,
+            now_ms + 2,
+            Some("{\"ok\":true}"),
+        )
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "UPDATE native_run_trace_receipts
+             SET payload = json_set(payload, '$.identity.account_id', ?)
+             WHERE run_id = ?",
+        )
+        .bind("00000000-0000-4000-8000-000000000099")
+        .bind(&run_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(project_pending_trace_receipts(&db, &run_id).await.is_err());
+        let spans: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM spans WHERE run_id = ? AND name = 'executor.step'",
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(spans, 0, "cross-account receipt must not project a span");
+
+        let mut receipt: serde_json::Value = serde_json::from_str(
+            &sqlx::query_scalar::<_, String>(
+                "SELECT payload FROM native_run_trace_receipts WHERE run_id = ?",
+            )
+            .bind(&run_id)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        receipt["identity"]["account_id"] = serde_json::json!(&identity.account_id);
+        let mut attributes: serde_json::Value = serde_json::from_str(
+            receipt["attributes"]
+                .as_str()
+                .expect("attributes are a JSON string"),
+        )
+        .unwrap();
+        attributes["step.id"] = serde_json::json!("tampered-step-seed");
+        receipt["attributes"] = serde_json::json!(serde_json::to_string(&attributes).unwrap());
+        sqlx::query("UPDATE native_run_trace_receipts SET payload = ? WHERE run_id = ?")
+            .bind(serde_json::to_string(&receipt).unwrap())
+            .bind(&run_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(project_pending_trace_receipts(&db, &run_id).await.is_err());
+        let spans_after_seed_tamper: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM spans WHERE run_id = ? AND name = 'executor.step'",
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            spans_after_seed_tamper, 0,
+            "receipt span ID must be derived from its original step ID"
+        );
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_run_trace_receipts WHERE run_id = ?")
+                .bind(&run_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(
+            receipts, 1,
+            "rejected receipt remains available for diagnosis"
+        );
+    }
+
+    #[tokio::test]
     async fn cancellation_keeps_a_real_unfinished_step_plan_without_output() {
         let db = SqlitePoolOptions::new()
             .max_connections(1)
@@ -1266,6 +2429,181 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(root_status, "Cancelled");
+        let finalization_children: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM spans WHERE run_id = ? AND name = 'Finalization'",
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            finalization_children, 0,
+            "cancellation keeps its real child steps and must not invent a function-output span"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_finalization_child_is_output_bound_and_idempotent() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        start_run(&db, &identity, started_at - 10, started_at)
+            .await
+            .unwrap();
+        finish_run(&db, &run_id, RUN_COMPLETED, started_at + 100, Some(b"true"))
+            .await
+            .unwrap();
+        // A terminal replay must not materialize another Finalization child.
+        finish_run(&db, &run_id, RUN_COMPLETED, started_at + 100, Some(b"true"))
+            .await
+            .unwrap();
+
+        let row: (String, String, String, String, String, String) = sqlx::query_as(
+            r#"SELECT span_id, parent_span_id, name, status, output,
+                      json_extract(attributes, '$."output.id"')
+               FROM spans WHERE run_id = ? AND name = 'Finalization'"#,
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            row.0,
+            deterministic_span_config(format!("finalization:{run_id}").as_bytes()).1
+        );
+        assert_eq!(row.1, root_span_id(&run_id));
+        assert_eq!(row.2, "Finalization");
+        assert_eq!(row.3, "Completed");
+        assert_eq!(row.4, r#"{"data":true}"#);
+        assert_eq!(row.5, span_output_id(&run_id, &trace_id(&run_id), &row.0));
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM spans WHERE run_id = ? AND name = 'Finalization'",
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_finalization_child_uses_the_terminal_error_payload() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        start_run(&db, &identity, started_at - 10, started_at)
+            .await
+            .unwrap();
+        let error_output = br#"{"message":"nope!","name":"Error"}"#;
+        let mut tx = db.begin().await.unwrap();
+        finish_run_with_error_in(
+            &mut tx,
+            &run_id,
+            RUN_FAILED,
+            started_at + 100,
+            Some(br#""nope!""#),
+            Some(error_output),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let output: String = sqlx::query_scalar(
+            "SELECT output FROM spans WHERE run_id = ? AND name = 'Finalization'",
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(output, r#"{"error":{"message":"nope!","name":"Error"}}"#);
+    }
+
+    #[tokio::test]
+    async fn terminal_finalization_reuses_a_preexisting_function_output_child() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        start_run(&db, &identity, started_at - 10, started_at)
+            .await
+            .unwrap();
+        let trace_id = trace_id(&run_id);
+        let root_id = root_span_id(&run_id);
+        let existing_id = deterministic_span_config(b"preexisting-function-output").1;
+        let existing_output_id = span_output_id(&run_id, &trace_id, &existing_id);
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id, trace_id, parent_span_id, name, start_time, end_time,
+              attributes, dynamic_span_id, account_id, app_id, function_id,
+              run_id, env_id, output, status)
+             VALUES (?, ?, ?, 'executor.nonstep', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Completed')",
+        )
+        .bind(&existing_id)
+        .bind(&trace_id)
+        .bind(&root_id)
+        .bind(sqlite_timestamp(started_at))
+        .bind(sqlite_timestamp(started_at + 20))
+        .bind(
+            serde_json::json!({"is.function.output": true, "output.id": existing_output_id})
+                .to_string(),
+        )
+        .bind(&existing_id)
+        .bind(&identity.account_id)
+        .bind(&identity.app_id)
+        .bind(&identity.function_id)
+        .bind(&run_id)
+        .bind(&identity.workspace_id)
+        .bind(r#"{"data":true}"#)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        finish_run(&db, &run_id, RUN_COMPLETED, started_at + 100, Some(b"true"))
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM spans WHERE run_id = ? AND json_valid(attributes)
+             AND json_extract(attributes, '$.\"is.function.output\"') = 1",
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]

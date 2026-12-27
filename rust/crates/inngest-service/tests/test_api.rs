@@ -118,6 +118,51 @@ async fn start_service(store: &Store, sqlite_path: &Path, worker: bool) -> Runni
     }
 }
 
+async fn start_direct_dispatcher(store: &Store, sqlite_path: &Path) -> RunningService {
+    let config = Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: inngest_service::ServerKind::Cloud,
+        sqlite_path: sqlite_path.to_path_buf(),
+        signing_key: "signkey-test-api".into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut session = ServiceSession::new_direct(ShutdownContext::new());
+    session.set_queue_workers(5);
+    assert!(
+        session
+            .initialize(&config, std::future::pending())
+            .await
+            .unwrap()
+    );
+    session.start_dispatcher();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        session
+            .serve(listener, async move {
+                let _ = stopped.await;
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        session.close().await
+    });
+    RunningService {
+        addr,
+        stop: Some(stop),
+        task: Some(task),
+    }
+}
+
 async fn request(
     addr: std::net::SocketAddr,
     method: &str,
@@ -414,5 +459,125 @@ async fn test_api_gating_responses_pause_queue_size_and_cancel() {
     assert_eq!(calls.load(Ordering::SeqCst), 0, "cancelled run called SDK");
 
     enabled.stop().await;
+    pool.close().await;
+
+    // The test queue-size/cancel endpoints must use the namespace selected by
+    // direct mode. Without a consumer, the scheduled item stays ready so the
+    // endpoint's queue count and cancellation wake can be inspected directly.
+    let direct_path = dir.path().join("direct-enabled.sqlite");
+    let direct = start_direct_dispatcher(&store, &direct_path).await;
+    let direct_pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect(&format!("sqlite://{}", direct_path.display()))
+        .await
+        .unwrap();
+    let direct_url = format!("http://{sdk_addr}/serve");
+    let (status, body) = request(
+        direct.addr,
+        "POST",
+        "/fn/register",
+        Some(json!({
+            "v":"1", "url":direct_url, "deployType":"ping",
+            "sdk":"js:v3.0.0", "framework":"test", "appName":"direct-test-api",
+            "functions":[{"id":"direct-paused-function", "name":"Direct Paused Function",
+                "triggers":[{"event":"svc/direct-event"}],
+                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk_addr}/serve")}}}}],
+            "headers":{}, "capabilities":{}
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let direct_function_id: String =
+        sqlx::query_scalar("SELECT id FROM functions WHERE slug = 'direct-paused-function'")
+            .fetch_one(&direct_pool)
+            .await
+            .unwrap();
+    let (status, _) = request(
+        direct.addr,
+        "POST",
+        "/e/event-key",
+        Some(json!({"id":"evt-direct-paused", "name":"svc/direct-event", "data":{}})),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let direct_source = loop {
+        let payload = sqlx::query_scalar::<_, String>(
+            "SELECT payload FROM native_outbox WHERE kind = 'schedule_run' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&direct_pool)
+        .await
+        .unwrap();
+        if let Some(payload) = payload {
+            break ScheduleSourceV1::from_bytes(payload.as_bytes()).unwrap();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "direct event was not scheduled"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let direct_account_id = direct_source.identity.account_id;
+    let direct_run_id = direct_source.identity.run_id;
+    let direct_queue_path = format!(
+        "/test/queue/function-queue-size?accountId={direct_account_id}&fnId={direct_function_id}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, body) =
+            json_request(direct.addr, "GET", &direct_queue_path, None, false).await;
+        assert_eq!(status, 200, "{body}");
+        if body["count"] == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "direct ready queue was not visible through test API: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (status, body) = request(
+        direct.addr,
+        "POST",
+        &format!(
+            "/test/function/runs/cancel?accountId={direct_account_id}&fnId={direct_function_id}&runId={direct_run_id}"
+        ),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!((status, body.as_str()), (200, "OK"));
+
+    let store_id: String =
+        sqlx::query_scalar("SELECT store_id FROM native_direct_store WHERE singleton = 1")
+            .fetch_one(&direct_pool)
+            .await
+            .unwrap();
+    let queue_keys = native_step_state::queue_store::QueueKeys {
+        prefix: format!("rust-direct:{store_id}:queue"),
+    };
+    let mut direct_redis = store.connection().await;
+    let wake_exists: bool = redis::cmd("EXISTS")
+        .arg(queue_keys.run_cancel_wake(&direct_run_id))
+        .query_async(&mut direct_redis)
+        .await
+        .unwrap();
+    assert!(
+        wake_exists,
+        "direct cancel endpoint did not write native wake"
+    );
+    let (status, body) = json_request(direct.addr, "GET", &direct_queue_path, None, false).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["count"], 1, "cancel wake keeps the ready item queued");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "direct test API invoked SDK"
+    );
+    direct.stop().await;
+    direct_pool.close().await;
     sdk_task.abort();
 }

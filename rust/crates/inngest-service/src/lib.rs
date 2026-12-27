@@ -4,10 +4,12 @@ pub mod cli;
 mod config;
 mod cron;
 mod debounce;
+mod direct_signal;
+pub mod direct_worker;
 mod discovery;
+mod event_delivery;
 mod eventstream;
 pub mod executor;
-pub mod direct_worker;
 mod expression;
 pub mod finalize;
 mod flow;
@@ -71,7 +73,10 @@ pub struct AppState {
     db: SqlitePool,
     valkey: Arc<valkey::ValkeyProbe>,
     /// Opens the data connection of the queue reads (`/v1/runs/{id}/jobs`).
-    valkey_config: ValkeyConfig,
+    pub(crate) valkey_config: ValkeyConfig,
+    /// Present only on an explicitly direct-owned service session. The durable
+    /// store ID scopes every direct native key to the same SQLite database.
+    pub(crate) direct_keyspace: Option<lifecycle::DirectKeyspace>,
     server_kind: ServerKind,
     signing_key: Arc<String>,
     event_keys: Arc<Vec<String>>,
@@ -128,6 +133,7 @@ async fn initialize_resources(
             .expect("startup Valkey connected above")
             .clone(),
         valkey_config: config.valkey.clone(),
+        direct_keyspace: None,
         server_kind: config.server_kind,
         signing_key: Arc::new(config.signing_key.clone()),
         event_keys: Arc::new(config.event_keys.clone()),
@@ -143,6 +149,8 @@ type ServerFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
 
 pub struct ServiceSession {
+    mode: lifecycle::SessionMode,
+    direct_keyspace: Option<lifecycle::DirectKeyspace>,
     shutdown: ShutdownContext,
     db: Option<SqlitePool>,
     valkey: Option<Arc<valkey::ValkeyProbe>>,
@@ -153,6 +161,9 @@ pub struct ServiceSession {
     worker: Option<tokio::task::JoinHandle<()>>,
     cron: Option<tokio::task::JoinHandle<()>>,
     polling: Option<tokio::task::JoinHandle<()>>,
+    lease_renewal: Option<tokio::task::JoinHandle<()>>,
+    lease_stop: Option<tokio::sync::watch::Sender<bool>>,
+    role_lease: Option<lifecycle::SessionLease>,
     retry_backoff_divisor: u32,
     tick_interval: std::time::Duration,
     retry_interval: Option<std::time::Duration>,

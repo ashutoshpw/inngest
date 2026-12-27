@@ -13,9 +13,9 @@ use native_step_state::{
     queue_store::{QueueKeys, QueueStore},
     schedule::{ScheduleClient, ScheduleSourceV1},
 };
-use serde_json::{json, value::to_raw_value};
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::{Cmd, Pipeline, RedisFuture, Value};
+use serde_json::{json, value::to_raw_value};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -403,6 +403,47 @@ async fn direct_cancel_rechecks_timeout_and_inserts_one_consumed_pause() {
             "consumed".into()
         )
     );
+}
+
+#[tokio::test]
+async fn blocked_run_timeout_does_not_insert_direct_cancellation_pause() {
+    let (_store, db, source, _queue, now) = setup().await;
+    sqlx::query(
+        "INSERT INTO native_run_timeouts
+         (run_id, function_id, account_id, start_deadline_ms, finish_ms, started_at_ms)
+         VALUES (?, ?, ?, ?, NULL, NULL)",
+    )
+    .bind(&source.identity.run_id)
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.account_id)
+    .bind(now - 1)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let run_bytes = ulid::Ulid::from_string(&source.identity.run_id)
+        .unwrap()
+        .to_bytes();
+    sqlx::query(
+        "UPDATE native_run_status SET blocked_reason = 'source integrity hold' WHERE run_id = ?",
+    )
+    .bind(run_bytes.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let cancel = cancel_item(&source, "start_timeout", &source.identity.account_id);
+    assert_eq!(
+        direct_cancel::handle(&db.pool, &cancel, now + 2)
+            .await
+            .unwrap(),
+        DirectCancelOutcome::Ignored
+    );
+    let pauses: i64 = sqlx::query_scalar("SELECT count(*) FROM native_pauses WHERE run_id = ?")
+        .bind(&source.identity.run_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(pauses, 0);
 }
 
 #[tokio::test]

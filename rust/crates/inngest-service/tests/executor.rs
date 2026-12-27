@@ -1510,11 +1510,26 @@ async fn event_matching_filters_expression_and_received_at() {
             .unwrap(),
         0
     );
+    let pause = executor
+        .pauses
+        .by_event(ENV, "svc/continue")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+        .unwrap()
+        .timestamp_millis();
     let too_early = incoming_event("svc/continue", json!({"ok": true}), "event-2");
-    let now = now_ms();
     assert_eq!(
         executor
-            .handle_event(ENV, &too_early, &Ulid::new().to_string(), now - 1_000, now)
+            .handle_event(
+                ENV,
+                &too_early,
+                &Ulid::new().to_string(),
+                created_at_ms - 5_001,
+                created_at_ms,
+            )
             .await
             .unwrap(),
         0
@@ -1529,10 +1544,18 @@ async fn event_matching_filters_expression_and_received_at() {
         1
     );
 
+    // Go Pause.CreatedAfter rejects only when the pause is more than five
+    // seconds newer than event receipt; the exact +5s boundary still matches.
     let matching = incoming_event("svc/continue", json!({"ok": true}), "event-3");
     assert_eq!(
         executor
-            .handle_event(ENV, &matching, &Ulid::new().to_string(), now_ms(), now_ms())
+            .handle_event(
+                ENV,
+                &matching,
+                &Ulid::new().to_string(),
+                created_at_ms - 5_000,
+                created_at_ms,
+            )
             .await
             .unwrap(),
         1
@@ -1665,14 +1688,13 @@ async fn signal_resume_data_over_65000_bytes_is_saved() {
             .len(),
         MAX_RESUME_DATA + 1
     );
-    assert_eq!(
+    assert!(
         executor
             .pauses
             .by_signal_id(ENV, "signal-oversized")
             .await
             .unwrap()
-            .is_none(),
-        true
+            .is_none()
     );
 }
 

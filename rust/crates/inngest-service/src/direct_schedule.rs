@@ -78,11 +78,28 @@ where
     C: ConnectionLike + Clone + Send + Sync,
 {
     pub fn new(pool: SqlitePool, connection: C) -> Self {
+        Self::new_with_keys(
+            pool,
+            connection,
+            RunStateKeys::default(),
+            QueueKeys::default(),
+        )
+    }
+
+    /// Constructs a direct scheduler in an explicitly isolated native keyspace.
+    /// The SQL owner claim remains the same; only its Valkey state and queue
+    /// keys change, so the default legacy queue cannot claim direct work.
+    pub fn new_with_keys(
+        pool: SqlitePool,
+        connection: C,
+        state_keys: RunStateKeys,
+        queue_keys: QueueKeys,
+    ) -> Self {
         Self {
             pool,
             clock: connection.clone(),
-            state: RunStateStore::new(connection.clone(), RunStateKeys::default()),
-            queue: QueueStore::new(connection, QueueKeys::default()),
+            state: RunStateStore::new(connection.clone(), state_keys),
+            queue: QueueStore::new(connection, queue_keys),
         }
     }
 

@@ -45,6 +45,7 @@ pub enum DirectRunFailure {
 pub enum DirectRunOutcome {
     NoRequest,
     Continued,
+    Cancelled,
     Completed { run: Run, output: ParsedOutput },
     Failed { run: Run, failure: DirectRunFailure },
 }
@@ -160,8 +161,88 @@ where
                 "queue max attempts do not match registered config",
             ));
         }
+        let run_identity = source.identity();
+        let trace_identity = crate::run_trace::RunIdentity {
+            run_id: run_identity.run_id.clone(),
+            account_id: run_identity.account_id.clone(),
+            workspace_id: run_identity.env_id.clone(),
+            app_id: run_identity.app_id.clone(),
+            function_id: run_identity.function_id.clone(),
+        };
+        let request_started_at_ms = now_ms();
+        crate::run_trace::start_run(
+            &self.pool,
+            &trace_identity,
+            source.scheduled_at_ms(),
+            request_started_at_ms,
+        )
+        .await
+        .map_err(|error| retry_always(format!("could not start run trace: {error}")))?;
+        if let Err(error) =
+            crate::run_trace::project_pending_trace_receipts(&self.pool, &trace_identity.run_id)
+                .await
+        {
+            eprintln!(
+                "inngest-service: run {}: project pending trace receipts before SDK request: {error}",
+                trace_identity.run_id
+            );
+        }
+        let saved_steps = self
+            .executor
+            .state
+            .load_steps(&source.identity().function_id, &source.identity().run_id)
+            .await
+            .map_err(|error| {
+                retry_always(format!("could not load saved steps for trace: {error}"))
+            })?;
+        let saved_step_ids = saved_steps.keys().cloned().collect::<Vec<_>>();
+        crate::run_trace::finish_saved_step_spans(
+            &self.pool,
+            &source.identity().run_id,
+            &saved_step_ids,
+        )
+        .await
+        .map_err(|error| retry_always(format!("could not reconcile saved step traces: {error}")))?;
+        crate::run_trace::finish_saved_sleep_steps(
+            &self.pool,
+            &source.identity().run_id,
+            if run.item.kind == KIND_SLEEP && !run.edge.outgoing.is_empty() {
+                std::slice::from_ref(&run.edge.outgoing)
+            } else {
+                &[]
+            },
+            request_started_at_ms,
+        )
+        .await
+        .map_err(|error| {
+            retry_always(format!("could not reconcile saved sleep traces: {error}"))
+        })?;
         let attempt =
             u32::try_from(run.item.attempt).map_err(|_| invariant("queue attempt is invalid"))?;
+        if run.metadata.request_version == -1 {
+            let started = crate::timeouts::direct_before_first_call(
+                &self.pool,
+                &run_identity.run_id,
+                &run_identity.function_id,
+                &run_identity.account_id,
+                &run_identity.env_id,
+                request_started_at_ms,
+            )
+            .await
+            .map_err(|error| {
+                retry_always(format!("could not check direct run timeout: {error}"))
+            })?;
+            match started {
+                crate::timeouts::DirectStartTimeout::NoTimeout
+                | crate::timeouts::DirectStartTimeout::Started => {}
+                crate::timeouts::DirectStartTimeout::Expired => {
+                    return Ok(DirectRunOutcome::Cancelled);
+                }
+                crate::timeouts::DirectStartTimeout::Inactive => {
+                    return Ok(DirectRunOutcome::NoRequest);
+                }
+            }
+        }
         let edge_step_id = if run.edge.generator_step.is_empty() {
             &run.edge.incoming
         } else {
@@ -253,8 +334,11 @@ where
             Ok(decoded) => decoded,
             Err(failure) => return self.response_failure(run, failure, configured_attempts),
         };
-        if self.current_claim(info).await?.is_none() {
+        if self.current_claim_bounded(info).await?.is_none() {
             return Ok(DirectRunOutcome::NoRequest);
+        }
+        if self.direct_cancel_requested(&source).await? {
+            return Ok(DirectRunOutcome::Cancelled);
         }
         let sdk_response::DecodedSdkResponse {
             source: response,
@@ -263,8 +347,9 @@ where
         if let SdkDisposition::RunComplete(output) = disposition {
             return Ok(DirectRunOutcome::Completed { run, output });
         }
+        let handled_at_ms = now_ms();
         let ops = disposition_ops(disposition);
-        match self
+        let response_result = self
             .executor
             .handle_response_with_invoke_publisher(
                 &run,
@@ -276,8 +361,150 @@ where
                 },
                 &crate::executor::invoke_direct::SqliteInvokePublisher::new(self.pool.clone()),
             )
-            .await?
+            .await;
+        let handled = match response_result {
+            Err(error) if error.message == crate::executor::STEP_ERROR_RETRY_REASON => {
+                if let Err(trace_error) = record_response_trace(
+                    &self.pool,
+                    &trace_identity,
+                    &ops,
+                    attempt,
+                    request_started_at_ms,
+                    handled_at_ms,
+                    configured_attempts,
+                    true,
+                )
+                .await
+                {
+                    eprintln!(
+                        "inngest-service: run {}: persist accepted sibling traces during StepError retry: {}",
+                        trace_identity.run_id, trace_error.message
+                    );
+                }
+                for opcode in ops.iter().filter(|opcode| {
+                    opcode.op == "StepError"
+                        && opcode.step_error_action(attempt, configured_attempts)
+                            == Some(sdk_response::StepErrorAction::RetryCurrent)
+                }) {
+                    let output = opcode.output();
+                    let retrying = error.retry != Retry::Never;
+                    let effective_op = if retrying { "StepError" } else { "StepFailed" };
+                    match std::str::from_utf8(&output) {
+                        Ok(output) => {
+                            if let Err(trace_error) =
+                                crate::run_trace::enqueue_step_error_trace_receipt(
+                                    &self.pool,
+                                    &trace_identity,
+                                    &opcode.id,
+                                    opcode.display_name.as_deref().unwrap_or(&opcode.name),
+                                    effective_op,
+                                    attempt,
+                                    request_started_at_ms,
+                                    handled_at_ms,
+                                    if retrying {
+                                        crate::run_trace::StepErrorStatus::Errored
+                                    } else {
+                                        crate::run_trace::StepErrorStatus::Failed
+                                    },
+                                    output,
+                                )
+                                .await
+                            {
+                                eprintln!(
+                                    "inngest-service: run {} step {}: persist retry trace: {trace_error}",
+                                    trace_identity.run_id, opcode.id
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "inngest-service: run {} step {}: retry error output is not UTF-8",
+                                trace_identity.run_id, opcode.id
+                            );
+                        }
+                    }
+                }
+                if let Err(trace_error) = crate::run_trace::project_pending_trace_receipts(
+                    &self.pool,
+                    &trace_identity.run_id,
+                )
+                .await
+                {
+                    eprintln!(
+                        "inngest-service: run {}: project StepError retry trace receipts: {trace_error}",
+                        trace_identity.run_id
+                    );
+                }
+                if error.retry == Retry::Never {
+                    return Ok(DirectRunOutcome::Failed {
+                        run,
+                        failure: DirectRunFailure::Early {
+                            name: "Error",
+                            message: error.message,
+                        },
+                    });
+                }
+                return Err(error);
+            }
+            result => result?,
+        };
+        let trace_updates = match &handled {
+            Handled::Continued => match record_response_trace(
+                &self.pool,
+                &trace_identity,
+                &ops,
+                attempt,
+                request_started_at_ms,
+                handled_at_ms,
+                configured_attempts,
+                false,
+            )
+            .await
+            {
+                Ok(updates) => updates,
+                Err(error) => {
+                    // Executor effects are already durable. A projector
+                    // failure leaves its exact receipt for the next request or
+                    // terminal path. If receipt insertion itself failed, the
+                    // saved SDK output cannot reconstruct its name and timing;
+                    // never replay user code just to retry trace insertion.
+                    eprintln!(
+                        "inngest-service: run {}: persist accepted direct response trace: {}",
+                        trace_identity.run_id, error.message
+                    );
+                    Vec::new()
+                }
+            },
+            Handled::Failed { .. } => Vec::new(),
+        };
+        if let Err(error) =
+            crate::run_trace::project_pending_trace_receipts(&self.pool, &trace_identity.run_id)
+                .await
         {
+            eprintln!(
+                "inngest-service: run {}: project accepted direct response trace receipts: {error}",
+                trace_identity.run_id
+            );
+        }
+        if matches!(&handled, Handled::Continued) {
+            for update in trace_updates {
+                let TraceAfter::Waiting(step_id) = update;
+                let result = crate::run_trace::mark_step_waiting(
+                    &self.pool,
+                    &trace_identity.run_id,
+                    &step_id,
+                    attempt,
+                )
+                .await;
+                if let Err(error) = result {
+                    eprintln!(
+                        "inngest-service: run {} step {}: finish confirmed direct trace: {error}",
+                        trace_identity.run_id, step_id
+                    );
+                }
+            }
+        }
+        match handled {
             Handled::Continued => Ok(DirectRunOutcome::Continued),
             Handled::Failed { name, message } => Ok(DirectRunOutcome::Failed {
                 run,
@@ -428,6 +655,39 @@ where
             return Err(invariant("native run tenant binding is invalid"));
         }
         Ok(true)
+    }
+
+    async fn direct_cancel_requested(&self, source: &ScheduleSource) -> Result<bool, RunError> {
+        let identity = source.identity();
+        let run_id = crate::run_status::ulid_bytes(&identity.run_id)
+            .ok_or_else(|| invariant("cancelled run has an invalid ID"))?;
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM native_pauses p
+                JOIN native_run_owners ro ON ro.run_id = p.run_id AND ro.owner = 'direct'
+                JOIN native_outbox o ON o.id = ro.outbox_id
+                JOIN native_run_status n ON n.run_id = ? AND n.function_id = p.function_id
+                JOIN function_runs f ON f.run_id = n.run_id AND f.function_id = n.function_id
+                WHERE p.run_id = ? AND p.function_id = ? AND p.account_id = ?
+                  AND p.cancel = 1 AND p.state = 'consumed'
+                  AND n.status IN ('queued', 'running') AND n.blocked_reason IS NULL
+                  AND f.workspace_id = ?
+                  AND o.kind = 'schedule_run' AND o.dedupe_key = ?
+                  AND o.account_id = ? AND o.workspace_id = ?
+            )",
+        )
+        .bind(run_id.as_slice())
+        .bind(&identity.run_id)
+        .bind(&identity.function_id)
+        .bind(&identity.account_id)
+        .bind(&identity.env_id)
+        .bind(format!("schedule:{}", identity.run_id))
+        .bind(&identity.account_id)
+        .bind(&identity.env_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| retry_always("could not check direct run cancellation"))
     }
 
     async fn block_current_run(&self, info: &RunInfo) -> Result<bool, RunError> {
@@ -653,6 +913,177 @@ where
             failure: DirectRunFailure::Transport(message),
         })
     }
+}
+
+#[derive(Debug)]
+enum TraceAfter {
+    Waiting(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_response_trace(
+    pool: &SqlitePool,
+    identity: &crate::run_trace::RunIdentity,
+    ops: &[GeneratorOpcode],
+    attempt: u32,
+    started_at_ms: i64,
+    handled_at_ms: i64,
+    max_attempts: u32,
+    skip_step_errors: bool,
+) -> Result<Vec<TraceAfter>, RunError> {
+    let mut after = Vec::new();
+    for opcode in ops {
+        if skip_step_errors && opcode.op == "StepError" {
+            continue;
+        }
+        match opcode.op.as_str() {
+            "StepRun" | "Step" => {
+                crate::run_trace::enqueue_step_run_trace_receipt(
+                    pool,
+                    identity,
+                    &opcode.id,
+                    opcode.display_name.as_deref().unwrap_or(&opcode.name),
+                    &opcode.op,
+                    attempt,
+                    started_at_ms,
+                    handled_at_ms,
+                    opcode.data.as_ref().map(|data| data.get()),
+                )
+                .await
+                .map_err(|error| {
+                    retry_always(format!(
+                        "could not enqueue accepted direct StepRun trace: {error}"
+                    ))
+                })?;
+            }
+            "StepPlanned" => {
+                crate::run_trace::record_step_planned(
+                    pool,
+                    identity,
+                    &opcode.id,
+                    opcode.display_name.as_deref().unwrap_or(&opcode.name),
+                    handled_at_ms,
+                )
+                .await
+                .map_err(|error| {
+                    retry_always(format!(
+                        "could not record direct StepPlanned trace: {error}"
+                    ))
+                })?;
+            }
+            "Sleep" | "WaitForEvent" | "WaitForSignal" => {
+                record_wait_trace(pool, identity, opcode, attempt, handled_at_ms).await?;
+                after.push(TraceAfter::Waiting(opcode.id.clone()));
+            }
+            "StepError" | "StepFailed" => {
+                let retrying = opcode.op == "StepError"
+                    && opcode.step_error_action(attempt, max_attempts)
+                        == Some(sdk_response::StepErrorAction::RetryCurrent);
+                let output = opcode.output();
+                let output = std::str::from_utf8(&output)
+                    .map_err(|_| invariant("step error output is not UTF-8"))?;
+                let effective_op = if retrying { "StepError" } else { "StepFailed" };
+                crate::run_trace::enqueue_step_error_trace_receipt(
+                    pool,
+                    identity,
+                    &opcode.id,
+                    opcode.display_name.as_deref().unwrap_or(&opcode.name),
+                    effective_op,
+                    attempt,
+                    started_at_ms,
+                    handled_at_ms,
+                    if retrying {
+                        crate::run_trace::StepErrorStatus::Errored
+                    } else {
+                        crate::run_trace::StepErrorStatus::Failed
+                    },
+                    output,
+                )
+                .await
+                .map_err(|error| {
+                    retry_always(format!(
+                        "could not enqueue direct step error trace: {error}"
+                    ))
+                })?;
+            }
+            "InvokeFunction" | "None" => {}
+            _ => return Err(invariant("unsupported opcode for direct trace")),
+        }
+    }
+    Ok(after)
+}
+
+async fn record_wait_trace(
+    pool: &SqlitePool,
+    identity: &crate::run_trace::RunIdentity,
+    opcode: &GeneratorOpcode,
+    attempt: u32,
+    now_ms: i64,
+) -> Result<(), RunError> {
+    let step_name = opcode.display_name.as_deref().unwrap_or(&opcode.name);
+    let write = match opcode.op.as_str() {
+        "Sleep" => {
+            let duration = opcode
+                .sleep_duration(now_ms)
+                .map_err(|_| invariant("direct sleep opcode lost its validated duration"))?;
+            let millis = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+            crate::run_trace::record_waiting_step(
+                pool,
+                identity,
+                &opcode.id,
+                step_name,
+                attempt,
+                now_ms,
+                crate::run_trace::WaitingStep::Sleep {
+                    sleep_until_ms: now_ms.saturating_add(millis),
+                },
+            )
+            .await
+        }
+        "WaitForEvent" => {
+            let wait = opcode
+                .wait_for_event(now_ms)
+                .map_err(|_| invariant("direct event wait lost its validated options"))?;
+            crate::run_trace::record_waiting_step(
+                pool,
+                identity,
+                &opcode.id,
+                step_name,
+                attempt,
+                now_ms,
+                crate::run_trace::WaitingStep::WaitForEvent {
+                    event_name: &wait.event,
+                    expression: wait.expression.as_deref(),
+                    timeout_ms: wait.expires_at_ms,
+                },
+            )
+            .await
+        }
+        "WaitForSignal" => {
+            let wait = opcode
+                .wait_for_signal(now_ms)
+                .map_err(|_| invariant("direct signal wait lost its validated options"))?;
+            crate::run_trace::record_waiting_step(
+                pool,
+                identity,
+                &opcode.id,
+                step_name,
+                attempt,
+                now_ms,
+                crate::run_trace::WaitingStep::WaitForSignal {
+                    signal: &wait.signal,
+                    timeout_ms: wait.expires_at_ms,
+                },
+            )
+            .await
+        }
+        _ => return Err(invariant("opcode is not a direct waiting step")),
+    };
+    write.map_err(|error| {
+        retry_always(format!(
+            "could not record direct waiting-step trace: {error}"
+        ))
+    })
 }
 
 fn disposition_ops(disposition: SdkDisposition) -> Vec<GeneratorOpcode> {

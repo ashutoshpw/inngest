@@ -992,6 +992,26 @@ mod tests {
         assert_eq!(counts(&pool).await, (1, 1, 1));
         assert_eq!(cursor(&pool).await[0].2, ms("2026-12-18T10:02:00Z"));
 
+        // The direct service uses the same schedule owner claim for timer
+        // admissions. It promotes this untouched legacy-default outbox row
+        // before any native run-state or queue write.
+        let direct_claim = crate::schedule_store::claim_next_direct(&pool, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let direct_source = native_step_state::schedule::ScheduleSource::from_bytes(
+            direct_claim.source_payload.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(direct_source.event().unwrap().name, EVENT_NAME);
+        let direct_owner: String =
+            sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE outbox_id = ?")
+                .bind(direct_claim.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(direct_owner, "direct");
+
         let (id, data, ts, cron): (String, String, String, Option<String>) = sqlx::query_as(
             "SELECT e.event_id, e.event_data, e.event_ts, r.cron
              FROM events e JOIN function_runs r ON r.event_id = e.internal_id",

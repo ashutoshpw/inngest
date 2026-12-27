@@ -53,6 +53,9 @@ enum Command {
 
 #[derive(Debug, clap::Args)]
 struct DevArgs {
+    /// Runs the isolated native queue consumer for this dev server instance.
+    #[arg(long, help = "Run the isolated native worker for development")]
+    direct_worker: bool,
     #[arg(short = 'u', long = "sdk-url", value_delimiter = ',', action = ArgAction::Append)]
     sdk_url: Option<Vec<String>>,
     #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -137,6 +140,7 @@ pub struct CliInvocation {
     pub tick_millis: u64,
     pub retry_interval_seconds: u64,
     pub cleanup_sqlite: Option<PathBuf>,
+    pub direct_worker: bool,
 }
 
 /// Parse the CLI and resolve config, environment, and flags before a runtime is built.
@@ -170,6 +174,7 @@ fn prepare_dev(args: DevArgs) -> Result<Option<CliInvocation>, String> {
         &settings,
         ServerKind::Dev,
         ServerArgs {
+            direct_worker: args.direct_worker,
             host: args.host,
             port: args.port,
             sdk_url: args.sdk_url,
@@ -199,6 +204,7 @@ fn prepare_start(args: StartArgs) -> Result<Option<CliInvocation>, String> {
         &settings,
         ServerKind::Cloud,
         ServerArgs {
+            direct_worker: false,
             host: args.host,
             port: args.port,
             sdk_url: args.sdk_url,
@@ -223,6 +229,7 @@ fn prepare_start(args: StartArgs) -> Result<Option<CliInvocation>, String> {
 }
 
 struct ServerArgs {
+    direct_worker: bool,
     host: Option<String>,
     port: Option<i64>,
     sdk_url: Option<Vec<String>>,
@@ -415,6 +422,7 @@ fn prepare_server(
         tick_millis,
         retry_interval_seconds,
         cleanup_sqlite,
+        direct_worker: kind == ServerKind::Dev && args.direct_worker,
     }))
 }
 
@@ -665,6 +673,16 @@ mod tests {
     }
 
     #[test]
+    fn direct_worker_is_an_explicit_dev_only_flag() {
+        let cli = Cli::try_parse_from(["inngest", "dev", "--direct-worker"]).unwrap();
+        let Some(Command::Dev(args)) = cli.command else {
+            panic!("expected dev command");
+        };
+        assert!(args.direct_worker);
+        assert!(Cli::try_parse_from(["inngest", "start", "--direct-worker"]).is_err());
+    }
+
+    #[test]
     fn start_flags_keep_repeatable_event_keys_and_postgres_values() {
         let cli = Cli::try_parse_from([
             "inngest",
@@ -709,6 +727,7 @@ mod tests {
             &settings,
             ServerKind::Cloud,
             ServerArgs {
+                direct_worker: false,
                 host: None,
                 port: None,
                 sdk_url: Some(vec![" http://one".to_owned(), "http://two ".to_owned()]),
@@ -735,6 +754,7 @@ mod tests {
 
         assert_eq!(invocation.config.event_keys, [" event-key "]);
         assert_eq!(invocation.polling.urls, [" http://one", "http://two "]);
+        assert!(!invocation.direct_worker);
     }
 
     #[test]
@@ -756,6 +776,7 @@ mod tests {
             &settings,
             ServerKind::Dev,
             ServerArgs {
+                direct_worker: true,
                 host: None,
                 port: None,
                 sdk_url: None,
@@ -783,6 +804,7 @@ mod tests {
         assert!(invocation.config.signing_key.is_empty());
         assert!(invocation.config.event_keys.is_empty());
         assert!(invocation.cleanup_sqlite.is_some());
+        assert!(invocation.direct_worker);
     }
 
     #[test]

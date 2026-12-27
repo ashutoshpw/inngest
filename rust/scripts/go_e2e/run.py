@@ -220,7 +220,8 @@ def parse_events(raw: str, test: str) -> tuple[str, str | None, float | None]:
     return "".join(text), action, elapsed
 
 
-def run_test(containers: Containers, out: pathlib.Path, test: str, timeout: int) -> tuple[str, float]:
+def run_test(containers: Containers, out: pathlib.Path, test: str, timeout: int,
+             direct_worker: bool) -> tuple[str, float]:
     logs, bin_dir = out / "logs", out / "bin"
     data = out / "data" / test
     data.mkdir(parents=True)
@@ -233,10 +234,13 @@ def run_test(containers: Containers, out: pathlib.Path, test: str, timeout: int)
         wait_ready(valkey, ["valkey-cli", "ping"])
         network = ["--network", f"container:{valkey}"]
 
+        server_args = list(SERVER_ARGS)
+        if direct_worker:
+            server_args.append("--direct-worker")
         server = containers.create(
             "server", *network, *user_args(), *env_args(SERVER_ENV),
             "-v", f"{bin_dir / 'inngest'}:/usr/local/bin/inngest:ro", "-v", f"{data}:/data",
-            GO_IMAGE, "/usr/local/bin/inngest", *SERVER_ARGS)
+            GO_IMAGE, "/usr/local/bin/inngest", *server_args)
         docker("start", server)
         wait_ready(server, ["curl", "-fsS", "-m", "2", "http://127.0.0.1:8288/health"])
 
@@ -332,6 +336,8 @@ def main() -> int:
                     help="run tests whose name or file name matches (repeatable)")
     ap.add_argument("--strict", action="store_true", help="exit 1 if any test fails or times out")
     ap.add_argument("--binary", type=pathlib.Path, help="server binary to use instead of building one")
+    ap.add_argument("--direct-worker", action="store_true",
+                    help="start each Rust dev server with the opt-in native worker")
     ap.add_argument("--out", type=pathlib.Path,
                     help="new or empty results directory (default: rust/target/go_e2e/<time>-<pid>)")
     ap.add_argument("--timeout", type=positive, default=300, help="seconds per test (default: 300)")
@@ -366,7 +372,7 @@ def main() -> int:
         with (out / "results.tsv").open("w") as tsv:
             tsv.write("file\ttest\tstatus\tseconds\n")
             for number, (file, test) in enumerate(tests, 1):
-                status, seconds = run_test(containers, out, test, args.timeout)
+                status, seconds = run_test(containers, out, test, args.timeout, args.direct_worker)
                 tsv.write(f"{file}\t{test}\t{status}\t{seconds:.2f}\n")
                 tsv.flush()
                 print(f"[{number}/{len(tests)}] {status:7} {seconds:7.2f}s {file} {test}", flush=True)

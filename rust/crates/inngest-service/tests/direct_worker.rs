@@ -30,7 +30,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -60,6 +60,54 @@ async fn retry_sdk(State(state): State<RetryState>, body: Bytes) -> Response<axu
 }
 
 #[derive(Clone)]
+struct StepErrorState {
+    requests: Arc<Mutex<Vec<Value>>>,
+    no_retry: bool,
+}
+
+async fn step_error_sdk(
+    State(state): State<StepErrorState>,
+    body: Bytes,
+) -> Response<axum::body::Body> {
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    let index = {
+        let mut requests = state.requests.lock().unwrap();
+        let index = requests.len();
+        requests.push(request);
+        index
+    };
+    let body = if index == 0 {
+        format!(
+            r#"[{{"op":"StepError","id":"flaky","name":"flaky","error":{{"name":"Error","message":"retry me","noRetry":{}}}}}]"#,
+            state.no_retry
+        )
+    } else {
+        r#"[{"op":"StepRun","id":"result","name":"result","data":{"ok":true}}]"#.into()
+    };
+    let mut response = Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2");
+    if state.no_retry {
+        response = response.header("x-inngest-no-retry", "true");
+    }
+    response.body(axum::body::Body::from(body)).unwrap()
+}
+
+async fn invalid_wait_sdk(_body: Bytes) -> Response<axum::body::Body> {
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(axum::body::Body::from(
+            r#"[{"op":"WaitForEvent","id":"bad-wait","name":"bad-wait","opts":{"if":"("}}]"#,
+        ))
+        .unwrap()
+}
+
+#[derive(Clone)]
 struct HeldState {
     started: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     released: Arc<AtomicBool>,
@@ -86,6 +134,14 @@ fn sdk_response() -> Response<axum::body::Body> {
             r#"[{"op":"StepRun","id":"result","name":"result","data":{"ok":true}}]"#,
         ))
         .unwrap()
+}
+
+async fn counted_sdk(
+    State(calls): State<Arc<AtomicUsize>>,
+    _body: Bytes,
+) -> Response<axum::body::Body> {
+    calls.fetch_add(1, Ordering::SeqCst);
+    sdk_response()
 }
 
 async fn serve(app: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -227,7 +283,7 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
                     }
                     Ok(())
                 }
-                DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::NoRequest | DirectRunOutcome::Cancelled => Ok(()),
                 DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
                     RunError::new(Retry::Never, "test expected a continued SDK response"),
                 ),
@@ -280,6 +336,312 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
 }
 
 #[tokio::test]
+async fn native_consume_retries_step_error_and_keeps_retry_trace() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (address, server) = serve(
+        Router::new()
+            .route("/serve", post(step_error_sdk))
+            .with_state(StepErrorState {
+                requests: requests.clone(),
+                no_retry: false,
+            }),
+    )
+    .await;
+    let (_store, db, source, executor, queue) = scheduled_run(address, 1).await;
+    let adapter = adapter(&db, executor.clone());
+    let (handled_tx, handled_rx) = oneshot::channel();
+    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let handled_tx = handled_tx.clone();
+        async move {
+            match adapter.handle(info, item).await? {
+                DirectRunOutcome::Continued => {
+                    if let Some(sender) = handled_tx.lock().unwrap().take() {
+                        let _ = sender.send(());
+                    }
+                    Ok(())
+                }
+                DirectRunOutcome::NoRequest | DirectRunOutcome::Cancelled => Ok(()),
+                DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
+                    RunError::new(Retry::Never, "step error retry did not continue"),
+                ),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue, options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(8), handled_rx)
+        .await
+        .expect("SDK did not retry StepError")
+        .unwrap();
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["ctx"]["attempt"], 0);
+        assert_eq!(requests[1]["ctx"]["attempt"], 1);
+    }
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT status, attributes FROM spans WHERE run_id = ? ORDER BY span_id")
+            .bind(&source.identity.run_id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let retry = rows.iter().find_map(|(status, raw)| {
+        let attributes: Value = serde_json::from_str(raw).ok()?;
+        (attributes["step.id"] == "flaky").then_some((status.as_str(), attributes))
+    });
+    let (status, attributes) = retry.expect("retry StepError trace was not recorded");
+    assert_eq!(status, "Errored");
+    assert_eq!(attributes["step.op"], "StepError");
+    assert_eq!(attributes["step.attempt"], 0);
+    let saved = executor
+        .state
+        .load_step_outputs(&source.identity.function_id, &source.identity.run_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        saved.get("result").map(Vec::as_slice),
+        Some(br#"{"data":{"ok":true}}"#.as_slice())
+    );
+}
+
+async fn assert_step_error_is_final(retries: u32, no_retry: bool) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (address, server) = serve(
+        Router::new()
+            .route("/serve", post(step_error_sdk))
+            .with_state(StepErrorState {
+                requests: requests.clone(),
+                no_retry,
+            }),
+    )
+    .await;
+    let (_store, db, source, executor, queue) = scheduled_run(address, retries).await;
+    let adapter = adapter(&db, executor.clone());
+    let (handled_tx, handled_rx) = oneshot::channel();
+    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let handled_tx = handled_tx.clone();
+        async move {
+            match adapter.handle(info, item).await? {
+                DirectRunOutcome::Continued => {
+                    if let Some(sender) = handled_tx.lock().unwrap().take() {
+                        let _ = sender.send(());
+                    }
+                    Ok(())
+                }
+                DirectRunOutcome::NoRequest | DirectRunOutcome::Cancelled => Ok(()),
+                DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
+                    RunError::new(Retry::Never, "final StepError did not continue discovery"),
+                ),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let mut consumer_options = options();
+    consumer_options.sequential = true;
+    let consumer = tokio::spawn(consume(queue, consumer_options, run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(8), handled_rx)
+        .await
+        .expect("final StepError was not converted to StepFailed")
+        .unwrap();
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    {
+        let requests = requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["ctx"]["attempt"] == 0),
+            "final StepError unexpectedly requested an SDK retry: {requests:?}"
+        );
+        assert!(
+            requests.len() <= 2,
+            "unexpected follow-up requests: {requests:?}"
+        );
+        if let Some(discovery) = requests.get(1) {
+            assert!(
+                discovery["steps"].get("flaky").is_some(),
+                "final StepError should discover with its saved output: {discovery:?}"
+            );
+        }
+    }
+    let saved = executor
+        .state
+        .load_step_outputs(&source.identity.function_id, &source.identity.run_id)
+        .await
+        .unwrap();
+    assert!(saved.contains_key("flaky"));
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT status, attributes FROM spans WHERE run_id = ? ORDER BY span_id")
+            .bind(&source.identity.run_id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let error = rows.iter().find_map(|(status, raw)| {
+        let attributes: Value = serde_json::from_str(raw).ok()?;
+        (attributes["step.id"] == "flaky").then_some((status.as_str(), attributes))
+    });
+    let (status, attributes) = error.expect("final StepError trace was not recorded");
+    assert_eq!(status, "Failed");
+    assert_eq!(attributes["step.op"], "StepFailed");
+}
+
+#[tokio::test]
+async fn direct_step_error_non_retryable_and_exhausted_attempts_finalize_error_step() {
+    assert_step_error_is_final(1, true).await;
+    assert_step_error_is_final(0, false).await;
+}
+
+#[tokio::test]
+async fn invalid_wait_preflight_does_not_leave_queued_trace_or_pause() {
+    let (address, server) = serve(Router::new().route("/serve", post(invalid_wait_sdk))).await;
+    let (_store, db, source, executor, queue) = scheduled_run(address, 0).await;
+    let adapter = adapter(&db, executor);
+    let (failure_tx, failure_rx) = oneshot::channel();
+    let failure_tx = Arc::new(Mutex::new(Some(failure_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let failure_tx = failure_tx.clone();
+        async move {
+            match adapter.handle(info, item).await? {
+                DirectRunOutcome::Failed { failure, .. } => {
+                    if let Some(sender) = failure_tx.lock().unwrap().take() {
+                        let _ = sender.send(format!("{failure:?}"));
+                    }
+                    Ok(())
+                }
+                other => Err(RunError::new(
+                    Retry::Never,
+                    format!("invalid wait did not fail before applying: {other:?}"),
+                )),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue, options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    let failure = tokio::time::timeout(Duration::from_secs(8), failure_rx)
+        .await
+        .expect("invalid wait did not fail early")
+        .unwrap();
+    assert!(failure.contains("InvalidExpression"), "{failure}");
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    let pauses: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM native_pauses WHERE run_id = ? AND step_id = 'bad-wait'",
+    )
+    .bind(&source.identity.run_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(pauses, 0);
+    let spans: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM spans WHERE run_id = ? AND json_extract(attributes, '$.step.id') = 'bad-wait'",
+    )
+    .bind(&source.identity.run_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(spans, 0);
+}
+
+#[tokio::test]
+async fn failed_trace_projection_keeps_receipt_without_replaying_sdk_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (address, server) = serve(
+        Router::new()
+            .route("/serve", post(counted_sdk))
+            .with_state(calls.clone()),
+    )
+    .await;
+    let (_store, db, source, executor, queue) = scheduled_run(address, 0).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_direct_step_span BEFORE INSERT ON spans
+         WHEN NEW.name = 'executor.step'
+         BEGIN SELECT RAISE(FAIL, 'injected trace projection failure'); END",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let adapter = adapter(&db, executor);
+    let (handled_tx, handled_rx) = oneshot::channel();
+    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
+    let run = move |info, item| {
+        let adapter = adapter.clone();
+        let handled_tx = handled_tx.clone();
+        async move {
+            match adapter.handle(info, item).await? {
+                DirectRunOutcome::Continued => {
+                    if let Some(sender) = handled_tx.lock().unwrap().take() {
+                        let _ = sender.send(());
+                    }
+                    Ok(())
+                }
+                other => Err(RunError::new(
+                    Retry::Never,
+                    format!(
+                        "accepted SDK response did not continue after trace failure: {other:?}"
+                    ),
+                )),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue, options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(8), handled_rx)
+        .await
+        .expect("accepted SDK response was retried after trace projection failure")
+        .unwrap();
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM native_run_trace_receipts WHERE run_id = ?")
+            .bind(&source.identity.run_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 1, "failed projection keeps its bounded receipt");
+}
+
+#[tokio::test]
 async fn native_consume_keeps_claim_current_across_lease_renewal() {
     let (started_tx, started_rx) = oneshot::channel();
     let released = Arc::new(AtomicBool::new(false));
@@ -305,7 +667,9 @@ async fn native_consume_keeps_claim_current_across_lease_renewal() {
                 let _ = sender.send(matches!(&result, Ok(DirectRunOutcome::Continued)));
             }
             match result? {
-                DirectRunOutcome::Continued | DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::Continued
+                | DirectRunOutcome::NoRequest
+                | DirectRunOutcome::Cancelled => Ok(()),
                 DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
                     RunError::new(Retry::Never, "test expected a continued SDK response"),
                 ),
@@ -409,7 +773,7 @@ async fn mismatched_persisted_pause_is_durably_blocked_before_state_mutation() {
                 let _ = sender.send(());
             }
             match result? {
-                DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::NoRequest | DirectRunOutcome::Cancelled => Ok(()),
                 _ => Err(RunError::new(
                     Retry::Never,
                     "mismatched pause unexpectedly reached the SDK",
@@ -488,7 +852,7 @@ async fn invalid_retained_source_is_durably_blocked_before_queue_ack() {
                 let _ = sender.send(matches!(&result, Ok(DirectRunOutcome::NoRequest)));
             }
             match result? {
-                DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::NoRequest | DirectRunOutcome::Cancelled => Ok(()),
                 _ => Err(RunError::new(
                     Retry::Never,
                     "invalid schedule source unexpectedly reached the SDK",
@@ -557,7 +921,9 @@ async fn native_consume_discards_sdk_reply_after_queue_lease_loss() {
         let adapter = adapter.clone();
         async move {
             match adapter.handle(info, item).await? {
-                DirectRunOutcome::Continued | DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::Continued
+                | DirectRunOutcome::NoRequest
+                | DirectRunOutcome::Cancelled => Ok(()),
                 DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
                     RunError::new(Retry::Never, "test expected an abandoned SDK response"),
                 ),

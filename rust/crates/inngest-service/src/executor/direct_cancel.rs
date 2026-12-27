@@ -180,7 +180,7 @@ pub async fn handle(
 
     let run_bytes = run.to_bytes();
     let run_row = sqlx::query(
-        "SELECT n.status, f.workspace_id
+        "SELECT n.status, n.blocked_reason, f.workspace_id
          FROM native_run_status n
          JOIN function_runs f ON f.run_id = n.run_id AND f.function_id = n.function_id
          WHERE n.run_id = ? AND n.function_id = ?",
@@ -196,6 +196,9 @@ pub async fn handle(
     let status: String = run_row
         .try_get("status")
         .map_err(|error| store_error("read cancel target status", error))?;
+    let blocked_reason: Option<String> = run_row
+        .try_get("blocked_reason")
+        .map_err(|error| store_error("read cancel target block", error))?;
     let workspace_id: String = run_row
         .try_get("workspace_id")
         .map_err(|error| store_error("read cancel target workspace", error))?;
@@ -204,7 +207,7 @@ pub async fn handle(
             "cancel target workspace does not match retained source",
         ));
     }
-    if !matches!(status.as_str(), "queued" | "running") {
+    if blocked_reason.is_some() || !matches!(status.as_str(), "queued" | "running") {
         return Ok(DirectCancelOutcome::Ignored);
     }
 

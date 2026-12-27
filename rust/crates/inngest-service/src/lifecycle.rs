@@ -9,14 +9,17 @@ use crate::{
     },
 };
 use native_step_state::{
+    pause_store::PauseKeys,
+    queue_store::QueueKeys,
     retry::{RetryFacts, RetryReason},
+    run_state::RunStateKeys,
     schedule::ScheduleStoreConfig,
 };
 use sdk_transport::{
     sdk_http::AddressPolicy,
     sdk_response::{GeneratorOpcode, SdkDisposition, StepErrorAction},
 };
-use sqlx::SqlitePool;
+use sqlx::{Connection, Row, Sqlite, SqlitePool, Transaction};
 use std::{
     future::{Future, IntoFuture},
     io,
@@ -35,6 +38,361 @@ const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(150);
 const CRON_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CRON_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const SCAVENGE_INTERVAL: Duration = Duration::from_secs(5);
+const DIRECT_KEYSPACE_PREFIX: &str = "rust-direct";
+const SESSION_LEASE_MS: i64 = 30_000;
+const SESSION_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+const SESSION_SQL_DEADLINE: Duration = Duration::from_secs(2);
+const OWNER_SCAN_PAGE: i64 = 128;
+const TRACE_RECEIPT_RECOVERY_PAGE: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionMode {
+    Legacy,
+    Direct,
+}
+
+/// A durable store identity is persisted in SQLite on the first direct opt-in.
+/// Every direct Valkey subsystem derives its own cluster tag from that same ID,
+/// so restarts reconnect to the same data while independent databases cannot
+/// collide in one Valkey deployment.
+#[derive(Clone, Debug)]
+pub(crate) struct DirectKeyspace {
+    pub queue: QueueKeys,
+    pub state: RunStateKeys,
+    pub pause: PauseKeys,
+}
+
+impl DirectKeyspace {
+    pub(crate) fn from_store_id(store_id: String) -> Result<Self, String> {
+        uuid::Uuid::parse_str(&store_id)
+            .map_err(|_| "direct store identity is malformed".to_owned())?;
+        let prefix = format!("{DIRECT_KEYSPACE_PREFIX}:{store_id}");
+        Ok(Self {
+            queue: QueueKeys {
+                prefix: format!("{prefix}:queue"),
+            },
+            state: RunStateKeys {
+                prefix: format!("{prefix}:estate"),
+                sharded: true,
+            },
+            pause: PauseKeys::new(format!("{prefix}:state")),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionLease {
+    pool: SqlitePool,
+    session_id: String,
+    mode: SessionMode,
+}
+
+impl SessionLease {
+    async fn acquire(
+        pool: &SqlitePool,
+        mode: SessionMode,
+    ) -> Result<(Self, Option<DirectKeyspace>), String> {
+        Self::acquire_with_ids(
+            pool,
+            mode,
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            wall_now_ms(),
+        )
+        .await
+    }
+
+    async fn acquire_with_ids(
+        pool: &SqlitePool,
+        mode: SessionMode,
+        session_id: String,
+        proposed_store_id: String,
+        now_ms: i64,
+    ) -> Result<(Self, Option<DirectKeyspace>), String> {
+        let operation = async {
+            let mut connection = pool
+                .acquire()
+                .await
+                .map_err(|_| "could not open service ownership transaction".to_owned())?;
+            let mut transaction = connection
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|_| "could not lock service ownership state".to_owned())?;
+
+            let result = async {
+                sqlx::query("DELETE FROM native_service_sessions WHERE lease_until_ms <= ?")
+                    .bind(now_ms)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|_| "could not expire stale service ownership leases".to_owned())?;
+                let conflicting: i64 = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM native_service_sessions WHERE mode <> ?
+                     )",
+                )
+                .bind(mode.as_str())
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|_| "could not read service ownership leases".to_owned())?;
+                if conflicting != 0 {
+                    return Err(match mode {
+                        SessionMode::Direct => {
+                            "an active legacy service session owns this SQLite store".to_owned()
+                        }
+                        SessionMode::Legacy => {
+                            "an active direct service session owns this SQLite store".to_owned()
+                        }
+                    });
+                }
+
+                let keyspace = match mode {
+                    SessionMode::Legacy => {
+                        let has_direct_store: i64 = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM native_direct_store WHERE singleton = 1)",
+                        )
+                        .fetch_one(&mut *transaction)
+                        .await
+                        .map_err(|_| "could not read direct store ownership".to_owned())?;
+                        if has_direct_store != 0 {
+                            return Err(
+                                "this SQLite store is direct-owned; start with --direct-worker (verified downgrade is not available)"
+                                    .to_owned(),
+                            );
+                        }
+                        None
+                    }
+                    SessionMode::Direct => {
+                        let existing: Option<String> = sqlx::query_scalar(
+                            "SELECT store_id FROM native_direct_store WHERE singleton = 1",
+                        )
+                        .fetch_optional(&mut *transaction)
+                        .await
+                        .map_err(|_| "could not read direct store identity".to_owned())?;
+                        let (store_id, restarting) = match existing {
+                            Some(existing) => (existing, true),
+                            None => {
+                                assert_no_legacy_runs(&mut transaction, false).await?;
+                                uuid::Uuid::parse_str(&proposed_store_id)
+                                    .map_err(|_| "direct store identity is malformed".to_owned())?;
+                                sqlx::query(
+                                    "INSERT INTO native_direct_store(singleton, store_id, created_at_ms)
+                                     VALUES (1, ?, ?)",
+                                )
+                                .bind(&proposed_store_id)
+                                .bind(now_ms)
+                                .execute(&mut *transaction)
+                                .await
+                                .map_err(|_| "could not persist direct store identity".to_owned())?;
+                                (proposed_store_id, false)
+                            }
+                        };
+                        if restarting {
+                            assert_no_legacy_runs(&mut transaction, true).await?;
+                        }
+                        Some(DirectKeyspace::from_store_id(store_id)?)
+                    }
+                };
+
+                sqlx::query(
+                    "INSERT INTO native_service_sessions(session_id, mode, lease_until_ms, created_at_ms)
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(&session_id)
+                .bind(mode.as_str())
+                .bind(now_ms.saturating_add(SESSION_LEASE_MS))
+                .bind(now_ms)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| "could not record service ownership lease".to_owned())?;
+                Ok(keyspace)
+            }
+            .await;
+
+            match result {
+                Ok(keyspace) => {
+                    transaction
+                        .commit()
+                        .await
+                        .map_err(|_| "could not commit service ownership lease".to_owned())?;
+                    Ok((
+                        Self {
+                            pool: pool.clone(),
+                            session_id,
+                            mode,
+                        },
+                        keyspace,
+                    ))
+                }
+                Err(error) => {
+                    transaction
+                        .rollback()
+                        .await
+                        .map_err(|_| "could not roll back service ownership lease".to_owned())?;
+                    Err(error)
+                }
+            }
+        };
+        tokio::time::timeout(SESSION_SQL_DEADLINE, operation)
+            .await
+            .map_err(|_| "service ownership startup exceeded its SQL deadline".to_owned())?
+    }
+
+    async fn renew(&self) -> Result<bool, String> {
+        let now_ms = wall_now_ms();
+        let operation = sqlx::query(
+            "UPDATE native_service_sessions SET lease_until_ms = ?
+             WHERE session_id = ? AND mode = ? AND lease_until_ms > ?",
+        )
+        .bind(now_ms.saturating_add(SESSION_LEASE_MS))
+        .bind(&self.session_id)
+        .bind(self.mode.as_str())
+        .bind(now_ms)
+        .execute(&self.pool);
+        let changed = tokio::time::timeout(SESSION_SQL_DEADLINE, operation)
+            .await
+            .map_err(|_| "service ownership renewal exceeded its SQL deadline".to_owned())?
+            .map_err(|_| "could not renew service ownership lease".to_owned())?
+            .rows_affected();
+        Ok(changed == 1)
+    }
+
+    async fn release(&self) -> Result<(), String> {
+        tokio::time::timeout(
+            SESSION_SQL_DEADLINE,
+            sqlx::query("DELETE FROM native_service_sessions WHERE session_id = ? AND mode = ?")
+                .bind(&self.session_id)
+                .bind(self.mode.as_str())
+                .execute(&self.pool),
+        )
+        .await
+        .map_err(|_| "service ownership release exceeded its SQL deadline".to_owned())?
+        .map_err(|_| "could not release service ownership lease".to_owned())?;
+        Ok(())
+    }
+}
+
+impl SessionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+async fn assert_no_legacy_runs(
+    transaction: &mut Transaction<'_, Sqlite>,
+    allow_untouched_legacy: bool,
+) -> Result<(), String> {
+    if has_unrecoverable_active_run(transaction, allow_untouched_legacy).await? {
+        return Err("direct mode requires legacy-owned runs to drain first".to_owned());
+    }
+    let pending_legacy_schedules: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM native_run_owners ro
+             JOIN native_outbox o ON o.id = ro.outbox_id
+             WHERE ro.owner = 'legacy'
+               AND (? = 0 OR o.outcome IS NOT NULL OR o.completed_at IS NOT NULL
+                    OR o.recovery_halt IS NOT NULL OR o.attempts <> 0
+                    OR o.claim_token IS NOT NULL OR o.claim_until IS NOT NULL
+                    OR o.claim_until_ms IS NOT NULL OR o.prepared_payload IS NOT NULL
+                    OR o.prepared_sha256 IS NOT NULL OR o.had_unknown <> 0)
+         )",
+    )
+    .bind(i64::from(allow_untouched_legacy))
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| "could not inspect legacy schedule ownership".to_owned())?;
+    if pending_legacy_schedules != 0 {
+        return Err("direct mode requires legacy schedule assignments to drain first".to_owned());
+    }
+    Ok(())
+}
+
+/// Runs a bounded-page scan of active run identities, looking up their
+/// immutable schedule owner before admitting a mode transition. Pages keep
+/// startup memory bounded even if a store has a large backlog.
+async fn has_unrecoverable_active_run(
+    transaction: &mut Transaction<'_, Sqlite>,
+    allow_untouched_legacy: bool,
+) -> Result<bool, String> {
+    let mut after_rowid = 0_i64;
+    loop {
+        let rows = sqlx::query(
+            "SELECT rowid, run_id FROM native_run_status
+             WHERE rowid > ? AND status IN ('queued', 'running')
+             ORDER BY rowid LIMIT ?",
+        )
+        .bind(after_rowid)
+        .bind(OWNER_SCAN_PAGE)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|_| "could not inspect active run ownership".to_owned())?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        after_rowid = rows
+            .last()
+            .and_then(|row| row.try_get::<i64, _>("rowid").ok())
+            .ok_or_else(|| "active run ownership row is malformed".to_owned())?;
+        for row in &rows {
+            let bytes: Vec<u8> = row
+                .try_get("run_id")
+                .map_err(|_| "active run identity is malformed".to_owned())?;
+            let bytes: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_| "active run identity is malformed".to_owned())?;
+            let run_id = ulid::Ulid::from_bytes(bytes).to_string();
+            let owner: Option<String> =
+                sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE run_id = ?")
+                    .bind(run_id)
+                    .fetch_optional(&mut **transaction)
+                    .await
+                    .map_err(|_| "could not read active run owner".to_owned())?;
+            let direct_owner = owner.as_deref() == Some("direct");
+            let recoverable_legacy = allow_untouched_legacy
+                && owner.as_deref() == Some("legacy")
+                && has_untouched_legacy_schedule(
+                    transaction,
+                    &ulid::Ulid::from_bytes(bytes).to_string(),
+                )
+                .await?;
+            if !direct_owner && !recoverable_legacy {
+                return Ok(true);
+            }
+        }
+        if rows.len() < OWNER_SCAN_PAGE as usize {
+            return Ok(false);
+        }
+    }
+}
+
+async fn has_untouched_legacy_schedule(
+    transaction: &mut Transaction<'_, Sqlite>,
+    run_id: &str,
+) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM native_run_owners ro
+             JOIN native_outbox o ON o.id = ro.outbox_id
+             WHERE ro.run_id = ? AND ro.owner = 'legacy' AND o.kind = 'schedule_run'
+               AND o.outcome IS NULL AND o.completed_at IS NULL AND o.recovery_halt IS NULL
+               AND o.attempts = 0 AND o.claim_token IS NULL AND o.claim_until IS NULL
+               AND o.claim_until_ms IS NULL AND o.prepared_payload IS NULL
+               AND o.prepared_sha256 IS NULL AND o.had_unknown = 0
+         )",
+    )
+    .bind(run_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| "could not inspect recoverable direct schedule ownership".to_owned())
+}
+
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis().min(i64::MAX as u128) as i64)
+}
 
 #[derive(Default)]
 struct Stop {
@@ -81,7 +439,19 @@ impl ShutdownContext {
 
 impl ServiceSession {
     pub fn new(shutdown: ShutdownContext) -> Self {
+        Self::new_with_mode(shutdown, SessionMode::Legacy)
+    }
+
+    /// Opts one service session into a durable, per-SQLite-store native
+    /// keyspace. The existing constructor and CLI continue to select legacy.
+    pub fn new_direct(shutdown: ShutdownContext) -> Self {
+        Self::new_with_mode(shutdown, SessionMode::Direct)
+    }
+
+    fn new_with_mode(shutdown: ShutdownContext, mode: SessionMode) -> Self {
         Self {
+            mode,
+            direct_keyspace: None,
             shutdown,
             db: None,
             valkey: None,
@@ -92,6 +462,9 @@ impl ServiceSession {
             worker: None,
             cron: None,
             polling: None,
+            lease_renewal: None,
+            lease_stop: None,
+            role_lease: None,
             retry_backoff_divisor: 1,
             tick_interval: DEFAULT_TICK_INTERVAL,
             retry_interval: None,
@@ -104,21 +477,32 @@ impl ServiceSession {
     where
         F: Future<Output = Result<(), String>>,
     {
+        let mode = self.mode;
         let result = tokio::select! {
             biased;
             result = shutdown => { self.shutdown.begin_stop(); return result.map(|()| false); }
-            result = initialize_resources(config, &mut self.valkey, &mut self.db) => result,
+            result = async {
+                let state = initialize_resources(config, &mut self.valkey, &mut self.db).await?;
+                let (lease, keyspace) = SessionLease::acquire(&state.db, mode).await?;
+                Ok::<_, String>((state, lease, keyspace))
+            } => result,
         };
         match result {
-            Ok(state) => {
-                self.schedule = schedule_store_config(config).map(|store| {
-                    Arc::new(SharedDispatcher::new(
-                        state.db.clone(),
-                        store,
-                        state.run_limits.clone(),
-                        state.function_pauses.clone(),
-                    ))
-                });
+            Ok((mut state, lease, keyspace)) => {
+                state.direct_keyspace = keyspace.clone();
+                self.direct_keyspace = keyspace;
+                self.start_lease_renewal(lease);
+                self.schedule = (mode == SessionMode::Legacy)
+                    .then(|| schedule_store_config(config))
+                    .flatten()
+                    .map(|store| {
+                        Arc::new(SharedDispatcher::new(
+                            state.db.clone(),
+                            store,
+                            state.run_limits.clone(),
+                            state.function_pauses.clone(),
+                        ))
+                    });
                 self.state = Some(state);
                 Ok(true)
             }
@@ -129,9 +513,63 @@ impl ServiceSession {
         }
     }
 
+    fn start_lease_renewal(&mut self, lease: SessionLease) {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let shutdown = self.shutdown.clone();
+        self.role_lease = Some(lease.clone());
+        self.lease_stop = Some(stop);
+        self.lease_renewal = Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stopped.changed() => {
+                        if changed.is_err() || *stopped.borrow_and_update() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(SESSION_RENEW_INTERVAL) => {
+                        match lease.renew().await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                eprintln!("inngest-service: service ownership lease was lost");
+                                shutdown.begin_stop();
+                                return;
+                            }
+                            Err(error) => {
+                                eprintln!("inngest-service: service ownership lease renewal failed: {error}");
+                                shutdown.begin_stop();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
     /// Spawns the outbox dispatch loop. Go: executor.Service.Run runs the
     /// scheduling loop beside the API. Call after `initialize`, before `serve`.
     pub fn start_dispatcher(&mut self) {
+        if self.mode == SessionMode::Direct {
+            let (Some(state), Some(keyspace), None) =
+                (&self.state, &self.direct_keyspace, &self.dispatcher)
+            else {
+                return;
+            };
+            let Some(config) = schedule_store_config_from_valkey(&state.valkey_config) else {
+                eprintln!("inngest-service: direct Valkey address is invalid");
+                self.shutdown.begin_stop();
+                return;
+            };
+            self.dispatcher = Some(tokio::spawn(direct_dispatch_loop(
+                state.db.clone(),
+                state.valkey_config.clone(),
+                config,
+                keyspace.clone(),
+                self.shutdown.clone(),
+            )));
+            return;
+        }
         if let (Some(shared), None) = (&self.schedule, &self.dispatcher) {
             self.dispatcher = Some(tokio::spawn(dispatch_loop(
                 shared.clone(),
@@ -211,6 +649,31 @@ impl ServiceSession {
         config: &Config,
         address_policy: AddressPolicy,
     ) -> Result<(), String> {
+        if self.mode == SessionMode::Direct {
+            let (Some(state), Some(keyspace), None) =
+                (&self.state, &self.direct_keyspace, &self.worker)
+            else {
+                return Ok(());
+            };
+            native_step_state::queue_consumer::validate_worker_count(self.queue_workers)
+                .map_err(|error| error.to_string())?;
+            self.worker = Some(tokio::spawn(direct_worker_loop(
+                state.db.clone(),
+                state.valkey_config.clone(),
+                DirectWorkerOptions {
+                    keyspace: keyspace.clone(),
+                    signing_key: crate::auth::normalize_key(&config.signing_key)
+                        .as_bytes()
+                        .to_vec(),
+                    address_policy,
+                    workers: self.queue_workers,
+                    tick_interval: self.tick_interval,
+                    retry_interval: self.retry_interval,
+                },
+                self.shutdown.clone(),
+            )));
+            return Ok(());
+        }
         let (Some(shared), None) = (&self.schedule, &self.worker) else {
             return Ok(());
         };
@@ -320,16 +783,45 @@ impl ServiceSession {
             self.cron.take(),
             self.polling.take(),
         ];
-        for task in tasks {
-            if let Some(mut task) = task
-                && tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut task)
-                    .await
-                    .is_err()
-            {
-                task.abort();
-                self.incomplete = true;
+        for mut task in tasks.into_iter().flatten() {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => self.incomplete = true,
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    self.incomplete = true;
+                }
             }
         }
+        if let Some(stop) = self.lease_stop.take() {
+            stop.send_replace(true);
+        }
+        if let Some(mut renewal) = self.lease_renewal.take() {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut renewal).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => self.incomplete = true,
+                Err(_) => {
+                    renewal.abort();
+                    let _ = renewal.await;
+                    self.incomplete = true;
+                }
+            }
+        }
+        let lease_release = if let Some(lease) = self.role_lease.take() {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(until), lease.release())
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.incomplete = true;
+                    Err("service ownership release exceeded shutdown deadline".to_owned())
+                }
+            }
+        } else {
+            Ok(())
+        };
         self.close_admission();
         // Retain and drive the SAME server and pool even when the budget is spent.
         // This creates no detached cleanup and gives no hidden-task join guarantee.
@@ -365,6 +857,7 @@ impl ServiceSession {
         }
         drain.map_err(|error| error.to_string())?;
         result.map_err(|error| error.to_string())?;
+        lease_release?;
         if self.incomplete {
             Err(incomplete().to_string())
         } else {
@@ -376,7 +869,10 @@ impl ServiceSession {
 /// A URI carries its own address; without one the store accepts only a
 /// loopback address, which Config already enforces.
 fn schedule_store_config(config: &Config) -> Option<ScheduleStoreConfig> {
-    let valkey = &config.valkey;
+    schedule_store_config_from_valkey(&config.valkey)
+}
+
+fn schedule_store_config_from_valkey(valkey: &crate::ValkeyConfig) -> Option<ScheduleStoreConfig> {
     let ip = if valkey.uri.is_some() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else if valkey.host.eq_ignore_ascii_case("localhost") {
@@ -485,6 +981,395 @@ async fn dispatch_loop(shared: Arc<SharedDispatcher>, shutdown: ShutdownContext)
         biased;
         _ = shutdown.cancelled() => {}
         _ = work => {}
+    }
+}
+
+/// Owns the isolated direct schedule, event-resume and terminal-recovery
+/// loops. Every native write uses a keyset derived from the durable SQLite
+/// store identity; legacy queue items remain in their default slot.
+async fn direct_dispatch_loop(
+    pool: SqlitePool,
+    valkey_config: crate::ValkeyConfig,
+    schedule_config: ScheduleStoreConfig,
+    keyspace: DirectKeyspace,
+    shutdown: ShutdownContext,
+) {
+    let work = async move {
+        loop {
+            let connection = match crate::valkey::data_connection(&valkey_config).await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    eprintln!("inngest-service: direct Valkey connect: {error}");
+                    tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
+                    continue;
+                }
+            };
+            let executor = direct_executor(connection.clone(), &keyspace);
+            let scheduler = crate::schedule_dispatch::direct::DirectScheduleConsumer::new_with_keys(
+                pool.clone(),
+                connection.clone(),
+                keyspace.state.clone(),
+                keyspace.queue.clone(),
+            );
+            let events = crate::event_delivery::DirectEventDeliveryStore::new(pool.clone());
+            let signals = crate::direct_signal::DirectSignalDelivery::new(pool.clone());
+            let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
+                DirectTerminalFinalizer::new_with_queue_keys(
+                    pool.clone(),
+                    connection.clone(),
+                    keyspace.queue.clone(),
+                );
+            let mut resumer = Resumer::new_direct(
+                pool.clone(),
+                schedule_config.clone(),
+                keyspace.queue.clone(),
+            );
+            let mut trace_receipt_after: Option<String> = None;
+
+            loop {
+                let mut reconnect = false;
+                if let Err(error) = scheduler.dispatch_next().await {
+                    eprintln!("inngest-service: direct schedule dispatch: {error}");
+                    reconnect = true;
+                }
+                if let Err(error) = events.deliver_next(&executor, crate::pause::now_ms()).await {
+                    eprintln!("inngest-service: direct event delivery: {error}");
+                    reconnect = true;
+                }
+                if let Err(error) = signals
+                    .deliver_next(&executor, crate::pause::now_ms())
+                    .await
+                {
+                    eprintln!("inngest-service: direct signal delivery: {error}");
+                    reconnect = true;
+                }
+                if let Err(error) = resumer.settle_due().await {
+                    eprintln!("inngest-service: direct pause settlement: {error}");
+                    reconnect = true;
+                }
+                if let Err(error) = finalizer.recover_pending_page(64).await {
+                    eprintln!("inngest-service: direct terminal recovery: {error}");
+                    reconnect = true;
+                }
+                match crate::run_trace::pending_trace_receipt_run_page(
+                    &pool,
+                    trace_receipt_after.as_deref(),
+                    TRACE_RECEIPT_RECOVERY_PAGE,
+                )
+                .await
+                {
+                    Ok(run_ids) if run_ids.is_empty() => trace_receipt_after = None,
+                    Ok(run_ids) => {
+                        for run_id in &run_ids {
+                            if let Err(error) =
+                                crate::run_trace::project_pending_trace_receipts(&pool, run_id)
+                                    .await
+                            {
+                                eprintln!(
+                                    "inngest-service: run {run_id}: project recovered trace receipt: {error}"
+                                );
+                            }
+                        }
+                        trace_receipt_after = run_ids.last().cloned();
+                    }
+                    Err(error) => {
+                        eprintln!("inngest-service: list pending trace receipts: {error}");
+                    }
+                }
+                if reconnect {
+                    break;
+                }
+                tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {}
+        _ = work => {}
+    }
+}
+
+struct DirectWorkerOptions {
+    keyspace: DirectKeyspace,
+    signing_key: Vec<u8>,
+    address_policy: AddressPolicy,
+    workers: usize,
+    tick_interval: Duration,
+    retry_interval: Option<Duration>,
+}
+
+/// Runs the native queue consumer for one direct-owned keyspace. A connection
+/// failure closes this consumer instance; the outer loop reconnects without
+/// changing the durable store identity or allowing legacy queue items in.
+async fn direct_worker_loop(
+    pool: SqlitePool,
+    valkey_config: crate::ValkeyConfig,
+    options: DirectWorkerOptions,
+    shutdown: ShutdownContext,
+) {
+    let DirectWorkerOptions {
+        keyspace,
+        signing_key,
+        address_policy,
+        workers,
+        tick_interval,
+        retry_interval,
+    } = options;
+    let task_shutdown = shutdown.clone();
+    let work = async move {
+        loop {
+            let connection = match crate::valkey::data_connection(&valkey_config).await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    eprintln!("inngest-service: direct worker Valkey connect: {error}");
+                    tokio::time::sleep(tick_interval).await;
+                    continue;
+                }
+            };
+            let queue = native_step_state::queue_store::QueueStore::new(
+                connection.clone(),
+                keyspace.queue.clone(),
+            );
+            let executor = direct_executor(connection.clone(), &keyspace);
+            let adapter = crate::direct_worker::DirectRequestAdapter::new(
+                pool.clone(),
+                executor,
+                address_policy,
+                &signing_key,
+            );
+            let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
+                DirectTerminalFinalizer::new_with_queue_keys(
+                    pool.clone(),
+                    connection.clone(),
+                    keyspace.queue.clone(),
+                );
+            let callback = {
+                let pool = pool.clone();
+                let keyspace = keyspace.clone();
+                move |info, item| {
+                    let pool = pool.clone();
+                    let keyspace = keyspace.clone();
+                    let adapter = adapter.clone();
+                    let finalizer = finalizer.clone();
+                    let mut connection = connection.clone();
+                    async move {
+                        direct_worker_item(
+                            &pool,
+                            &keyspace,
+                            &mut connection,
+                            &adapter,
+                            &finalizer,
+                            info,
+                            item,
+                        )
+                        .await
+                    }
+                }
+            };
+            let options = native_step_state::queue_consumer::ConsumerOptions {
+                workers,
+                poll_tick: tick_interval,
+                retry_interval,
+                ..Default::default()
+            };
+            let result = native_step_state::queue_consumer::consume(
+                queue,
+                options,
+                callback,
+                task_shutdown.clone().cancelled(),
+            )
+            .await;
+            if let Err(error) = result {
+                eprintln!("inngest-service: direct queue consumer: {error}");
+            }
+            if task_shutdown.until().is_some() {
+                break;
+            }
+            tokio::time::sleep(tick_interval).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {}
+        _ = work => {}
+    }
+}
+
+async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>(
+    pool: &SqlitePool,
+    keyspace: &DirectKeyspace,
+    connection: &mut C,
+    adapter: &crate::direct_worker::DirectRequestAdapter<C>,
+    finalizer: &crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer<
+        C,
+    >,
+    info: native_step_state::queue_consumer::RunInfo,
+    item: native_step_state::queue_item::Item,
+) -> Result<(), native_step_state::queue_consumer::RunError> {
+    use native_step_state::queue_consumer::{Retry, RunError};
+    use native_step_state::queue_item::KIND_CANCEL;
+
+    if item.kind == KIND_CANCEL {
+        let cancellation = crate::executor::direct_cancel::decode_item(&item)
+            .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+        match crate::executor::direct_cancel::handle(pool, &item, now_ms())
+            .await
+            .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
+        {
+            crate::executor::direct_cancel::DirectCancelOutcome::Ignored => return Ok(()),
+            crate::executor::direct_cancel::DirectCancelOutcome::RequeueAt { at_ms } => {
+                let mut error = RunError::new(Retry::Always, "direct cancel timeout is not due");
+                error.retry_at_ms = Some(at_ms);
+                return Err(error);
+            }
+            crate::executor::direct_cancel::DirectCancelOutcome::Requested { .. } => {
+                crate::executor::direct_cancel::wake_native_cancel(
+                    connection,
+                    &keyspace.queue,
+                    &cancellation.function_id,
+                    &cancellation.account_id,
+                    &cancellation.target_id,
+                )
+                .await
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+                return Ok(());
+            }
+        }
+    }
+
+    if crate::executor::direct_cancel::finalize_claimed(pool, finalizer, &info, &item)
+        .await
+        .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    match adapter.handle(info.clone(), item.clone()).await? {
+        crate::direct_worker::DirectRunOutcome::NoRequest
+        | crate::direct_worker::DirectRunOutcome::Continued => Ok(()),
+        crate::direct_worker::DirectRunOutcome::Cancelled => finalizer
+            .finish_claimed(
+                &info,
+                &item,
+                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Cancelled,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| RunError::new(Retry::Always, error.to_string())),
+        crate::direct_worker::DirectRunOutcome::Completed { output, .. } => {
+            let output = terminal_output(output)?;
+            finalizer
+                .finish_claimed(
+                    &info,
+                    &item,
+                    crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Completed(output),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+        }
+        crate::direct_worker::DirectRunOutcome::Failed { failure, .. } => {
+            let (output, error_json) = terminal_failure(&failure);
+            finalizer
+                .finish_claimed(
+                    &info,
+                    &item,
+                    crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Failed {
+                        output,
+                        error_json,
+                    },
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+        }
+    }
+}
+
+fn terminal_output(
+    output: sdk_transport::sdk_response::ParsedOutput,
+) -> Result<
+    native_step_state::terminal::TerminalOutputV1,
+    native_step_state::queue_consumer::RunError,
+> {
+    use native_step_state::{
+        queue_consumer::{Retry, RunError},
+        terminal::TerminalOutputV1,
+    };
+    use sdk_transport::sdk_response::ParsedOutput;
+    Ok(match output {
+        ParsedOutput::Empty => TerminalOutputV1::Empty,
+        ParsedOutput::Object(bytes) => TerminalOutputV1::Object(
+            String::from_utf8(bytes)
+                .map_err(|_| RunError::new(Retry::Always, "SDK object output was not UTF-8"))?,
+        ),
+        ParsedOutput::RawJson(bytes) => TerminalOutputV1::RawJson(
+            String::from_utf8(bytes)
+                .map_err(|_| RunError::new(Retry::Always, "SDK JSON output was not UTF-8"))?,
+        ),
+        ParsedOutput::Text(text) => TerminalOutputV1::Text(text),
+    })
+}
+
+fn terminal_failure(
+    failure: &crate::direct_worker::DirectRunFailure,
+) -> (native_step_state::terminal::TerminalOutputV1, String) {
+    use native_step_state::terminal::TerminalOutputV1;
+    use sdk_transport::sdk_response::ParsedOutput;
+
+    let (name, message, output) = match failure {
+        crate::direct_worker::DirectRunFailure::Sdk(failure) => {
+            let output = failure.output.as_ref().and_then(|output| match output {
+                ParsedOutput::Empty => Some(TerminalOutputV1::Empty),
+                ParsedOutput::Object(bytes) => String::from_utf8(bytes.clone())
+                    .ok()
+                    .map(TerminalOutputV1::Object),
+                ParsedOutput::RawJson(bytes) => String::from_utf8(bytes.clone())
+                    .ok()
+                    .map(TerminalOutputV1::RawJson),
+                ParsedOutput::Text(text) => Some(TerminalOutputV1::Text(text.clone())),
+            });
+            (
+                "Error",
+                format!("SDK response: {:?}", failure.error),
+                output,
+            )
+        }
+        crate::direct_worker::DirectRunFailure::Early { name, message } => (
+            *name,
+            message.clone(),
+            Some(TerminalOutputV1::Text(message.clone())),
+        ),
+        crate::direct_worker::DirectRunFailure::Transport(message) => (
+            "Error",
+            message.clone(),
+            Some(TerminalOutputV1::Text(message.clone())),
+        ),
+    };
+    let error_json = serde_json::to_string(&std::collections::BTreeMap::from([
+        ("message", message.as_str()),
+        ("name", name),
+    ]))
+    .unwrap_or_else(|_| "{\"message\":\"Function execution error\",\"name\":\"Error\"}".into());
+    (output.unwrap_or(TerminalOutputV1::Absent), error_json)
+}
+
+pub(crate) fn direct_executor(
+    connection: redis::aio::MultiplexedConnection,
+    keyspace: &DirectKeyspace,
+) -> crate::executor::Executor<redis::aio::MultiplexedConnection> {
+    crate::executor::Executor {
+        state: native_step_state::run_state::RunStateStore::new(
+            connection.clone(),
+            keyspace.state.clone(),
+        ),
+        queue: native_step_state::queue_store::QueueStore::new(
+            connection.clone(),
+            keyspace.queue.clone(),
+        ),
+        pauses: native_step_state::pause_store::PauseStore::new(connection, keyspace.pause.clone()),
     }
 }
 
@@ -1189,7 +2074,238 @@ async fn finish_server(server: &mut Option<crate::ServerFuture>) -> io::Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::retry_at_with_jitter;
+    use super::{DirectKeyspace, SessionLease, SessionMode, retry_at_with_jitter};
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[test]
+    fn direct_keyspace_is_stable_for_one_uuid_and_separate_between_stores() {
+        const FIRST: &str = "00000000-0000-4000-8000-000000000001";
+        const SECOND: &str = "00000000-0000-4000-8000-000000000002";
+        let first = DirectKeyspace::from_store_id(FIRST.into()).unwrap();
+        let restarted = DirectKeyspace::from_store_id(FIRST.into()).unwrap();
+        let other = DirectKeyspace::from_store_id(SECOND.into()).unwrap();
+        assert_eq!(first.queue.prefix, restarted.queue.prefix);
+        assert_eq!(first.state.prefix, restarted.state.prefix);
+        assert_eq!(
+            first.pause.global_pause_index(),
+            restarted.pause.global_pause_index()
+        );
+        assert_ne!(first.queue.prefix, other.queue.prefix);
+        assert!(DirectKeyspace::from_store_id("not-a-uuid".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn session_lease_fences_cross_mode_and_reuses_direct_store_identity() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+
+        let (first_lease, first_keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Direct,
+            "00000000-0000-4000-8000-000000000011".into(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            1_000,
+        )
+        .await
+        .unwrap();
+        let first_keyspace = first_keyspace.unwrap();
+        let direct_peer = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Direct,
+            "00000000-0000-4000-8000-000000000012".into(),
+            "00000000-0000-4000-8000-000000000002".into(),
+            1_001,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_peer.1.unwrap().queue.prefix,
+            first_keyspace.queue.prefix
+        );
+        direct_peer.0.release().await.unwrap();
+
+        let legacy = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Legacy,
+            "00000000-0000-4000-8000-000000000013".into(),
+            "00000000-0000-4000-8000-000000000003".into(),
+            1_002,
+        )
+        .await;
+        assert!(
+            legacy
+                .err()
+                .unwrap()
+                .contains("active direct service session")
+        );
+
+        // A stored direct identity stays sticky after the session lease ends;
+        // omitting the opt-in flag cannot silently switch namespaces.
+        first_lease.release().await.unwrap();
+        let recovery_run = "00000000000000000000000001";
+        let recovery_bytes = ulid::Ulid::from_string(recovery_run).unwrap().to_bytes();
+        sqlx::query(
+            "INSERT INTO native_run_status(run_id, function_id, event_internal_id, status)
+             VALUES (?, 'recovery-function', zeroblob(16), 'queued')",
+        )
+        .bind(recovery_bytes.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox(account_id, workspace_id, dedupe_key, kind, payload)
+             VALUES ('account', 'workspace', ?, 'schedule_run', ?)",
+        )
+        .bind(format!("schedule:{recovery_run}"))
+        .bind(format!(r#"{{"identity":{{"runId":"{recovery_run}"}}}}"#))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let legacy = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Legacy,
+            "00000000-0000-4000-8000-000000000015".into(),
+            "00000000-0000-4000-8000-000000000005".into(),
+            1_004,
+        )
+        .await;
+        assert!(legacy.err().unwrap().contains("start with --direct-worker"));
+
+        let (restarted, restarted_keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Direct,
+            "00000000-0000-4000-8000-000000000017".into(),
+            "00000000-0000-4000-8000-000000000007".into(),
+            1_006,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            restarted_keyspace.unwrap().queue.prefix,
+            first_keyspace.queue.prefix
+        );
+        let recoverable_owner: String =
+            sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE run_id = ?")
+                .bind(recovery_run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(recoverable_owner, "legacy");
+        let saved_id: String =
+            sqlx::query_scalar("SELECT store_id FROM native_direct_store WHERE singleton = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(saved_id, "00000000-0000-4000-8000-000000000001");
+        restarted.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn direct_mode_can_adopt_a_drained_legacy_store() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        let (legacy, _) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Legacy,
+            "00000000-0000-4000-8000-000000000041".into(),
+            "00000000-0000-4000-8000-000000000042".into(),
+            1_000,
+        )
+        .await
+        .unwrap();
+        let blocked = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Direct,
+            "00000000-0000-4000-8000-000000000043".into(),
+            "00000000-0000-4000-8000-000000000044".into(),
+            1_001,
+        )
+        .await;
+        let error = match blocked {
+            Err(error) => error,
+            Ok((lease, _)) => {
+                lease.release().await.unwrap();
+                panic!("direct startup admitted an active legacy session");
+            }
+        };
+        assert!(error.contains("active legacy service session"));
+        legacy.release().await.unwrap();
+
+        let (direct, keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Direct,
+            "00000000-0000-4000-8000-000000000045".into(),
+            "00000000-0000-4000-8000-000000000046".into(),
+            1_002,
+        )
+        .await
+        .unwrap();
+        assert!(keyspace.is_some());
+        direct.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn direct_start_rejects_pending_legacy_schedule_after_lease_expiry() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO native_service_sessions(session_id, mode, lease_until_ms, created_at_ms)
+             VALUES ('00000000-0000-4000-8000-000000000033', 'legacy', 999, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox(account_id, workspace_id, dedupe_key, kind, payload)
+             VALUES ('account', 'workspace', 'schedule:00000000000000000000000000', 'schedule_run', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let result = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Direct,
+            "00000000-0000-4000-8000-000000000031".into(),
+            "00000000-0000-4000-8000-000000000032".into(),
+            1_000,
+        )
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok((lease, _)) => {
+                lease.release().await.unwrap();
+                panic!("direct startup admitted an undrained legacy assignment");
+            }
+        };
+        assert!(error.contains("legacy schedule assignments"));
+
+        let remaining_expired_lease: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_service_sessions WHERE session_id = '00000000-0000-4000-8000-000000000033')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            remaining_expired_lease, 1,
+            "failed acquisition rolls back lease cleanup"
+        );
+        pool.close().await;
+    }
 
     #[test]
     fn backoff_matches_go_table_backoff() {

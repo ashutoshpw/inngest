@@ -166,7 +166,29 @@ pub(super) async fn match_generated(
         let internal =
             crate::run_status::ulid_bytes(&g.internal_id).ok_or(StoreError::InvalidSource)?;
         let received = intake::sqlite_timestamp(now);
-        one(sqlx::query("INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts,received_at) VALUES(?,?,?,?,?,?,?,?)").bind(internal.as_slice()).bind(&g.external_id).bind(&event.name).bind(&g.sql_data_json).bind(&g.sql_user_json).bind(&event.v).bind(intake::sqlite_timestamp(event.ts)).bind(&received).execute(&mut *c).await?.rows_affected())?;
+        let event_rowid = sqlx::query("INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts,received_at) VALUES(?,?,?,?,?,?,?,?)").bind(internal.as_slice()).bind(&g.external_id).bind(&event.name).bind(&g.sql_data_json).bind(&g.sql_user_json).bind(&event.v).bind(intake::sqlite_timestamp(event.ts)).bind(&received).execute(&mut *c).await?.last_insert_rowid();
+        let event_meta = event
+            .meta
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| StoreError::InvalidSource)?;
+        crate::event_delivery::enqueue_if_direct_owner_in(
+            c,
+            event_rowid,
+            &internal,
+            &ident.account_id,
+            &ident.env_id,
+            now,
+            event_meta.as_deref(),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::event_delivery::DirectEventDeliveryError::Sql(error) => {
+                StoreError::Sqlite(error)
+            }
+            _ => StoreError::InvariantConflict,
+        })?;
         let mut snapshot = event_snapshot(c, &internal).await?;
         snapshot.generated_index = Some(g.generated_index);
         snapshot.publication_json = Some(g.publication_json.clone());

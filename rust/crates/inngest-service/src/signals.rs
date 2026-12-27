@@ -42,6 +42,59 @@ pub(crate) async fn receive(State(state): State<AppState>, body: Bytes) -> Respo
             "Failed to receive signal",
         );
     }
+    if let Some(keyspace) = state.direct_keyspace.as_ref() {
+        let connection = match crate::valkey::data_connection(&state.valkey_config).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("inngest-service: direct signal Valkey connect: {error}");
+                return public_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to receive signal",
+                );
+            }
+        };
+        let executor = crate::lifecycle::direct_executor(connection, keyspace);
+        let outcome = crate::direct_signal::DirectSignalDelivery::new(state.db.clone())
+            .receive(
+                &executor,
+                crate::intake::WORKSPACE_ID,
+                &request.signal,
+                request.data.as_deref(),
+                pause::now_ms(),
+            )
+            .await;
+        return match outcome {
+            Ok(crate::direct_signal::DirectSignalOutcome::Resumed { run_id }) => (
+                StatusCode::OK,
+                Json(json!({
+                    "data": {"run_id": run_id},
+                    "metadata": {
+                        "fetched_at": chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                    },
+                })),
+            )
+                .into_response(),
+            Ok(
+                crate::direct_signal::DirectSignalOutcome::NotFound
+                | crate::direct_signal::DirectSignalOutcome::NotDirectOwner,
+            ) => public_error(StatusCode::NOT_FOUND, "No signal found"),
+            Ok(crate::direct_signal::DirectSignalOutcome::InFlight) => public_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to receive signal",
+            ),
+            Err(crate::direct_signal::DirectSignalError::TooLarge) => {
+                public_error(StatusCode::BAD_REQUEST, "Invalid signal data")
+            }
+            Err(error) => {
+                eprintln!("inngest-service: receive direct signal: {error}");
+                public_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to receive signal",
+                )
+            }
+        };
+    }
     match pause::resume_signal(
         &state.db,
         &request.signal,

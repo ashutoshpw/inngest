@@ -54,9 +54,22 @@ async fn schedule_one_with_uri(
     native_step_state::schedule::ScheduleSourceV1,
     QueueStore<MultiplexedConnection>,
 ) {
+    schedule_one_with_uri_and_retries(store, db, step_uri, 0).await
+}
+
+async fn schedule_one_with_uri_and_retries(
+    store: &Store,
+    db: &Database,
+    step_uri: Option<String>,
+    retries: u32,
+) -> (
+    native_step_state::schedule::ScheduleSourceV1,
+    QueueStore<MultiplexedConnection>,
+) {
     let mut client = ScheduleClient::connect(&store.config).await.unwrap();
     let now = client.server_time_ms().await.unwrap();
     let mut source = source(now);
+    source.function.retries = retries;
     if let Some(step_uri) = step_uri {
         source.function.step_uri = step_uri;
     }
@@ -119,6 +132,36 @@ async fn schedule_one_with_uri(
         inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
     );
     (source, queue)
+}
+
+async fn register_timeout_config(
+    db: &Database,
+    source: &native_step_state::schedule::ScheduleSourceV1,
+    start: &str,
+    finish: &str,
+) {
+    sqlx::query(
+        "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url)
+         VALUES(?,'direct-timeout-test','js','3.0.0','ok','timeout-test',?)",
+    )
+    .bind(&source.identity.app_id)
+    .bind(&source.function.step_uri)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let config = serde_json::json!({
+        "timeouts": {"start": start, "finish": finish},
+    });
+    sqlx::query(
+        "INSERT INTO functions(id,app_id,name,slug,config)
+         VALUES(?,?,'direct-timeout-test','direct-timeout-test',?)",
+    )
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.app_id)
+    .bind(config.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
 }
 
 fn consumer_options() -> ConsumerOptions {
@@ -187,6 +230,43 @@ async fn serve_scripted_sdk(calls: Arc<AtomicUsize>) -> (SocketAddr, tokio::task
     (address, task)
 }
 
+#[derive(Clone)]
+struct BlockingSdk {
+    calls: Arc<AtomicUsize>,
+    requested: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+async fn blocking_sdk(
+    State(state): State<BlockingSdk>,
+    _body: Bytes,
+) -> axum::http::Response<axum::body::Body> {
+    state.calls.fetch_add(1, Ordering::SeqCst);
+    state.requested.notify_one();
+    state.release.notified().await;
+    axum::http::Response::builder()
+        .status(axum::http::StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(axum::body::Body::from(
+            r#"[{"op":"RunComplete","data":{"done":true}}]"#,
+        ))
+        .unwrap()
+}
+
+async fn serve_blocking_sdk(state: BlockingSdk) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/serve", post(blocking_sdk))
+        .with_state(state);
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (address, task)
+}
+
 fn terminal_output(output: sdk_transport::sdk_response::ParsedOutput) -> TerminalOutputV1 {
     use sdk_transport::sdk_response::ParsedOutput;
     match output {
@@ -245,6 +325,44 @@ async fn terminal_counts(
     (status, finishes, payload)
 }
 
+async fn assert_direct_finish_receipt(
+    db: &Database,
+    source: &native_step_state::schedule::ScheduleSourceV1,
+    terminal_payload: Option<&str>,
+    expected_count: usize,
+) {
+    let rows: Vec<(Vec<u8>, String, String)> = sqlx::query_as(
+        "SELECT d.event_internal_id, d.account_id, d.workspace_id
+         FROM native_direct_event_deliveries d
+         JOIN events e ON e.internal_id = d.event_internal_id
+         WHERE e.event_name = 'inngest/function.finished'
+         ORDER BY d.id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), expected_count);
+    if expected_count == 0 {
+        return;
+    }
+    let terminal: Value = serde_json::from_str(terminal_payload.unwrap()).unwrap();
+    let generated = terminal["generated_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|generated| {
+            generated["delivery_event_json"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .is_some_and(|event| event["name"] == "inngest/function.finished")
+        })
+        .expect("terminal payload retains a function.finished event");
+    let internal_id = generated["internal_id"].as_str().unwrap();
+    assert_eq!(rows[0].0.as_slice(), ulid(internal_id).as_slice());
+    assert_eq!(rows[0].1.as_str(), source.identity.account_id.as_str());
+    assert_eq!(rows[0].2.as_str(), source.identity.env_id.as_str());
+}
+
 async fn run_injected_fault_case(point: DirectTerminalFaultPoint, already_projected: bool) {
     let store = Store::start().await;
     let db = Database::open(&store).await;
@@ -261,13 +379,14 @@ async fn run_injected_fault_case(point: DirectTerminalFaultPoint, already_projec
         .with_faults(faults);
     let (failed_tx, failed_rx) = oneshot::channel();
     let failed_tx = Arc::new(Mutex::new(Some(failed_tx)));
-    let (done_tx, done_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel::<Result<bool, String>>();
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
     let release = Arc::new(Notify::new());
     let first = Arc::new(AtomicBool::new(true));
     let callback_finalizer = finalizer.clone();
     let callback_release = release.clone();
-    let run = move |info, item| {
+    let run = move |info: native_step_state::queue_consumer::RunInfo,
+                    item: native_step_state::queue_item::Item| {
         let finalizer = callback_finalizer.clone();
         let failed_tx = failed_tx.clone();
         let done_tx = done_tx.clone();
@@ -323,8 +442,15 @@ async fn run_injected_fault_case(point: DirectTerminalFaultPoint, already_projec
     if already_projected {
         assert_eq!((initial.0, initial.1), (1, 1));
     } else {
-        assert_eq!((initial.0, initial.1, initial.2), (0, 0, None));
+        assert_eq!((initial.0, initial.1, initial.2.as_deref()), (0, 0, None));
     }
+    assert_direct_finish_receipt(
+        &db,
+        &source,
+        initial.2.as_deref(),
+        usize::from(already_projected),
+    )
+    .await;
     let mut connection = store.connection().await;
     let pending: i64 = redis::cmd("ZCARD")
         .arg("{queue}:direct:terminal:pending")
@@ -336,6 +462,7 @@ async fn run_injected_fault_case(point: DirectTerminalFaultPoint, already_projec
     assert_eq!(finalizer.recover_pending_page(8).await.unwrap(), 1);
     let recovered = terminal_counts(&db, &run_id, "completed", "Completed").await;
     assert_eq!((recovered.0, recovered.1), (1, 1));
+    assert_direct_finish_receipt(&db, &source, recovered.2.as_deref(), 1).await;
     release.notify_one();
     assert!(
         tokio::time::timeout(Duration::from_secs(8), done_rx)
@@ -357,6 +484,8 @@ async fn run_injected_fault_case(point: DirectTerminalFaultPoint, already_projec
             .0,
         1
     );
+    let final_counts = terminal_counts(&db, &run_id, "completed", "Completed").await;
+    assert_direct_finish_receipt(&db, &source, final_counts.2.as_deref(), 1).await;
 }
 
 #[tokio::test]
@@ -531,6 +660,14 @@ async fn direct_sdk_start_step_sleep_complete_projects_one_terminal() {
         async move {
             match adapter.handle(info.clone(), item.clone()).await? {
                 DirectRunOutcome::NoRequest | DirectRunOutcome::Continued => Ok(()),
+                DirectRunOutcome::Cancelled => {
+                    let result = finalizer
+                        .finish_claimed(&info, &item, DirectTerminalEnd::Cancelled)
+                        .await;
+                    result
+                        .map(|_| ())
+                        .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+                }
                 DirectRunOutcome::Completed { output, .. } => {
                     let result = finalizer
                         .finish_claimed(
@@ -598,6 +735,29 @@ async fn direct_sdk_start_step_sleep_complete_projects_one_terminal() {
     .await;
     assert_eq!((status, finishes), (1, 1));
     assert_eq!(payload.unwrap().as_bytes(), terminal.as_bytes());
+    let trace_status: Option<i64> =
+        sqlx::query_scalar("SELECT status FROM trace_runs WHERE run_id = ?")
+            .bind(&source.identity.run_id)
+            .fetch_optional(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(trace_status, Some(300));
+    let spans: Vec<(String, String)> =
+        sqlx::query_as("SELECT status, attributes FROM spans WHERE run_id = ?")
+            .bind(&source.identity.run_id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let step_status = spans.iter().find_map(|(status, attributes)| {
+        let attributes: Value = serde_json::from_str(attributes).ok()?;
+        (attributes["step.id"] == "first").then_some(status.as_str())
+    });
+    let sleep_status = spans.iter().find_map(|(status, attributes)| {
+        let attributes: Value = serde_json::from_str(attributes).ok()?;
+        (attributes["step.id"] == "nap").then_some(status.as_str())
+    });
+    assert_eq!(step_status, Some("Completed"));
+    assert_eq!(sleep_status, Some("Completed"));
     shutdown_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(4), consumer)
         .await
@@ -605,6 +765,439 @@ async fn direct_sdk_start_step_sleep_complete_projects_one_terminal() {
         .unwrap()
         .unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn direct_start_records_finish_clock_and_cancel_during_http_wins_response() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requested = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (address, server) = serve_blocking_sdk(BlockingSdk {
+        calls: calls.clone(),
+        requested: requested.clone(),
+        release: release.clone(),
+    })
+    .await;
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let (source, queue) =
+        schedule_one_with_uri(&store, &db, Some(format!("http://{address}/serve"))).await;
+    register_timeout_config(&db, &source, "87600h", "30s").await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    sqlx::query(
+        "INSERT INTO native_run_timeouts
+         (run_id, function_id, account_id, start_deadline_ms, finish_ms, started_at_ms)
+         VALUES (?, ?, ?, ?, ?, NULL)",
+    )
+    .bind(&source.identity.run_id)
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.account_id)
+    .bind(now + 60_000)
+    .bind(30_000_i64)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let adapter = DirectRequestAdapter::new(
+        db.pool.clone(),
+        executor(&store).await,
+        sdk_transport::sdk_http::AddressPolicy::AllowLoopback,
+        b"direct-terminal-test-key",
+    );
+    let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
+    let (done_tx, done_rx) =
+        oneshot::channel::<Result<native_step_state::terminal::TerminalStatus, String>>();
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let run = move |info: native_step_state::queue_consumer::RunInfo,
+                    item: native_step_state::queue_item::Item| {
+        let adapter = adapter.clone();
+        let finalizer = finalizer.clone();
+        let done_tx = done_tx.clone();
+        async move {
+            let result = match adapter.handle(info.clone(), item.clone()).await? {
+                DirectRunOutcome::Cancelled => finalizer
+                    .finish_claimed(&info, &item, DirectTerminalEnd::Cancelled)
+                    .await
+                    .map(|result| result.terminal)
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string())),
+                other => Err(RunError::new(
+                    Retry::Never,
+                    format!("expected a consumed cancellation, got {other:?}"),
+                )),
+            };
+            let outcome = result
+                .as_ref()
+                .map(|terminal| terminal.payload().status)
+                .map_err(|error| error.message.clone());
+            let sender = { done_tx.lock().unwrap().take() };
+            if let Some(sender) = sender {
+                let _ = sender.send(outcome);
+            }
+            result.map(|_| ())
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let consumer = tokio::spawn(consume(queue, consumer_options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+
+    tokio::time::timeout(Duration::from_secs(8), requested.notified())
+        .await
+        .expect("SDK request did not reach blocked handler");
+    let started_at: Option<i64> =
+        sqlx::query_scalar("SELECT started_at_ms FROM native_run_timeouts WHERE run_id = ?")
+            .bind(&source.identity.run_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(
+        started_at.is_some(),
+        "finish timeout clock must start before HTTP"
+    );
+    let cancel_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    sqlx::query(
+        "INSERT INTO native_pauses
+         (run_id, step_id, function_id, account_id, event_name, expression, trigger_event,
+          created_at_ms, expires_at_ms, state, cancel)
+         VALUES (?, 'cancel:0', ?, ?, NULL, NULL, '{}', ?, ?, 'consumed', 1)",
+    )
+    .bind(&source.identity.run_id)
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.account_id)
+    .bind(cancel_at)
+    .bind(cancel_at)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    release.notify_one();
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), done_rx)
+            .await
+            .expect("in-flight cancellation did not finalize")
+            .unwrap()
+            .unwrap(),
+        native_step_state::terminal::TerminalStatus::Cancelled
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let (status, finishes, _) = terminal_counts(
+        &db,
+        &ulid(&source.identity.run_id),
+        "cancelled",
+        "Cancelled",
+    )
+    .await;
+    assert_eq!((status, finishes), (1, 1));
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn direct_start_timeout_cancels_before_sdk_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (address, server) = serve_scripted_sdk(calls.clone()).await;
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let (source, queue) =
+        schedule_one_with_uri(&store, &db, Some(format!("http://{address}/serve"))).await;
+    register_timeout_config(&db, &source, "1h", "30s").await;
+    sqlx::query(
+        "INSERT INTO native_run_timeouts
+         (run_id, function_id, account_id, start_deadline_ms, finish_ms, started_at_ms)
+         VALUES (?, ?, ?, 0, 30_000, NULL)",
+    )
+    .bind(&source.identity.run_id)
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.account_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let adapter = DirectRequestAdapter::new(
+        db.pool.clone(),
+        executor(&store).await,
+        sdk_transport::sdk_http::AddressPolicy::AllowLoopback,
+        b"direct-terminal-test-key",
+    );
+    let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
+    let (done_tx, done_rx) = oneshot::channel();
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let run = move |info: native_step_state::queue_consumer::RunInfo,
+                    item: native_step_state::queue_item::Item| {
+        let adapter = adapter.clone();
+        let finalizer = finalizer.clone();
+        let done_tx = done_tx.clone();
+        async move {
+            let result = match adapter.handle(info.clone(), item.clone()).await? {
+                DirectRunOutcome::Cancelled => finalizer
+                    .finish_claimed(&info, &item, DirectTerminalEnd::Cancelled)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string())),
+                other => Err(RunError::new(
+                    Retry::Never,
+                    format!("expected start timeout cancellation, got {other:?}"),
+                )),
+            };
+            if let Some(sender) = done_tx.lock().unwrap().take() {
+                let _ = sender.send(result.is_ok());
+            }
+            result
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let consumer = tokio::spawn(consume(queue, consumer_options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), done_rx)
+            .await
+            .expect("expired start timeout was not finalized")
+            .unwrap()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let (status, finishes, _) = terminal_counts(
+        &db,
+        &ulid(&source.identity.run_id),
+        "cancelled",
+        "Cancelled",
+    )
+    .await;
+    assert_eq!((status, finishes), (1, 1));
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+}
+
+async fn cancel_parent_with_generated_child() -> (
+    Store,
+    Database,
+    native_step_state::schedule::ScheduleSourceV1,
+    i64,
+    String,
+) {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let app_id = "22222222-2222-4222-a222-222222222222";
+    let function_id = "33333333-3333-4333-a333-333333333333";
+    sqlx::query(
+        "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url)
+         VALUES(?,'cancel-handler','js','4.3.0','ok','fixture','http://127.0.0.1:9999')",
+    )
+    .bind(app_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let config = serde_json::json!({
+        "id": "cancel-handler",
+        "fv": 1,
+        "name": "cancel-handler",
+        "slug": "cancel-handler",
+        "triggers": [{"event": "inngest/function.cancelled"}],
+        "steps": [{"id": "handler", "name": "handler", "uri": "http://127.0.0.1:9999/handler", "retries": 0}]
+    });
+    sqlx::query(
+        "INSERT INTO functions(id,app_id,name,slug,config)
+         VALUES(?,?,'cancel-handler','cancel-handler',?)",
+    )
+    .bind(function_id)
+    .bind(app_id)
+    .bind(config.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (source, queue) = schedule_one(&store, &db).await;
+    let parent_outbox_id: i64 =
+        sqlx::query_scalar("SELECT outbox_id FROM native_run_owners WHERE run_id = ?")
+            .bind(&source.identity.run_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
+    let (done_tx, done_rx) = oneshot::channel();
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let run = move |info, item| {
+        let finalizer = finalizer.clone();
+        let done_tx = done_tx.clone();
+        async move {
+            let result = finalizer
+                .finish_claimed(&info, &item, DirectTerminalEnd::Cancelled)
+                .await;
+            if let Some(sender) = done_tx.lock().unwrap().take() {
+                let _ = sender.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+            }
+            result
+                .map(|_| ())
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let consumer = tokio::spawn(consume(queue, consumer_options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(8), done_rx)
+        .await
+        .expect("cancelled parent did not reach terminal projection")
+        .unwrap()
+        .expect("cancelled parent terminal projection was rejected");
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+
+    let (child_outbox_id, child_source): (i64, String) = sqlx::query_as(
+        "SELECT id, payload FROM native_outbox
+         WHERE kind = 'schedule_run' AND id <> ? ORDER BY id LIMIT 1",
+    )
+    .bind(parent_outbox_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let child: serde_json::Value = serde_json::from_str(&child_source).unwrap();
+    let child_run_id = child["identity"]["runId"].as_str().unwrap().to_owned();
+    (store, db, source, child_outbox_id, child_run_id)
+}
+
+#[tokio::test]
+async fn direct_terminal_generated_child_revalidates_exact_parent_receipt() {
+    let (store, db, source, child_outbox_id, child_run_id) =
+        cancel_parent_with_generated_child().await;
+    let connection = store.connection().await;
+    let child_consumer = DirectScheduleConsumer::new(db.pool.clone(), connection.clone());
+    assert_eq!(
+        child_consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
+            outbox_id: child_outbox_id,
+        }
+    );
+    let child_owner: String =
+        sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE outbox_id = ?")
+            .bind(child_outbox_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(child_owner, "direct");
+    let child_state = RunStateStore::new(connection, RunStateKeys::default());
+    assert!(child_state.load_state(&child_run_id).await.is_ok());
+    let parent_owner: String =
+        sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE run_id = ?")
+            .bind(&source.identity.run_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(parent_owner, "direct");
+}
+
+#[tokio::test]
+async fn generated_child_rejects_parent_owner_mismatch_before_native_effects() {
+    let (store, db, source, child_outbox_id, child_run_id) =
+        cancel_parent_with_generated_child().await;
+    sqlx::query("DROP TRIGGER native_run_owners_owner_guard")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE native_run_owners SET owner = 'legacy' WHERE run_id = ?")
+        .bind(&source.identity.run_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let child_consumer = DirectScheduleConsumer::new(db.pool.clone(), connection);
+    let outcome = child_consumer.dispatch_next().await;
+    assert!(
+        matches!(
+            &outcome,
+            Ok(inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Blocked {
+                outbox_id
+            }) if *outbox_id == child_outbox_id
+        ) || outcome.is_err(),
+        "foreign parent owner must stop child admission: {outcome:?}"
+    );
+    assert!(matches!(
+        state.load_state(&child_run_id).await,
+        Err(native_step_state::run_state::RunStateError::RunNotFound)
+    ));
+    assert!(
+        queue
+            .run_jobs(&child_run_id, &source.identity.env_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn generated_child_rejects_tampered_parent_event_before_native_effects() {
+    let (store, db, source, child_outbox_id, child_run_id) =
+        cancel_parent_with_generated_child().await;
+    sqlx::query("DROP TRIGGER native_terminal_event_update")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER native_direct_event_pending_immutable_update")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let terminal: String =
+        sqlx::query_scalar("SELECT payload FROM native_finalizations WHERE run_id = ?")
+            .bind(ulid(&source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let terminal: Value = serde_json::from_str(&terminal).unwrap();
+    let internal_id = terminal["generated_events"][0]["internal_id"]
+        .as_str()
+        .unwrap();
+    let internal_id = ulid(internal_id);
+    sqlx::query("UPDATE events SET event_data = '{\"tampered\":true}' WHERE internal_id = ?")
+        .bind(internal_id.as_slice())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let child_consumer = DirectScheduleConsumer::new(db.pool.clone(), connection);
+    let outcome = child_consumer.dispatch_next().await;
+    assert!(
+        matches!(
+            &outcome,
+            Ok(inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Blocked {
+                outbox_id
+            }) if *outbox_id == child_outbox_id
+        ) || outcome.is_err(),
+        "tampered generated event must stop child admission: {outcome:?}"
+    );
+    assert!(matches!(
+        state.load_state(&child_run_id).await,
+        Err(native_step_state::run_state::RunStateError::RunNotFound)
+    ));
+    assert!(
+        queue
+            .run_jobs(&child_run_id, &source.identity.env_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

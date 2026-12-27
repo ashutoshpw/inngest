@@ -2087,7 +2087,7 @@ mod tests {
             .execute(pool).await.unwrap();
     }
 
-    async fn assert_retention_replacements(cases: &[(&str, &str)], diagnostic: &str) {
+    async fn assert_retention_replacements(cases: &[(&str, &str)], diagnostics: &[&str]) {
         let mut bypasses = Vec::new();
         for (foreign_keys, recursive_triggers) in
             [(true, false), (false, false), (true, true), (false, true)]
@@ -2143,7 +2143,10 @@ mod tests {
                             tx.rollback().await.unwrap();
                         }
                         Err(error) => {
-                            if !error.to_string().contains(diagnostic) {
+                            if !diagnostics
+                                .iter()
+                                .any(|diagnostic| error.to_string().contains(diagnostic))
+                            {
                                 bypasses.push(format!("{name}/{state}/fk={foreign_keys}/recursive={recursive_triggers}: rejected without retention guard: {error}"));
                             }
                             // ABORT must undo earlier allowed rows in the same
@@ -2185,7 +2188,7 @@ mod tests {
             ("retained dedupe second victim", "INSERT OR REPLACE INTO native_outbox (id,account_id,workspace_id,dedupe_key,kind,payload) VALUES (2,'a','w','schedule-1','schedule_run','erased source and witness')"),
             ("retained id second victim", "INSERT OR REPLACE INTO native_outbox (id,account_id,workspace_id,dedupe_key,kind,payload) VALUES (1,'a','w','schedule-2','schedule_run','erased source and witness')"),
             ("multi-row statement rollback", "INSERT OR REPLACE INTO native_outbox (account_id,workspace_id,dedupe_key,kind,payload) VALUES ('a','w','ordinary-first','schedule_run','allowed first row'),('a','w','schedule-1','schedule_run','erased source and witness')"),
-        ], "native operation source must be retained").await;
+        ], &["native operation source must be retained", "native schedule owner must be retained: run status reference"]).await;
         // v3 immutability triggers run before UPDATE conflict resolution and
         // already reject both outbox keys, including the rowid alias.
         assert_retention_replacements(
@@ -2203,7 +2206,7 @@ mod tests {
                     "UPDATE OR REPLACE native_outbox SET dedupe_key='schedule-1' WHERE id=2",
                 ),
             ],
-            "native outbox source is immutable",
+            &["native outbox source is immutable"],
         )
         .await;
     }
@@ -2216,7 +2219,7 @@ mod tests {
             ("retained run id second victim", "INSERT OR REPLACE INTO native_run_status (rowid,run_id,function_id,event_internal_id,status) SELECT 2,run_id,'changed',zeroblob(16),'completed' FROM native_run_status WHERE rowid=1"),
             ("retained rowid second victim", "INSERT OR REPLACE INTO native_run_status (rowid,run_id,function_id,event_internal_id,status) SELECT 1,run_id,'changed',zeroblob(16),'completed' FROM native_run_status WHERE rowid=2"),
             ("multi-row statement rollback", "INSERT OR REPLACE INTO native_run_status (run_id,function_id,event_internal_id,status) SELECT zeroblob(16),'ordinary-first',zeroblob(16),'queued' UNION ALL SELECT run_id,'changed',zeroblob(16),'completed' FROM native_run_status WHERE rowid=1"),
-        ], "native operation run must be retained").await;
+        ], &["native operation run must be retained"]).await;
     }
 
     #[tokio::test]
@@ -2232,7 +2235,7 @@ mod tests {
             // must restore both the earlier UPDATE and its conflict victim.
             ("multi-row update rollback", "UPDATE OR REPLACE native_run_status SET status='changed',run_id=(SELECT run_id FROM native_run_status WHERE rowid=1)"),
             ("upsert changes retained association", "INSERT INTO native_run_status (run_id,function_id,event_internal_id,status) SELECT run_id,'changed',event_internal_id,'completed' FROM native_run_status WHERE rowid=1 ON CONFLICT(run_id) DO UPDATE SET run_id=zeroblob(16)"),
-        ], "native operation run must be retained").await;
+        ], &["native operation run must be retained"]).await;
     }
 
     #[tokio::test]
@@ -2427,10 +2430,71 @@ mod tests {
             INSERT INTO native_outbox (account_id,workspace_id,dedupe_key,kind,payload) VALUES ('a','w','ordinary','schedule_run','new source');
             INSERT INTO native_run_status (run_id,function_id,event_internal_id,status) VALUES (zeroblob(16),'ordinary',zeroblob(16),'queued');
             INSERT OR REPLACE INTO native_outbox (id,account_id,workspace_id,dedupe_key,kind,payload) VALUES (2,'a','w','schedule-2','schedule_run','unreferenced replacement');
-            INSERT OR REPLACE INTO native_run_status (rowid,run_id,function_id,event_internal_id,status) SELECT rowid,run_id,'unreferenced replacement',event_internal_id,'queued' FROM native_run_status WHERE rowid=2;
-            DELETE FROM native_outbox WHERE id=2;
-            DELETE FROM native_run_status WHERE rowid=2;")
+            INSERT OR REPLACE INTO native_run_status (rowid,run_id,function_id,event_internal_id,status) SELECT rowid,run_id,'unreferenced replacement',event_internal_id,'queued' FROM native_run_status WHERE rowid=2;")
             .execute(&mut *connection).await.unwrap();
+        let unreferenced: (
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT owner.run_id, owner.owner, outbox.payload, outbox.attempts,
+                    outbox.claim_token, outbox.claim_until, outbox.claim_until_ms
+             FROM native_run_owners owner JOIN native_outbox outbox ON outbox.id = owner.outbox_id
+             WHERE outbox.id = 2",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(
+            unreferenced,
+            (
+                "outbox:2".into(),
+                "legacy".into(),
+                "unreferenced replacement".into(),
+                0,
+                None,
+                None,
+                None,
+            )
+        );
+        let unreferenced_outcome: (Option<String>, Option<String>, Option<String>, i64) =
+            sqlx::query_as(
+                "SELECT outcome, completed_at, recovery_halt, had_unknown
+                 FROM native_outbox WHERE id = 2",
+            )
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(unreferenced_outcome, (None, None, None, 0));
+        let prepared: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT prepared_payload, prepared_sha256 FROM native_outbox WHERE id = 2",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(prepared, (None, None));
+        let references: (i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT count(*) FROM native_operation_intents WHERE source_outbox_id = 2),
+                (SELECT count(*) FROM native_runtime_windows WHERE source_outbox_id = 2),
+                (SELECT count(*) FROM native_terminal_links WHERE kind = 'source' AND target_rowid = 2)",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(references, (0, 0, 0));
+        sqlx::query("DELETE FROM native_outbox WHERE id = 2")
+            .execute(&mut *connection)
+            .await
+            .expect("an unreferenced legacy schedule row remains cleanable");
+        sqlx::query("DELETE FROM native_run_status WHERE rowid = 2")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
         let retained: (String, i64, String) = sqlx::query_as("SELECT o.payload,o.attempts,n.status FROM native_operation_intents i JOIN native_outbox o ON o.id=i.source_outbox_id JOIN native_run_status n ON n.run_id=i.run_id")
             .fetch_one(&mut *connection).await.unwrap();
         assert!(retained.0.contains("test/operation"));

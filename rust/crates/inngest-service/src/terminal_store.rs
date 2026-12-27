@@ -460,12 +460,13 @@ async fn project_terminal_in(
         native_step_state::terminal::TerminalStatus::Failed => crate::run_trace::RUN_FAILED,
         native_step_state::terminal::TerminalStatus::Cancelled => crate::run_trace::RUN_CANCELLED,
     };
-    crate::run_trace::finish_run_in(
+    crate::run_trace::finish_run_with_error_in(
         tx,
         &crate::intake::ulid_string(&run),
         trace_status,
         t.finished_at_ms,
         Some(t.finish_output.as_bytes()),
+        t.error_json.as_deref().map(str::as_bytes),
     )
     .await?;
     // The run's pauses end with it: its cancel pauses (Go deletes them when a
@@ -521,6 +522,7 @@ async fn project_terminal_in(
     one(sqlx::query("UPDATE native_finalizations SET match_evidence=? WHERE run_id=? AND match_evidence IS NULL AND reconciled_at IS NULL").bind(text).bind(run.as_slice()).execute(&mut *tx).await?.rows_affected())?;
     Ok(())
 }
+
 pub(crate) async fn arm_finalizing(
     pool: &SqlitePool,
     op: &StoredOperation,

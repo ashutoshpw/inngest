@@ -225,7 +225,7 @@ impl std::io::Write for EvidenceWriter {
 }
 
 pub(crate) struct InternalSourceSnapshot {
-    original: OperationSnapshot,
+    original: Option<OperationSnapshot>,
     terminal_sha256: String,
     finished_at_ms: i64,
 }
@@ -233,25 +233,27 @@ pub(crate) struct InternalSourceSnapshot {
 // service trusted-facts owner; it is never an HTTP send or terminal writer permit.
 pub(crate) struct TrustedInternalSource(());
 impl InternalSourceSnapshot {
-    pub(crate) fn original(&self) -> &OperationSnapshot {
-        &self.original
-    }
     pub(crate) async fn authenticate(
         &self,
         inspector: &mut OperationInspector,
     ) -> Result<TrustedInternalSource, StoreError> {
-        let Ok(OperationInspection::Proven(proof)) = inspector
-            .inspect_operation(self.original().operation())
-            .await
+        let Some(original) = self.original.as_ref() else {
+            return Err(StoreError::InvalidProof);
+        };
+        let Ok(OperationInspection::Proven(proof)) =
+            inspector.inspect_operation(original.operation()).await
         else {
             return Err(StoreError::InvalidProof);
         };
         self.verify_proof(proof)
     }
     fn verify_proof(&self, proof: OperationProof) -> Result<TrustedInternalSource, StoreError> {
-        if self.original.state() != operation_store::OperationState::Proven
-            || self.original.revision() != 1
-            || proof.operation() != self.original().operation()
+        let Some(original) = self.original.as_ref() else {
+            return Err(StoreError::InvalidProof);
+        };
+        if original.state() != operation_store::OperationState::Proven
+            || original.revision() != 1
+            || proof.operation() != original.operation()
             || proof.operation().envelope().kind != OperationKind::TerminalIntent
             || proof.result().terminal.as_ref().is_none_or(|t| {
                 t.sha256 != self.terminal_sha256 || t.finished_at_ms != self.finished_at_ms
@@ -509,26 +511,63 @@ pub(crate) async fn load(
             return Err(bad());
         }
     }
-    let ids:Vec<String>=sqlx::query_scalar("SELECT operation_id FROM native_operation_intents WHERE run_id=? AND kind='terminal_intent' ORDER BY operation_id LIMIT 2")
-        .bind(parent.as_slice()).fetch_all(&mut *c).await?;
-    if ids.len() != 1 {
-        return Err(bad());
-    }
-    let original = operation_store::load_snapshot(c, &ids[0])
-        .await?
-        .ok_or_else(bad)?;
-    let e = original.operation().envelope();
-    let mutation: serde_json::Value =
-        serde_json::from_str(&e.semantic.mutation).map_err(|_| bad())?;
-    if original.state() != operation_store::OperationState::Proven
-        || original.revision() != 1
-        || e.kind != OperationKind::TerminalIntent
-        || e.source != t.source
-        || mutation["terminal"]["payload"].as_str() != Some(raw.as_str())
-        || mutation["terminal"]["sha256"].as_str() != Some(terminal.digest())
-    {
-        return Err(bad());
-    }
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT owner FROM native_run_owners WHERE run_id = ? AND outbox_id = ?",
+    )
+    .bind(&p.parent_run_id)
+    .bind(p.parent_outbox_id)
+    .fetch_optional(&mut *c)
+    .await?;
+    let original = match owner.as_deref() {
+        Some("direct") => {
+            // Direct terminal projection is authorized by the queue-slot
+            // receipt before this immutable SQL projection is written. Its
+            // sealed terminal evidence, generated-event snapshots, source
+            // links, and exact owner/outbox binding above replace the legacy
+            // terminal_intent journal proof; a direct parent must not also
+            // carry a journal authority.
+            let unexpected_intent: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM native_operation_intents WHERE run_id = ?)",
+            )
+            .bind(parent.as_slice())
+            .fetch_one(&mut *c)
+            .await?;
+            if unexpected_intent != 0 {
+                return Err(bad());
+            }
+            None
+        }
+        Some("legacy") => {
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT operation_id FROM native_operation_intents
+                 WHERE run_id = ? AND kind = 'terminal_intent'
+                 ORDER BY operation_id LIMIT 2",
+            )
+            .bind(parent.as_slice())
+            .fetch_all(&mut *c)
+            .await?;
+            if ids.len() != 1 {
+                return Err(bad());
+            }
+            let original = operation_store::load_snapshot(c, &ids[0])
+                .await?
+                .ok_or_else(bad)?;
+            let e = original.operation().envelope();
+            let mutation: serde_json::Value =
+                serde_json::from_str(&e.semantic.mutation).map_err(|_| bad())?;
+            if original.state() != operation_store::OperationState::Proven
+                || original.revision() != 1
+                || e.kind != OperationKind::TerminalIntent
+                || e.source != t.source
+                || mutation["terminal"]["payload"].as_str() != Some(raw.as_str())
+                || mutation["terminal"]["sha256"].as_str() != Some(terminal.digest())
+            {
+                return Err(bad());
+            }
+            Some(original)
+        }
+        _ => return Err(bad()),
+    };
     Ok(InternalSourceSnapshot {
         original,
         terminal_sha256: terminal.digest().into(),

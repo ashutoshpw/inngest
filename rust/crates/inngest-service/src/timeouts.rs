@@ -19,10 +19,10 @@
 //! cancelled through the same path as a `cancelOn` match: a consumed cancel
 //! pause that the worker turns into a Cancelled finalization.
 use serde_json::Value;
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Connection, SqliteConnection, SqlitePool};
 
 /// Go `Timeouts.StartDuration` / `FinishDuration`: a positive parsed duration.
-fn duration_ms(timeouts: &Value, name: &str) -> Option<i64> {
+pub(crate) fn duration_ms(timeouts: &Value, name: &str) -> Option<i64> {
     let text = timeouts.get(name)?.as_str()?;
     let nanoseconds = sdk_transport::sleep::parse_duration_ns(text)?;
     (nanoseconds > 0).then(|| i64::try_from(nanoseconds / 1_000_000).unwrap_or(i64::MAX))
@@ -70,7 +70,7 @@ pub(crate) async fn request_cancellation(
     account_id: &str,
     reason: &str,
     now_ms: i64,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO native_pauses
          (run_id, step_id, function_id, account_id, event_name, expression, trigger_event,
@@ -85,15 +85,174 @@ pub(crate) async fn request_cancellation(
     .bind(now_ms)
     .execute(connection)
     .await?
-    .rows_affected();
-    if inserted > 0 {
+    .rows_affected()
+        == 1;
+    if inserted {
         eprintln!("inngest-service: run {run_id} cancellation requested by {reason}");
     }
-    Ok(())
+    Ok(inserted)
 }
 
 /// (function, account, start deadline, finish duration, started at).
 type RunTimeouts = (String, String, Option<i64>, Option<i64>, Option<i64>);
+
+/// Result of recording the direct worker's first SDK call. The direct path
+/// records the start before network I/O so the finish clock does not drift to
+/// the later timeout sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectStartTimeout {
+    NoTimeout,
+    Started,
+    Expired,
+    Inactive,
+}
+
+type DirectStartTimeoutRow = (
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Atomically checks the retained direct owner's start deadline and records
+/// the first execution timestamp. A due start timeout becomes the same
+/// consumed cancellation pause used by cancelOn. The caller must finalize an
+/// `Expired` result before acknowledging its native queue item.
+pub(crate) async fn direct_before_first_call(
+    pool: &SqlitePool,
+    run_id: &str,
+    function_id: &str,
+    account_id: &str,
+    workspace_id: &str,
+    now_ms: i64,
+) -> Result<DirectStartTimeout, sqlx::Error> {
+    let Some(run_bytes) = crate::run_status::ulid_bytes(run_id) else {
+        return Err(sqlx::Error::Protocol(
+            "direct timeout run ID is invalid".into(),
+        ));
+    };
+    let mut connection = pool.acquire().await?;
+    let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+    let row: Option<DirectStartTimeoutRow> = sqlx::query_as(
+        "SELECT t.started_at_ms,
+                ro.owner, ro.outbox_id, o.dedupe_key, o.account_id, o.workspace_id,
+                n.status, n.blocked_reason, f.config
+         FROM native_run_timeouts t
+         LEFT JOIN native_run_owners ro ON ro.run_id = t.run_id
+         LEFT JOIN native_outbox o ON o.id = ro.outbox_id
+         LEFT JOIN native_run_status n ON n.run_id = ? AND n.function_id = t.function_id
+         LEFT JOIN functions f ON f.id = t.function_id AND f.archived_at IS NULL
+         WHERE t.run_id = ? AND t.function_id = ? AND t.account_id = ?",
+    )
+    .bind(run_bytes.as_slice())
+    .bind(run_id)
+    .bind(function_id)
+    .bind(account_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+
+    let Some((
+        started_at,
+        owner,
+        outbox_id,
+        dedupe,
+        row_account,
+        row_workspace,
+        status,
+        blocked_reason,
+        function_config,
+    )) = row
+    else {
+        transaction.commit().await?;
+        return Ok(DirectStartTimeout::NoTimeout);
+    };
+    if owner.as_deref() != Some("direct")
+        || outbox_id.is_none()
+        || dedupe.as_deref() != Some(format!("schedule:{run_id}").as_str())
+        || row_account.as_deref() != Some(account_id)
+        || row_workspace.as_deref() != Some(workspace_id)
+    {
+        return Err(sqlx::Error::Protocol(
+            "direct timeout row is not bound to retained direct source".into(),
+        ));
+    }
+    if blocked_reason.is_some() || !matches!(status.as_deref(), Some("queued" | "running")) {
+        transaction.commit().await?;
+        return Ok(DirectStartTimeout::Inactive);
+    }
+    if started_at.is_some() {
+        transaction.commit().await?;
+        return Ok(DirectStartTimeout::Started);
+    }
+    let start_deadline = match function_config {
+        Some(config) => {
+            let config: Value = serde_json::from_str(&config)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            let run_started_at_ms = i64::try_from(
+                ulid::Ulid::from_string(run_id)
+                    .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+                    .timestamp_ms(),
+            )
+            .unwrap_or(i64::MAX);
+            duration_ms(config.get("timeouts").unwrap_or(&Value::Null), "start")
+                .map(|timeout_ms| run_started_at_ms.saturating_add(timeout_ms))
+        }
+        None => None,
+    };
+    if start_deadline.is_some_and(|deadline| now_ms > deadline) {
+        request_cancellation(
+            &mut transaction,
+            run_id,
+            function_id,
+            account_id,
+            "timeout:start",
+            now_ms,
+        )
+        .await?;
+        transaction.commit().await?;
+        return Ok(DirectStartTimeout::Expired);
+    }
+    let changed = sqlx::query(
+        "UPDATE native_run_timeouts
+         SET started_at_ms = ?
+         WHERE run_id = ? AND function_id = ? AND account_id = ? AND started_at_ms IS NULL
+           AND EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               JOIN native_outbox o ON o.id = ro.outbox_id
+               WHERE ro.run_id = native_run_timeouts.run_id AND ro.owner = 'direct'
+                 AND o.kind = 'schedule_run' AND o.dedupe_key = ?
+                 AND o.account_id = ? AND o.workspace_id = ?
+           )
+           AND EXISTS (
+               SELECT 1 FROM native_run_status n
+               WHERE n.run_id = ? AND n.function_id = native_run_timeouts.function_id
+                 AND n.status IN ('queued', 'running') AND n.blocked_reason IS NULL
+           )",
+    )
+    .bind(now_ms)
+    .bind(run_id)
+    .bind(function_id)
+    .bind(account_id)
+    .bind(format!("schedule:{run_id}"))
+    .bind(account_id)
+    .bind(workspace_id)
+    .bind(run_bytes.as_slice())
+    .execute(&mut *transaction)
+    .await?
+    .rows_affected();
+    if changed != 1 {
+        return Err(sqlx::Error::Protocol(
+            "direct timeout start lost its owner or active-run fence".into(),
+        ));
+    }
+    transaction.commit().await?;
+    Ok(DirectStartTimeout::Started)
+}
 
 /// Go `runValidator.checkStartTimeout` / `checkFinishTimeout`, before an SDK
 /// call. The first call of a run records its start (Go
@@ -106,7 +265,11 @@ pub(crate) async fn expired_before_call(
 ) -> Result<bool, sqlx::Error> {
     let row: Option<RunTimeouts> = sqlx::query_as(
         "SELECT function_id, account_id, start_deadline_ms, finish_ms, started_at_ms
-         FROM native_run_timeouts WHERE run_id = ?",
+         FROM native_run_timeouts WHERE run_id = ?
+           AND NOT EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               WHERE ro.run_id = native_run_timeouts.run_id AND ro.owner = 'direct'
+           )",
     )
     .bind(run_id)
     .fetch_optional(pool)
@@ -122,7 +285,11 @@ pub(crate) async fn expired_before_call(
                 // Not the first writer of a parallel pair: keep the earlier start.
                 sqlx::query(
                     "UPDATE native_run_timeouts SET started_at_ms = ?
-                     WHERE run_id = ? AND started_at_ms IS NULL",
+                     WHERE run_id = ? AND started_at_ms IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM native_run_owners ro
+                           WHERE ro.run_id = native_run_timeouts.run_id AND ro.owner = 'direct'
+                       )",
                 )
                 .bind(now_ms)
                 .bind(run_id)
@@ -139,7 +306,7 @@ pub(crate) async fn expired_before_call(
         return Ok(false);
     };
     let mut connection = pool.acquire().await?;
-    request_cancellation(
+    let _ = request_cancellation(
         &mut connection,
         run_id,
         &function_id,
@@ -157,8 +324,12 @@ pub(crate) async fn expired_before_call(
 pub(crate) async fn cancel_due(pool: &SqlitePool, now_ms: i64) -> Result<(), sqlx::Error> {
     let due: Vec<(String, String, String, bool)> = sqlx::query_as(
         "SELECT run_id, function_id, account_id, started_at_ms IS NULL FROM native_run_timeouts
-         WHERE (started_at_ms IS NULL AND start_deadline_ms < ?1)
-            OR (started_at_ms IS NOT NULL AND finish_ms IS NOT NULL AND started_at_ms + finish_ms < ?1)
+         WHERE ((started_at_ms IS NULL AND start_deadline_ms < ?1)
+            OR (started_at_ms IS NOT NULL AND finish_ms IS NOT NULL AND started_at_ms + finish_ms < ?1))
+           AND NOT EXISTS (
+               SELECT 1 FROM native_run_owners ro
+               WHERE ro.run_id = native_run_timeouts.run_id AND ro.owner = 'direct'
+           )
          LIMIT 64",
     )
     .bind(now_ms)
@@ -174,7 +345,7 @@ pub(crate) async fn cancel_due(pool: &SqlitePool, now_ms: i64) -> Result<(), sql
         } else {
             "timeout:finish"
         };
-        request_cancellation(
+        let _ = request_cancellation(
             &mut connection,
             &run_id,
             &function_id,
@@ -231,6 +402,7 @@ mod tests {
                 expires_at_ms INTEGER NOT NULL, state TEXT NOT NULL, resume_data TEXT,
                 applied INTEGER NOT NULL DEFAULT 0, opcode TEXT NOT NULL DEFAULT 'WaitForEvent',
                 cancel INTEGER NOT NULL DEFAULT 0, signal_id TEXT, PRIMARY KEY (run_id, step_id))",
+            "CREATE TABLE native_run_owners (run_id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL)",
             include_str!("../native_migrations/000013_run_timeouts.sql"),
         ] {
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
@@ -311,6 +483,39 @@ mod tests {
         assert!(expired_before_call(&pool, "r2", 62_001).await.unwrap());
         // A run without timeouts is never affected.
         assert!(!expired_before_call(&pool, "none", 62_001).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn legacy_timeout_handlers_ignore_direct_owned_runs() {
+        let pool = pool().await;
+        schedule(&pool, "direct-run", json!({"start":"10s"}), 1_000).await;
+        sqlx::query(
+            "INSERT INTO native_run_owners (run_id, owner) VALUES ('direct-run', 'direct')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            !expired_before_call(&pool, "direct-run", 11_001)
+                .await
+                .unwrap()
+        );
+        cancel_due(&pool, 11_001).await.unwrap();
+        let state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM native_pauses WHERE run_id = 'direct-run' AND cancel = 1",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, None);
+        let started_at: Option<i64> = sqlx::query_scalar(
+            "SELECT started_at_ms FROM native_run_timeouts WHERE run_id = 'direct-run'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(started_at, None);
     }
 
     #[tokio::test]

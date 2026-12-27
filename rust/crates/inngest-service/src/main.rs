@@ -34,7 +34,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut session = ServiceSession::new(context.clone());
+    let mut session = if invocation.direct_worker {
+        ServiceSession::new_direct(context.clone())
+    } else {
+        ServiceSession::new(context.clone())
+    };
     let primary = catch_unwind(AssertUnwindSafe(|| {
         runtime.block_on(run(&mut session, context.clone(), &invocation))
     }))

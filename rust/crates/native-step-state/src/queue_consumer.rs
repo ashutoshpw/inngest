@@ -47,6 +47,18 @@ const PARTITION_REQUEUE_JITTER_MS: i64 = 30_000;
 /// Go `backoff.BackoffTable`, in seconds.
 const BACKOFF_S: [u64; 10] = [15, 30, 60, 120, 300, 600, 1200, 2400, 3600, 7200];
 
+/// Reject queue configurations that can never pass Go's `minWorkersFree`
+/// partition-scan gate. Without this check, a smaller pool silently idles.
+pub fn validate_worker_count(workers: usize) -> Result<(), QueueError> {
+    if workers < MIN_WORKERS_FREE {
+        return Err(QueueError::InsufficientWorkers {
+            configured: workers,
+            minimum: MIN_WORKERS_FREE,
+        });
+    }
+    Ok(())
+}
+
 /// Go `QueueOptions`, the settings this port reads.
 #[derive(Debug, Clone)]
 pub struct ConsumerOptions {
@@ -76,6 +88,20 @@ pub struct ConsumerOptions {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
+
+    #[test]
+    fn worker_count_validation_rejects_the_permanently_idle_range() {
+        for configured in 0..MIN_WORKERS_FREE {
+            assert!(matches!(
+                validate_worker_count(configured),
+                Err(QueueError::InsufficientWorkers {
+                    configured: actual,
+                    minimum: MIN_WORKERS_FREE,
+                }) if actual == configured
+            ));
+        }
+        assert!(validate_worker_count(MIN_WORKERS_FREE).is_ok());
+    }
 
     #[tokio::test]
     async fn run_info_read_waits_for_lease_renewal_to_publish() {
@@ -234,6 +260,7 @@ where
     F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
     R: Future<Output = Result<(), RunError>> + Send + 'static,
 {
+    validate_worker_count(options.workers)?;
     let workers = options.workers.max(1);
     let inner = Arc::new(Inner {
         workers: Arc::new(Semaphore::new(workers)),

@@ -12,8 +12,8 @@ use axum::{
 use inngest_service::{
     AppState, Config, ValkeyConfig,
     schedule_dispatch::effect_dispatch::{
-        DispatchResult, EffectDispatcher, ObservedOwner, OperationDispatchResult, OwnedSdkError,
-        SdkExecutionConfig,
+        DispatchError, DispatchResult, EffectDispatcher, ObservedOwner, OperationDispatchResult,
+        OwnedSdkError, SdkExecutionConfig,
     },
 };
 use native_step_state::schedule::ScheduleSourceV1;
@@ -742,6 +742,143 @@ async fn prewrite_continue_refusal_closes_after_sdk_without_reexecution() {
     );
     assert_eq!(fixture.sdk.post_count(), 1);
     fixture.no_finish().await;
+    fixture.app.close().await;
+}
+
+#[tokio::test]
+async fn trace_write_failure_blocks_continue_without_poison_or_replay() {
+    let fixture = Fixture::start("normal").await;
+    let dispatcher = fixture.dispatcher().await;
+    let owner = fixture.claim(&dispatcher).await;
+    let proposal = dispatcher
+        .execute_owned_sdk(&owner, &fixture.config())
+        .await
+        .unwrap();
+    assert!(matches!(
+        proposal.response().disposition,
+        SdkDisposition::StepRun(_)
+    ));
+    sqlx::query(
+        "CREATE TRIGGER reject_step_trace BEFORE INSERT ON spans
+         WHEN NEW.parent_span_id IS NOT NULL
+         BEGIN SELECT RAISE(FAIL, 'injected step trace write failure'); END",
+    )
+    .execute(&fixture.db.pool)
+    .await
+    .unwrap();
+    let posts_before = fixture.sdk.post_count();
+
+    assert!(matches!(
+        dispatcher.continue_owned_sdk(proposal).await,
+        Err(OwnedSdkError::Dispatch(DispatchError::Trace))
+    ));
+    let continue_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM native_operation_intents WHERE kind = 'continue'")
+            .fetch_one(&fixture.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        continue_count, 0,
+        "trace failure must precede operation arm"
+    );
+    let actions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM spans WHERE run_id = ? AND parent_span_id IS NOT NULL",
+    )
+    .bind(&fixture.source.identity.run_id)
+    .fetch_one(&fixture.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(actions, 0, "failed span insert must leave no partial trace");
+
+    assert!(
+        dispatcher.claim_next().await.is_ok(),
+        "trace storage failure must not close the shared dispatcher"
+    );
+    assert!(matches!(
+        dispatcher
+            .execute_owned_sdk(&owner, &fixture.config())
+            .await,
+        Err(OwnedSdkError::Refused)
+    ));
+    assert_eq!(
+        fixture.sdk.post_count(),
+        posts_before,
+        "spent lease must not replay user SDK code"
+    );
+    fixture.app.close().await;
+}
+
+#[tokio::test]
+async fn confirmed_continue_trace_finish_failure_recovers_from_saved_state() {
+    let fixture = Fixture::start("normal").await;
+    let dispatcher = fixture.dispatcher().await;
+    let owner = fixture.claim(&dispatcher).await;
+    let proposal = dispatcher
+        .execute_owned_sdk(&owner, &fixture.config())
+        .await
+        .unwrap();
+    assert!(matches!(
+        proposal.response().disposition,
+        SdkDisposition::StepRun(_)
+    ));
+    sqlx::query(
+        "CREATE TRIGGER reject_step_trace_finish BEFORE UPDATE OF status ON spans
+         WHEN NEW.parent_span_id IS NOT NULL AND NEW.status = 'Completed'
+         BEGIN SELECT RAISE(FAIL, 'injected step trace finish failure'); END",
+    )
+    .execute(&fixture.db.pool)
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        dispatcher.continue_owned_sdk(proposal).await.unwrap(),
+        OperationDispatchResult::Confirmed { .. }
+    ));
+    assert_eq!(fixture.sdk.post_count(), 1);
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM spans WHERE run_id = ? AND parent_span_id IS NOT NULL",
+    )
+    .bind(&fixture.source.identity.run_id)
+    .fetch_one(&fixture.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        status, "Queued",
+        "failed trace completion remains replayable"
+    );
+    let confirmed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM native_operation_intents WHERE kind = 'continue'")
+            .fetch_one(&fixture.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(confirmed, 1, "the confirmed continuation was retained");
+
+    let next = fixture.claim(&dispatcher).await;
+    sqlx::query("DROP TRIGGER reject_step_trace_finish")
+        .execute(&fixture.db.pool)
+        .await
+        .unwrap();
+    let completed = dispatcher
+        .execute_owned_sdk(&next, &fixture.config())
+        .await
+        .unwrap();
+    assert!(matches!(
+        completed.response().disposition,
+        SdkDisposition::RunComplete(_)
+    ));
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM spans WHERE run_id = ? AND parent_span_id IS NOT NULL",
+    )
+    .bind(&fixture.source.identity.run_id)
+    .fetch_one(&fixture.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Completed");
+    assert_eq!(
+        fixture.sdk.post_count(),
+        2,
+        "the confirmed step was not replayed"
+    );
     fixture.app.close().await;
 }
 

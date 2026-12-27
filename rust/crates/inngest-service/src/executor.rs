@@ -28,7 +28,10 @@ use native_step_state::run_state::{
 use redis::aio::ConnectionLike;
 use sdk_transport::sdk_response::GeneratorOpcode;
 use serde_json::Value;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 use xxhash_rust::xxh64::Xxh64;
 
@@ -43,10 +46,15 @@ const DEFAULT_MAX_ATTEMPTS: i64 = 4;
 const MAX_STEPS: usize = 1_000;
 /// Go `consts.DefaultMaxStateSizeLimit`.
 const MAX_STATE_SIZE: usize = native_step_state::DEFAULT_MAX_STATE;
+/// Go `consts.MaxStepOutputSize` (4 MiB), applied to wrapped direct resumes.
+const MAX_RESUME_OUTPUT_SIZE: usize = 4 * 1024 * 1024;
+/// Go `state.Pause.CreatedAfter` tolerates receipt/creation clock skew.
+const PAUSE_CREATED_AFTER_GRACE_MS: i64 = 5_000;
 /// Go `constraintapi.SemaphoreReleaseAuto`.
 const SEMAPHORE_RELEASE_AUTO: i64 = 0;
 /// Go `state.WrapInStandardError(ErrSignalConflict, "Error", ...)`.
 const SIGNAL_CONFLICT_MESSAGE: &str = "Signal conflict; signal wait already exists for another run";
+pub(crate) const STEP_ERROR_RETRY_REASON: &str = "handled step error";
 
 /// Go `runInstance`: what the SDK request and its response need.
 #[derive(Debug)]
@@ -552,7 +560,7 @@ where
             .as_ref()
             .ok_or_else(|| failed("no user error defined in OpcodeStepError"))?;
         if !error.no_retry && run.item.attempt + 1 < max_attempts(&run.item) {
-            return Err(failed("handled step error").into());
+            return Err(failed(STEP_ERROR_RETRY_REASON).into());
         }
         self.step_failed(run, op).await
     }
@@ -1104,6 +1112,49 @@ where
         received_at_ms: i64,
         now_ms: i64,
     ) -> Result<usize, RunError> {
+        self.handle_event_filtered(
+            workspace_id,
+            incoming,
+            event_internal_id,
+            received_at_ms,
+            now_ms,
+            None,
+        )
+        .await
+    }
+
+    /// Direct durable-delivery adapter for event receipts. The caller passes
+    /// only run IDs selected from the durable direct-owner table, so a replay
+    /// cannot settle a pause owned by the legacy SQL matcher.
+    pub async fn handle_event_for_owned_runs(
+        &self,
+        workspace_id: &str,
+        incoming: &Value,
+        event_internal_id: &str,
+        received_at_ms: i64,
+        now_ms: i64,
+        owned_runs: &HashMap<String, (String, String)>,
+    ) -> Result<usize, RunError> {
+        self.handle_event_filtered(
+            workspace_id,
+            incoming,
+            event_internal_id,
+            received_at_ms,
+            now_ms,
+            Some(owned_runs),
+        )
+        .await
+    }
+
+    async fn handle_event_filtered(
+        &self,
+        workspace_id: &str,
+        incoming: &Value,
+        event_internal_id: &str,
+        received_at_ms: i64,
+        now_ms: i64,
+        owned_runs: Option<&HashMap<String, (String, String)>>,
+    ) -> Result<usize, RunError> {
         let Some(event_name) = incoming.get("name").and_then(Value::as_str) else {
             return Ok(0);
         };
@@ -1121,6 +1172,13 @@ where
             // This route only resumes normal event waits. Cancellation,
             // invoke, signal, and timeout records may share the event index.
             if pause.workspace_id != workspace_id
+                || owned_runs.is_some_and(|runs| {
+                    runs.get(&pause.identifier.run_id)
+                        .is_none_or(|(account_id, function_id)| {
+                            account_id != &pause.identifier.account_id
+                                || function_id != &pause.identifier.function_id
+                        })
+                })
                 || pause.event.as_deref() != Some(event_name)
                 || pause.opcode.as_deref() != Some("WaitForEvent")
                 || pause.cancel
@@ -1137,7 +1195,9 @@ where
             let created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
                 .map_err(|error| retry_always_message(format!("invalid pause createdAt: {error}")))?
                 .timestamp_millis();
-            if created_at_ms > received_at_ms || pause.expires_ms < now_ms {
+            if created_at_ms > received_at_ms.saturating_add(PAUSE_CREATED_AFTER_GRACE_MS)
+                || pause.expires_ms < now_ms
+            {
                 continue;
             }
             if let Some(expression) = pause.expression.as_deref().filter(|text| !text.is_empty()) {
@@ -1365,6 +1425,9 @@ where
             },
         })
         .map_err(failed)?;
+        if output.len() > MAX_RESUME_OUTPUT_SIZE {
+            return Err(failed("signal output exceeds the step output size limit"));
+        }
         let Some(pause) = self
             .pauses
             .by_signal_id(workspace_id, signal_id)
@@ -1375,6 +1438,28 @@ where
         else {
             return Ok(None);
         };
+        self.handle_signal_pause_output(workspace_id, &pause, signal_id, &output, now_ms)
+            .await
+    }
+
+    /// Applies a signal receipt to its exact stored Pause snapshot. Replaying
+    /// the same output through SaveStep and queue keys makes crash recovery
+    /// idempotent even if the first attempt deleted the Pause before its SQL
+    /// receipt was completed.
+    pub async fn handle_signal_pause_output(
+        &self,
+        workspace_id: &str,
+        pause: &Pause,
+        signal_id: &str,
+        output: &[u8],
+        now_ms: i64,
+    ) -> Result<Option<String>, RunError> {
+        if signal_id.is_empty() {
+            return Err(failed("signal ID is empty"));
+        }
+        if output.len() > MAX_RESUME_OUTPUT_SIZE {
+            return Err(failed("signal output exceeds the step output size limit"));
+        }
         if pause.workspace_id != workspace_id
             || pause.signal_id.as_deref() != Some(signal_id)
             || pause.opcode.as_deref() != Some("WaitForSignal")
@@ -1389,7 +1474,7 @@ where
             // Go retains an expired pause for its ten-minute timeout cleanup
             // grace, and ignores deletion errors on this opportunistic path.
             if pause.expires_ms.saturating_add(10 * 60 * 1000) < now_ms {
-                let _ = self.pauses.delete(&pause).await;
+                let _ = self.pauses.delete(pause).await;
             }
             return Ok(None);
         }
@@ -1405,7 +1490,7 @@ where
                 &pause.identifier.function_id,
                 &pause.identifier.run_id,
                 &pause.data_key,
-                &output,
+                output,
                 0,
             )
             .await;
@@ -1424,13 +1509,13 @@ where
             }
         };
 
-        let mode = pause_parallel_mode(&pause);
+        let mode = pause_parallel_mode(pause);
         if should_enqueue_discovery(has_pending, mode) {
-            self.enqueue_resume_discovery(&metadata, &pause, mode, now_ms)
+            self.enqueue_resume_discovery(&metadata, pause, mode, now_ms)
                 .await?;
         }
-        match self.pauses.delete(&pause).await {
-            Ok(()) | Err(PauseStoreError::NotInBuffer) => Ok(Some(pause.identifier.run_id)),
+        match self.pauses.delete(pause).await {
+            Ok(()) | Err(PauseStoreError::NotInBuffer) => Ok(Some(pause.identifier.run_id.clone())),
             Err(error) => Err(retry_always_message(format!(
                 "error deleting signal pause: {error}"
             ))),

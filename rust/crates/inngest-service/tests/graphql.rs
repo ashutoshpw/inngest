@@ -1,5 +1,6 @@
 use axum::{body::Body, http::Request};
 use inngest_service::{AppState, Config, ServerKind, ValkeyConfig};
+use native_step_state::queue_store::QueueKeys;
 use serde_json::{Value, json};
 use sqlx::sqlite::SqlitePoolOptions;
 use std::time::Duration;
@@ -15,6 +16,160 @@ const SECOND_APP_ID: &str = "00000000-0000-4000-8000-000000000003";
 const ARCHIVED_APP_ID: &str = "00000000-0000-4000-8000-000000000004";
 const ARCHIVED_PARENT_FUNCTION_ID: &str = "00000000-0000-4000-8000-000000000005";
 const ARCHIVED_FUNCTION_ID: &str = "00000000-0000-4000-8000-000000000006";
+
+#[tokio::test]
+async fn legacy_get_event_ui_query_reads_run_fields_and_pending_queue_count() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-legacy-event.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO apps (id, name, sdk_language, sdk_version, framework, metadata, status,
+                           error, checksum, url, method, app_version)
+         VALUES (?, 'legacy-event-app', 'js', 'v3.0.0', 'test', '{}', 'connected', NULL,
+                 'checksum-event', 'http://localhost:3000/api/inngest', 'serve', NULL)",
+    )
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO functions (id, app_id, name, slug, config)
+         VALUES (?, ?, 'Legacy UI Function', 'legacy-ui-function', '{}')",
+    )
+    .bind(FUNCTION_ID)
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let event_id = Ulid::from_parts(1_704_067_201_000, 11);
+    let run_id = Ulid::from_parts(1_704_067_201_500, 12);
+    sqlx::query(
+        "INSERT INTO events
+         (internal_id, account_id, workspace_id, received_at, event_id, event_name,
+          event_data, event_user, event_v, event_ts)
+         VALUES (?, ?, ?, '2024-01-01 00:00:01.500', 'external-ui-event',
+                 'app/event.created', '{\"order\":42}', '{\"userId\":\"u-1\"}', '1',
+                 '2024-01-01 00:00:01.123')",
+    )
+    .bind(event_id.to_bytes().as_slice())
+    .bind("00000000-0000-4000-a000-000000000000")
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO function_runs
+         (run_id, run_started_at, function_id, function_version, event_id, workspace_id)
+         VALUES (?, '2024-01-01 00:00:02.000', ?, 1, ?, ?)",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .bind(FUNCTION_ID)
+    .bind(event_id.to_bytes().as_slice())
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+
+    let mut connection = store.connection().await;
+    let run_index = QueueKeys::default().run_index(&run_id.to_string());
+    redis::cmd("ZADD")
+        .arg(&run_index)
+        .arg(100)
+        .arg("legacy-ui-job-1")
+        .arg(200)
+        .arg("legacy-ui-job-2")
+        .query_async::<i64>(&mut connection)
+        .await
+        .unwrap();
+
+    let query = r#"query GetEvent($id: ID!) {
+        event(query: {eventId: $id}) {
+            id
+            name
+            createdAt
+            status
+            pendingRuns
+            raw
+            functionRuns {
+                function { name }
+                id
+                status
+                startedAt
+                pendingSteps
+                output
+                waitingFor { expiryTime eventName expression }
+            }
+        }
+    }"#;
+    let response = state
+        .router()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({"query":query,"variables":{"id":event_id.to_string()}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response_json(response).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    let event = &body["data"]["event"];
+    assert_eq!(event["id"], event_id.to_string());
+    assert_eq!(event["name"], "app/event.created");
+    assert_eq!(event["status"], "RUNNING");
+    assert_eq!(event["pendingRuns"], 1);
+    assert_eq!(event["createdAt"], "2024-01-01T00:00:01.123Z");
+    assert_eq!(
+        event["raw"],
+        r#"{"id":"external-ui-event","name":"app/event.created","data":{"order":42},"ts":1704067201123,"v":"1","user":{"userId":"u-1"}}"#
+    );
+    let raw: Value = serde_json::from_str(event["raw"].as_str().unwrap()).unwrap();
+    assert_eq!(raw["id"], "external-ui-event");
+    assert_eq!(raw["name"], "app/event.created");
+    assert_eq!(raw["data"]["order"], 42);
+    assert_eq!(raw["user"]["userId"], "u-1");
+    assert_eq!(event["functionRuns"].as_array().unwrap().len(), 1);
+    let run = &event["functionRuns"][0];
+    assert_eq!(run["function"]["name"], "Legacy UI Function");
+    assert_eq!(run["id"], run_id.to_string());
+    assert_eq!(run["status"], "RUNNING");
+    assert_eq!(run["pendingSteps"], 2);
+    assert!(
+        run["startedAt"]
+            .as_str()
+            .unwrap()
+            .contains("2024-01-01T00:00:02")
+    );
+    assert!(run["output"].is_null());
+    assert!(run["waitingFor"].is_null());
+    state.close().await;
+}
 
 #[tokio::test]
 async fn app_and_function_queries_use_sqlite_and_match_the_go_client_shape() {

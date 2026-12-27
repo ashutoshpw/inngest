@@ -8,6 +8,7 @@
 use native_step_state::{
     queue_consumer::RunInfo,
     queue_item::{Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_SLEEP, KIND_START, QueueItem},
+    queue_store::QueueKeys,
     schedule::PreparedScheduleV1,
     terminal::{
         PinnedEventIdentityV1, TerminalBinding, TerminalInputV1, TerminalOutputV1, TerminalPayload,
@@ -25,10 +26,6 @@ use std::{
 };
 use ulid::Ulid;
 
-const RECEIPTS: &str = "{queue}:direct:terminal:receipts";
-const PROJECTED: &str = "{queue}:direct:terminal:projected";
-const PENDING: &str = "{queue}:direct:terminal:pending";
-const QUEUE_ITEMS: &str = "{queue}:queue:item";
 const SQL_DEADLINE: Duration = Duration::from_secs(5);
 const REDIS_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_RECOVERY_PAGE: usize = 64;
@@ -132,6 +129,7 @@ pub struct DirectTerminalResult {
 pub struct DirectTerminalFinalizer<C> {
     pool: SqlitePool,
     connection: C,
+    queue_keys: QueueKeys,
     identity: Arc<dyn DirectTerminalIdentitySource>,
     faults: DirectTerminalFaults,
 }
@@ -141,9 +139,18 @@ where
     C: ConnectionLike + Clone + Send + Sync,
 {
     pub fn new(pool: SqlitePool, connection: C) -> Self {
+        Self::new_with_queue_keys(pool, connection, QueueKeys::default())
+    }
+
+    /// Constructs a finalizer whose receipt and queue lease share the supplied
+    /// native queue hash slot. Direct sessions use a durable per-store prefix;
+    /// the default constructor retains the compatibility queue for existing
+    /// direct integration tests and callers.
+    pub fn new_with_queue_keys(pool: SqlitePool, connection: C, queue_keys: QueueKeys) -> Self {
         Self {
             pool,
             connection,
+            queue_keys,
             identity: Arc::new(SystemTerminalIdentitySource),
             faults: DirectTerminalFaults::default(),
         }
@@ -174,6 +181,8 @@ where
         verify_item_source(item, &retained.source)?;
         let binding = terminal_binding(&retained.facts, &retained.witness)?;
         require_direct_owner(&self.pool, &retained.facts).await?;
+        self.project_trace_receipts_best_effort(&item.identifier.run_id)
+            .await;
 
         if let Some(terminal) = self.read_receipt(&run, &binding).await? {
             self.project_and_mark(&terminal).await?;
@@ -204,6 +213,7 @@ where
             .map_err(DirectTerminalError::Sql)?;
         let binding = terminal_binding(&retained.facts, &retained.witness)?;
         require_direct_owner(&self.pool, &retained.facts).await?;
+        self.project_trace_receipts_best_effort(run_id).await;
         let Some(terminal) = self.read_receipt(&run, &binding).await? else {
             return Ok(None);
         };
@@ -212,6 +222,16 @@ where
             terminal,
             replayed: true,
         }))
+    }
+
+    async fn project_trace_receipts_best_effort(&self, run_id: &str) {
+        if let Err(error) =
+            crate::run_trace::project_pending_trace_receipts(&self.pool, run_id).await
+        {
+            eprintln!(
+                "inngest-service: run {run_id}: leave pending trace receipt for recovery: {error}"
+            );
+        }
     }
 
     /// Bounded crash recovery for receipts whose SQLite projection or Valkey
@@ -224,9 +244,10 @@ where
             ));
         }
         let mut connection = self.connection.clone();
+        let keys = DirectTerminalKeys::new(&self.queue_keys);
         let rows: Vec<String> = redis_deadline(
             redis::cmd("ZRANGE")
-                .arg(PENDING)
+                .arg(&keys.pending)
                 .arg(0)
                 .arg(limit as i64 - 1)
                 .query_async(&mut connection),
@@ -252,10 +273,11 @@ where
             let Some(lease_id) = info.current_lease_id().await else {
                 return Err(DirectTerminalError::LeaseLost);
             };
+            let keys = DirectTerminalKeys::new(&self.queue_keys);
             let mut connection = self.connection.clone();
             let raw_len: usize = redis_deadline(
                 redis::cmd("HSTRLEN")
-                    .arg(QUEUE_ITEMS)
+                    .arg(&keys.queue_items)
                     .arg(&info.job_id)
                     .query_async(&mut connection),
             )
@@ -270,7 +292,7 @@ where
             }
             let raw: Option<Vec<u8>> = redis_deadline(
                 redis::cmd("HGET")
-                    .arg(QUEUE_ITEMS)
+                    .arg(&keys.queue_items)
                     .arg(&info.job_id)
                     .query_async(&mut connection),
             )
@@ -293,13 +315,13 @@ where
             let mut connection = self.connection.clone();
             let reply: (String, Option<String>) = redis_deadline(
                 WRITE_RECEIPT
-                    .key(QUEUE_ITEMS)
-                    .key(format!(
-                        "{{queue}}:scavenger:{}:sorted",
-                        item.identifier.function_id
-                    ))
-                    .key(RECEIPTS)
-                    .key(PENDING)
+                    .key(&keys.queue_items)
+                    .key(
+                        self.queue_keys
+                            .scavenger_index(&item.identifier.function_id),
+                    )
+                    .key(&keys.receipts)
+                    .key(&keys.pending)
                     .arg(run)
                     .arg(&queued.id)
                     .arg(&lease_id)
@@ -365,10 +387,11 @@ where
         binding: &TerminalBinding,
     ) -> Result<Option<TerminalPayload>, DirectTerminalError> {
         let run_id = crate::intake::ulid_string(run);
+        let keys = DirectTerminalKeys::new(&self.queue_keys);
         let mut connection = self.connection.clone();
         let raw: Option<String> = redis_deadline(
             redis::cmd("HGET")
-                .arg(RECEIPTS)
+                .arg(&keys.receipts)
                 .arg(&run_id)
                 .query_async(&mut connection),
         )
@@ -401,12 +424,13 @@ where
             ));
         }
         let run_id = crate::intake::ulid_string(&terminal.payload().source.run_id);
+        let keys = DirectTerminalKeys::new(&self.queue_keys);
         let mut connection = self.connection.clone();
         let marked: String = redis_deadline(
             MARK_PROJECTED
-                .key(RECEIPTS)
-                .key(PROJECTED)
-                .key(PENDING)
+                .key(&keys.receipts)
+                .key(&keys.projected)
+                .key(&keys.pending)
                 .arg(&run_id)
                 .arg(terminal.as_bytes())
                 .arg(terminal.digest())
@@ -419,6 +443,24 @@ where
             ));
         }
         Ok(())
+    }
+}
+
+struct DirectTerminalKeys {
+    queue_items: String,
+    receipts: String,
+    projected: String,
+    pending: String,
+}
+
+impl DirectTerminalKeys {
+    fn new(queue: &QueueKeys) -> Self {
+        Self {
+            queue_items: format!("{{{}}}:queue:item", queue.prefix),
+            receipts: format!("{{{}}}:direct:terminal:receipts", queue.prefix),
+            projected: format!("{{{}}}:direct:terminal:projected", queue.prefix),
+            pending: format!("{{{}}}:direct:terminal:pending", queue.prefix),
+        }
     }
 }
 

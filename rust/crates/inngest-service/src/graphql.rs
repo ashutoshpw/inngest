@@ -11,8 +11,11 @@ use axum::{
     response::{Html, IntoResponse, Response as HttpResponse},
 };
 use base64::Engine as _;
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use native_step_state::queue_store::QueueKeys;
+use redis::aio::MultiplexedConnection;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
+use std::sync::Arc;
 use ulid::Ulid;
 use uuid::Uuid;
 
@@ -58,6 +61,14 @@ pub(crate) async fn handle(
             if graphql_request.operation_name.as_deref() == Some("") {
                 graphql_request.operation_name = None;
             }
+            let queue_keys = state
+                .direct_keyspace
+                .as_ref()
+                .map_or_else(QueueKeys::default, |keyspace| keyspace.queue.clone());
+            graphql_request = graphql_request.data(GraphqlRuntimeContext::new(
+                state.valkey_config.clone(),
+                queue_keys,
+            ));
             axum::Json(state.graphql.execute(graphql_request).await).into_response()
         }
         Err(status) => status.into_response(),
@@ -94,6 +105,19 @@ pub(crate) struct QueryRoot;
 
 #[Object(name = "Query")]
 impl QueryRoot {
+    async fn event(
+        &self,
+        ctx: &Context<'_>,
+        query: EventQuery,
+    ) -> async_graphql::Result<Option<Event>> {
+        let _workspace_id = query.workspace_id;
+        let id = Ulid::from_string(query.event_id.as_str())
+            .map_err(|error| Error::new(format!("invalid event ID: {error}")))?;
+        load_legacy_event(ctx.data::<SqlitePool>()?, id)
+            .await
+            .map(Some)
+    }
+
     #[graphql(name = "eventV2")]
     async fn event_v2(&self, ctx: &Context<'_>, id: GraphqlUlid) -> async_graphql::Result<EventV2> {
         let db = ctx.data::<SqlitePool>()?;
@@ -250,24 +274,10 @@ impl QueryRoot {
             .to_string()
             .parse::<Ulid>()
             .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
-        let db = ctx.data::<SqlitePool>()?;
-        let row = sqlx::query(
-            "SELECT finish.status AS finish_status, finish.output AS finish_output
-             FROM function_runs run
-             LEFT JOIN function_finishes finish ON finish.run_id = run.run_id
-             WHERE run.run_id = ? LIMIT 1",
-        )
-        .bind(run_id.to_bytes().as_slice())
-        .fetch_optional(db)
-        .await?
-        .ok_or_else(|| Error::new("function run not found"))?;
-        let stored_status: Option<String> = row.try_get("finish_status")?;
-        let output: Option<String> = row.try_get("finish_output")?;
-        let status = function_run_status(stored_status.as_deref())?;
-        Ok(Some(FunctionRun {
-            status: Some(status),
-            output,
-        }))
+        let run = load_legacy_function_run(ctx.data::<SqlitePool>()?, run_id)
+            .await?
+            .ok_or_else(|| Error::new("function run not found"))?;
+        Ok(Some(run))
     }
 
     async fn run(
@@ -368,6 +378,13 @@ struct FunctionQuery {
 }
 
 #[derive(InputObject)]
+struct EventQuery {
+    #[graphql(default_with = "local_workspace_id()")]
+    workspace_id: ID,
+    event_id: ID,
+}
+
+#[derive(InputObject)]
 struct FunctionRunQuery {
     #[graphql(default_with = "local_workspace_id()")]
     workspace_id: ID,
@@ -388,6 +405,46 @@ struct EventsFilter {
 
 fn local_workspace_id() -> ID {
     ID::from("local")
+}
+
+#[derive(Clone)]
+struct GraphqlRuntimeContext {
+    valkey_config: crate::config::ValkeyConfig,
+    queue_keys: QueueKeys,
+    connection: Arc<tokio::sync::OnceCell<Option<MultiplexedConnection>>>,
+}
+
+impl GraphqlRuntimeContext {
+    fn new(valkey_config: crate::config::ValkeyConfig, queue_keys: QueueKeys) -> Self {
+        Self {
+            valkey_config,
+            queue_keys,
+            connection: Arc::new(tokio::sync::OnceCell::new()),
+        }
+    }
+
+    async fn pending_steps(&self, run_id: &str) -> async_graphql::Result<i32> {
+        let connection = self
+            .connection
+            .get_or_init(|| async {
+                crate::valkey::data_connection(&self.valkey_config)
+                    .await
+                    .ok()
+            })
+            .await;
+        let Some(mut connection) = connection.clone() else {
+            // Go's legacy resolver ignores queue read errors and returns the
+            // zero value for pending steps.
+            return Ok(0);
+        };
+        let count = redis::cmd("ZCARD")
+            .arg(self.queue_keys.run_index(run_id))
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap_or_default()
+            .max(0);
+        i32::try_from(count).map_err(|_| Error::new("pending step count exceeds GraphQL Int range"))
+    }
 }
 
 struct App {
@@ -422,6 +479,114 @@ struct Function {
     app_id: String,
 }
 
+struct Event {
+    id: GraphqlUlid,
+    external_id: Option<String>,
+    name: String,
+    created_at: GraphqlTime,
+    payload: String,
+    raw: String,
+}
+
+struct StepEventWait {
+    event_name: Option<String>,
+    expression: Option<String>,
+    expiry_time: GraphqlTime,
+}
+
+#[Object(name = "StepEventWait")]
+impl StepEventWait {
+    async fn event_name(&self) -> Option<&str> {
+        self.event_name.as_deref()
+    }
+
+    async fn expression(&self) -> Option<&str> {
+        self.expression.as_deref()
+    }
+
+    async fn expiry_time(&self) -> GraphqlTime {
+        self.expiry_time.clone()
+    }
+}
+
+#[Object(name = "Event")]
+impl Event {
+    async fn id(&self) -> GraphqlUlid {
+        self.id.clone()
+    }
+
+    #[graphql(name = "externalID")]
+    async fn external_id(&self) -> Option<&str> {
+        self.external_id.as_deref()
+    }
+
+    async fn name(&self) -> Option<&str> {
+        Some(&self.name)
+    }
+
+    async fn created_at(&self) -> Option<GraphqlTime> {
+        Some(self.created_at.clone())
+    }
+
+    async fn payload(&self) -> Option<&str> {
+        Some(&self.payload)
+    }
+
+    async fn status(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<EventStatus>> {
+        let statuses =
+            load_legacy_event_run_statuses(ctx.data::<SqlitePool>()?, &self.id.0).await?;
+        let status = if statuses.is_empty() {
+            EventStatus::NoFunctions
+        } else {
+            let failed = statuses
+                .iter()
+                .filter(|status| **status == FunctionRunStatus::Failed)
+                .count();
+            let running = statuses
+                .iter()
+                .filter(|status| **status == FunctionRunStatus::Running)
+                .count();
+            if failed > 0 {
+                if failed == statuses.len() {
+                    EventStatus::Failed
+                } else {
+                    EventStatus::PartiallyFailed
+                }
+            } else if running > 0 {
+                EventStatus::Running
+            } else {
+                EventStatus::Completed
+            }
+        };
+        Ok(Some(status))
+    }
+
+    async fn pending_runs(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<i32>> {
+        let statuses =
+            load_legacy_event_run_statuses(ctx.data::<SqlitePool>()?, &self.id.0).await?;
+        let pending = statuses
+            .iter()
+            .filter(|status| **status == FunctionRunStatus::Running)
+            .count();
+        i32::try_from(pending)
+            .map(Some)
+            .map_err(|_| Error::new("pending run count exceeds GraphQL Int range"))
+    }
+
+    async fn raw(&self) -> Option<&str> {
+        Some(&self.raw)
+    }
+
+    async fn function_runs(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Option<Vec<FunctionRun>>> {
+        load_legacy_function_runs(ctx.data::<SqlitePool>()?, &self.id.0)
+            .await
+            .map(Some)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
 enum FunctionRunStatus {
     #[graphql(name = "COMPLETED")]
@@ -438,7 +603,28 @@ enum FunctionRunStatus {
     Skipped,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum EventStatus {
+    #[graphql(name = "RUNNING")]
+    Running,
+    #[graphql(name = "COMPLETED")]
+    Completed,
+    #[graphql(name = "PAUSED")]
+    Paused,
+    #[graphql(name = "FAILED")]
+    Failed,
+    #[graphql(name = "PARTIALLY_FAILED")]
+    PartiallyFailed,
+    #[graphql(name = "NO_FUNCTIONS")]
+    NoFunctions,
+}
+
 struct FunctionRun {
+    id: String,
+    function_id: String,
+    started_at: GraphqlTime,
+    finished_at: Option<GraphqlTime>,
+    batch_id: Option<GraphqlUlid>,
     status: Option<FunctionRunStatus>,
     output: Option<String>,
 }
@@ -866,7 +1052,7 @@ impl ScalarType for GraphqlTime {
     }
 
     fn to_value(&self) -> async_graphql::Value {
-        async_graphql::Value::String(self.0.to_rfc3339())
+        async_graphql::Value::String(self.0.to_rfc3339_opts(SecondsFormat::AutoSi, true))
     }
 }
 
@@ -1117,8 +1303,47 @@ impl RunTraceSpan {
 
 #[Object]
 impl FunctionRun {
+    async fn id(&self) -> ID {
+        ID::from(self.id.clone())
+    }
+
+    #[graphql(name = "functionID")]
+    async fn function_id(&self) -> &str {
+        &self.function_id
+    }
+
+    async fn function(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<Function>> {
+        load_function_by_id(ctx.data::<SqlitePool>()?, &self.function_id).await
+    }
+
     async fn status(&self) -> Option<FunctionRunStatus> {
         self.status
+    }
+
+    async fn waiting_for(&self) -> Option<StepEventWait> {
+        // Go's legacy FunctionRun.WaitingFor resolver is intentionally nil.
+        None
+    }
+
+    #[graphql(deprecation)]
+    async fn pending_steps(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<i32>> {
+        let Some(runtime) = ctx.data_opt::<GraphqlRuntimeContext>() else {
+            return Ok(Some(0));
+        };
+        runtime.pending_steps(&self.id).await.map(Some)
+    }
+
+    async fn started_at(&self) -> Option<GraphqlTime> {
+        Some(self.started_at.clone())
+    }
+
+    async fn finished_at(&self) -> Option<GraphqlTime> {
+        self.finished_at.clone()
+    }
+
+    #[graphql(name = "batchID")]
+    async fn batch_id(&self) -> Option<GraphqlUlid> {
+        self.batch_id.clone()
     }
 
     async fn output(&self) -> Option<&str> {
@@ -1255,6 +1480,183 @@ fn append_event_filters(query: &mut QueryBuilder<Sqlite>, filter: &EventsFilter)
 
 fn sqlite_time(value: &DateTime<Utc>) -> String {
     value.naive_utc().format("%Y-%m-%d %H:%M:%S%.f").to_string()
+}
+
+#[derive(serde::Serialize)]
+struct LegacyRawEvent<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    name: &'a str,
+    data: &'a serde_json::Value,
+    #[serde(rename = "ts", skip_serializing_if = "Option::is_none")]
+    timestamp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<&'a serde_json::Value>,
+}
+
+async fn load_legacy_event(db: &SqlitePool, id: Ulid) -> async_graphql::Result<Event> {
+    let row = sqlx::query(
+        "SELECT event_id, event_name, event_data, event_user, event_v, CAST(event_ts AS TEXT) AS event_ts
+         FROM events WHERE internal_id = ? LIMIT 1",
+    )
+    .bind(id.to_bytes().as_slice())
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| Error::new("event not found"))?;
+    let external_id: String = row.try_get("event_id")?;
+    let name: String = row.try_get("event_name")?;
+    let data_json: String = row.try_get("event_data")?;
+    let data: serde_json::Value = serde_json::from_str(&data_json)
+        .map_err(|error| Error::new(format!("stored event data is invalid: {error}")))?;
+    if !data.is_null() && !data.is_object() {
+        return Err(Error::new("stored event data is not an object"));
+    }
+    let user_json: String = row.try_get("event_user")?;
+    let user: serde_json::Value = serde_json::from_str(&user_json)
+        .map_err(|error| Error::new(format!("stored event user is invalid: {error}")))?;
+    if !user.is_null() && !user.is_object() {
+        return Err(Error::new("stored event user is not an object"));
+    }
+    let event_version: Option<String> = row.try_get("event_v")?;
+    let event_version = event_version.filter(|version| !version.is_empty());
+    let event_ts: String = row.try_get("event_ts")?;
+    let timestamp_ms = if let Ok(value) = event_ts.parse::<i64>() {
+        value
+    } else {
+        parse_db_time(&event_ts)
+            .ok_or_else(|| Error::new("stored event timestamp is invalid"))?
+            .timestamp_millis()
+    };
+    let effective_timestamp = if timestamp_ms == 0 {
+        i64::try_from(id.timestamp_ms())
+            .map_err(|_| Error::new("event ID timestamp is out of range"))?
+    } else {
+        timestamp_ms
+    };
+    let user = user
+        .as_object()
+        .filter(|value| !value.is_empty())
+        .map(|_| &user);
+    let external_id_ref = (!external_id.is_empty()).then_some(external_id.as_str());
+    let version_ref = event_version.as_deref();
+    let raw = serde_json::to_string(&LegacyRawEvent {
+        id: external_id_ref,
+        name: &name,
+        data: &data,
+        timestamp: (timestamp_ms != 0).then_some(timestamp_ms),
+        v: version_ref,
+        user,
+    })
+    .map_err(|error| Error::new(format!("could not serialize raw event: {error}")))?;
+    let payload = serde_json::to_string(&data)
+        .map_err(|error| Error::new(format!("could not serialize event payload: {error}")))?;
+    Ok(Event {
+        id: GraphqlUlid(id.to_string()),
+        external_id: external_id_ref.map(str::to_owned),
+        name,
+        created_at: GraphqlTime(time_from_ms(effective_timestamp)?),
+        payload,
+        raw,
+    })
+}
+
+async fn load_legacy_function_run(
+    db: &SqlitePool,
+    run_id: Ulid,
+) -> async_graphql::Result<Option<FunctionRun>> {
+    let row = sqlx::query(
+        "SELECT run.run_id, run.function_id, run.run_started_at, finish.status AS finish_status,
+                finish.output AS finish_output, finish.created_at AS finish_created_at,
+                run.batch_id
+         FROM function_runs run
+         LEFT JOIN function_finishes finish ON finish.run_id = run.run_id
+         WHERE run.run_id = ? LIMIT 1",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .fetch_optional(db)
+    .await?;
+    row.map(function_run_from_row).transpose()
+}
+
+async fn load_legacy_function_runs(
+    db: &SqlitePool,
+    event_id: &str,
+) -> async_graphql::Result<Vec<FunctionRun>> {
+    let event_id = Ulid::from_string(event_id)
+        .map_err(|error| Error::new(format!("invalid event ID: {error}")))?;
+    let rows = sqlx::query(
+        "SELECT run.run_id, run.function_id, run.run_started_at, finish.status AS finish_status,
+                finish.output AS finish_output, finish.created_at AS finish_created_at,
+                run.batch_id
+         FROM function_runs run
+         LEFT JOIN function_finishes finish ON finish.run_id = run.run_id
+         WHERE run.event_id = ?",
+    )
+    .bind(event_id.to_bytes().as_slice())
+    .fetch_all(db)
+    .await?;
+    rows.into_iter().map(function_run_from_row).collect()
+}
+
+fn function_run_from_row(row: SqliteRow) -> async_graphql::Result<FunctionRun> {
+    let run_bytes: Vec<u8> = row.try_get("run_id")?;
+    let run_bytes = <[u8; 16]>::try_from(run_bytes.as_slice())
+        .map_err(|_| Error::new("stored function run ID is not a ULID"))?;
+    let run_id = Ulid::from_bytes(run_bytes);
+    let function_id: String = row.try_get("function_id")?;
+    let started_at: String = row.try_get("run_started_at")?;
+    let started_at = parse_db_time(&started_at)
+        .ok_or_else(|| Error::new("stored function run start time is invalid"))?;
+    let status: Option<String> = row.try_get("finish_status")?;
+    let status = Some(function_run_status(status.as_deref())?);
+    let output: Option<String> = row.try_get("finish_output")?;
+    let finish_created_at: Option<String> = row.try_get("finish_created_at")?;
+    let finished_at = finish_created_at
+        .map(|value| {
+            parse_db_time(&value)
+                .ok_or_else(|| Error::new("stored function run finish time is invalid"))
+                .map(GraphqlTime)
+        })
+        .transpose()?;
+    let batch_bytes: Option<Vec<u8>> = row.try_get("batch_id")?;
+    let batch_id = batch_bytes
+        .map(|bytes| {
+            <[u8; 16]>::try_from(bytes.as_slice())
+                .map(Ulid::from_bytes)
+                .map_err(|_| Error::new("stored function run batch ID is not a ULID"))
+        })
+        .transpose()?
+        .map(|id| GraphqlUlid(id.to_string()));
+    Ok(FunctionRun {
+        id: run_id.to_string(),
+        function_id,
+        started_at: GraphqlTime(started_at),
+        finished_at,
+        batch_id,
+        status,
+        output,
+    })
+}
+
+async fn load_legacy_event_run_statuses(
+    db: &SqlitePool,
+    event_id: &str,
+) -> async_graphql::Result<Vec<FunctionRunStatus>> {
+    let event_id = Ulid::from_string(event_id)
+        .map_err(|error| Error::new(format!("invalid event ID: {error}")))?;
+    let rows: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT finish.status FROM function_runs run
+         LEFT JOIN function_finishes finish ON finish.run_id = run.run_id
+         WHERE run.event_id = ?",
+    )
+    .bind(event_id.to_bytes().as_slice())
+    .fetch_all(db)
+    .await?;
+    rows.iter()
+        .map(|status| function_run_status(status.as_deref()))
+        .collect()
 }
 
 async fn load_event(db: &SqlitePool, id: &str) -> async_graphql::Result<Option<EventV2>> {
@@ -1908,6 +2310,7 @@ mod tests {
                 "type",
                 "Query",
                 &[
+                    "event",
                     "eventV2",
                     "eventsV2",
                     "apps",
@@ -1946,6 +2349,33 @@ mod tests {
             ),
             (
                 "type",
+                "Event",
+                &[
+                    "id",
+                    "externalID",
+                    "name",
+                    "createdAt",
+                    "payload",
+                    "status",
+                    "pendingRuns",
+                    "raw",
+                    "functionRuns",
+                ][..],
+            ),
+            (
+                "enum",
+                "EventStatus",
+                &[
+                    "RUNNING",
+                    "COMPLETED",
+                    "PAUSED",
+                    "FAILED",
+                    "PARTIALLY_FAILED",
+                    "NO_FUNCTIONS",
+                ][..],
+            ),
+            (
+                "type",
                 "EventV2",
                 &[
                     "envID",
@@ -1972,12 +2402,33 @@ mod tests {
                 "PageInfo",
                 &["hasNextPage", "hasPreviousPage", "startCursor", "endCursor"][..],
             ),
+            ("input", "EventQuery", &["workspaceId", "eventId"][..]),
             (
                 "input",
                 "FunctionQuery",
                 &["workspaceId", "functionSlug"][..],
             ),
-            ("type", "FunctionRun", &["status", "output"][..]),
+            (
+                "type",
+                "FunctionRun",
+                &[
+                    "id",
+                    "functionID",
+                    "function",
+                    "status",
+                    "waitingFor",
+                    "pendingSteps",
+                    "startedAt",
+                    "finishedAt",
+                    "batchID",
+                    "output",
+                ][..],
+            ),
+            (
+                "type",
+                "StepEventWait",
+                &["eventName", "expression", "expiryTime"][..],
+            ),
             (
                 "enum",
                 "FunctionRunStatus",
@@ -2244,7 +2695,7 @@ mod tests {
             trigger["timestamp"],
             super::time_from_ms(missing.timestamp_ms() as i64)
                 .unwrap()
-                .to_rfc3339()
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
         );
 
         let single_run_id = ulid::Ulid::new().to_string();
@@ -2467,7 +2918,7 @@ mod tests {
             sleep["stepInfo"]["sleepUntil"],
             super::time_from_ms(started_at + 2_030)
                 .unwrap()
-                .to_rfc3339()
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
         );
         let wait = &value["run"]["trace"]["childrenSpans"][2];
         assert_eq!(wait["name"], "wait1");

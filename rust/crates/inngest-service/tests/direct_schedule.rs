@@ -179,6 +179,113 @@ async fn direct_schedule_creates_native_state_and_start_item_then_applies_outbox
 }
 
 #[tokio::test]
+async fn direct_schedule_claims_cron_timer_source_through_native_owner_lane() {
+    // `cron::fire_due` publishes this timer-shaped public source through the
+    // normal schedule outbox; DirectScheduleConsumer must CAS its legacy
+    // default owner before creating the native state and start item.
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = client.server_time_ms().await.unwrap();
+    let mut source = support::source(now);
+    let expression = "* * * * *";
+    let scheduled_at = "2026-12-27T14:00:00Z";
+    let fire_at = "2026-12-27T14:00:00Z";
+    source.event.id = scheduled_at.into();
+    source.event.name = native_step_state::schedule::CRON_EVENT_NAME.into();
+    source.event.data = serde_json::json!({
+        "cron": expression,
+        "scheduledAt": scheduled_at,
+        "fireAt": fire_at,
+    });
+    source.event.ts = now;
+    source.received_at_ms = now;
+    source.scheduled_at_ms = now;
+
+    let run_id = support::ulid(&source.identity.run_id);
+    let internal_event_id = support::ulid(&source.internal_event_id);
+    sqlx::query(
+        "INSERT INTO function_runs
+         (run_id, function_id, function_version, trigger_type, event_id, workspace_id, cron)
+         VALUES (?, ?, ?, 'event', ?, ?, ?)",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(i64::from(source.function.version))
+    .bind(internal_event_id.as_slice())
+    .bind(&source.identity.env_id)
+    .bind(expression)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_run_status(run_id, function_id, event_internal_id, status)
+         VALUES (?, ?, ?, 'queued')",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(internal_event_id.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events(internal_id, event_id, event_name, event_data, event_user, event_v, event_ts)
+         VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0, 'unixepoch'))",
+    )
+    .bind(internal_event_id.as_slice())
+    .bind(&source.event.id)
+    .bind(&source.event.name)
+    .bind(source.event.data.to_string())
+    .bind(source.event.user.to_string())
+    .bind(&source.event.v)
+    .bind(source.event.ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let outbox_id = sqlx::query(
+        "INSERT INTO native_outbox(account_id, workspace_id, dedupe_key, kind, payload, available_at)
+         VALUES (?, ?, ?, 'schedule_run', ?, strftime('%Y-%m-%d %H:%M:%f', ? / 1000.0, 'unixepoch'))",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(format!("schedule:{}", source.identity.run_id))
+    .bind(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+    .bind(now)
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+    );
+    let owner: String =
+        sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE outbox_id = ?")
+            .bind(outbox_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(owner, "direct");
+    assert_eq!(
+        state
+            .load_state(&source.identity.run_id)
+            .await
+            .unwrap()
+            .metadata
+            .identifier
+            .run_id,
+        source.identity.run_id
+    );
+}
+
+#[tokio::test]
 async fn direct_schedule_blocks_owner_run_id_mismatch_before_native_effects() {
     let store = Store::start().await;
     let db = Database::open(&store).await;

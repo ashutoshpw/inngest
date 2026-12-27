@@ -1,0 +1,420 @@
+//! End-to-end proof for durable direct event and signal receipts.
+mod support;
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::State,
+    http::{Method, StatusCode},
+    response::Response,
+    routing::any,
+};
+use inngest_service::{Config, ServiceSession, ShutdownContext, ValkeyConfig};
+use native_step_state::pause_store::{PauseKeys, PauseStore};
+use serde_json::{Value, json};
+use sqlx::sqlite::SqlitePoolOptions;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+
+use support::Store;
+
+const SIGNING_KEY: &str = "signkey-direct-delivery";
+const EVENT_KEY: &str = "direct-delivery-event-key";
+const WORKSPACE_ID: &str = "00000000-0000-4000-b000-000000000000";
+const EVENT_START: &str = "direct/delivery.event.start";
+const EVENT_RESUME: &str = "direct/delivery.event.resume";
+const SIGNAL_START: &str = "direct/delivery.signal.start";
+const SIGNAL_ID: &str = "direct/delivery.signal";
+
+#[derive(Clone)]
+struct SdkState {
+    event_calls: Arc<AtomicUsize>,
+    signal_calls: Arc<AtomicUsize>,
+}
+
+async fn event_sdk(State(state): State<SdkState>, method: Method, _body: Bytes) -> Response {
+    sdk_response(method, &state.event_calls, "WaitForEvent")
+}
+
+async fn signal_sdk(State(state): State<SdkState>, method: Method, _body: Bytes) -> Response {
+    sdk_response(method, &state.signal_calls, "WaitForSignal")
+}
+
+fn sdk_response(method: Method, calls: &AtomicUsize, opcode: &str) -> Response {
+    let response = if method == Method::GET {
+        r#"{"ok":true}"#
+    } else if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        if opcode == "WaitForEvent" {
+            r#"[{"id":"wait","op":"WaitForEvent","name":"direct/delivery.event.resume","opts":{"timeout":"1h"}}]"#
+        } else {
+            r#"[{"id":"wait","op":"WaitForSignal","name":"direct/delivery.signal","opts":{"signal":"direct/delivery.signal","timeout":"1h"}}]"#
+        }
+    } else {
+        r#"[{"op":"RunComplete","data":{"done":true}}]"#
+    };
+    Response::builder()
+        .status(if method == Method::GET {
+            StatusCode::OK
+        } else {
+            StatusCode::PARTIAL_CONTENT
+        })
+        .header("content-type", "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(axum::body::Body::from(response))
+        .unwrap()
+}
+
+struct Harness {
+    _store: Store,
+    _dir: tempfile::TempDir,
+    addr: std::net::SocketAddr,
+    sdk_addr: std::net::SocketAddr,
+    pool: sqlx::SqlitePool,
+    event_calls: Arc<AtomicUsize>,
+    signal_calls: Arc<AtomicUsize>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    service: JoinHandle<Result<(), String>>,
+    sdk: JoinHandle<()>,
+}
+
+impl Harness {
+    async fn start() -> Self {
+        let store = Store::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite = dir.path().join("direct-delivery.sqlite");
+        let config = Config {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            server_kind: inngest_service::ServerKind::Cloud,
+            sqlite_path: sqlite.clone(),
+            signing_key: SIGNING_KEY.into(),
+            event_keys: vec![EVENT_KEY.into()],
+            valkey: ValkeyConfig {
+                host: "127.0.0.1".into(),
+                port: store.config.address.port(),
+                username: None,
+                password: store.config.password.clone(),
+                connect_timeout: Duration::from_millis(500),
+                command_timeout: Duration::from_millis(500),
+                uri: None,
+            },
+        };
+
+        let event_calls = Arc::new(AtomicUsize::new(0));
+        let signal_calls = Arc::new(AtomicUsize::new(0));
+        let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sdk_addr = sdk_listener.local_addr().unwrap();
+        let sdk_state = SdkState {
+            event_calls: event_calls.clone(),
+            signal_calls: signal_calls.clone(),
+        };
+        let sdk = tokio::spawn(async move {
+            axum::serve(
+                sdk_listener,
+                Router::new()
+                    .route("/event", any(event_sdk))
+                    .route("/signal", any(signal_sdk))
+                    .with_state(sdk_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = ShutdownContext::new();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut session = ServiceSession::new_direct(shutdown);
+        session.set_queue_workers(4);
+        assert!(
+            session
+                .initialize(&config, std::future::pending())
+                .await
+                .unwrap()
+        );
+        session.start_dispatcher();
+        let error = session
+            .start_worker(
+                &config,
+                sdk_transport::sdk_http::AddressPolicy::AllowLoopback,
+            )
+            .unwrap_err();
+        assert!(error.contains("5"), "{error}");
+        session.set_queue_workers(5);
+        session
+            .start_worker(
+                &config,
+                sdk_transport::sdk_http::AddressPolicy::AllowLoopback,
+            )
+            .unwrap();
+        let service = tokio::spawn(async move {
+            session
+                .serve(listener, async move {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+            session.close().await
+        });
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect(&format!("sqlite://{}", sqlite.display()))
+            .await
+            .unwrap();
+
+        Self {
+            _store: store,
+            _dir: dir,
+            addr,
+            sdk_addr,
+            pool,
+            event_calls,
+            signal_calls,
+            stop,
+            service,
+            sdk,
+        }
+    }
+
+    async fn register(&self, function_id: &str, trigger: &str, endpoint: &str) -> String {
+        let url = format!("http://{}/{endpoint}", self.sdk_addr);
+        let body = json!({
+            "v":"1", "url":url, "deployType":"ping", "sdk":"js:v3.0.0",
+            "framework":"test", "appName":"direct-delivery",
+            "functions":[{
+                "id":function_id, "name":function_id, "retries":0,
+                "triggers":[{"event":trigger}],
+                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":url}}}
+            }],
+            "headers":{}, "capabilities":{}
+        });
+        let response = post(self.addr, "/fn/register", body).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        sqlx::query_scalar("SELECT id FROM functions WHERE name = ? ORDER BY id LIMIT 1")
+            .bind(function_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn pause_store(&self) -> PauseStore<redis::aio::MultiplexedConnection> {
+        let store_id: String =
+            sqlx::query_scalar("SELECT store_id FROM native_direct_store WHERE singleton = 1")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        let connection = redis::Client::open(format!(
+            "redis://:{}@127.0.0.1:{}/",
+            self._store.config.password,
+            self._store.config.address.port()
+        ))
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+        PauseStore::new(
+            connection,
+            PauseKeys::new(format!("rust-direct:{store_id}:state")),
+        )
+    }
+
+    async fn wait_completed(&self, function_id: &str) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            let run_bytes: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT run_id FROM native_run_status
+                 WHERE function_id = ? AND status = 'completed'
+                 ORDER BY rowid DESC LIMIT 1",
+            )
+            .bind(function_id)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap();
+            if let Some(run_bytes) = run_bytes {
+                let run_bytes: [u8; 16] = run_bytes.try_into().unwrap();
+                return ulid::Ulid::from_bytes(run_bytes).to_string();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "direct run {function_id} did not complete"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    async fn close(self) {
+        let _ = self.stop.send(());
+        self.service.await.unwrap().unwrap();
+        self.sdk.abort();
+        self.pool.close().await;
+    }
+}
+
+async fn post(addr: std::net::SocketAddr, path: &str, body: Value) -> String {
+    let body = body.to_string();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {SIGNING_KEY}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+async fn get(addr: std::net::SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {SIGNING_KEY}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+fn response_json(response: &str) -> Value {
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[tokio::test]
+async fn accepted_event_receipt_resumes_only_the_direct_event_wait() {
+    let harness = Harness::start().await;
+    const FUNCTION: &str = "10000000-0000-4000-8000-000000000101";
+    let function_id = harness.register(FUNCTION, EVENT_START, "event").await;
+    let started = post(
+        harness.addr,
+        &format!("/e/{EVENT_KEY}"),
+        json!({"id":"direct-event-start","name":EVENT_START,"data":{}}),
+    )
+    .await;
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+
+    let pauses = harness.pause_store().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let pause = loop {
+        if let Some(pause) = pauses
+            .by_event(WORKSPACE_ID, EVENT_RESUME)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+        {
+            break pause;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "event wait was not saved (sdk calls={})",
+            harness.event_calls.load(Ordering::SeqCst),
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(pause.opcode.as_deref(), Some("WaitForEvent"));
+    assert_eq!(pause.identifier.function_id, function_id);
+
+    let resumed = post(
+        harness.addr,
+        &format!("/e/{EVENT_KEY}"),
+        json!({
+            "id":"direct-event-resume", "name":EVENT_RESUME,
+            "data":{"matched":true}, "user":{"id":"user-1"}
+        }),
+    )
+    .await;
+    assert!(resumed.starts_with("HTTP/1.1 200"), "{resumed}");
+    let run_id = harness.wait_completed(&function_id).await;
+    assert_eq!(harness.event_calls.load(Ordering::SeqCst), 2);
+
+    let receipt_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM native_direct_event_deliveries d
+             JOIN events e ON e.rowid = d.event_rowid
+             WHERE e.event_id = 'direct-event-resume'",
+        )
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+        if pending == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < receipt_deadline,
+            "input event receipt should be acknowledged after resume"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let actions = get(harness.addr, &format!("/v0/runs/{run_id}/actions")).await;
+    let actions = response_json(&actions);
+    assert_eq!(actions["wait"]["name"], EVENT_RESUME);
+    assert_eq!(actions["wait"]["data"]["matched"], true);
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn signal_receipt_resumes_its_saved_direct_signal_pause() {
+    let harness = Harness::start().await;
+    const FUNCTION: &str = "10000000-0000-4000-8000-000000000102";
+    let function_id = harness.register(FUNCTION, SIGNAL_START, "signal").await;
+    let started = post(
+        harness.addr,
+        &format!("/e/{EVENT_KEY}"),
+        json!({"id":"direct-signal-start","name":SIGNAL_START,"data":{}}),
+    )
+    .await;
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+
+    let pauses = harness.pause_store().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let pause = loop {
+        if let Some(pause) = pauses.by_signal_id(WORKSPACE_ID, SIGNAL_ID).await.unwrap() {
+            break pause;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "signal wait was not saved (sdk calls={})",
+            harness.signal_calls.load(Ordering::SeqCst),
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(pause.opcode.as_deref(), Some("WaitForSignal"));
+    assert_eq!(pause.identifier.function_id, function_id);
+
+    let response = post(
+        harness.addr,
+        "/v1/signals",
+        json!({"signal":SIGNAL_ID,"data":{"approved":true}}),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let run_id = harness.wait_completed(&function_id).await;
+    assert_eq!(harness.signal_calls.load(Ordering::SeqCst), 2);
+
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM native_direct_signal_receipts WHERE run_id = ? AND signal_id = ?",
+    )
+    .bind(&run_id)
+    .bind(SIGNAL_ID)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "resumed");
+    let actions = get(harness.addr, &format!("/v0/runs/{run_id}/actions")).await;
+    let actions = response_json(&actions);
+    assert_eq!(actions["wait"]["data"]["signal"], SIGNAL_ID);
+    assert_eq!(actions["wait"]["data"]["data"]["approved"], true);
+    harness.close().await;
+}

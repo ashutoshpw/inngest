@@ -9,10 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use native_step_state::{
-    queue_store::QueueKeys,
-    run_state::{RunStateKeys, RunStateStore},
-};
+use native_step_state::run_state::RunStateStore;
 use serde_json::json;
 use std::{collections::HashMap, time::SystemTime};
 use uuid::Uuid;
@@ -77,7 +74,12 @@ async fn function_queue_size(
 
     // Go PartitionSize reads only the function's ready sorted set; leased
     // items have moved to the scavenger index and are therefore excluded.
-    let key = QueueKeys::default().ready_queue(&function_id.to_string());
+    let queue_keys = state
+        .direct_keyspace
+        .as_ref()
+        .map(|keyspace| keyspace.queue.clone())
+        .unwrap_or_default();
+    let key = queue_keys.ready_queue(&function_id.to_string());
     let until_ms = unix_ms().saturating_add(TWO_YEARS_MS);
     let mut connection = match crate::valkey::data_connection(&state.valkey_config).await {
         Ok(connection) => connection,
@@ -142,7 +144,12 @@ async fn cancel_function_run(
             return internal_server_error();
         }
     };
-    let store = RunStateStore::new(connection, RunStateKeys::default());
+    let state_keys = state
+        .direct_keyspace
+        .as_ref()
+        .map(|keyspace| keyspace.state.clone())
+        .unwrap_or_default();
+    let store = RunStateStore::new(connection, state_keys);
     let metadata = match store.load_metadata(&run_id).await {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -161,6 +168,38 @@ async fn cancel_function_run(
     {
         return internal_server_error();
     }
+    if state.direct_keyspace.is_some() {
+        let run_bytes = run_status::ulid_bytes(&run_id).expect("run ID was validated above");
+        let direct_owner: bool = match sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM native_run_owners ro
+                 JOIN native_outbox o ON o.id = ro.outbox_id
+                 WHERE ro.run_id = ? AND ro.owner = 'direct'
+                   AND o.account_id = ? AND o.workspace_id = ?
+                   AND EXISTS (
+                       SELECT 1 FROM native_run_status n
+                       WHERE n.run_id = ? AND n.function_id = ?
+                   )
+             )",
+        )
+        .bind(&run_id)
+        .bind(&account_id)
+        .bind(&metadata.identifier.env_id)
+        .bind(run_bytes.as_slice())
+        .bind(&function_id)
+        .fetch_one(&state.db)
+        .await
+        {
+            Ok(direct_owner) => direct_owner,
+            Err(error) => {
+                eprintln!("inngest-service: test cancel owner check for {run_id}: {error}");
+                return internal_server_error();
+            }
+        };
+        if !direct_owner {
+            return internal_server_error();
+        }
+    }
     // Go's Executor.Cancel returns nil when a prior cancellation has already
     // removed the run events; the test endpoint then returns 200. Match that
     // idempotent response only after the tenant and function identity checks.
@@ -178,18 +217,45 @@ async fn cancel_function_run(
             return internal_server_error();
         }
     };
+    let cancellation_step = if state.direct_keyspace.is_some() {
+        "cancel:0"
+    } else {
+        "testapi"
+    };
     if let Err(error) = crate::timeouts::request_cancellation(
         &mut connection,
         &run_id,
         &function_id,
         &account_id,
-        "testapi",
+        cancellation_step,
         unix_ms(),
     )
     .await
     {
         eprintln!("inngest-service: test cancel request for {run_id}: {error}");
         return internal_server_error();
+    }
+
+    if let Some(keyspace) = state.direct_keyspace.as_ref() {
+        let mut connection = match crate::valkey::data_connection(&state.valkey_config).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("inngest-service: test cancel wake connection for {run_id}: {error}");
+                return internal_server_error();
+            }
+        };
+        if let Err(error) = crate::executor::direct_cancel::wake_native_cancel(
+            &mut connection,
+            &keyspace.queue,
+            &function_id,
+            &account_id,
+            &run_id,
+        )
+        .await
+        {
+            eprintln!("inngest-service: test cancel wake for {run_id}: {error}");
+            return internal_server_error();
+        }
     }
 
     text(StatusCode::OK, "OK")

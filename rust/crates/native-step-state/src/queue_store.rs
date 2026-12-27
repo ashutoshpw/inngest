@@ -69,6 +69,11 @@ pub enum QueueError {
     RoleAlreadyLeased,
     /// A peek outlasted its partition lease (Go's `peekCtx` deadline).
     PeekTimeout,
+    /// Go's partition scanner requires five free workers before it claims work.
+    InsufficientWorkers {
+        configured: usize,
+        minimum: usize,
+    },
     /// Stored or supplied data that cannot be encoded or decoded.
     Invalid(String),
 }
@@ -87,6 +92,13 @@ impl std::fmt::Display for QueueError {
             Self::PartitionGarbageCollected => f.write_str("partition garbage collected"),
             Self::RoleAlreadyLeased => f.write_str("role already leased"),
             Self::PeekTimeout => f.write_str("peek outlasted the partition lease"),
+            Self::InsufficientWorkers {
+                configured,
+                minimum,
+            } => write!(
+                f,
+                "queue requires at least {minimum} workers to scan; configured {configured}"
+            ),
             Self::Invalid(detail) => write!(f, "invalid queue data: {detail}"),
         }
     }

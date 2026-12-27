@@ -185,8 +185,20 @@ pub(crate) async fn sleep_queue_steps_in(
     connection: &mut MultiplexedConnection,
     run: &str,
 ) -> Result<SleepQueueSteps, RunStateError> {
+    sleep_queue_steps_with_keys_in(
+        connection,
+        &native_step_state::queue_store::QueueKeys::default(),
+        run,
+    )
+    .await
+}
+
+pub(crate) async fn sleep_queue_steps_with_keys_in(
+    connection: &mut MultiplexedConnection,
+    keys: &native_step_state::queue_store::QueueKeys,
+    run: &str,
+) -> Result<SleepQueueSteps, RunStateError> {
     let now_ms = crate::pause::now_ms();
-    let keys = native_step_state::queue_store::QueueKeys::default();
     let run_index = keys.run_index(run);
     let item_count: i64 = redis::cmd("ZCARD")
         .arg(&run_index)
@@ -280,7 +292,11 @@ async fn sleep_queue_steps(state: &AppState, run: &str) -> Result<SleepQueueStep
     let mut connection = crate::valkey::data_connection(&state.valkey_config)
         .await
         .map_err(RunStateError::Invalid)?;
-    sleep_queue_steps_in(&mut connection, run).await
+    let keys = state.direct_keyspace.as_ref().map_or_else(
+        native_step_state::queue_store::QueueKeys::default,
+        |keyspace| keyspace.queue.clone(),
+    );
+    sleep_queue_steps_with_keys_in(&mut connection, &keys, run).await
 }
 
 /// A pending pause has not saved its step result in Go. Rust stores a timeout
@@ -332,7 +348,11 @@ async fn store(state: &AppState) -> Result<Store, RunStateError> {
     let connection = crate::valkey::data_connection(&state.valkey_config)
         .await
         .map_err(RunStateError::Invalid)?;
-    Ok(RunStateStore::new(connection, RunStateKeys::default()))
+    let keys = state
+        .direct_keyspace
+        .as_ref()
+        .map_or_else(RunStateKeys::default, |keyspace| keyspace.state.clone());
+    Ok(RunStateStore::new(connection, keys))
 }
 
 #[derive(Clone, Copy)]

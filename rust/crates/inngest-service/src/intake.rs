@@ -395,12 +395,18 @@ async fn record_event(
         .map_err(|_| error(500, "could not encode normalized event data"))?;
     let user_json = serde_json::to_string(&event.user)
         .map_err(|_| error(500, "could not encode normalized event user"))?;
+    let meta_json = session_meta(&event.sessions)
+        .map(|meta| serde_json::to_string(&meta))
+        .transpose()
+        .map_err(|_| error(500, "could not encode normalized event metadata"))?;
     let event_timestamp = sqlite_timestamp(event.timestamp_ms);
-    sqlx::query(
-        "INSERT INTO events (internal_id, event_id, event_name, event_data, event_user, event_v, event_ts)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    let event_rowid = sqlx::query(
+        "INSERT INTO events
+         (internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(internal_id.as_slice())
+    .bind(sqlite_timestamp(now_ms))
     .bind(&event.external_id)
     .bind(&event.name)
     .bind(&data_json)
@@ -410,7 +416,17 @@ async fn record_event(
     .execute(&mut *transaction)
     .await
     .map_err(|_| error(500, "could not persist event"))?;
-
+    crate::event_delivery::enqueue_if_direct_owner_in(
+        transaction,
+        event_rowid.last_insert_rowid(),
+        internal_id,
+        ACCOUNT_ID,
+        WORKSPACE_ID,
+        now_ms,
+        meta_json.as_deref(),
+    )
+    .await
+    .map_err(|_| error(500, "could not record direct event delivery"))?;
     // Go: executor.HandlePauses. Resume step.waitForEvent pauses this event
     // satisfies, in the transaction that accepts it.
     let matched = crate::pause::match_incoming(
@@ -1433,7 +1449,7 @@ pub(crate) async fn publish_direct_step_invoke(
         &mut transaction,
         &internal_id,
         &event,
-        &expected_received_at,
+        publication.receipt_at_ms,
     )
     .await?;
 
@@ -1497,13 +1513,7 @@ pub(crate) async fn publish_direct_step_invoke(
             timestamp_ms: finished_at_ms,
             sessions: Default::default(),
         };
-        insert_direct_event(
-            &mut transaction,
-            &failure_id,
-            &finished,
-            &sqlite_timestamp(finished_at_ms),
-        )
-        .await?;
+        insert_direct_event(&mut transaction, &failure_id, &finished, finished_at_ms).await?;
         trigger_published(&mut transaction, &failure_id, &finished, finished_at_ms).await?;
     }
     trigger_published_except(
@@ -1583,22 +1593,26 @@ async fn insert_direct_event(
     transaction: &mut SqliteConnection,
     internal_id: &[u8; 16],
     event: &EventInput,
-    received_at: &str,
+    received_at_ms: i64,
 ) -> Result<(), IntakeError> {
     let data_json = serde_json::to_string(&event.data)
         .map_err(|_| error(500, "could not encode direct event data"))?;
     let user_json = serde_json::to_string(&event.user)
         .map_err(|_| error(500, "could not encode direct event user"))?;
+    let meta_json = session_meta(&event.sessions)
+        .map(|meta| serde_json::to_string(&meta))
+        .transpose()
+        .map_err(|_| error(500, "could not encode direct event metadata"))?;
     // Tenant identity is bound by the source/outbox. Keep the event row shape
     // used by record_event and terminal generated events so source validation
     // can authenticate its canonical event contents.
-    sqlx::query(
+    let event_rowid = sqlx::query(
         "INSERT INTO events
          (internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(internal_id.as_slice())
-    .bind(received_at)
+    .bind(sqlite_timestamp(received_at_ms))
     .bind(&event.external_id)
     .bind(&event.name)
     .bind(data_json)
@@ -1608,6 +1622,17 @@ async fn insert_direct_event(
     .execute(&mut *transaction)
     .await
     .map_err(|_| error(500, "could not persist direct invoke event"))?;
+    crate::event_delivery::enqueue_if_direct_owner_in(
+        transaction,
+        event_rowid.last_insert_rowid(),
+        internal_id,
+        ACCOUNT_ID,
+        WORKSPACE_ID,
+        received_at_ms,
+        meta_json.as_deref(),
+    )
+    .await
+    .map_err(|_| error(500, "could not record direct invoke event delivery"))?;
     Ok(())
 }
 

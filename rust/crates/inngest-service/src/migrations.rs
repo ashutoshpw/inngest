@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 18] = [
+const NATIVE_MIGRATIONS: [Migration; 22] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -102,6 +102,22 @@ const NATIVE_MIGRATIONS: [Migration; 18] = [
     Migration {
         version: 18,
         source: include_str!("../native_migrations/000018_direct_run_owners.sql"),
+    },
+    Migration {
+        version: 19,
+        source: include_str!("../native_migrations/000019_direct_resume_receipts.sql"),
+    },
+    Migration {
+        version: 20,
+        source: include_str!("../native_migrations/000020_service_session_ownership.sql"),
+    },
+    Migration {
+        version: 21,
+        source: include_str!("../native_migrations/000021_pristine_legacy_owner_cleanup.sql"),
+    },
+    Migration {
+        version: 22,
+        source: include_str!("../native_migrations/000022_direct_trace_receipts.sql"),
     },
 ];
 
@@ -210,7 +226,8 @@ async fn migrate_locked(transaction: &mut sqlx::Transaction<'_, Sqlite>) -> Resu
         );
     }
 
-    validate_schema(transaction, latest, None).await?;
+    let native_version = native_version_for_schema_validation(transaction).await?;
+    validate_schema(transaction, latest, native_version).await?;
 
     for migration in MIGRATIONS
         .iter()
@@ -235,6 +252,36 @@ async fn migrate_locked(transaction: &mut sqlx::Transaction<'_, Sqlite>) -> Resu
             })?;
     }
     migrate_native_locked(transaction).await
+}
+
+/// Goose tables are shared with the Go schema while native migrations may add
+/// service-owned columns and triggers to those tables. Include the currently
+/// recorded native boundary when validating a reopened database, and reject
+/// unversioned native tables before they can mask a schema mismatch.
+async fn native_version_for_schema_validation(
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+) -> Result<Option<i64>, String> {
+    if !table_exists(transaction, "native_schema_version").await? {
+        let native_tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name LIKE 'native_%' AND name <> 'sqlite_sequence'",
+        )
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(|_| "could not inspect native SQLite schema".to_owned())?;
+        if native_tables != 0 {
+            return Err(
+                "native SQLite schema exists without its migration ledger; refusing to adopt it"
+                    .to_owned(),
+            );
+        }
+        return Ok(None);
+    }
+    let latest: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM native_schema_version")
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(|_| "could not read native SQLite migration ledger".to_owned())?;
+    Ok(Some(latest.unwrap_or(0).min(latest_native_version())))
 }
 
 async fn migrate_native_locked(
@@ -641,8 +688,24 @@ mod tests {
         assert_eq!(
             native_before,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ]
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM native_direct_store")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0,
+            "schema migration must not opt the service into direct mode"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM native_service_sessions")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0,
+            "schema migration must not select a service owner"
         );
 
         let schemas_before: Vec<String> = sqlx::query_scalar(
@@ -672,6 +735,118 @@ mod tests {
         assert_eq!(native_after, native_before);
         assert_eq!(schemas_after, schemas_before);
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn owner_cleanup_deletes_only_pristine_unreferenced_legacy_schedules() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .in_memory(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+
+        async fn schedule(pool: &sqlx::SqlitePool, run: [u8; 16]) -> i64 {
+            let run_text = crate::intake::ulid_string(&run);
+            let payload = format!(r#"{{"identity":{{"runId":"{run_text}"}}}}"#);
+            sqlx::query(
+                "INSERT INTO native_outbox
+                    (account_id, workspace_id, dedupe_key, kind, payload)
+                 VALUES ('account', 'workspace', ?, 'schedule_run', ?)",
+            )
+            .bind(format!("schedule:{run_text}"))
+            .bind(payload)
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid()
+        }
+
+        let pristine = schedule(&pool, [11; 16]).await;
+        sqlx::query("DELETE FROM native_outbox WHERE id = ?")
+            .bind(pristine)
+            .execute(&pool)
+            .await
+            .expect("a pristine legacy schedule may be retired");
+        let pristine_owners: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_run_owners WHERE outbox_id = ?")
+                .bind(pristine)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pristine_owners, 0);
+
+        let attempted = schedule(&pool, [12; 16]).await;
+        sqlx::query("UPDATE native_outbox SET attempts = 1 WHERE id = ?")
+            .bind(attempted)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = sqlx::query("DELETE FROM native_outbox WHERE id = ?")
+            .bind(attempted)
+            .execute(&pool)
+            .await
+            .expect_err("attempted schedule owner must remain durable");
+        assert!(
+            error
+                .to_string()
+                .contains("native schedule owner must be retained"),
+            "{error}"
+        );
+
+        let direct = schedule(&pool, [13; 16]).await;
+        sqlx::query("UPDATE native_run_owners SET owner = 'direct' WHERE outbox_id = ?")
+            .bind(direct)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = sqlx::query("DELETE FROM native_outbox WHERE id = ?")
+            .bind(direct)
+            .execute(&pool)
+            .await
+            .expect_err("direct schedule owner must remain durable");
+        assert!(
+            error
+                .to_string()
+                .contains("native schedule owner must be retained"),
+            "{error}"
+        );
+
+        let referenced_run = [14; 16];
+        let referenced = schedule(&pool, referenced_run).await;
+        sqlx::query(
+            "INSERT INTO native_run_status (run_id, function_id, event_internal_id, status)
+             VALUES (?, 'function', zeroblob(16), 'queued')",
+        )
+        .bind(referenced_run.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = sqlx::query("DELETE FROM native_outbox WHERE id = ?")
+            .bind(referenced)
+            .execute(&pool)
+            .await
+            .expect_err("schedule linked to a run status must remain durable");
+        assert!(
+            error
+                .to_string()
+                .contains("native schedule owner must be retained"),
+            "{error}"
+        );
+
+        for outbox_id in [attempted, direct, referenced] {
+            let owner: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM native_run_owners WHERE outbox_id = ?")
+                    .bind(outbox_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(owner, 1, "owner row for {outbox_id} was lost");
+        }
     }
 
     #[tokio::test]
@@ -783,7 +958,7 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ]
         );
         let existing: (String, String, String) = sqlx::query_as(
@@ -809,6 +984,108 @@ mod tests {
             .unwrap(),
             1
         );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn upgrades_native_eighteen_with_direct_resume_and_session_ownership() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(directory.path().join("v18.sqlite"))
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::raw_sql(GOOSE_LEDGER).execute(&pool).await.unwrap();
+        for migration in &MIGRATIONS {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(goose_up(migration.source).unwrap()))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO goose_db_version (version_id, is_applied) VALUES (?, 1)")
+                .bind(migration.version)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(
+            "CREATE TABLE native_schema_version (
+                 version INTEGER PRIMARY KEY NOT NULL,
+                 applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for migration in NATIVE_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= 18)
+        {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(migration.source))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO native_schema_version (version) VALUES (?)")
+                .bind(migration.version)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO events
+             (internal_id, account_id, workspace_id, received_at, event_id, event_name,
+              event_data, event_user, event_v, event_ts)
+             VALUES (?, 'account', 'workspace', '2026-12-27 00:00:00.123', 'event',
+                     'example/event', '{\"value\":1}', '{}', 'v1', '2026-12-27 00:00:00.123')",
+        )
+        .bind([7_u8; 16].as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let event_before: (Vec<u8>, Option<String>, String, String, String, String) =
+            sqlx::query_as(
+                "SELECT internal_id, event_v, event_data, event_user, event_ts, received_at
+                 FROM events",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        migrate(&pool).await.unwrap();
+
+        let event_after: (Vec<u8>, Option<String>, String, String, String, String) =
+            sqlx::query_as(
+                "SELECT internal_id, event_v, event_data, event_user, event_ts, received_at
+                 FROM events",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(event_after, event_before);
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM native_schema_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 22);
+        for table in [
+            "native_direct_event_deliveries",
+            "native_direct_signal_receipts",
+            "native_direct_store",
+            "native_service_sessions",
+            "native_run_trace_receipts",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "missing {table}");
+        }
         pool.close().await;
     }
 
@@ -1017,7 +1294,7 @@ mod tests {
         for (damage, diagnostic) in [
             (
                 "CREATE TABLE native_event_receipts (id TEXT)",
-                "obsolete native_event_receipts",
+                "unexpected native SQLite object native_event_receipts",
             ),
             (
                 "ALTER TABLE native_outbox ADD COLUMN experimental TEXT",
@@ -1099,7 +1376,7 @@ mod tests {
                 "native_operation_intents",
             ),
             (
-                "INSERT INTO native_schema_version (version) VALUES (19)",
+                "INSERT INTO native_schema_version (version) VALUES (23)",
                 "newer than this binary",
             ),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
@@ -1296,7 +1573,7 @@ mod tests {
         assert_eq!(
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ]
         );
         assert_eq!(
@@ -1582,7 +1859,7 @@ mod tests {
             assert_eq!(
                 &rows(&pool, table, order).await,
                 expected,
-                "{table} rows changed during migration 18"
+                "{table} rows changed during migration of direct ownership schemas"
             );
         }
         let versions: Vec<i64> =
@@ -1593,7 +1870,7 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ]
         );
         let owner: (String, i64, String) = sqlx::query_as(
