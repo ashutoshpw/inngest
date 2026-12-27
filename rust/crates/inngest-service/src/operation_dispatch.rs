@@ -427,7 +427,8 @@ impl State {
         // a claim scan asks the gate, an expired-lease scan takes everything.
         let candidate = match mode {
             ScanMode::Ready => {
-                let mut gate = crate::flow::FlowGate::new(self.pool.clone());
+                let mut gate =
+                    crate::flow::FlowGate::new(self.pool.clone(), self.function_pauses.clone());
                 self.queue.scan_gated(mode, &mut gate).await
             }
             ScanMode::Expired => self

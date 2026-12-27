@@ -11,7 +11,11 @@ use native_step_state::queue::{ClaimGate, QueueCandidate, QueueClient};
 use native_step_state::schedule::{ScheduleError, ScheduleSourceV1};
 use serde_json::{Map, Value, json};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+use tokio::sync::RwLock;
 use xxhash_rust::xxh64::xxh64;
 
 /// Go consts.MaxConcurrencyLimits.
@@ -466,8 +470,22 @@ impl FlowConfig {
 /// Admits due queue items against their function's flow-control options.
 /// Built per claim attempt: configuration and in-progress counts are read
 /// fresh, as the queue reads the function's constraints at lease time.
+#[derive(Clone, Default)]
+pub(crate) struct FunctionPauses(Arc<RwLock<HashSet<String>>>);
+
+impl FunctionPauses {
+    pub(crate) async fn pause(&self, function_id: String) {
+        self.0.write().await.insert(function_id);
+    }
+
+    async fn contains(&self, function_id: &str) -> bool {
+        self.0.read().await.contains(function_id)
+    }
+}
+
 pub(crate) struct FlowGate {
     pool: SqlitePool,
+    function_pauses: FunctionPauses,
     configs: HashMap<String, Option<FlowConfig>>,
     events: HashMap<String, Option<Value>>,
     /// In-progress items per concurrency bucket, from the queue's leases.
@@ -475,9 +493,10 @@ pub(crate) struct FlowGate {
 }
 
 impl FlowGate {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
+    pub(crate) fn new(pool: SqlitePool, function_pauses: FunctionPauses) -> Self {
         Self {
             pool,
+            function_pauses,
             configs: HashMap::new(),
             events: HashMap::new(),
             in_progress: None,
@@ -678,6 +697,14 @@ impl ClaimGate for FlowGate {
         queue: &mut QueueClient,
         candidate: &QueueCandidate,
     ) -> Result<bool, ScheduleError> {
+        // Test API pauses hold normal work in the ready queue. Cancellation
+        // must still pass so the worker can finalize it while the function is
+        // paused; the resumer makes cancelled items due before this gate runs.
+        if self.function_pauses.contains(candidate.function_id()).await {
+            // Avoid flow limits and throttle consumption for the one cancelled
+            // run that must pass through a test pause.
+            return self.run_cancelled(candidate.run_id()).await;
+        }
         if self.limits_admit(queue, candidate).await? {
             return Ok(true);
         }

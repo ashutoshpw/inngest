@@ -46,13 +46,15 @@ impl Service {
             (File::create(artifacts.join("stderr.log")).unwrap(), None, 0)
         };
         let binary = std::env::var_os("INNGEST_STARTUP_TEST_BINARY")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_inngest-service").into());
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_inngest").into());
         let mut command = Command::new(binary);
         command
+            .arg("start")
             .env_clear()
             .env("INGEST_LISTEN_ADDR", "127.0.0.1:0")
             .env("INGEST_SQLITE_PATH", sqlite)
-            .env("INGEST_SIGNING_KEY", "signkey-test-startup")
+            .env("INGEST_SIGNING_KEY", "0123456789abcdef")
+            .env("INGEST_EVENT_KEYS", "startup-test-event-key")
             .env("INGEST_VALKEY_HOST", "127.0.0.1")
             .env("INGEST_VALKEY_PORT", port.to_string())
             .env("INGEST_VALKEY_USERNAME", "default")

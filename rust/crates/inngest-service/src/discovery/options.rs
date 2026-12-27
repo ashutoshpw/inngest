@@ -25,6 +25,38 @@ pub struct PollOptions {
 }
 
 impl PollOptions {
+    /// Resolve already parsed CLI/config values without splitting or trimming
+    /// list entries. Go's `GetStringSlice` passes typed config arrays through
+    /// unchanged; the environment-backed constructors below keep the existing
+    /// Rust `INGEST_*` behavior.
+    pub(crate) fn from_resolved(
+        server_kind: ServerKind,
+        urls: Vec<String>,
+        no_discovery: bool,
+        no_poll: bool,
+        poll_interval_seconds: i64,
+    ) -> Result<Self, String> {
+        let seconds = u32::try_from(poll_interval_seconds)
+            .map_err(|_| "INGEST_POLL_INTERVAL must be a number of seconds".to_owned())?;
+        let dev = server_kind == ServerKind::Dev;
+        let mut ports = PORTS.to_vec();
+        ports.extend(
+            std::env::var("PORT")
+                .ok()
+                .and_then(|port| port.parse::<u16>().ok()),
+        );
+        Ok(Self {
+            urls,
+            poll: dev && !no_poll,
+            interval: match seconds {
+                0 => DEFAULT_INTERVAL,
+                seconds => Duration::from_secs(seconds.into()),
+            },
+            autodiscover: dev && !no_discovery,
+            ports,
+        })
+    }
+
     pub fn from_env(server_kind: ServerKind) -> Result<Self, String> {
         Self::from_lookup(server_kind, |name| match std::env::var(name) {
             Ok(value) => Ok(Some(value)),

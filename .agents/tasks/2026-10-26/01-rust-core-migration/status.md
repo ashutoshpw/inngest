@@ -543,3 +543,22 @@ harness container was left after any of these or the full run.
 Coordinator review: a fresh `--only TestDebounceWithSingleKey` run passed in
 24.65 s. The file report correctly says `PARTIAL` (1 of 4 top-level tests ran),
 so focused runs do not overstate a partial file as fully passing.
+
+## 2026-12-27: R022–R025 integration update
+
+- **R022 CLI — partial.** The `inngest` binary exposes `dev`, `start` and
+  `version`; `cargo build -p inngest-service` succeeds. CLI and startup
+  behavior have not been behaviorally verified in this pass.
+- **R023 config — partial.** `settings.rs` implements config discovery,
+  `INNGEST_*` precedence and legacy `INGEST_*` fallback. The build succeeds;
+  Go config precedence and conversion cases have not been run.
+- **R024 test API and timing — partial.** `/test` routes, pause-aware queue
+  claims, queue size, run cancellation, `--tick` and `--retry-interval` are
+  wired. `TEST_MODE=true` exposes these routes for both `dev` and `start`,
+  outside signed middleware, matching Go's shared mount. `/test/reset` returns
+  501 because external Valkey and SQLite cannot be proven test-only. Endpoint,
+  pause/cancel and timing behavior still need verification.
+- **R025 real CLI baseline — pending.** The old baseline remains 25/85 tests
+  across 7/42 files and used a CLI stand-in. The real Rust binary now builds;
+  rerun the harness against it before updating those results. The old six
+  `/test/reset` 404s should now report the documented 501 limitation.

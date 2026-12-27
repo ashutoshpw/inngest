@@ -111,6 +111,7 @@ pub struct EffectDispatcher {
 }
 struct State {
     pool: SqlitePool,
+    function_pauses: crate::flow::FunctionPauses,
     publisher: ScheduleClient,
     inspector: ScheduleInspector,
     policy: ServicePolicy,
@@ -211,6 +212,21 @@ impl EffectDispatcher {
         config: &ScheduleStoreConfig,
         run_limits: crate::run_limits::SharedRunLimitOverrides,
     ) -> Result<Self, DispatchError> {
+        Self::connect_with_function_pauses(
+            pool,
+            config,
+            run_limits,
+            crate::flow::FunctionPauses::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_with_function_pauses(
+        pool: SqlitePool,
+        config: &ScheduleStoreConfig,
+        run_limits: crate::run_limits::SharedRunLimitOverrides,
+        function_pauses: crate::flow::FunctionPauses,
+    ) -> Result<Self, DispatchError> {
         let publisher = ScheduleClient::connect(config)
             .await
             .map_err(|_| DispatchError::Native)?;
@@ -235,6 +251,7 @@ impl EffectDispatcher {
             run_limits,
             state: Arc::new(Mutex::new(State {
                 pool,
+                function_pauses,
                 publisher,
                 inspector,
                 policy,

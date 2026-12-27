@@ -17,6 +17,8 @@ use std::{
 use support::Store;
 use tokio_rustls::{TlsAcceptor, rustls};
 
+const SIGNING_KEY: &str = "0123456789abcdef";
+
 struct Service(Child);
 
 impl Drop for Service {
@@ -34,12 +36,13 @@ fn free_address() -> SocketAddr {
 }
 
 fn spawn(dir: &Path, listen: SocketAddr, uri: &str, root: Option<&Path>) -> Service {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_inngest-service"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_inngest"));
     command
+        .arg("start")
         .env_clear()
         .env("INGEST_LISTEN_ADDR", listen.to_string())
         .env("INGEST_SQLITE_PATH", dir.join("state.sqlite"))
-        .env("INGEST_SIGNING_KEY", "signkey-test-uri")
+        .env("INGEST_SIGNING_KEY", SIGNING_KEY)
         .env("INGEST_EVENT_KEYS", "event-key")
         .env("INGEST_REDIS_URI", uri)
         .stdin(Stdio::null())
@@ -60,7 +63,7 @@ fn http(address: SocketAddr, method: &str, path: &str, body: &str) -> Option<(u1
         .unwrap();
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer signkey-test-uri\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {SIGNING_KEY}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();

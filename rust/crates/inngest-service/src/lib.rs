@@ -1,5 +1,6 @@
 mod auth;
 mod batch;
+pub mod cli;
 mod config;
 mod cron;
 mod debounce;
@@ -30,10 +31,12 @@ pub mod schedule_dispatch;
 pub mod schedule_store;
 mod sdk_api;
 mod server;
+pub(crate) mod settings;
 mod signals;
 mod singleton;
 mod sync;
 mod terminal_retention;
+mod test_api;
 mod timeouts;
 mod valkey;
 
@@ -70,6 +73,7 @@ pub struct AppState {
     signing_key: Arc<String>,
     event_keys: Arc<Vec<String>>,
     run_limits: run_limits::SharedRunLimitOverrides,
+    function_pauses: flow::FunctionPauses,
 }
 
 async fn initialize_resources(
@@ -124,6 +128,7 @@ async fn initialize_resources(
         signing_key: Arc::new(config.signing_key.clone()),
         event_keys: Arc::new(config.event_keys.clone()),
         run_limits: Arc::new(run_limits::RunLimitOverrides::default()),
+        function_pauses: flow::FunctionPauses::default(),
     })
 }
 
@@ -144,6 +149,8 @@ pub struct ServiceSession {
     cron: Option<tokio::task::JoinHandle<()>>,
     polling: Option<tokio::task::JoinHandle<()>>,
     retry_backoff_divisor: u32,
+    tick_interval: std::time::Duration,
+    retry_interval: Option<std::time::Duration>,
     queue_workers: usize,
     incomplete: bool,
 }

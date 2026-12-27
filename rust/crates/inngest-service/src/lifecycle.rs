@@ -31,7 +31,7 @@ use tokio::{
 };
 
 const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(150);
 const CRON_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CRON_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const SCAVENGE_INTERVAL: Duration = Duration::from_secs(5);
@@ -93,6 +93,8 @@ impl ServiceSession {
             cron: None,
             polling: None,
             retry_backoff_divisor: 1,
+            tick_interval: DEFAULT_TICK_INTERVAL,
+            retry_interval: None,
             queue_workers: crate::DEFAULT_QUEUE_WORKERS,
             incomplete: false,
         }
@@ -114,6 +116,7 @@ impl ServiceSession {
                         state.db.clone(),
                         store,
                         state.run_limits.clone(),
+                        state.function_pauses.clone(),
                     ))
                 });
                 self.state = Some(state);
@@ -179,6 +182,22 @@ impl ServiceSession {
         self.retry_backoff_divisor = divisor.max(1);
     }
 
+    /// Sets the worker's idle poll tick in milliseconds. Go treats zero as
+    /// the default 150 ms tick.
+    pub fn set_tick_millis(&mut self, millis: u64) {
+        self.tick_interval = if millis == 0 {
+            DEFAULT_TICK_INTERVAL
+        } else {
+            Duration::from_millis(millis)
+        };
+    }
+
+    /// Uses a fixed retry delay in seconds. Zero leaves Go's table backoff
+    /// enabled; a valid Retry-After value takes precedence over this delay.
+    pub fn set_retry_interval_seconds(&mut self, seconds: u64) {
+        self.retry_interval = (seconds > 0).then(|| Duration::from_secs(seconds));
+    }
+
     /// How many queue items may execute at once. Go: queue WithNumWorkers
     /// (default 100). Call before `start_worker`.
     pub fn set_queue_workers(&mut self, workers: usize) {
@@ -205,6 +224,8 @@ impl ServiceSession {
             shared.clone(),
             Arc::new(sdk),
             self.retry_backoff_divisor,
+            self.retry_interval,
+            self.tick_interval,
             self.queue_workers,
             self.shutdown.clone(),
         )));
@@ -379,6 +400,7 @@ pub(crate) struct SharedDispatcher {
     pool: SqlitePool,
     config: ScheduleStoreConfig,
     run_limits: crate::run_limits::SharedRunLimitOverrides,
+    function_pauses: crate::flow::FunctionPauses,
     slot: tokio::sync::Mutex<(u64, Option<Dispatcher>)>,
 }
 
@@ -387,11 +409,13 @@ impl SharedDispatcher {
         pool: SqlitePool,
         config: ScheduleStoreConfig,
         run_limits: crate::run_limits::SharedRunLimitOverrides,
+        function_pauses: crate::flow::FunctionPauses,
     ) -> Self {
         Self {
             pool,
             config,
             run_limits,
+            function_pauses,
             slot: tokio::sync::Mutex::new((0, None)),
         }
     }
@@ -401,10 +425,11 @@ impl SharedDispatcher {
         if slot.1.is_none() {
             slot.0 += 1;
             slot.1 = Some(
-                Dispatcher::connect_with_limits(
+                Dispatcher::connect_with_function_pauses(
                     self.pool.clone(),
                     &self.config,
                     self.run_limits.clone(),
+                    self.function_pauses.clone(),
                 )
                 .await?,
             );
@@ -525,6 +550,8 @@ async fn worker_loop(
     shared: Arc<SharedDispatcher>,
     sdk: Arc<SdkExecutionConfig>,
     backoff_divisor: u32,
+    retry_interval: Option<Duration>,
+    tick_interval: Duration,
     workers: usize,
     shutdown: ShutdownContext,
 ) {
@@ -568,6 +595,7 @@ async fn worker_loop(
                     owner,
                     sdk.clone(),
                     backoff_divisor,
+                    retry_interval,
                     permit,
                 ));
                 continue;
@@ -576,7 +604,7 @@ async fn worker_loop(
             // Idle: poll again, or as soon as an item finishes, since it may
             // have enqueued its run's next item.
             tokio::select! {
-                _ = tokio::time::sleep(WORKER_POLL_INTERVAL) => {}
+                _ = tokio::time::sleep(tick_interval) => {}
                 Some(joined) = items.join_next() => log_item_exit(joined),
             }
         }
@@ -644,6 +672,7 @@ async fn process_item(
     owner: ObservedOwner,
     sdk: Arc<SdkExecutionConfig>,
     backoff_divisor: u32,
+    retry_interval: Option<Duration>,
     _capacity: OwnedSemaphorePermit,
 ) {
     let run_id = owner.run_id().to_owned();
@@ -653,7 +682,14 @@ async fn process_item(
             .execute_owned_sdk_outcome(&owner, &sdk)
             .await
             .map_err(|error| format!("run {run_id}: {error}"))?;
-        handle_outcome(&dispatcher, &run_id, outcome, backoff_divisor).await
+        handle_outcome(
+            &dispatcher,
+            &run_id,
+            outcome,
+            backoff_divisor,
+            retry_interval,
+        )
+        .await
     }
     .await;
     // Go worker: "error processing queue item"; the other workers carry on.
@@ -697,6 +733,7 @@ async fn refuse_wait(
     proposal: OwnedSdkProposal,
     error: WaitExpressionError,
     backoff_divisor: u32,
+    retry_interval: Option<Duration>,
 ) -> Result<(), String> {
     let (attempt, max) = (proposal.attempt(), proposal.max_attempts());
     let request_version = proposal.response().source.request_version;
@@ -717,7 +754,7 @@ async fn refuse_wait(
             let message = format!("error interpolating wait for event expression: {error}");
             eprintln!("inngest-service: run {run_id}: {message}");
             let at = (attempt.saturating_add(1) < max)
-                .then(|| retry_at(None, now_ms(), attempt, backoff_divisor))
+                .then(|| retry_at(None, now_ms(), attempt, backoff_divisor, retry_interval))
                 .flatten();
             if let Some(requested_at_ms) = at {
                 return dispatcher
@@ -802,6 +839,7 @@ async fn handle_outcome(
     run_id: &str,
     outcome: OwnedSdkOutcome,
     backoff_divisor: u32,
+    retry_interval: Option<Duration>,
 ) -> Result<(), String> {
     let finalize = |what: &'static str, result: Result<_, OwnedSdkError>| {
         result
@@ -875,8 +913,15 @@ async fn handle_outcome(
             SdkDisposition::WaitForEvent(opcode) => {
                 let ops = std::slice::from_ref(opcode);
                 if let Some(error) = wait_expression_error(dispatcher, run_id, ops).await? {
-                    return refuse_wait(dispatcher, run_id, *proposal, error, backoff_divisor)
-                        .await;
+                    return refuse_wait(
+                        dispatcher,
+                        run_id,
+                        *proposal,
+                        error,
+                        backoff_divisor,
+                        retry_interval,
+                    )
+                    .await;
                 }
                 eprintln!(
                     "inngest-service: run {run_id} step {} waiting for event",
@@ -956,8 +1001,15 @@ async fn handle_outcome(
                     );
                 }
                 if let Some(error) = wait_expression_error(dispatcher, run_id, ops).await? {
-                    return refuse_wait(dispatcher, run_id, *proposal, error, backoff_divisor)
-                        .await;
+                    return refuse_wait(
+                        dispatcher,
+                        run_id,
+                        *proposal,
+                        error,
+                        backoff_divisor,
+                        retry_interval,
+                    )
+                    .await;
                 }
                 eprintln!("inngest-service: run {run_id} planned {count} parallel steps");
                 dispatcher
@@ -991,6 +1043,7 @@ async fn handle_outcome(
                     now_ms(),
                     attempt,
                     backoff_divisor,
+                    retry_interval,
                 );
                 let retrying =
                     opcode.step_error_action(attempt, max) == Some(StepErrorAction::RetryCurrent);
@@ -1032,6 +1085,7 @@ async fn handle_outcome(
                         now_ms(),
                         attempt,
                         backoff_divisor,
+                        retry_interval,
                     )
                 })
                 .flatten();
@@ -1075,11 +1129,27 @@ fn now_ms() -> i64 {
 /// backoff.DefaultBackoff(attempt) (TableBackoff: 15s..2h plus 0-30s jitter)
 /// unless the error carries Retry-After (RetryAtError). `divisor` only shrinks
 /// the table path for tests.
-fn retry_at(retry_after: Option<&str>, now: i64, attempt: u32, divisor: u32) -> Option<i64> {
+fn retry_at(
+    retry_after: Option<&str>,
+    now: i64,
+    attempt: u32,
+    divisor: u32,
+    fixed_interval: Option<Duration>,
+) -> Option<i64> {
+    if let Some(at) =
+        retry_after.and_then(|value| sdk_transport::retry::parse_retry_after_ms(value, now))
+    {
+        return Some(at);
+    }
+    if let Some(interval) = fixed_interval {
+        let delay = i64::try_from(interval.as_millis()).ok()?;
+        return now.checked_add(delay);
+    }
+
     let mut jitter = [0u8; 4];
     getrandom::fill(&mut jitter).ok()?;
     let jitter = u32::from_le_bytes(jitter) % 30_000;
-    retry_at_with_jitter(retry_after, now, attempt, divisor, jitter)
+    retry_at_with_jitter(None, now, attempt, divisor, jitter)
 }
 
 fn retry_at_with_jitter(

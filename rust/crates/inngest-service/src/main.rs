@@ -1,4 +1,7 @@
-use inngest_service::{Config, PollOptions, ServiceSession, ShutdownContext};
+use inngest_service::{
+    ServiceSession, ShutdownContext,
+    cli::{self, CliInvocation},
+};
 use sdk_transport::sdk_http::AddressPolicy;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -8,6 +11,17 @@ use std::{
 use tokio::net::TcpListener;
 
 fn main() -> ExitCode {
+    // Rust 2024 marks process-environment mutation unsafe; this is before any
+    // runtime or other threads exist, so the process-wide timezone is stable.
+    unsafe { std::env::set_var("TZ", "UTC") };
+    let invocation = match cli::parse() {
+        Ok(Some(invocation)) => invocation,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(error) => {
+            println!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let context = ShutdownContext::new();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -16,13 +30,13 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(_) => {
             context.begin_stop();
-            eprintln!("inngest-service: could not build service runtime");
+            eprintln!("inngest: could not build service runtime");
             return ExitCode::FAILURE;
         }
     };
     let mut session = ServiceSession::new(context.clone());
     let primary = catch_unwind(AssertUnwindSafe(|| {
-        runtime.block_on(run(&mut session, context.clone()))
+        runtime.block_on(run(&mut session, context.clone(), &invocation))
     }))
     .unwrap_or_else(|_| {
         session.record_panic();
@@ -55,32 +69,37 @@ fn main() -> ExitCode {
         cleanup
     };
     if let Err(error) = &primary {
-        eprintln!("inngest-service: {error}");
+        eprintln!("inngest: {error}");
     }
     if let Err(error) = &cleanup {
-        eprintln!("inngest-service cleanup: {error}");
+        eprintln!("inngest cleanup: {error}");
     }
     drop(session);
     // Runtime disposal can block on hidden work. Its eventual return is not a join receipt.
     drop(runtime);
+    let database_cleanup = cli::cleanup(&invocation);
+    if let Err(error) = &database_cleanup {
+        eprintln!("inngest cleanup: {error}");
+    }
     let late = context.until().is_some_and(|until| Instant::now() >= until);
     if late {
-        eprintln!(
-            "inngest-service: ShutdownIncomplete: runtime retirement exceeded original deadline"
-        );
+        eprintln!("inngest: ShutdownIncomplete: runtime retirement exceeded original deadline");
     }
-    if primary.is_ok() && cleanup.is_ok() && !late {
+    if primary.is_ok() && cleanup.is_ok() && database_cleanup.is_ok() && !late {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
 
-async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(), String> {
-    let config = Config::from_env()?;
-    let polling = PollOptions::from_env(config.server_kind)?;
+async fn run(
+    session: &mut ServiceSession,
+    context: ShutdownContext,
+    invocation: &CliInvocation,
+) -> Result<(), String> {
+    let config = &invocation.config;
     let mut shutdown = Box::pin(shutdown_signal(context.clone())?);
-    if !session.initialize(&config, &mut shutdown).await? {
+    if !session.initialize(config, &mut shutdown).await? {
         return Ok(());
     }
     session.start_dispatcher();
@@ -92,8 +111,10 @@ async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(
     } else {
         AddressPolicy::AllowPrivate
     };
-    session.set_queue_workers(inngest_service::queue_workers_from_env()?);
-    session.start_worker(&config, policy)?;
+    session.set_queue_workers(invocation.queue_workers);
+    session.set_tick_millis(invocation.tick_millis);
+    session.set_retry_interval_seconds(invocation.retry_interval_seconds);
+    session.start_worker(config, policy)?;
     let listener = tokio::select! {
         biased;
         result = &mut shutdown => { result?; return Ok(()); }
@@ -101,7 +122,7 @@ async fn run(session: &mut ServiceSession, context: ShutdownContext) -> Result<(
             result.map_err(|_| "could not bind configured HTTP listener".to_owned())?,
     };
     eprintln!("inngest-service listening on {}", config.listen_addr);
-    session.start_polling(&config, polling);
+    session.start_polling(config, invocation.polling.clone());
     let (signal_tx, mut signal_rx) = tokio::sync::oneshot::channel();
     let serving = session
         .serve(listener, async move {

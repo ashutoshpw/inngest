@@ -95,15 +95,18 @@ const MAX_QUEUE_WORKERS: usize = 10_000;
 /// `INGEST_QUEUE_WORKERS`: how many queue items may execute at once.
 pub fn queue_workers_from_env() -> Result<usize, String> {
     match std::env::var("INGEST_QUEUE_WORKERS") {
-        Ok(value) => parse_queue_workers(&value),
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_QUEUE_WORKERS),
+        Ok(value) => queue_workers_from_value(Some(&value)),
+        Err(std::env::VarError::NotPresent) => queue_workers_from_value(None),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err("INGEST_QUEUE_WORKERS must contain UTF-8 text".to_owned())
         }
     }
 }
 
-fn parse_queue_workers(value: &str) -> Result<usize, String> {
+pub(crate) fn queue_workers_from_value(value: Option<&str>) -> Result<usize, String> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_QUEUE_WORKERS);
+    };
     value
         .parse::<usize>()
         .ok()
@@ -143,7 +146,7 @@ impl Config {
         Self::from_pairs(pairs)
     }
 
-    fn from_pairs<K, V, I>(pairs: I) -> Result<Self, String>
+    pub(crate) fn from_pairs<K, V, I>(pairs: I) -> Result<Self, String>
     where
         K: Into<String>,
         V: Into<String>,
@@ -310,7 +313,7 @@ fn timeout(
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, ServerKind, parse_queue_workers};
+    use super::{Config, ServerKind, queue_workers_from_value};
     use std::collections::HashMap;
 
     fn valid() -> HashMap<&'static str, &'static str> {
@@ -323,9 +326,9 @@ mod tests {
 
     #[test]
     fn queue_workers_are_bounded() {
-        assert_eq!(parse_queue_workers("4"), Ok(4));
+        assert_eq!(queue_workers_from_value(Some("4")), Ok(4));
         for value in ["0", "-1", "10001", "many", ""] {
-            assert!(parse_queue_workers(value).is_err(), "{value}");
+            assert!(queue_workers_from_value(Some(value)).is_err(), "{value}");
         }
     }
 

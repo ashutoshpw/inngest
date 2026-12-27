@@ -14,7 +14,7 @@ From the repository root:
 
 ```sh
 cargo test --manifest-path rust/Cargo.toml -p inngest-service
-cargo run --manifest-path rust/Cargo.toml -p inngest-service
+cargo run --manifest-path rust/Cargo.toml -p inngest-service -- dev --help
 ```
 
 ## Live authenticated Valkey smoke
@@ -30,7 +30,7 @@ temporary store and database on exit.
 cargo +1.94.0 build --manifest-path rust/Cargo.toml --locked -p inngest-service
 python3 rust/scripts/m1_live_smoke.py \
   --valkey-server /path/to/valkey-server \
-  --service-bin rust/target/debug/inngest-service
+  --service-bin rust/target/debug/inngest
 ```
 
 The smoke runner does not install or provision Valkey. Valkey remains an
@@ -45,31 +45,28 @@ Start Valkey with a password in one terminal:
 valkey-server --requirepass 'local-only-secret'
 ```
 
-Run the service in another terminal:
+Run the CLI in another terminal:
 
 ```sh
-INGEST_LISTEN_ADDR=127.0.0.1:8288 \
-INGEST_SQLITE_PATH="$PWD/.cache/inngest-m1.sqlite" \
-INGEST_SIGNING_KEY='signkey-test-0123456789abcdef' \
 INGEST_VALKEY_PASSWORD='local-only-secret' \
-cargo run --manifest-path rust/Cargo.toml -p inngest-service
+cargo run --manifest-path rust/Cargo.toml -p inngest-service -- start \
+  --host 127.0.0.1 --port 8288 --sqlite-dir .cache/inngest \
+  --signing-key 0123456789abcdef --event-key local-event-key
 ```
 
-`INGEST_SERVER_KIND` selects Go's server kind: `cloud` (default, as `inngest
-start`: keys required) or `dev` (as `inngest dev`: no signing key means nothing
-is authenticated or signed, and no event keys means any key is taken). It is
-sent as `X-Inngest-Server-Kind`.
+The subcommand selects the server kind: `inngest start` requires signing and
+event keys; `inngest dev` runs without keys and accepts any event key. The
+server kind is sent as `X-Inngest-Server-Kind`. Dev defaults to
+`0.0.0.0:8288`, so a keyless dev server is reachable from the local network.
 
-`INGEST_SQLITE_PATH`, `INGEST_SIGNING_KEY` (in `cloud`), and
-`INGEST_VALKEY_PASSWORD` are required. `INGEST_EVENT_KEYS` is an optional
-comma-separated list for event intake; when empty, authenticated event
-requests return 503 without mutation. Optional settings are
+`inngest start` requires a signing key and at least one event key. Set an
+external Valkey connection with `--redis-uri` or `INGEST_REDIS_URI`; Rust does
+not start an embedded Valkey. The service also accepts the existing
 `INGEST_VALKEY_HOST` (default `127.0.0.1`), `INGEST_VALKEY_PORT` (default
-`6379`), `INGEST_VALKEY_USERNAME`, `INGEST_VALKEY_CONNECT_TIMEOUT_MS` (default
-`2000`), and `INGEST_VALKEY_COMMAND_TIMEOUT_MS` (default `1000`). Missing or
-invalid credentials fail startup before the HTTP listener opens. Plaintext
-Valkey connections are restricted to loopback hosts. The service does not fall
-back to anonymous Valkey or in-memory SQLite.
+`6379`), `INGEST_VALKEY_USERNAME`, and `INGEST_VALKEY_PASSWORD` environment
+settings. `--sqlite-dir` selects the directory for `main.db`; the default is
+`.inngest`. Dev uses temporary SQLite storage unless `--persist` is enabled.
+Plaintext Valkey connections are restricted to loopback hosts.
 
 Check liveness and dependency readiness:
 
@@ -81,6 +78,10 @@ curl --fail http://127.0.0.1:8288/ready
 `/health` reports process liveness. `/ready` reports 503 unless SQLite responds
 within its bounded probe deadline and authenticated Valkey PING succeeds. A
 concurrent Valkey probe fails fast.
+
+`TEST_MODE=true` exposes the test API routes. `/test/reset` returns 501 because
+the configured SQLite file and external Valkey database are not known to be
+test-only stores.
 
 ## Registration and explicit M1 limit
 

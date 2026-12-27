@@ -120,7 +120,10 @@ def main() -> None:
     def start_service(database: Path) -> subprocess.Popen:
         log = (output / f"service-{len(handles)}.log").open("wb")
         handles.append(log)
-        env = {key: value for key, value in os.environ.items() if not key.startswith("INGEST_")}
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("INGEST_", "INNGEST_"))
+        }
         # Unix startup must tolerate unrelated environment bytes without panic.
         env["UNRELATED_NON_UTF8"] = os.fsdecode(b"\xff")
         env.update({
@@ -130,7 +133,7 @@ def main() -> None:
             "INGEST_VALKEY_PORT": str(valkey_port), "INGEST_VALKEY_PASSWORD": VALKEY_PASSWORD,
             "INGEST_VALKEY_CONNECT_TIMEOUT_MS": "500", "INGEST_VALKEY_COMMAND_TIMEOUT_MS": "500",
         })
-        child = subprocess.Popen([str(args.service_bin)], env=env, stdout=log, stderr=subprocess.STDOUT)
+        child = subprocess.Popen([str(args.service_bin), "start"], env=env, stdout=log, stderr=subprocess.STDOUT)
         children.append(child)
         try:
             wait_ready(child, base_url)
@@ -159,13 +162,16 @@ def main() -> None:
 
     try:
         rejected_database = output / "invalid-environment.sqlite"
-        invalid_env = {key: value for key, value in os.environ.items() if not key.startswith("INGEST_")}
+        invalid_env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("INGEST_", "INNGEST_"))
+        }
         invalid_env.update({"INGEST_SQLITE_PATH": str(rejected_database),
                             "INGEST_SIGNING_KEY": os.fsdecode(b"\xff-private-value")})
-        invalid = subprocess.run([str(args.service_bin)], env=invalid_env,
+        invalid = subprocess.run([str(args.service_bin), "start"], env=invalid_env,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3, check=False)
         (output / "invalid-environment.log").write_bytes(invalid.stdout)
-        if invalid.returncode != 1 or invalid.stdout.strip() != b"inngest-service: INGEST_SIGNING_KEY must contain UTF-8 text" or rejected_database.exists():
+        if invalid.returncode != 1 or invalid.stdout.strip() != b"INGEST_SIGNING_KEY must contain UTF-8 text" or rejected_database.exists():
             raise RuntimeError("invalid owned environment did not fail cleanly before storage access")
         summary["invalid_owned_environment"] = {"exit": invalid.returncode, "database_absent": True}
         log = (output / "valkey.log").open("wb")

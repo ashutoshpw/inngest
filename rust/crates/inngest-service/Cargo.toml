@@ -4,12 +4,18 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
+autobins = false
+
+[[bin]]
+name = "inngest"
+path = "src/main.rs"
 
 [dependencies]
 sdk-transport = { path = "../sdk-transport" }
 native-step-state = { path = "../native-step-state" }
 axum = "=0.8.9"
 base64 = "=0.22.1"
+clap = { version = "=4.6.7", features = ["derive"] }
 # parser_pratt: the default ANTLR parser overflows a worker stack on a few
 # levels of nesting.
 cel = { version = "=0.16.1", default-features = false, features = ["chrono", "json", "parser_pratt", "regex"] }
@@ -21,6 +27,7 @@ redis = { version = "=1.8.0", default-features = false, features = ["script", "t
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value", "unbounded_depth"] }
 serde_stacker = "=0.1.14"
+serde_yaml = "=0.9.34"
 sha2 = "=0.10.9"
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "sqlite"] }
 subtle = "=2.6.1"

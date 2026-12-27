@@ -17,7 +17,8 @@ import urllib.error
 import urllib.request
 
 
-SIGNING_KEY = "signkey-m1-live-smoke"
+SIGNING_KEY = "0123456789abcdef0123456789abcdef"
+EVENT_KEY = "m1-live-smoke-event-key"
 VALKEY_PASSWORD = "m1-live-smoke-valkey-password"
 EXPECTED_STEP_URI = "http://localhost:3000/api/inngest"
 EXPECTED_FUNCTION_ID = "1717c08e-8f84-5587-b94b-8d26bda4bf3c"
@@ -153,12 +154,16 @@ def main() -> None:
     def start_service() -> subprocess.Popen[bytes]:
         log = (temp_dir / f"service-{len(service_logs)}.log").open("wb")
         service_logs.append(log)
-        env = {key: value for key, value in os.environ.items() if not key.startswith("INGEST_")}
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("INGEST_", "INNGEST_"))
+        }
         env.update(
             {
                 "INGEST_LISTEN_ADDR": f"127.0.0.1:{service_port}",
                 "INGEST_SQLITE_PATH": str(temp_dir / "m1.sqlite"),
                 "INGEST_SIGNING_KEY": SIGNING_KEY,
+                "INGEST_EVENT_KEYS": EVENT_KEY,
                 "INGEST_VALKEY_HOST": "127.0.0.1",
                 "INGEST_VALKEY_PORT": str(valkey_port),
                 "INGEST_VALKEY_PASSWORD": VALKEY_PASSWORD,
@@ -167,7 +172,7 @@ def main() -> None:
             }
         )
         return subprocess.Popen(
-            [str(args.service_bin)], env=env, stdout=log, stderr=subprocess.STDOUT
+            [str(args.service_bin), "start"], env=env, stdout=log, stderr=subprocess.STDOUT
         )
 
     try:
@@ -241,10 +246,10 @@ def main() -> None:
             "/e/test-key",
             {"name": "test/event", "data": {"id": "1"}},
         )
-        assert status == 503, f"event ingress without an event key returned {status}: {raw!r}"
+        assert status == 401, f"event ingress with an unknown event key returned {status}: {raw!r}"
         error = json.loads(raw)
-        assert error["status"] == 503
-        assert error["error"] == "Event keys are required to process events securely"
+        assert error["status"] == 401
+        assert error["error"] == "Event key not found"
         after = {
             name: db.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
             for name in counts
@@ -265,7 +270,7 @@ def main() -> None:
                     "registration_readback_after_restart": True,
                     "step_uri": EXPECTED_STEP_URI,
                     "function_id": EXPECTED_FUNCTION_ID,
-                    "unsupported_event_status": status,
+                    "unknown_event_key_status": status,
                     "database_counts_unchanged": counts == after,
                     "service_exit_codes": service_exit_codes,
                 },

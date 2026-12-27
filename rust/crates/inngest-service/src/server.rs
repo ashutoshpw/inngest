@@ -16,7 +16,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::{
     AppState, REGISTRATION_BODY_LIMIT, accept_event, intake, invoke_api, readback, readiness,
-    rest_api, run_limit_api, run_status, sdk_api, signals, sync,
+    rest_api, run_limit_api, run_status, sdk_api, signals, sync, test_api,
 };
 
 /// Go `headers.HeaderKeyServerKind`.
@@ -63,6 +63,11 @@ impl AppState {
                 require_signing_key,
             ));
         let server_kind = HeaderValue::from_static(self.server_kind.as_str());
+        let test_api = if test_api::enabled() {
+            test_api::routes()
+        } else {
+            Router::new()
+        };
         Router::new()
             .route("/health", get(health))
             .route("/ready", get(readiness))
@@ -75,6 +80,7 @@ impl AppState {
                 post(invoke_api::invoke).layer(DefaultBodyLimit::max(intake::MAX_EVENT_BODY_BYTES)),
             )
             .merge(signed)
+            .merge(test_api)
             .fallback(not_found)
             .layer(DefaultBodyLimit::max(REGISTRATION_BODY_LIMIT))
             .layer(middleware::map_response(move |mut response: Response| {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Event-to-result smoke test: real TypeScript SDK app against the Rust service.
+"""Event-to-result smoke test: real TypeScript SDK app against the Rust CLI.
 
-Starts an authenticated Valkey, the Rust inngest-service and the Node app in
+Starts an authenticated Valkey, `inngest start` and `inngest dev`, and the Node app in
 app.mjs, registers through the SDK's normal PUT flow, sends events, polls
 GET /native/v1/runs/{run_id} until terminal and asserts the outcome.
 """
@@ -26,6 +26,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 RUST_DIR = HERE.parent.parent
 VALKEY_DEFAULT = pathlib.Path.home() / ".cache/valkey-8.0.11/source/src/valkey-server"
 SIGNING_KEY = "signkey-test-0123456789abcdef0123456789abcdef"
+SERVICE_SIGNING_KEY = "0123456789abcdef0123456789abcdef"
 EVENT_KEY = "e2e-event-key"
 VALKEY_PASSWORD = "ts-sdk-e2e-valkey-password"
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -84,9 +85,9 @@ def ulid(blob: bytes) -> str:
 
 def build_service() -> pathlib.Path:
     cmd = ["flock", "/tmp/inngest-rust-core-01-cargo.lock", "cargo", "+1.94.0", "build",
-           "--offline", "-p", "inngest-service", "--bin", "inngest-service"]
+           "--offline", "-p", "inngest-service", "--bin", "inngest"]
     subprocess.run(cmd, cwd=RUST_DIR, check=True)
-    return RUST_DIR / "target/debug/inngest-service"
+    return RUST_DIR / "target/debug/inngest"
 
 
 def slept_at_least_1s(output: object) -> bool:
@@ -211,14 +212,14 @@ def main() -> int:
         env.update({
             "INGEST_LISTEN_ADDR": f"127.0.0.1:{sport}",
             "INGEST_SQLITE_PATH": str(tmp / "e2e.sqlite"),
-            "INGEST_SIGNING_KEY": SIGNING_KEY,
+            "INGEST_SIGNING_KEY": SERVICE_SIGNING_KEY,
             "INGEST_EVENT_KEYS": EVENT_KEY,
             "INGEST_VALKEY_HOST": "127.0.0.1",
             "INGEST_VALKEY_PORT": str(vport),
             "INGEST_VALKEY_PASSWORD": VALKEY_PASSWORD,
             "RUST_LOG": "info",
         })
-        spawn([str(service_bin)], "service", env)
+        spawn([str(service_bin), "start"], "service", env)
         wait_for(lambda: http("GET", f"{svc}/ready")[0] == 200, "service ready", 15)
 
         node_env = {k: v for k, v in os.environ.items() if not k.startswith(("INGEST_", "INNGEST_"))}
@@ -759,7 +760,7 @@ def main() -> int:
                 # Its own database: the two servers must not share a queue.
                 "INGEST_REDIS_URI": f"redis://:{VALKEY_PASSWORD}@127.0.0.1:{vport}/1",
             })
-            spawn([str(service_bin)], "dev-service", dev_env)
+            spawn([str(service_bin), "dev"], "dev-service", dev_env)
             wait_for(lambda: http("GET", f"{dev}/ready")[0] == 200, "dev service ready", 15)
             dev_node_env = {k: v for k, v in node_env.items() if not k.startswith("INNGEST_")}
             dev_node_env.update({

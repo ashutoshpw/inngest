@@ -29,9 +29,9 @@ and 7/42 files passing. The run took about 17 minutes. First blockers were 46
 GraphQL 404s, six `/test/reset` 404s, three Connect/realtime/AIGateway gaps,
 and five reproducible runtime gaps. R111–R115 record those runtime gaps.
 
-Re-run the same command against the real Rust `inngest dev` binary once R022
-lands. The stand-in run establishes that the harness works and the failures are
-reported per test; it is not acceptance against the final CLI.
+The R022 `inngest` binary now builds, but the baseline has not yet been rerun
+through it. The stand-in run establishes that the harness works and the
+failures are reported per test; it is not acceptance against the real CLI.
 
 ## Harness design
 
