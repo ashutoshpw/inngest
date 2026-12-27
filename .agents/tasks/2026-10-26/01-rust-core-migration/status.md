@@ -607,3 +607,42 @@ full-workspace run. The same run passed fmt and strict full-workspace clippy.
 R037 remains partial. The service still uses `native_pauses`; this change does
 not switch worker matching or resume transactions. Pause timeout queue items
 remain R036, and pause block storage remains R038.
+
+## 2026-12-27: R065 GraphQL apps/functions and R111 seeded retries
+
+**R065 GraphQL apps/functions — accepted slice.** `graphql.rs` serves signed
+GET/POST requests at `/v0/gql` and the public playground at `/v0`. The schema
+implements Go's `Query`, `App`, `Function`, `AppMethod`, `AppsFilterV1`, and
+`FunctionQuery` fields for app/function reads. Its SDL test compares those
+implemented fields with the Go schema. Queries use SQLite and preserve Go's
+app ID ordering, archived-app lookup by ID, active-function lookup by slug
+(including an archived parent app), and `App.functions` behavior (active
+children remain visible for an archived parent). The HTTP boundary limits POST
+bodies to 1 MiB and GraphQL query depth/complexity to 8/256.
+
+Verification: GraphQL integration tests pass 2/2, including auth, query shape,
+filters, archived app/function behavior, GET and playground routes, plus body
+limits. The schema SDL test and `cargo +1.94.0 fmt --all -- --check` pass; an
+offline binary build completed. This is the app/function query slice only;
+mutations and invoke are R066, and event, run and trace queries are R067–R069.
+
+**R111 seeded retries — done.** Go's `TestSendIdempotentRetry` forwards the
+same seeded request twice. The SQLite events table allows duplicate rows for
+the same BLOB16 internal ID, so requiring exactly one associated event row
+rejected a valid replay before the queued function could reach the SDK. The
+source check now streams candidates constrained by the pinned event identity
+and timestamp, then requires at least one row whose JSON data and user match
+the retained schedule source. A conflicting retry row can coexist, but cannot
+replace the pinned source; missing associations and all-mismatched candidates
+still fail closed. Candidate rows are streamed so replay count does not grow
+memory use.
+
+Verification: `cargo +1.94.0 fmt --all -- --check` passes. Focused Rust
+integrity tests pass for exact replay, mismatched and missing rows, malformed
+source rejection, and more than 32 replay candidates with the matching row
+both before and after conflicting rows. The real-binary Go e2e
+`TestSendIdempotentRetry` passes 1/1 in 5.08 seconds; results are in
+`rust/target/go_e2e/r111-stream-final/`. The Go test itself replays identical
+event bodies; the additional Rust regression changes data under a seeded ID to
+verify that row order cannot substitute a conflicting payload for the event
+already pinned to the run.
