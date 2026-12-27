@@ -32,5 +32,6 @@ Capture a paginated snapshot, group PRs by dependency and behavior, and use inde
 
 ## References
 
+- [Complete PR list](references/open-pr-list.md) — all 232 PRs from the first paginated snapshot.
 - [Initial inventory](references/initial-inventory.md) — paginated snapshot and first merge candidates.
 - [Status](status.md) — current audit and cleanup progress.

@@ -4,6 +4,8 @@
 **Scope:** all open PRs returned by three paginated reads; drafts and stacked PRs included.
 **Total:** 232. The tool's list summary previously reported 78 passing checks, 123 failing, 42 drafts, 33 approved, and 14 non-main base branches; these categories overlap.
 
+See [open-pr-list.md](open-pr-list.md) for all 232 rows, including author, branches, draft status, review decision, summarized checks, and update time.
+
 ## First candidates requiring source review
 
 The following 12 are currently non-draft, approved, and marked passing. This is only an intake filter, not a merge verdict.
