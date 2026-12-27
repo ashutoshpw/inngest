@@ -63,6 +63,7 @@ pub struct OwnedSdkProposal {
     request_id: String,
     attempt: u32,
     max_attempts: u32,
+    started_at_ms: i64,
     pub(super) _invocation: SdkInvocationGuard,
 }
 impl OwnedSdkProposal {
@@ -247,6 +248,7 @@ struct HttpPermit {
     authority: HttpAuthority,
     facts: TrustedRunFacts,
     snapshot: SdkSnapshot,
+    started_at_ms: i64,
 }
 struct SdkSnapshot {
     events: Vec<Vec<u8>>,
@@ -284,6 +286,7 @@ impl EffectDispatcher {
                 let OwnedSdkProposal {
                     response,
                     owner,
+                    started_at_ms,
                     mut _invocation,
                     ..
                 } = proposal;
@@ -333,16 +336,139 @@ impl EffectDispatcher {
                 }
                 let snapshot = state.sdk_snapshot(&facts, &authority.owner).await?;
                 let authority = state.http_authority(authority.owner).await?;
+                let now_ms = system_now_ms();
                 let sleep_until = match &response.disposition {
-                    sdk_response::SdkDisposition::Sleep(opcode) => Some(sleep_wake_ms(opcode)?),
+                    sdk_response::SdkDisposition::Sleep(opcode) => {
+                        Some(sleep_wake_ms_at(opcode, now_ms)?)
+                    }
                     _ => None,
                 };
-                let hold_until = match &response.disposition {
+                let wait_for_event = match &response.disposition {
+                    sdk_response::SdkDisposition::WaitForEvent(opcode) => Some(
+                        opcode
+                            .wait_for_event(now_ms)
+                            .map_err(|_| DispatchError::Invariant)?,
+                    ),
+                    _ => None,
+                };
+                let wait_for_signal = match &response.disposition {
+                    sdk_response::SdkDisposition::WaitForSignal(opcode) => Some(
+                        opcode
+                            .wait_for_signal(now_ms)
+                            .map_err(|_| DispatchError::Invariant)?,
+                    ),
+                    _ => None,
+                };
+                let identity = facts.retained.source.identity();
+                let trace_identity = crate::run_trace::RunIdentity {
+                    run_id: identity.run_id.clone(),
+                    account_id: identity.account_id.clone(),
+                    workspace_id: identity.env_id.clone(),
+                    app_id: identity.app_id.clone(),
+                    function_id: identity.function_id.clone(),
+                };
+                let trace_name = opcode.display_name.as_deref().unwrap_or(&opcode.name);
+                let trace_write = match &response.disposition {
+                    sdk_response::SdkDisposition::StepRun(opcode) => {
+                        crate::run_trace::record_step(
+                            &state.pool,
+                            &trace_identity,
+                            &opcode.id,
+                            trace_name,
+                            snapshot.attempt,
+                            started_at_ms,
+                            now_ms,
+                            opcode.data.as_ref().map(|data| data.get()),
+                        )
+                        .await
+                    }
+                    sdk_response::SdkDisposition::Sleep(opcode) => {
+                        let Some(sleep_until_ms) = sleep_until else {
+                            return Err(DispatchError::Invariant);
+                        };
+                        crate::run_trace::record_waiting_step(
+                            &state.pool,
+                            &trace_identity,
+                            &opcode.id,
+                            trace_name,
+                            snapshot.attempt,
+                            now_ms,
+                            crate::run_trace::WaitingStep::Sleep {
+                                sleep_until_ms,
+                            },
+                        )
+                        .await
+                    }
                     sdk_response::SdkDisposition::WaitForEvent(opcode) => {
-                        Some(state.create_pause(opcode, &facts, &snapshot).await?)
+                        let Some(wait) = wait_for_event.as_ref() else {
+                            return Err(DispatchError::Invariant);
+                        };
+                        crate::run_trace::record_waiting_step(
+                            &state.pool,
+                            &trace_identity,
+                            &opcode.id,
+                            trace_name,
+                            snapshot.attempt,
+                            now_ms,
+                            crate::run_trace::WaitingStep::WaitForEvent {
+                                event_name: &wait.event,
+                                expression: wait.expression.as_deref(),
+                                timeout_ms: wait.expires_at_ms,
+                            },
+                        )
+                        .await
                     }
                     sdk_response::SdkDisposition::WaitForSignal(opcode) => {
-                        Some(state.create_signal(opcode, &facts, &snapshot).await?)
+                        let Some(wait) = wait_for_signal.as_ref() else {
+                            return Err(DispatchError::Invariant);
+                        };
+                        crate::run_trace::record_waiting_step(
+                            &state.pool,
+                            &trace_identity,
+                            &opcode.id,
+                            trace_name,
+                            snapshot.attempt,
+                            now_ms,
+                            crate::run_trace::WaitingStep::WaitForSignal {
+                                signal: &wait.signal,
+                                timeout_ms: wait.expires_at_ms,
+                            },
+                        )
+                        .await
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(error) = trace_write {
+                    eprintln!(
+                        "inngest-service: run {} step {}: persist trace before continuation: {error}",
+                        identity.run_id, opcode.id
+                    );
+                    return Err(DispatchError::Trace);
+                }
+                let hold_until = match &response.disposition {
+                    sdk_response::SdkDisposition::WaitForEvent(opcode) => {
+                        Some(
+                            state
+                                .create_pause(
+                                    opcode,
+                                    &facts,
+                                    &snapshot,
+                                    wait_for_event.clone().ok_or(DispatchError::Invariant)?,
+                                )
+                                .await?,
+                        )
+                    }
+                    sdk_response::SdkDisposition::WaitForSignal(opcode) => {
+                        Some(
+                            state
+                                .create_signal(
+                                    opcode,
+                                    &facts,
+                                    &snapshot,
+                                    wait_for_signal.clone().ok_or(DispatchError::Invariant)?,
+                                )
+                                .await?,
+                        )
                     }
                     sdk_response::SdkDisposition::InvokeFunction(opcode) => {
                         Some(state.create_invoke(opcode, &facts, &snapshot).await?)
@@ -456,6 +582,51 @@ impl EffectDispatcher {
                 let result = state
                     .arm_continue(prepared, &facts, &mut _invocation)
                     .await?;
+                if matches!(&result, OperationDispatchResult::Confirmed { .. }) {
+                    if let sdk_response::SdkDisposition::StepRun(opcode) = &response.disposition
+                        && let Err(error) = crate::run_trace::finish_step(
+                            &state.pool,
+                            &identity.run_id,
+                            &opcode.id,
+                            snapshot.attempt,
+                            now_ms,
+                        )
+                        .await
+                    {
+                        eprintln!(
+                            "inngest-service: run {} step {}: finish confirmed trace: {error}",
+                            identity.run_id, opcode.id
+                        );
+                    }
+                    let saved_step_ids = snapshot.actions.keys().cloned().collect::<Vec<_>>();
+                    state
+                        .finish_completed_sleep_spans(
+                            &identity.run_id,
+                            &saved_step_ids,
+                            now_ms,
+                        )
+                        .await;
+                    let waiting_step = match &response.disposition {
+                        sdk_response::SdkDisposition::Sleep(opcode)
+                        | sdk_response::SdkDisposition::WaitForEvent(opcode)
+                        | sdk_response::SdkDisposition::WaitForSignal(opcode) => Some(&opcode.id),
+                        _ => None,
+                    };
+                    if let Some(step_id) = waiting_step
+                        && let Err(error) = crate::run_trace::mark_step_waiting(
+                            &state.pool,
+                            &identity.run_id,
+                            step_id,
+                            snapshot.attempt,
+                        )
+                        .await
+                    {
+                        eprintln!(
+                            "inngest-service: run {} step {}: mark trace waiting: {error}",
+                            identity.run_id, step_id
+                        );
+                    }
+                }
                 Ok(result)
             })
         })
@@ -608,7 +779,26 @@ impl EffectDispatcher {
                     &prepared,
                     successor_reader_size,
                 )?;
-                state.arm_continue(prepared, &facts, &mut invocation).await
+                let result = state
+                    .arm_continue(prepared, &facts, &mut invocation)
+                    .await?;
+                if matches!(&result, OperationDispatchResult::Confirmed { .. })
+                    && let Err(error) = crate::run_trace::finish_held_step(
+                        &state.pool,
+                        authority.owner.run_id(),
+                        &step_id,
+                        snapshot.attempt,
+                        system_now_ms(),
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "inngest-service: run {} step {}: finish held trace: {error}",
+                        authority.owner.run_id(),
+                        step_id
+                    );
+                }
+                Ok(result)
             })
         })
         .await
@@ -753,6 +943,7 @@ impl EffectDispatcher {
             mut authority,
             facts,
             snapshot,
+            started_at_ms,
         } = permit;
         let function_id = &facts.retained.source.identity().function_id;
         let step_limit = self.run_limits.step_limit(function_id).await;
@@ -968,6 +1159,7 @@ impl EffectDispatcher {
                     request_id: request_id.clone(),
                     attempt: snapshot.attempt,
                     max_attempts: snapshot.max_attempts,
+                    started_at_ms,
                     _invocation: authority.invocation,
                 }))
             }
@@ -1054,10 +1246,8 @@ impl State {
         opcode: &sdk_response::GeneratorOpcode,
         facts: &TrustedRunFacts,
         snapshot: &SdkSnapshot,
+        wait: sdk_transport::wait_for_event::WaitForEvent,
     ) -> Result<i64, DispatchError> {
-        let wait = opcode
-            .wait_for_event(system_now_ms())
-            .map_err(|_| DispatchError::Invariant)?;
         let identity = facts.retained.source.identity();
         let trigger_event = snapshot
             .events
@@ -1101,10 +1291,8 @@ impl State {
         opcode: &sdk_response::GeneratorOpcode,
         facts: &TrustedRunFacts,
         snapshot: &SdkSnapshot,
+        wait: sdk_transport::wait_for_signal::WaitForSignal,
     ) -> Result<i64, DispatchError> {
-        let wait = opcode
-            .wait_for_signal(system_now_ms())
-            .map_err(|_| DispatchError::Invariant)?;
         let identity = facts.retained.source.identity();
         let trigger_event = snapshot
             .events
@@ -1215,28 +1403,101 @@ impl State {
         invocation: &mut SdkInvocationGuard,
     ) -> Result<OperationDispatchResult, DispatchError> {
         use native_step_state::continuation::{PlanBatch, PlanStep, PlanWake};
+        enum PreparedWake {
+            Run,
+            Sleep(i64),
+            WaitForEvent(sdk_transport::wait_for_event::WaitForEvent),
+            WaitForSignal(sdk_transport::wait_for_signal::WaitForSignal),
+            Invoke,
+        }
         let authority = self.http_authority(owner).await?;
         let (facts, running) = self.http_facts(authority.owner.run_id()).await?;
         if !running {
             return Err(DispatchError::Closed);
         }
         let snapshot = self.sdk_snapshot(&facts, &authority.owner).await?;
-        let mut steps = Vec::with_capacity(ops.len());
+        let started_at_ms = system_now_ms();
+        let mut prepared_wakes = Vec::with_capacity(ops.len());
         for opcode in ops {
-            let wake = match opcode.op.as_str() {
-                "StepPlanned" => PlanWake::Run,
-                "Sleep" => PlanWake::SleepUntil(sleep_wake_ms(opcode)?),
-                "WaitForEvent" => {
-                    PlanWake::WaitUntil(self.create_pause(opcode, &facts, &snapshot).await?)
+            prepared_wakes.push(match opcode.op.as_str() {
+                "StepPlanned" => PreparedWake::Run,
+                "Sleep" => PreparedWake::Sleep(sleep_wake_ms_at(opcode, started_at_ms)?),
+                "WaitForEvent" => PreparedWake::WaitForEvent(
+                    opcode
+                        .wait_for_event(started_at_ms)
+                        .map_err(|_| DispatchError::Invariant)?,
+                ),
+                "WaitForSignal" => PreparedWake::WaitForSignal(
+                    opcode
+                        .wait_for_signal(started_at_ms)
+                        .map_err(|_| DispatchError::Invariant)?,
+                ),
+                "InvokeFunction" => PreparedWake::Invoke,
+                _ => return Err(DispatchError::Invariant),
+            });
+        }
+        let identity = facts.retained.source.identity();
+        let trace_identity = crate::run_trace::RunIdentity {
+            run_id: identity.run_id.clone(),
+            account_id: identity.account_id.clone(),
+            workspace_id: identity.env_id.clone(),
+            app_id: identity.app_id.clone(),
+            function_id: identity.function_id.clone(),
+        };
+        for (opcode, wake) in ops.iter().zip(&prepared_wakes) {
+            let trace_name = opcode.display_name.as_deref().unwrap_or(&opcode.name);
+            let waiting_step = match wake {
+                PreparedWake::Sleep(sleep_until_ms) => Some(crate::run_trace::WaitingStep::Sleep {
+                    sleep_until_ms: *sleep_until_ms,
+                }),
+                PreparedWake::WaitForEvent(wait) => {
+                    Some(crate::run_trace::WaitingStep::WaitForEvent {
+                        event_name: &wait.event,
+                        expression: wait.expression.as_deref(),
+                        timeout_ms: wait.expires_at_ms,
+                    })
                 }
-                "WaitForSignal" => {
-                    PlanWake::WaitUntil(self.create_signal(opcode, &facts, &snapshot).await?)
+                PreparedWake::WaitForSignal(wait) => {
+                    Some(crate::run_trace::WaitingStep::WaitForSignal {
+                        signal: &wait.signal,
+                        timeout_ms: wait.expires_at_ms,
+                    })
                 }
-                // A parked invoke waits like a parked waitForEvent.
-                "InvokeFunction" => {
+                PreparedWake::Run | PreparedWake::Invoke => None,
+            };
+            if let Some(waiting_step) = waiting_step
+                && let Err(error) = crate::run_trace::record_waiting_step(
+                    &self.pool,
+                    &trace_identity,
+                    &opcode.id,
+                    trace_name,
+                    snapshot.attempt,
+                    started_at_ms,
+                    waiting_step,
+                )
+                .await
+            {
+                eprintln!(
+                    "inngest-service: run {} step {}: persist trace before continuation: {error}",
+                    identity.run_id, opcode.id
+                );
+                return Err(DispatchError::Trace);
+            }
+        }
+        let mut steps = Vec::with_capacity(ops.len());
+        for (opcode, prepared_wake) in ops.iter().zip(prepared_wakes) {
+            let wake = match prepared_wake {
+                PreparedWake::Run => PlanWake::Run,
+                PreparedWake::Sleep(until) => PlanWake::SleepUntil(until),
+                PreparedWake::WaitForEvent(wait) => {
+                    PlanWake::WaitUntil(self.create_pause(opcode, &facts, &snapshot, wait).await?)
+                }
+                PreparedWake::WaitForSignal(wait) => {
+                    PlanWake::WaitUntil(self.create_signal(opcode, &facts, &snapshot, wait).await?)
+                }
+                PreparedWake::Invoke => {
                     PlanWake::WaitUntil(self.create_invoke(opcode, &facts, &snapshot).await?)
                 }
-                _ => return Err(DispatchError::Invariant),
             };
             steps.push(PlanStep {
                 id: &opcode.id,
@@ -1256,7 +1517,48 @@ impl State {
             )
             .await;
         let prepared = self.preparation(prepared)?.ok_or(DispatchError::Closed)?;
-        self.arm_continue(prepared, &facts, invocation).await
+        for opcode in ops.iter().filter(|opcode| opcode.op == "StepPlanned") {
+            let trace_name = opcode.display_name.as_deref().unwrap_or(&opcode.name);
+            if let Err(error) = crate::run_trace::record_step_planned(
+                &self.pool,
+                &trace_identity,
+                &opcode.id,
+                trace_name,
+                started_at_ms,
+            )
+            .await
+            {
+                eprintln!(
+                    "inngest-service: run {} step {}: persist planned trace before continuation: {error}",
+                    identity.run_id, opcode.id
+                );
+                return Err(DispatchError::Trace);
+            }
+        }
+        let result = self.arm_continue(prepared, &facts, invocation).await?;
+        if matches!(&result, OperationDispatchResult::Confirmed { .. }) {
+            for opcode in ops.iter().filter(|opcode| {
+                matches!(
+                    opcode.op.as_str(),
+                    "Sleep" | "WaitForEvent" | "WaitForSignal"
+                )
+            }) {
+                if let Err(error) = crate::run_trace::mark_step_waiting(
+                    &self.pool,
+                    &identity.run_id,
+                    &opcode.id,
+                    snapshot.attempt,
+                )
+                .await
+                {
+                    eprintln!(
+                        "inngest-service: run {} step {}: mark trace waiting: {error}",
+                        identity.run_id, opcode.id
+                    );
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub(super) async fn http_facts(
@@ -1322,10 +1624,83 @@ impl State {
             closed: self.policy.closed.clone(),
         })
     }
+
+    /// Finish saved Sleep spans once their handler has started. The action map
+    /// contains the null placeholder as soon as the timer is scheduled, so an
+    /// unclaimed queue item must keep the span waiting. A valid lease proves a
+    /// worker claimed the wake and started its handler.
+    async fn finish_completed_sleep_spans(
+        &mut self,
+        run_id: &str,
+        saved_step_ids: &[String],
+        ended_at_ms: i64,
+    ) {
+        if saved_step_ids.is_empty() {
+            return;
+        }
+        let unclaimed_sleep_steps = match self.sdk_state.as_mut() {
+            Some(connection) => {
+                match crate::sdk_api::unclaimed_sleep_steps_in(connection, run_id).await {
+                    Ok(steps) => steps,
+                    Err(error) => {
+                        eprintln!(
+                            "inngest-service: run {run_id}: read live sleep items for trace recovery: {error}"
+                        );
+                        return;
+                    }
+                }
+            }
+            None => {
+                eprintln!(
+                    "inngest-service: run {run_id}: Valkey reader unavailable for sleep trace recovery"
+                );
+                return;
+            }
+        };
+        let completed_step_ids =
+            crate::sdk_api::sleep_spans_ready_to_finish(saved_step_ids, &unclaimed_sleep_steps);
+        if completed_step_ids.is_empty() {
+            return;
+        }
+        if let Err(error) = crate::run_trace::finish_saved_sleep_steps(
+            &self.pool,
+            run_id,
+            &completed_step_ids,
+            ended_at_ms,
+        )
+        .await
+        {
+            eprintln!("inngest-service: run {run_id}: finish completed sleep trace spans: {error}");
+        }
+    }
+
     async fn http_permit(&mut self, owner: ObservedOwner) -> Result<HttpPermit, DispatchError> {
         let authority = self.http_authority(owner).await?;
         let (facts, _) = self.http_facts(authority.owner.run_id()).await?;
         let snapshot = self.sdk_snapshot(&facts, &authority.owner).await?;
+        let identity = facts.retained.source.identity();
+        let trace_identity = crate::run_trace::RunIdentity {
+            run_id: identity.run_id.clone(),
+            account_id: identity.account_id.clone(),
+            workspace_id: identity.env_id.clone(),
+            app_id: identity.app_id.clone(),
+            function_id: identity.function_id.clone(),
+        };
+        let started_at_ms = self.time().await?;
+        crate::run_trace::start_run(
+            &self.pool,
+            &trace_identity,
+            facts.retained.source.scheduled_at_ms(),
+            started_at_ms,
+        )
+        .await
+        .map_err(|_| DispatchError::Trace)?;
+        let saved_step_ids = snapshot.actions.keys().cloned().collect::<Vec<_>>();
+        crate::run_trace::finish_saved_step_spans(&self.pool, &identity.run_id, &saved_step_ids)
+            .await
+            .map_err(|_| DispatchError::Trace)?;
+        self.finish_completed_sleep_spans(&identity.run_id, &saved_step_ids, started_at_ms)
+            .await;
         // All bounded data reads and validation share this mutex. Reauthorize
         // after loading, and reload SQL lifecycle/source under its own snapshot.
         let fresh = self.http_authority(authority.owner).await?;
@@ -1336,6 +1711,7 @@ impl State {
             authority: fresh,
             facts,
             snapshot,
+            started_at_ms,
         })
     }
     async fn sdk_snapshot(
@@ -1733,8 +2109,10 @@ fn validate_prospective_replay(
     Ok(())
 }
 /// Go: handleGeneratorSleep's wake time.
-fn sleep_wake_ms(opcode: &sdk_response::GeneratorOpcode) -> Result<i64, DispatchError> {
-    let now_ms = system_now_ms();
+fn sleep_wake_ms_at(
+    opcode: &sdk_response::GeneratorOpcode,
+    now_ms: i64,
+) -> Result<i64, DispatchError> {
     let duration = opcode
         .sleep_duration(now_ms)
         .map_err(|_| DispatchError::Invariant)?;

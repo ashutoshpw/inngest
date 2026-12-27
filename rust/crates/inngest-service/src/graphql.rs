@@ -1,7 +1,7 @@
 //! The first slice of Go's `pkg/coreapi` GraphQL API: app and function reads.
 use async_graphql::{
-    Context, EmptyMutation, EmptySubscription, Enum, Error, ID, InputObject, Object, Request,
-    Schema,
+    Context, EmptyMutation, EmptySubscription, Enum, Error, ID, InputObject, InputValueError,
+    InputValueResult, Object, Request, Scalar, ScalarType, Schema, Union,
     http::{GraphQLPlaygroundConfig, parse_query_string, playground_source},
 };
 use axum::{
@@ -10,6 +10,8 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{Html, IntoResponse, Response as HttpResponse},
 };
+use base64::Engine as _;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 use ulid::Ulid;
 use uuid::Uuid;
@@ -176,6 +178,70 @@ impl QueryRoot {
             output,
         }))
     }
+
+    async fn run(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "runID")] run_id: String,
+    ) -> async_graphql::Result<Option<FunctionRunV2>> {
+        load_run(ctx.data::<SqlitePool>()?, &run_id).await
+    }
+
+    async fn run_trace(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "runID")] run_id: String,
+    ) -> async_graphql::Result<RunTraceSpan> {
+        let run = load_run(ctx.data::<SqlitePool>()?, &run_id)
+            .await?
+            .ok_or_else(|| Error::new("function run not found"))?;
+        run.trace.ok_or_else(|| Error::new("run trace not found"))
+    }
+
+    #[graphql(name = "runTraceSpanOutputByID")]
+    async fn run_trace_span_output_by_id(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "outputID")] output_id: String,
+    ) -> async_graphql::Result<RunTraceSpanOutput> {
+        let identifier = decode_span_output_id(&output_id)?;
+        let parsed_run_id = Ulid::from_string(&identifier.run_id)
+            .map_err(|error| Error::new(format!("invalid span identifier run ID: {error}")))?;
+        let db = ctx.data::<SqlitePool>()?;
+        let row = sqlx::query(
+            "SELECT CAST(output AS TEXT) AS output, CAST(input AS TEXT) AS input FROM spans
+             WHERE run_id = ? AND span_id = ? AND trace_id = ? LIMIT 1",
+        )
+        .bind(parsed_run_id.to_string())
+        .bind(identifier.span_id)
+        .bind(identifier.trace_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| Error::new("span output not found"))?;
+        let output: Option<String> = row.try_get("output")?;
+        let input: Option<String> = row.try_get("input")?;
+        let (data, error) = output
+            .map(|output| decode_stored_span_output(&output))
+            .transpose()?
+            .unwrap_or((None, None));
+        Ok(RunTraceSpanOutput {
+            input: input.map(GraphqlBytes),
+            data: data.map(GraphqlBytes),
+            error,
+        })
+    }
+
+    #[graphql(name = "runTrigger")]
+    async fn run_trigger(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "runID")] run_id: String,
+    ) -> async_graphql::Result<RunTraceTrigger> {
+        let run_id = Ulid::from_string(&run_id)
+            .map_err(|error| Error::new(format!("invalid run ID: {error}")))?
+            .to_string();
+        load_run_trigger(ctx.data::<SqlitePool>()?, &run_id).await
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Enum)]
@@ -274,6 +340,503 @@ struct FunctionRun {
     output: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct SpanOutputIdentifier {
+    #[serde(rename = "sid")]
+    span_id: String,
+    #[serde(rename = "rid")]
+    run_id: String,
+    #[serde(rename = "tid")]
+    trace_id: String,
+    #[serde(rename = "preview")]
+    preview: Option<bool>,
+}
+
+struct RunTraceSpanOutput {
+    input: Option<GraphqlBytes>,
+    data: Option<GraphqlBytes>,
+    error: Option<StepError>,
+}
+
+struct RunTraceTrigger {
+    event_name: Option<String>,
+    ids: Vec<GraphqlUlid>,
+    payloads: Vec<GraphqlBytes>,
+    timestamp: GraphqlTime,
+    is_batch: bool,
+    batch_id: Option<GraphqlUlid>,
+    cron: Option<String>,
+}
+
+#[Object(name = "RunTraceTrigger")]
+impl RunTraceTrigger {
+    async fn event_name(&self) -> Option<&str> {
+        self.event_name.as_deref()
+    }
+
+    #[graphql(name = "IDs")]
+    async fn ids(&self) -> &[GraphqlUlid] {
+        &self.ids
+    }
+
+    async fn payloads(&self) -> &[GraphqlBytes] {
+        &self.payloads
+    }
+
+    async fn timestamp(&self) -> GraphqlTime {
+        self.timestamp.clone()
+    }
+
+    async fn is_batch(&self) -> bool {
+        self.is_batch
+    }
+
+    #[graphql(name = "batchID")]
+    async fn batch_id(&self) -> Option<GraphqlUlid> {
+        self.batch_id.clone()
+    }
+
+    async fn cron(&self) -> Option<&str> {
+        self.cron.as_deref()
+    }
+}
+
+#[Object(name = "RunTraceSpanOutput")]
+impl RunTraceSpanOutput {
+    async fn input(&self) -> Option<&GraphqlBytes> {
+        self.input.as_ref()
+    }
+
+    async fn data(&self) -> Option<&GraphqlBytes> {
+        self.data.as_ref()
+    }
+
+    async fn error(&self) -> Option<&StepError> {
+        self.error.as_ref()
+    }
+}
+
+struct StepError {
+    message: String,
+    name: Option<String>,
+    stack: Option<String>,
+}
+
+#[Object(name = "StepError")]
+impl StepError {
+    async fn message(&self) -> &str {
+        &self.message
+    }
+
+    async fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    async fn stack(&self) -> Option<&str> {
+        self.stack.as_deref()
+    }
+}
+
+#[derive(Clone)]
+struct GraphqlBytes(String);
+
+#[Scalar(name = "Bytes")]
+impl ScalarType for GraphqlBytes {
+    fn parse(value: async_graphql::Value) -> InputValueResult<Self> {
+        let async_graphql::Value::String(value) = value else {
+            return Err(InputValueError::expected_type(value));
+        };
+        Ok(Self(value))
+    }
+
+    fn to_value(&self) -> async_graphql::Value {
+        async_graphql::Value::String(self.0.clone())
+    }
+}
+
+fn decode_span_output_id(output_id: &str) -> async_graphql::Result<SpanOutputIdentifier> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(output_id)
+        .map_err(|error| Error::new(format!("error parsing span identifier: {error}")))?;
+    let identifier: SpanOutputIdentifier = serde_json::from_slice(&bytes)
+        .map_err(|error| Error::new(format!("error parsing span identifier: {error}")))?;
+    if identifier.span_id.is_empty()
+        || identifier.run_id.is_empty()
+        || identifier.trace_id.is_empty()
+        || identifier.preview != Some(true)
+    {
+        return Err(Error::new(
+            "error parsing span identifier: missing scoped preview fields",
+        ));
+    }
+    Ok(identifier)
+}
+
+fn decode_stored_span_output(
+    raw: &str,
+) -> async_graphql::Result<(Option<String>, Option<StepError>)> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Ok((Some(raw.to_owned()), None));
+    };
+    let Some(object) = value.as_object() else {
+        return Ok((Some(raw.to_owned()), None));
+    };
+    if object.contains_key("name") && object.contains_key("data") {
+        return Ok((Some(raw.to_owned()), None));
+    }
+    if let Some(error) = object.get("error") {
+        let message = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let name = error
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let stack = error
+            .get("stack")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| message.is_empty().then(|| error.to_string()));
+        return Ok((
+            None,
+            Some(StepError {
+                message,
+                name,
+                stack,
+            }),
+        ));
+    }
+    if let Some(data) = object.get("data") {
+        return serde_json::to_string(data)
+            .map(|data| (Some(data), None))
+            .map_err(|error| Error::new(format!("could not decode span output: {error}")));
+    }
+    Ok((Some(raw.to_owned()), None))
+}
+
+struct FunctionRunV2 {
+    id: GraphqlUlid,
+    trace_id: String,
+    queued_at: GraphqlTime,
+    started_at: Option<GraphqlTime>,
+    ended_at: Option<GraphqlTime>,
+    status: FunctionRunStatus,
+    is_batch: bool,
+    batch_created_at: Option<GraphqlTime>,
+    cron_schedule: Option<String>,
+    trace: Option<RunTraceSpan>,
+}
+
+#[Object(name = "FunctionRunV2")]
+impl FunctionRunV2 {
+    async fn id(&self) -> GraphqlUlid {
+        self.id.clone()
+    }
+
+    #[graphql(name = "traceID")]
+    async fn trace_id(&self) -> &str {
+        &self.trace_id
+    }
+
+    async fn queued_at(&self) -> GraphqlTime {
+        self.queued_at.clone()
+    }
+
+    async fn started_at(&self) -> Option<GraphqlTime> {
+        self.started_at.clone()
+    }
+
+    async fn ended_at(&self) -> Option<GraphqlTime> {
+        self.ended_at.clone()
+    }
+
+    async fn status(&self) -> FunctionRunStatus {
+        self.status
+    }
+
+    async fn is_batch(&self) -> bool {
+        self.is_batch
+    }
+
+    async fn batch_created_at(&self) -> Option<GraphqlTime> {
+        self.batch_created_at.clone()
+    }
+
+    async fn cron_schedule(&self) -> Option<&str> {
+        self.cron_schedule.as_deref()
+    }
+
+    async fn trace(&self) -> Option<&RunTraceSpan> {
+        self.trace.as_ref()
+    }
+}
+
+#[derive(Clone)]
+struct GraphqlTime(DateTime<Utc>);
+
+#[Scalar(name = "Time")]
+impl ScalarType for GraphqlTime {
+    fn parse(value: async_graphql::Value) -> InputValueResult<Self> {
+        let async_graphql::Value::String(value) = value else {
+            return Err(InputValueError::expected_type(value));
+        };
+        DateTime::parse_from_rfc3339(&value)
+            .map(|value| Self(value.with_timezone(&Utc)))
+            .map_err(|error| InputValueError::custom(error.to_string()))
+    }
+
+    fn to_value(&self) -> async_graphql::Value {
+        async_graphql::Value::String(self.0.to_rfc3339())
+    }
+}
+
+#[derive(Clone)]
+struct GraphqlUlid(String);
+
+#[Scalar(name = "ULID")]
+impl ScalarType for GraphqlUlid {
+    fn parse(value: async_graphql::Value) -> InputValueResult<Self> {
+        let async_graphql::Value::String(value) = value else {
+            return Err(InputValueError::expected_type(value));
+        };
+        Ulid::from_string(&value)
+            .map(|_| Self(value))
+            .map_err(|error| InputValueError::custom(error.to_string()))
+    }
+
+    fn to_value(&self) -> async_graphql::Value {
+        async_graphql::Value::String(self.0.clone())
+    }
+}
+
+struct RunTraceSpan {
+    run_id: GraphqlUlid,
+    span_id: String,
+    trace_id: String,
+    name: String,
+    status: RunTraceSpanStatus,
+    attempts: Option<i32>,
+    duration: Option<i32>,
+    output_id: Option<String>,
+    queued_at: GraphqlTime,
+    started_at: Option<GraphqlTime>,
+    ended_at: Option<GraphqlTime>,
+    step_op: Option<TraceStepOp>,
+    step_info: Option<TraceStepInfo>,
+    step_id: Option<String>,
+    parent_span_id: Option<String>,
+    is_root: bool,
+    children_spans: Vec<RunTraceSpan>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Enum)]
+enum RunTraceSpanStatus {
+    #[graphql(name = "FAILED")]
+    Failed,
+    #[graphql(name = "QUEUED")]
+    Queued,
+    #[graphql(name = "RUNNING")]
+    Running,
+    #[graphql(name = "COMPLETED")]
+    Completed,
+    #[graphql(name = "WAITING")]
+    Waiting,
+    #[graphql(name = "CANCELLED")]
+    Cancelled,
+    #[graphql(name = "SKIPPED")]
+    Skipped,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Enum)]
+#[graphql(name = "StepOp")]
+enum TraceStepOp {
+    #[graphql(name = "INVOKE")]
+    Invoke,
+    #[graphql(name = "RUN")]
+    Run,
+    #[graphql(name = "SLEEP")]
+    Sleep,
+    #[graphql(name = "WAIT_FOR_EVENT")]
+    WaitForEvent,
+    #[graphql(name = "AI_GATEWAY")]
+    AiGateway,
+    #[graphql(name = "WAIT_FOR_SIGNAL")]
+    WaitForSignal,
+}
+
+#[derive(Union)]
+#[graphql(name = "StepInfo")]
+enum TraceStepInfo {
+    Invoke(InvokeStepInfo),
+    Sleep(SleepStepInfo),
+    WaitForEvent(WaitForEventStepInfo),
+    WaitForSignal(WaitForSignalStepInfo),
+    Run(RunStepInfo),
+}
+
+struct InvokeStepInfo {
+    triggering_event_id: GraphqlUlid,
+    function_id: String,
+    timeout: GraphqlTime,
+    return_event_id: Option<GraphqlUlid>,
+    run_id: Option<GraphqlUlid>,
+    timed_out: Option<bool>,
+}
+#[Object(name = "InvokeStepInfo")]
+impl InvokeStepInfo {
+    #[graphql(name = "triggeringEventID")]
+    async fn triggering_event_id(&self) -> GraphqlUlid {
+        self.triggering_event_id.clone()
+    }
+    #[graphql(name = "functionID")]
+    async fn function_id(&self) -> &str {
+        &self.function_id
+    }
+    async fn timeout(&self) -> GraphqlTime {
+        self.timeout.clone()
+    }
+    #[graphql(name = "returnEventID")]
+    async fn return_event_id(&self) -> Option<GraphqlUlid> {
+        self.return_event_id.clone()
+    }
+    #[graphql(name = "runID")]
+    async fn run_id(&self) -> Option<GraphqlUlid> {
+        self.run_id.clone()
+    }
+    async fn timed_out(&self) -> Option<bool> {
+        self.timed_out
+    }
+}
+
+struct SleepStepInfo {
+    sleep_until: GraphqlTime,
+}
+#[Object(name = "SleepStepInfo")]
+impl SleepStepInfo {
+    async fn sleep_until(&self) -> GraphqlTime {
+        self.sleep_until.clone()
+    }
+}
+
+struct WaitForEventStepInfo {
+    event_name: String,
+    expression: Option<String>,
+    timeout: GraphqlTime,
+    found_event_id: Option<GraphqlUlid>,
+    timed_out: Option<bool>,
+}
+#[Object(name = "WaitForEventStepInfo")]
+impl WaitForEventStepInfo {
+    async fn event_name(&self) -> &str {
+        &self.event_name
+    }
+    async fn expression(&self) -> Option<&str> {
+        self.expression.as_deref()
+    }
+    async fn timeout(&self) -> GraphqlTime {
+        self.timeout.clone()
+    }
+    #[graphql(name = "foundEventID")]
+    async fn found_event_id(&self) -> Option<GraphqlUlid> {
+        self.found_event_id.clone()
+    }
+    async fn timed_out(&self) -> Option<bool> {
+        self.timed_out
+    }
+}
+
+struct WaitForSignalStepInfo {
+    signal: String,
+    timeout: GraphqlTime,
+    timed_out: Option<bool>,
+}
+#[Object(name = "WaitForSignalStepInfo")]
+impl WaitForSignalStepInfo {
+    async fn signal(&self) -> &str {
+        &self.signal
+    }
+    async fn timeout(&self) -> GraphqlTime {
+        self.timeout.clone()
+    }
+    async fn timed_out(&self) -> Option<bool> {
+        self.timed_out
+    }
+}
+
+struct RunStepInfo {
+    step_type: Option<String>,
+}
+#[Object(name = "RunStepInfo")]
+impl RunStepInfo {
+    #[graphql(name = "type")]
+    async fn step_type(&self) -> Option<&str> {
+        self.step_type.as_deref()
+    }
+}
+
+#[Object(name = "RunTraceSpan")]
+impl RunTraceSpan {
+    #[graphql(name = "runID")]
+    async fn run_id(&self) -> GraphqlUlid {
+        self.run_id.clone()
+    }
+    #[graphql(name = "spanID")]
+    async fn span_id(&self) -> &str {
+        &self.span_id
+    }
+    #[graphql(name = "traceID")]
+    async fn trace_id(&self) -> &str {
+        &self.trace_id
+    }
+    async fn name(&self) -> &str {
+        &self.name
+    }
+    async fn status(&self) -> RunTraceSpanStatus {
+        self.status
+    }
+    async fn attempts(&self) -> Option<i32> {
+        self.attempts
+    }
+    async fn duration(&self) -> Option<i32> {
+        self.duration
+    }
+    #[graphql(name = "outputID")]
+    async fn output_id(&self) -> Option<&str> {
+        self.output_id.as_deref()
+    }
+    async fn queued_at(&self) -> GraphqlTime {
+        self.queued_at.clone()
+    }
+    async fn started_at(&self) -> Option<GraphqlTime> {
+        self.started_at.clone()
+    }
+    async fn ended_at(&self) -> Option<GraphqlTime> {
+        self.ended_at.clone()
+    }
+    async fn step_op(&self) -> Option<TraceStepOp> {
+        self.step_op
+    }
+    async fn step_info(&self) -> Option<&TraceStepInfo> {
+        self.step_info.as_ref()
+    }
+    #[graphql(name = "stepID")]
+    async fn step_id(&self) -> Option<&str> {
+        self.step_id.as_deref()
+    }
+    #[graphql(name = "parentSpanID")]
+    async fn parent_span_id(&self) -> Option<&str> {
+        self.parent_span_id.as_deref()
+    }
+    async fn is_root(&self) -> bool {
+        self.is_root
+    }
+    async fn children_spans(&self) -> &[RunTraceSpan] {
+        &self.children_spans
+    }
+}
+
 #[Object]
 impl FunctionRun {
     async fn status(&self) -> Option<FunctionRunStatus> {
@@ -301,6 +864,484 @@ fn function_run_status(status: Option<&str>) -> async_graphql::Result<FunctionRu
             "unsupported function run status: {status}"
         ))),
     }
+}
+
+async fn load_run(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Option<FunctionRunV2>> {
+    let parsed = Ulid::from_string(run_id)
+        .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
+    let row = sqlx::query(
+        "SELECT run_id, trace_id, queued_at, started_at, ended_at, status,
+                batch_id, cron_schedule
+         FROM trace_runs WHERE run_id = ? LIMIT 1",
+    )
+    .bind(parsed.to_string())
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let stored_status: i64 = row.try_get("status")?;
+    let status = trace_run_status(stored_status)?;
+    let run_id: String = row.try_get("run_id")?;
+    let trace_id: Vec<u8> = row.try_get("trace_id")?;
+    let trace_id =
+        String::from_utf8(trace_id).map_err(|_| Error::new("run trace ID is not valid UTF-8"))?;
+    let queued_at = row.try_get::<i64, _>("queued_at")?;
+    let started_at = row.try_get::<i64, _>("started_at")?;
+    let ended_at = row.try_get::<i64, _>("ended_at")?;
+    let batch_id = row.try_get::<Option<Vec<u8>>, _>("batch_id")?;
+    let cron_schedule = row.try_get::<Option<String>, _>("cron_schedule")?;
+    let batch_created_at = batch_id.and_then(|bytes| {
+        <[u8; 16]>::try_from(bytes.as_slice())
+            .ok()
+            .map(Ulid::from_bytes)
+            .and_then(|id| {
+                i64::try_from(id.timestamp_ms())
+                    .ok()
+                    .and_then(DateTime::<Utc>::from_timestamp_millis)
+                    .map(GraphqlTime)
+            })
+    });
+    let trace = load_spans(db, &run_id, &trace_id).await?.into_iter().next();
+
+    let queued_at = GraphqlTime(time_from_ms(queued_at)?);
+    let started_at = if started_at > 0 {
+        Some(GraphqlTime(time_from_ms(started_at)?))
+    } else {
+        None
+    };
+    let ended_at = if ended_at > 0 {
+        Some(GraphqlTime(time_from_ms(ended_at)?))
+    } else {
+        None
+    };
+
+    Ok(Some(FunctionRunV2 {
+        id: GraphqlUlid(run_id),
+        trace_id,
+        queued_at,
+        started_at,
+        ended_at,
+        status,
+        is_batch: batch_created_at.is_some(),
+        batch_created_at,
+        cron_schedule,
+        trace,
+    }))
+}
+
+async fn load_run_trigger(db: &SqlitePool, run_id: &str) -> async_graphql::Result<RunTraceTrigger> {
+    let run = sqlx::query(
+        "SELECT trigger_ids, batch_id, cron_schedule FROM trace_runs WHERE run_id = ? LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| Error::new("function run not found"))?;
+    let raw_ids: Vec<u8> = run.try_get("trigger_ids")?;
+    let raw_ids = String::from_utf8(raw_ids)
+        .map_err(|error| Error::new(format!("run trigger IDs are not valid UTF-8: {error}")))?;
+    let ids = raw_ids
+        .split(',')
+        .filter_map(|raw| Ulid::from_string(raw).ok())
+        .collect::<Vec<_>>();
+    let batch_bytes: Option<Vec<u8>> = run.try_get("batch_id")?;
+    let batch_id = batch_bytes
+        .map(|bytes| {
+            <[u8; 16]>::try_from(bytes.as_slice())
+                .map(Ulid::from_bytes)
+                .map_err(|_| Error::new("run batch ID is not a valid ULID"))
+        })
+        .transpose()?;
+    let cron: Option<String> = run.try_get("cron_schedule")?;
+
+    let mut payloads = Vec::new();
+    let mut event_names = Vec::new();
+    let events = if ids.is_empty() {
+        Vec::new()
+    } else {
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT event_name, event_data, event_user, event_v, event_ts, event_id
+             FROM events WHERE internal_id IN (",
+        );
+        let mut values = query.separated(", ");
+        for id in &ids {
+            values.push_bind(id.to_bytes().to_vec());
+        }
+        values.push_unseparated(")");
+        query.build().fetch_all(db).await?
+    };
+    for event in events {
+        let name: String = event.try_get("event_name")?;
+        let data: String = event.try_get("event_data")?;
+        let user: String = event.try_get("event_user")?;
+        let event_data: serde_json::Value = serde_json::from_str(&data)
+            .map_err(|error| Error::new(format!("run trigger event data is invalid: {error}")))?;
+        let event_user: serde_json::Value = serde_json::from_str(&user)
+            .map_err(|error| Error::new(format!("run trigger event user is invalid: {error}")))?;
+        let timestamp: String = event.try_get("event_ts")?;
+        let timestamp_ms = parse_db_time(&timestamp)
+            .ok_or_else(|| Error::new("run trigger event has an invalid timestamp"))?
+            .timestamp_millis();
+        let external_id: String = event.try_get("event_id")?;
+        let version: Option<String> = event.try_get("event_v")?;
+        #[derive(serde::Serialize)]
+        struct TriggerPayload {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            id: Option<String>,
+            name: String,
+            data: serde_json::Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ts: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            v: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            user: Option<serde_json::Map<String, serde_json::Value>>,
+        }
+        let user = event_user
+            .as_object()
+            .filter(|user| !user.is_empty())
+            .cloned();
+        if !event_data.is_object() {
+            return Err(Error::new("run trigger event data is not an object"));
+        }
+        if !event_user.is_object() {
+            return Err(Error::new("run trigger event user is not an object"));
+        }
+        payloads.push(
+            serde_json::to_string(&TriggerPayload {
+                id: (!external_id.is_empty()).then_some(external_id),
+                name: name.clone(),
+                data: event_data,
+                ts: (timestamp_ms != 0).then_some(timestamp_ms),
+                v: version.filter(|version| !version.is_empty()),
+                user,
+            })
+            .map_err(|error| Error::new(format!("could not encode run trigger event: {error}")))?,
+        );
+        event_names.push(name);
+    }
+
+    let event_name = if cron.is_some() || event_names.is_empty() {
+        None
+    } else if batch_id.is_none() {
+        event_names.first().cloned()
+    } else {
+        let first = &event_names[0];
+        event_names
+            .iter()
+            .all(|name| name == first)
+            .then(|| first.clone())
+    };
+    let timestamp_ms = ids
+        .iter()
+        .map(|id| id.timestamp_ms())
+        .min()
+        .and_then(|ms| i64::try_from(ms).ok())
+        .unwrap_or(-62_135_596_800_000);
+
+    Ok(RunTraceTrigger {
+        event_name,
+        ids: ids
+            .into_iter()
+            .map(|id| GraphqlUlid(id.to_string()))
+            .collect(),
+        payloads: payloads.into_iter().map(GraphqlBytes).collect(),
+        timestamp: GraphqlTime(time_from_ms(timestamp_ms)?),
+        is_batch: batch_id.is_some(),
+        batch_id: batch_id.map(|id| GraphqlUlid(id.to_string())),
+        cron,
+    })
+}
+
+#[derive(Clone)]
+struct StoredSpan {
+    span_id: String,
+    trace_id: String,
+    parent_span_id: Option<String>,
+    name: String,
+    start_time: String,
+    end_time: String,
+    attributes: serde_json::Value,
+    status: Option<String>,
+}
+
+async fn load_spans(
+    db: &SqlitePool,
+    run_id: &str,
+    expected_trace_id: &str,
+) -> async_graphql::Result<Vec<RunTraceSpan>> {
+    let rows = sqlx::query(
+        "SELECT span_id, trace_id, parent_span_id, name, start_time, end_time,
+                attributes, status
+         FROM spans WHERE run_id = ? ORDER BY start_time, span_id",
+    )
+    .bind(run_id)
+    .fetch_all(db)
+    .await?;
+    let stored = rows
+        .into_iter()
+        .map(|row| {
+            let attributes: Option<String> = row.try_get("attributes")?;
+            let attributes = match attributes {
+                Some(raw) => serde_json::from_str(&raw)
+                    .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+                None => serde_json::json!({}),
+            };
+            Ok(StoredSpan {
+                span_id: row.try_get("span_id")?,
+                trace_id: row.try_get("trace_id")?,
+                parent_span_id: row.try_get("parent_span_id")?,
+                name: row.try_get("name")?,
+                start_time: row.try_get("start_time")?,
+                end_time: row.try_get("end_time")?,
+                attributes,
+                status: row.try_get("status")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    if stored.iter().any(|span| span.trace_id != expected_trace_id) {
+        return Err(Error::new("run spans do not share the run trace ID"));
+    }
+    let roots = stored
+        .iter()
+        .filter(|span| span.parent_span_id.is_none())
+        .collect::<Vec<_>>();
+    if roots.len() > 1 {
+        return Err(Error::new("run has multiple trace roots"));
+    }
+    roots
+        .first()
+        .map(|root| build_span(root, &stored, run_id))
+        .transpose()
+        .map(|root| root.into_iter().collect())
+}
+
+fn build_span(
+    span: &StoredSpan,
+    all: &[StoredSpan],
+    run_id: &str,
+) -> async_graphql::Result<RunTraceSpan> {
+    let start = parse_db_time(&span.start_time)
+        .ok_or_else(|| Error::new("run span has an invalid start time"))?;
+    let status_label = span
+        .attributes
+        .get("dynamic.status")
+        .and_then(serde_json::Value::as_str)
+        .or(span.status.as_deref())
+        .unwrap_or("Running");
+    let status = trace_span_status(status_label)?;
+    let stored_end = parse_db_time(&span.end_time);
+    let end = matches!(
+        status,
+        RunTraceSpanStatus::Completed
+            | RunTraceSpanStatus::Cancelled
+            | RunTraceSpanStatus::Failed
+            | RunTraceSpanStatus::Skipped
+    )
+    .then_some(stored_end)
+    .flatten();
+    let step_op = span
+        .attributes
+        .get("step.op")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|op| match op {
+            "StepRun" | "StepError" | "StepFailed" => Some(TraceStepOp::Run),
+            "Sleep" => Some(TraceStepOp::Sleep),
+            "WaitForEvent" => Some(TraceStepOp::WaitForEvent),
+            "WaitForSignal" => Some(TraceStepOp::WaitForSignal),
+            "InvokeFunction" => Some(TraceStepOp::Invoke),
+            "AIGateway" => Some(TraceStepOp::AiGateway),
+            _ => None,
+        });
+    let step_type = span
+        .attributes
+        .get("step.type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let step_info = match step_op {
+        Some(TraceStepOp::Run) => Some(TraceStepInfo::Run(RunStepInfo { step_type })),
+        Some(TraceStepOp::Sleep) => span
+            .attributes
+            .get("step.sleep_until_ms")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .map(|sleep_until| {
+                TraceStepInfo::Sleep(SleepStepInfo {
+                    sleep_until: GraphqlTime(sleep_until),
+                })
+            }),
+        Some(TraceStepOp::WaitForEvent) => {
+            let event_name = span
+                .attributes
+                .get("step.event_name")
+                .and_then(serde_json::Value::as_str);
+            let timeout = span
+                .attributes
+                .get("step.timeout_ms")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(DateTime::<Utc>::from_timestamp_millis);
+            match (event_name, timeout) {
+                (Some(event_name), Some(timeout)) => {
+                    let found_event_id = span
+                        .attributes
+                        .get("step.found_event_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|event_id| {
+                            Ulid::from_string(event_id)
+                                .map(|_| GraphqlUlid(event_id.to_owned()))
+                                .map_err(|error| {
+                                    Error::new(format!(
+                                        "run span has an invalid found event ID: {error}"
+                                    ))
+                                })
+                        })
+                        .transpose()?;
+                    Some(TraceStepInfo::WaitForEvent(WaitForEventStepInfo {
+                        event_name: event_name.to_owned(),
+                        expression: span
+                            .attributes
+                            .get("step.expression")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        timeout: GraphqlTime(timeout),
+                        found_event_id,
+                        timed_out: span
+                            .attributes
+                            .get("step.timed_out")
+                            .and_then(serde_json::Value::as_bool),
+                    }))
+                }
+                _ => None,
+            }
+        }
+        Some(TraceStepOp::WaitForSignal) => {
+            let signal = span
+                .attributes
+                .get("step.signal")
+                .and_then(serde_json::Value::as_str);
+            let timeout = span
+                .attributes
+                .get("step.timeout_ms")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(DateTime::<Utc>::from_timestamp_millis);
+            match (signal, timeout) {
+                (Some(signal), Some(timeout)) => {
+                    Some(TraceStepInfo::WaitForSignal(WaitForSignalStepInfo {
+                        signal: signal.to_owned(),
+                        timeout: GraphqlTime(timeout),
+                        timed_out: span
+                            .attributes
+                            .get("step.timed_out")
+                            .and_then(serde_json::Value::as_bool),
+                    }))
+                }
+                _ => None,
+            }
+        }
+        Some(TraceStepOp::Invoke) => None,
+        Some(TraceStepOp::AiGateway) | None => None,
+    };
+    let children_spans = all
+        .iter()
+        .filter(|candidate| candidate.parent_span_id.as_deref() == Some(&span.span_id))
+        .map(|child| build_span(child, all, run_id))
+        .collect::<async_graphql::Result<Vec<_>>>()?;
+    let duration = end.map(|end| {
+        end.signed_duration_since(start)
+            .num_milliseconds()
+            .clamp(0, i64::from(i32::MAX)) as i32
+    });
+    let attempts = span
+        .attributes
+        .get("step.attempt")
+        .or_else(|| span.attributes.get("attempt"))
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|attempt| i32::try_from(attempt).ok());
+    let name = span
+        .attributes
+        .get("step.name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&span.name)
+        .to_owned();
+    let queued_at = span
+        .attributes
+        .get("queued_at")
+        .and_then(serde_json::Value::as_i64)
+        .map(time_from_ms)
+        .transpose()?
+        .unwrap_or(start);
+
+    Ok(RunTraceSpan {
+        run_id: GraphqlUlid(run_id.to_owned()),
+        span_id: span.span_id.clone(),
+        trace_id: span.trace_id.clone(),
+        name,
+        status,
+        attempts,
+        duration,
+        output_id: span
+            .attributes
+            .get("output.id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        queued_at: GraphqlTime(queued_at),
+        started_at: Some(GraphqlTime(start)),
+        ended_at: end.map(GraphqlTime),
+        step_op,
+        step_info,
+        step_id: span
+            .attributes
+            .get("step.id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        parent_span_id: span.parent_span_id.clone(),
+        is_root: span.parent_span_id.is_none(),
+        children_spans,
+    })
+}
+
+fn trace_run_status(status: i64) -> async_graphql::Result<FunctionRunStatus> {
+    match status {
+        100 => Ok(FunctionRunStatus::Queued),
+        200 => Ok(FunctionRunStatus::Running),
+        300 => Ok(FunctionRunStatus::Completed),
+        400 => Ok(FunctionRunStatus::Failed),
+        500 => Ok(FunctionRunStatus::Cancelled),
+        600 => Ok(FunctionRunStatus::Skipped),
+        other => Err(Error::new(format!("unsupported trace run status: {other}"))),
+    }
+}
+
+fn trace_span_status(status: &str) -> async_graphql::Result<RunTraceSpanStatus> {
+    match status.to_ascii_lowercase().as_str() {
+        "failed" | "errored" => Ok(RunTraceSpanStatus::Failed),
+        "scheduled" | "queued" => Ok(RunTraceSpanStatus::Queued),
+        "running" | "invoking" => Ok(RunTraceSpanStatus::Running),
+        "completed" | "timedout" => Ok(RunTraceSpanStatus::Completed),
+        "sleeping" | "waiting" => Ok(RunTraceSpanStatus::Waiting),
+        "cancelled" => Ok(RunTraceSpanStatus::Cancelled),
+        "skipped" => Ok(RunTraceSpanStatus::Skipped),
+        _ => Err(Error::new(format!(
+            "unsupported trace span status: {status}"
+        ))),
+    }
+}
+
+fn time_from_ms(ms: i64) -> async_graphql::Result<DateTime<Utc>> {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .ok_or_else(|| Error::new(format!("timestamp is out of range: {ms}")))
+}
+
+fn parse_db_time(value: &str) -> Option<DateTime<Utc>> {
+    if let Ok(value) = DateTime::parse_from_rfc3339(value) {
+        return Some(value.with_timezone(&Utc));
+    }
+    NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S"))
+        .ok()
+        .map(|value| value.and_utc())
 }
 
 #[Object]
@@ -435,7 +1476,17 @@ mod tests {
             (
                 "type",
                 "Query",
-                &["apps", "app", "functions", "functionBySlug", "functionRun"][..],
+                &[
+                    "apps",
+                    "app",
+                    "functions",
+                    "functionBySlug",
+                    "functionRun",
+                    "run",
+                    "runTrigger",
+                    "runTraceSpanOutputByID",
+                    "runTrace",
+                ][..],
             ),
             (
                 "type",
@@ -466,6 +1517,107 @@ mod tests {
                     "QUEUED",
                     "SKIPPED",
                 ][..],
+            ),
+            (
+                "type",
+                "FunctionRunV2",
+                &[
+                    "id",
+                    "traceID",
+                    "queuedAt",
+                    "startedAt",
+                    "endedAt",
+                    "status",
+                    "isBatch",
+                    "batchCreatedAt",
+                    "cronSchedule",
+                    "trace",
+                ][..],
+            ),
+            (
+                "type",
+                "RunTraceSpan",
+                &[
+                    "runID",
+                    "spanID",
+                    "traceID",
+                    "name",
+                    "status",
+                    "attempts",
+                    "duration",
+                    "outputID",
+                    "queuedAt",
+                    "startedAt",
+                    "endedAt",
+                    "childrenSpans",
+                    "stepOp",
+                    "stepID",
+                    "stepInfo",
+                    "isRoot",
+                    "parentSpanID",
+                ][..],
+            ),
+            (
+                "type",
+                "RunTraceSpanOutput",
+                &["input", "data", "error"][..],
+            ),
+            (
+                "type",
+                "RunTraceTrigger",
+                &[
+                    "eventName",
+                    "IDs",
+                    "payloads",
+                    "timestamp",
+                    "isBatch",
+                    "batchID",
+                    "cron",
+                ][..],
+            ),
+            ("type", "StepError", &["message", "name", "stack"][..]),
+            (
+                "enum",
+                "RunTraceSpanStatus",
+                &[
+                    "FAILED",
+                    "QUEUED",
+                    "RUNNING",
+                    "COMPLETED",
+                    "WAITING",
+                    "CANCELLED",
+                    "SKIPPED",
+                ][..],
+            ),
+            (
+                "enum",
+                "StepOp",
+                &[
+                    "INVOKE",
+                    "RUN",
+                    "SLEEP",
+                    "WAIT_FOR_EVENT",
+                    "AI_GATEWAY",
+                    "WAIT_FOR_SIGNAL",
+                ][..],
+            ),
+            ("type", "RunStepInfo", &["type"][..]),
+            ("type", "SleepStepInfo", &["sleepUntil"][..]),
+            (
+                "type",
+                "WaitForEventStepInfo",
+                &[
+                    "eventName",
+                    "expression",
+                    "timeout",
+                    "foundEventID",
+                    "timedOut",
+                ][..],
+            ),
+            (
+                "type",
+                "WaitForSignalStepInfo",
+                &["signal", "timeout", "timedOut"][..],
             ),
             (
                 "input",
@@ -503,6 +1655,395 @@ mod tests {
             .join(" ");
         let complex = schema.execute(format!("{{ {aliases} }}")).await;
         assert!(!complex.errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_trigger_preserves_batch_order_and_skips_missing_event_payloads() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = ulid::Ulid::new().to_string();
+        let run_bytes = ulid::Ulid::from_string(&run_id).unwrap().to_bytes();
+        let batch_id = ulid::Ulid::from_parts(1_800_000_000_000, 9).to_string();
+        let batch_bytes = ulid::Ulid::from_string(&batch_id).unwrap().to_bytes();
+        let first = ulid::Ulid::from_parts(1_799_999_997_000, 3);
+        let missing = ulid::Ulid::from_parts(1_799_999_996_000, 2);
+        let second = ulid::Ulid::from_parts(1_799_999_998_000, 4);
+        let identity = crate::run_trace::RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let timestamp = 1_800_000_000_000;
+        for (id, external_id, event_data, event_user) in [
+            (
+                first,
+                "batch-first",
+                r#"{"order":1}"#,
+                r#"{"region":"west"}"#,
+            ),
+            (second, "batch-second", r#"{"order":2}"#, "{}"),
+        ] {
+            sqlx::query(
+                "INSERT INTO events
+                 (internal_id, event_id, event_name, event_data, event_user, event_v, event_ts)
+                 VALUES (?, ?, ?, ?, ?, NULL, ?)",
+            )
+            .bind(id.to_bytes().as_slice())
+            .bind(external_id)
+            .bind("api/batch.event")
+            .bind(event_data)
+            .bind(event_user)
+            .bind(crate::run_trace::sqlite_timestamp(id.timestamp_ms() as i64))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO function_runs
+             (run_id, function_id, function_version, trigger_type, event_id, batch_id, cron, workspace_id)
+             VALUES (?, ?, 1, 'batch', ?, ?, NULL, ?)",
+        )
+        .bind(run_bytes.as_slice())
+        .bind(&identity.function_id)
+        .bind(first.to_bytes().as_slice())
+        .bind(batch_bytes.as_slice())
+        .bind(&identity.workspace_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let ordered_ids = format!("{second},{missing},{first}");
+        sqlx::query(
+            "INSERT INTO event_batches (id, run_id, started_at, event_ids)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&batch_id)
+        .bind(&run_id)
+        .bind(crate::run_trace::sqlite_timestamp(timestamp))
+        .bind(ordered_ids.as_bytes())
+        .execute(&db)
+        .await
+        .unwrap();
+        crate::run_trace::start_run(&db, &identity, timestamp - 100, timestamp)
+            .await
+            .unwrap();
+
+        let schema = schema(db.clone());
+        let response = schema
+            .execute(format!(
+                "{{ runTrigger(runID: \"{run_id}\") {{ eventName IDs payloads timestamp isBatch batchID cron }} }}"
+            ))
+            .await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let value = response.data.into_json().unwrap();
+        let trigger = &value["runTrigger"];
+        assert_eq!(trigger["eventName"], "api/batch.event");
+        assert_eq!(trigger["isBatch"], true);
+        assert_eq!(trigger["batchID"], batch_id);
+        assert_eq!(trigger["cron"], serde_json::Value::Null);
+        assert_eq!(trigger["IDs"][0], second.to_string());
+        assert_eq!(trigger["IDs"][1], missing.to_string());
+        assert_eq!(trigger["IDs"][2], first.to_string());
+        assert_eq!(trigger["payloads"].as_array().unwrap().len(), 2);
+        let first_payload: serde_json::Value =
+            serde_json::from_str(trigger["payloads"][0].as_str().unwrap()).unwrap();
+        let second_payload: serde_json::Value =
+            serde_json::from_str(trigger["payloads"][1].as_str().unwrap()).unwrap();
+        assert_eq!(first_payload["data"]["order"], 1);
+        assert_eq!(second_payload["data"]["order"], 2);
+        assert_eq!(
+            trigger["payloads"][0].as_str().unwrap(),
+            "{\"id\":\"batch-first\",\"name\":\"api/batch.event\",\"data\":{\"order\":1},\"ts\":1799999997000,\"user\":{\"region\":\"west\"}}"
+        );
+        assert_eq!(
+            trigger["payloads"][1].as_str().unwrap(),
+            "{\"id\":\"batch-second\",\"name\":\"api/batch.event\",\"data\":{\"order\":2},\"ts\":1799999998000}"
+        );
+        assert_eq!(
+            trigger["timestamp"],
+            super::time_from_ms(missing.timestamp_ms() as i64)
+                .unwrap()
+                .to_rfc3339()
+        );
+
+        let single_run_id = ulid::Ulid::new().to_string();
+        let single_run_bytes = ulid::Ulid::from_string(&single_run_id).unwrap().to_bytes();
+        sqlx::query(
+            "INSERT INTO function_runs
+             (run_id, function_id, function_version, trigger_type, event_id, batch_id, cron, workspace_id)
+             VALUES (?, ?, 1, 'event', ?, NULL, NULL, ?)",
+        )
+        .bind(single_run_bytes.as_slice())
+        .bind(&identity.function_id)
+        .bind(second.to_bytes().as_slice())
+        .bind(&identity.workspace_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let single_identity = crate::run_trace::RunIdentity {
+            run_id: single_run_id.clone(),
+            ..identity
+        };
+        crate::run_trace::start_run(&db, &single_identity, timestamp - 100, timestamp)
+            .await
+            .unwrap();
+        let response = schema
+            .execute(format!(
+                "{{ runTrigger(runID: \"{single_run_id}\") {{ eventName IDs payloads isBatch batchID cron }} }}"
+            ))
+            .await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let single = response.data.into_json().unwrap()["runTrigger"].clone();
+        assert_eq!(single["eventName"], "api/batch.event");
+        assert_eq!(single["IDs"][0], second.to_string());
+        assert_eq!(single["payloads"].as_array().unwrap().len(), 1);
+        assert_eq!(single["isBatch"], false);
+        assert_eq!(single["batchID"], serde_json::Value::Null);
+        assert_eq!(single["cron"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn run_trace_query_reads_persisted_root_step_and_cancel_status() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = ulid::Ulid::new().to_string();
+        let identity = crate::run_trace::RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        crate::run_trace::start_run(&db, &identity, started_at - 100, started_at)
+            .await
+            .unwrap();
+        crate::run_trace::record_step(
+            &db,
+            &identity,
+            "do-something",
+            "do something",
+            1,
+            started_at + 10,
+            started_at + 20,
+            Some("true"),
+        )
+        .await
+        .unwrap();
+        crate::run_trace::finish_step(&db, &run_id, "do-something", 1, started_at + 20)
+            .await
+            .unwrap();
+        crate::run_trace::record_waiting_step(
+            &db,
+            &identity,
+            "delay",
+            "delay",
+            1,
+            started_at + 30,
+            crate::run_trace::WaitingStep::Sleep {
+                sleep_until_ms: started_at + 2_030,
+            },
+        )
+        .await
+        .unwrap();
+        crate::run_trace::record_waiting_step(
+            &db,
+            &identity,
+            "delay",
+            "delay",
+            1,
+            started_at + 30,
+            crate::run_trace::WaitingStep::Sleep {
+                sleep_until_ms: started_at + 2_030,
+            },
+        )
+        .await
+        .unwrap();
+        crate::run_trace::mark_step_waiting(&db, &run_id, "delay", 1)
+            .await
+            .unwrap();
+        crate::run_trace::finish_sleep(&db, &run_id, "delay", 1, started_at + 2_030)
+            .await
+            .unwrap();
+        crate::run_trace::record_waiting_step(
+            &db,
+            &identity,
+            "wait1",
+            "wait1",
+            1,
+            started_at + 40,
+            crate::run_trace::WaitingStep::WaitForEvent {
+                event_name: "api/new.event",
+                expression: Some("async.data.ready == true"),
+                timeout_ms: started_at + 5_040,
+            },
+        )
+        .await
+        .unwrap();
+        crate::run_trace::record_waiting_step(
+            &db,
+            &identity,
+            "wait1",
+            "wait1",
+            1,
+            started_at + 40,
+            crate::run_trace::WaitingStep::WaitForEvent {
+                event_name: "api/new.event",
+                expression: Some("async.data.ready == true"),
+                timeout_ms: started_at + 5_040,
+            },
+        )
+        .await
+        .unwrap();
+        crate::run_trace::mark_step_waiting(&db, &run_id, "wait1", 1)
+            .await
+            .unwrap();
+        let found_event_id = ulid::Ulid::new().to_string();
+        let event_output = serde_json::json!({
+            "id": found_event_id.clone(),
+            "name": "api/new.event",
+            "data": {"ready": true}
+        })
+        .to_string();
+        let mut connection = db.acquire().await.unwrap();
+        crate::run_trace::finish_wait_for_pause_in(
+            &mut connection,
+            &run_id,
+            "wait1",
+            started_at + 2_040,
+            &found_event_id,
+            &event_output,
+        )
+        .await
+        .unwrap();
+        drop(connection);
+        crate::run_trace::finish_run(
+            &db,
+            &run_id,
+            crate::run_trace::RUN_CANCELLED,
+            started_at + 2_050,
+            Some(b"true"),
+        )
+        .await
+        .unwrap();
+
+        let schema = schema(db);
+        let response = schema
+            .execute(format!(
+                "{{
+                    run(runID: \"{run_id}\") {{
+                        status traceID isBatch batchCreatedAt cronSchedule endedAt
+                        trace {{
+                            name runID status attempts isRoot parentSpanID spanID stepID
+                            startedAt endedAt duration outputID stepOp
+                            stepInfo {{
+                                __typename
+                                ... on RunStepInfo {{ type }}
+                                ... on SleepStepInfo {{ sleepUntil }}
+                                ... on WaitForEventStepInfo {{ eventName expression timeout foundEventID timedOut }}
+                            }}
+                            childrenSpans {{
+                                name runID status attempts isRoot parentSpanID spanID stepID
+                                startedAt endedAt duration outputID stepOp
+                                stepInfo {{
+                                    __typename
+                                    ... on RunStepInfo {{ type }}
+                                    ... on SleepStepInfo {{ sleepUntil }}
+                                    ... on WaitForEventStepInfo {{ eventName expression timeout foundEventID timedOut }}
+                                }}
+                                childrenSpans {{ name status }}
+                            }}
+                        }}
+                    }}
+                }}"
+            ))
+            .await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let value = response.data.into_json().unwrap();
+        assert_eq!(value["run"]["status"], "CANCELLED");
+        assert_eq!(value["run"]["traceID"], crate::run_trace::trace_id(&run_id));
+        assert_ne!(value["run"]["endedAt"], serde_json::Value::Null);
+        assert_eq!(value["run"]["trace"]["name"], "executor.run");
+        assert_eq!(value["run"]["trace"]["status"], "CANCELLED");
+        assert!(value["run"]["trace"]["isRoot"].as_bool().unwrap());
+        let child = &value["run"]["trace"]["childrenSpans"][0];
+        assert_eq!(child["name"], "do something");
+        assert_eq!(child["status"], "COMPLETED");
+        assert_eq!(child["stepOp"], "RUN");
+        assert_eq!(child["stepInfo"]["__typename"], "RunStepInfo");
+        assert_eq!(child["stepID"], "do-something");
+        assert_eq!(child["parentSpanID"], value["run"]["trace"]["spanID"]);
+        let sleep = &value["run"]["trace"]["childrenSpans"][1];
+        assert_eq!(sleep["name"], "delay");
+        assert_eq!(sleep["stepOp"], "SLEEP");
+        assert_eq!(sleep["status"], "COMPLETED");
+        assert_eq!(sleep["stepInfo"]["__typename"], "SleepStepInfo");
+        assert_eq!(
+            sleep["stepInfo"]["sleepUntil"],
+            super::time_from_ms(started_at + 2_030)
+                .unwrap()
+                .to_rfc3339()
+        );
+        let wait = &value["run"]["trace"]["childrenSpans"][2];
+        assert_eq!(wait["name"], "wait1");
+        assert_eq!(wait["stepOp"], "WAIT_FOR_EVENT");
+        assert_eq!(wait["status"], "COMPLETED");
+        assert_eq!(wait["stepInfo"]["__typename"], "WaitForEventStepInfo");
+        assert_eq!(wait["stepInfo"]["eventName"], "api/new.event");
+        assert_eq!(wait["stepInfo"]["expression"], "async.data.ready == true");
+        assert_eq!(wait["stepInfo"]["foundEventID"], found_event_id);
+        assert_eq!(wait["stepInfo"]["timedOut"], false);
+        assert!(child["childrenSpans"].as_array().unwrap().is_empty());
+
+        let root_output_id = value["run"]["trace"]["outputID"].as_str().unwrap();
+        let output = schema
+            .execute(format!(
+                "{{ runTraceSpanOutputByID(outputID: \"{root_output_id}\") {{ data input error {{ name message stack }} }} }}"
+            ))
+            .await;
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        let output = output.data.into_json().unwrap();
+        assert_eq!(output["runTraceSpanOutputByID"]["data"], "true");
+
+        let wait_output_id = wait["outputID"].as_str().unwrap();
+        let output = schema
+            .execute(format!(
+                "{{ runTraceSpanOutputByID(outputID: \"{wait_output_id}\") {{ data }} }}"
+            ))
+            .await;
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        assert!(
+            output.data.into_json().unwrap()["runTraceSpanOutputByID"]["data"]
+                .as_str()
+                .unwrap()
+                .contains("api/new.event")
+        );
+
+        let malformed = schema
+            .execute("{ runTraceSpanOutputByID(outputID: \"%%%\") { data } }")
+            .await;
+        assert!(!malformed.errors.is_empty());
+
+        let wrong_run_id = crate::run_trace::span_output_id(
+            &ulid::Ulid::new().to_string(),
+            &crate::run_trace::trace_id(&run_id),
+            &crate::run_trace::root_span_id(&run_id),
+        );
+        let mismatched = schema
+            .execute(format!(
+                "{{ runTraceSpanOutputByID(outputID: \"{wrong_run_id}\") {{ data }} }}"
+            ))
+            .await;
+        assert!(!mismatched.errors.is_empty());
     }
 
     fn fields(sdl: &str, kind: &str, name: &str) -> BTreeMap<String, String> {

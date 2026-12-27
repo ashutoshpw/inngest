@@ -306,7 +306,7 @@ pub(crate) async fn resume_signal(
     let Some((run_id, step_id)) = waiting else {
         return Ok(None);
     };
-    sqlx::query(
+    let consumed = sqlx::query(
         "UPDATE native_pauses SET state = 'consumed', resume_data = ?
          WHERE run_id = ? AND step_id = ? AND state = 'pending'",
     )
@@ -314,7 +314,18 @@ pub(crate) async fn resume_signal(
     .bind(&run_id)
     .bind(&step_id)
     .execute(&mut *transaction)
-    .await?;
+    .await?
+    .rows_affected();
+    if consumed > 0 {
+        crate::run_trace::finish_wait_for_signal_in(
+            &mut transaction,
+            &run_id,
+            &step_id,
+            now_ms,
+            &resume_data,
+        )
+        .await?;
+    }
     transaction.commit().await?;
     Ok(Some(run_id))
 }
@@ -381,13 +392,18 @@ pub(crate) async fn match_event(
     connection: &mut SqliteConnection,
     incoming: &Value,
     event_internal_id: &str,
+    received_at_ms: i64,
     now_ms: i64,
 ) -> Result<usize, sqlx::Error> {
-    Ok(
-        match_incoming(connection, incoming, event_internal_id, now_ms)
-            .await?
-            .consumed,
+    Ok(match_incoming(
+        connection,
+        incoming,
+        event_internal_id,
+        received_at_ms,
+        now_ms,
     )
+    .await?
+    .consumed)
 }
 
 /// What [`match_incoming`] did with an event.
@@ -404,6 +420,7 @@ pub(crate) async fn match_incoming(
     connection: &mut SqliteConnection,
     incoming: &Value,
     event_internal_id: &str,
+    received_at_ms: i64,
     now_ms: i64,
 ) -> Result<Matches, sqlx::Error> {
     let mut matches = Matches::default();
@@ -411,7 +428,7 @@ pub(crate) async fn match_incoming(
         return Ok(matches);
     };
     let rows = sqlx::query(
-        "SELECT run_id, step_id, expression, opcode, cancel FROM native_pauses
+        "SELECT run_id, step_id, expression, opcode, cancel, created_at_ms FROM native_pauses
          WHERE event_name = ? AND state = 'pending' AND expires_at_ms > ?
          ORDER BY created_at_ms",
     )
@@ -428,6 +445,13 @@ pub(crate) async fn match_incoming(
         let expression: Option<String> = row.try_get("expression")?;
         let opcode: String = row.try_get("opcode")?;
         let cancel: bool = row.try_get("cancel")?;
+        let created_at_ms: i64 = row.try_get("created_at_ms")?;
+        // Go Pause.CreatedAfter allows a five-second receipt/creation skew.
+        // Use the service's receipt clock, not the user event timestamp or
+        // the timestamp embedded in a seeded internal ULID.
+        if created_at_ms > received_at_ms.saturating_add(5_000) {
+            continue;
+        }
         // Crockford ULID strings sort like their bytes.
         if cancel && event_internal_id <= run_id.as_str() {
             continue;
@@ -472,7 +496,7 @@ pub(crate) async fn match_incoming(
             matches.too_large = true;
             continue;
         }
-        matches.consumed += sqlx::query(
+        let consumed = sqlx::query(
             "UPDATE native_pauses SET state = 'consumed', resume_data = ?
              WHERE run_id = ? AND step_id = ? AND state = 'pending'",
         )
@@ -482,6 +506,18 @@ pub(crate) async fn match_incoming(
         .execute(&mut *connection)
         .await?
         .rows_affected() as usize;
+        if consumed > 0 && opcode == PauseOpcode::WaitForEvent.as_str() {
+            crate::run_trace::finish_wait_for_pause_in(
+                connection,
+                &run_id,
+                &step_id,
+                now_ms,
+                event_internal_id,
+                &resume_data,
+            )
+            .await?;
+        }
+        matches.consumed += consumed;
     }
     Ok(matches)
 }
@@ -612,6 +648,58 @@ pub(crate) struct Resumer {
     connection: Option<MultiplexedConnection>,
 }
 
+/// Decides due pauses atomically with the persisted wait-span transition.
+async fn settle_due_pauses(
+    db: &SqlitePool,
+    due_at_ms: i64,
+    settled_at_ms: i64,
+) -> Result<(), sqlx::Error> {
+    let mut connection = db.acquire().await?;
+    let mut transaction = sqlx::Connection::begin_with(&mut *connection, "BEGIN IMMEDIATE").await?;
+
+    // Cancel waits expire without resuming their run. Ordinary wait timeouts
+    // save null and finish their trace span in this same transaction.
+    sqlx::query(
+        "DELETE FROM native_pauses
+         WHERE cancel = 1 AND state = 'pending' AND expires_at_ms <= ?",
+    )
+    .bind(due_at_ms)
+    .execute(&mut *transaction)
+    .await?;
+
+    let due_waits: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT run_id, step_id, opcode FROM native_pauses
+         WHERE cancel = 0 AND state = 'pending' AND expires_at_ms <= ?",
+    )
+    .bind(due_at_ms)
+    .fetch_all(&mut *transaction)
+    .await?;
+    for (run_id, step_id, opcode) in due_waits {
+        let changed = sqlx::query(
+            "UPDATE native_pauses SET state = 'timed_out', applied = 1
+             WHERE run_id = ? AND step_id = ? AND cancel = 0
+               AND state = 'pending' AND expires_at_ms <= ?",
+        )
+        .bind(&run_id)
+        .bind(&step_id)
+        .bind(due_at_ms)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if changed != 0 && matches!(opcode.as_str(), "WaitForEvent" | "WaitForSignal") {
+            crate::run_trace::finish_timed_out_wait_in(
+                &mut transaction,
+                &run_id,
+                &step_id,
+                &opcode,
+                settled_at_ms,
+            )
+            .await?;
+        }
+    }
+    transaction.commit().await
+}
+
 impl Resumer {
     pub(crate) fn new(pool: SqlitePool, config: ScheduleStoreConfig) -> Self {
         Self {
@@ -626,7 +714,8 @@ impl Resumer {
     /// come are timed out (Go: ResumePauseTimeout; the step result is `null`),
     /// then consumed ones are applied while no item of theirs is leased.
     pub(crate) async fn settle_due(&mut self) -> Result<(), String> {
-        let due = now_ms() + CLOCK_SLACK_MS;
+        let settled_at = now_ms();
+        let due = settled_at + CLOCK_SLACK_MS;
         let any: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM native_pauses
              WHERE state = 'pending' AND expires_at_ms <= ?)",
@@ -636,24 +725,9 @@ impl Resumer {
         .await
         .map_err(|error| format!("read due pauses: {error}"))?;
         if any {
-            // An expired cancel pause simply ends (Go: the pause expires and
-            // is deleted; nothing resumes).
-            sqlx::query(
-                "DELETE FROM native_pauses
-                 WHERE cancel = 1 AND state = 'pending' AND expires_at_ms <= ?",
-            )
-            .bind(due)
-            .execute(&self.pool)
-            .await
-            .map_err(|error| format!("expire cancel pauses: {error}"))?;
-            sqlx::query(
-                "UPDATE native_pauses SET state = 'timed_out', applied = 1
-                 WHERE cancel = 0 AND state = 'pending' AND expires_at_ms <= ?",
-            )
-            .bind(due)
-            .execute(&self.pool)
-            .await
-            .map_err(|error| format!("time out pauses: {error}"))?;
+            settle_due_pauses(&self.pool, due, settled_at)
+                .await
+                .map_err(|error| format!("settle due pauses: {error}"))?;
         }
         // Go: the eager cancellation jobs of start and finish timeouts.
         crate::timeouts::cancel_due(&self.pool, now_ms())
@@ -894,6 +968,47 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE spans (
+                span_id TEXT NOT NULL, trace_id TEXT NOT NULL, parent_span_id TEXT,
+                name TEXT NOT NULL, start_time DATETIME NOT NULL, end_time DATETIME NOT NULL,
+                attributes JSON, links JSON, dynamic_span_id TEXT,
+                account_id TEXT NOT NULL, app_id TEXT NOT NULL, function_id TEXT NOT NULL,
+                run_id TEXT NOT NULL, env_id TEXT NOT NULL, output JSON,
+                debug_run_id CHAR(36), debug_session_id CHAR(36), status TEXT,
+                input JSON, event_ids JSON, PRIMARY KEY (trace_id, span_id)
+            );",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    async fn trace_pool() -> SqlitePool {
+        let pool = pool().await;
+        sqlx::raw_sql(
+            "CREATE TABLE function_runs (
+                run_id BLOB NOT NULL, event_id BLOB NOT NULL, batch_id BLOB, cron TEXT
+            );",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE trace_runs (
+                run_id CHAR(26) PRIMARY KEY, account_id CHAR(36) NOT NULL,
+                workspace_id CHAR(36) NOT NULL, app_id CHAR(36) NOT NULL,
+                function_id CHAR(36) NOT NULL, trace_id BLOB NOT NULL,
+                queued_at INT NOT NULL, started_at INT NOT NULL, ended_at INT NOT NULL,
+                status INT NOT NULL, source_id VARCHAR NOT NULL, trigger_ids BLOB NOT NULL,
+                output BLOB, is_debounce BOOLEAN NOT NULL, batch_id BLOB,
+                cron_schedule TEXT, has_ai BOOLEAN NOT NULL DEFAULT FALSE
+            );",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         pool
     }
 
@@ -963,20 +1078,20 @@ mod tests {
         let event = json!({"name":"e2e/continue","data":{"id":"u1"},"id":"x"});
         let mut connection = pool.acquire().await.unwrap();
         assert_eq!(
-            match_event(&mut connection, &wrong_name, EVENT, now_ms())
+            match_event(&mut connection, &wrong_name, EVENT, now_ms(), now_ms())
                 .await
                 .unwrap(),
             0
         );
         assert_eq!(
-            match_event(&mut connection, &event, EVENT, now_ms())
+            match_event(&mut connection, &event, EVENT, now_ms(), now_ms())
                 .await
                 .unwrap(),
             2
         );
         // A consumed pause is not matched again.
         assert_eq!(
-            match_event(&mut connection, &event, EVENT, now_ms())
+            match_event(&mut connection, &event, EVENT, now_ms(), now_ms())
                 .await
                 .unwrap(),
             0
@@ -991,6 +1106,217 @@ mod tests {
         assert_eq!(state(&pool, "r-open").await.0, "consumed");
         assert_eq!(state(&pool, "r-other").await.0, "pending");
         assert_eq!(state(&pool, "r-unsupported").await.0, "pending");
+    }
+
+    #[tokio::test]
+    async fn event_receipt_time_uses_go_pause_created_after_tolerance() {
+        let pool = pool().await;
+        let received_at = now_ms();
+        for (run, created_at) in [
+            ("r-boundary", received_at + 5_000),
+            ("r-after", received_at + 5_001),
+        ] {
+            create(&pool, &pause(run, None, received_at + 60_000))
+                .await
+                .unwrap();
+            sqlx::query("UPDATE native_pauses SET created_at_ms = ? WHERE run_id = ?")
+                .bind(created_at)
+                .bind(run)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // The user event timestamp is future-dated; only service receipt time
+        // participates in Go's pause.CreatedAfter check.
+        let event = json!({
+            "name": "e2e/continue",
+            "data": {},
+            "ts": received_at + 86_400_000
+        });
+        let mut connection = pool.acquire().await.unwrap();
+        assert_eq!(
+            match_event(&mut connection, &event, EVENT, received_at, received_at,)
+                .await
+                .unwrap(),
+            1
+        );
+        drop(connection);
+        // At receipt + 5s is still valid. At +5.001s is skipped. A delayed
+        // event received ten seconds before the pause is also skipped.
+        assert_eq!(state(&pool, "r-boundary").await.0, "consumed");
+        assert_eq!(state(&pool, "r-after").await.0, "pending");
+
+        create(&pool, &pause("r-old-receipt", None, received_at + 60_000))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_pauses SET created_at_ms = ? WHERE run_id = ?")
+            .bind(received_at + 10_000)
+            .bind("r-old-receipt")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        assert_eq!(
+            match_event(
+                &mut connection,
+                &event,
+                EVENT,
+                received_at,
+                received_at + 10_000,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        drop(connection);
+        assert_eq!(state(&pool, "r-old-receipt").await.0, "pending");
+    }
+
+    #[tokio::test]
+    async fn matched_event_finishes_the_persisted_wait_trace_in_its_transaction() {
+        let pool = trace_pool().await;
+        let run_id = ulid::Ulid::new().to_string();
+        let identity = crate::run_trace::RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = now_ms();
+        crate::run_trace::start_run(&pool, &identity, started_at, started_at)
+            .await
+            .unwrap();
+        crate::run_trace::record_waiting_step(
+            &pool,
+            &identity,
+            "wait",
+            "wait",
+            0,
+            started_at,
+            crate::run_trace::WaitingStep::WaitForEvent {
+                event_name: "e2e/continue",
+                expression: None,
+                timeout_ms: started_at + 60_000,
+            },
+        )
+        .await
+        .unwrap();
+        crate::run_trace::mark_step_waiting(&pool, &run_id, "wait", 0)
+            .await
+            .unwrap();
+        create(&pool, &pause(&run_id, None, started_at + 60_000))
+            .await
+            .unwrap();
+
+        let event_id = ulid::Ulid::new().to_string();
+        let incoming = json!({
+            "id": event_id.clone(),
+            "name": "e2e/continue",
+            "data": {"resume": true}
+        });
+        let mut connection = pool.acquire().await.unwrap();
+        assert_eq!(
+            match_event(
+                &mut connection,
+                &incoming,
+                &event_id,
+                started_at + 1,
+                started_at + 1,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let (status, attributes, output): (String, String, String) = sqlx::query_as(
+            r#"SELECT status, attributes, output FROM spans
+             WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = 'wait'"#,
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        let attributes: Value = serde_json::from_str(&attributes).unwrap();
+        assert_eq!(status, "Completed");
+        assert_eq!(attributes["step.found_event_id"], event_id);
+        assert_eq!(attributes["step.timed_out"], false);
+        assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), incoming);
+    }
+
+    #[tokio::test]
+    async fn matched_signal_finishes_the_persisted_wait_trace_in_its_transaction() {
+        let pool = trace_pool().await;
+        let run_id = ulid::Ulid::new().to_string();
+        let identity = crate::run_trace::RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = now_ms();
+        crate::run_trace::start_run(&pool, &identity, started_at, started_at)
+            .await
+            .unwrap();
+        crate::run_trace::record_waiting_step(
+            &pool,
+            &identity,
+            "signal-wait",
+            "signal wait",
+            0,
+            started_at,
+            crate::run_trace::WaitingStep::WaitForSignal {
+                signal: "approve",
+                timeout_ms: started_at + 60_000,
+            },
+        )
+        .await
+        .unwrap();
+        crate::run_trace::mark_step_waiting(&pool, &run_id, "signal-wait", 0)
+            .await
+            .unwrap();
+        create_signal(
+            &pool,
+            &signal_pause(&run_id, "signal-wait", "approve", started_at + 60_000),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let data = serde_json::value::RawValue::from_string(r#"{"approved":true}"#.into()).unwrap();
+        assert_eq!(
+            resume_signal(&pool, "approve", Some(&data), started_at + 500)
+                .await
+                .unwrap(),
+            Some(run_id.clone())
+        );
+        let (span_id, status, attributes, output): (String, String, String, String) =
+            sqlx::query_as(
+                r#"SELECT span_id, status, attributes, output FROM spans
+             WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = 'signal-wait'"#,
+            )
+            .bind(&run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let attributes: Value = serde_json::from_str(&attributes).unwrap();
+        assert_eq!(status, "Completed");
+        assert_eq!(attributes["dynamic.status"], "Completed");
+        assert_eq!(attributes["step.timed_out"], false);
+        assert!(attributes.get("step.found_event_id").is_none());
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap(),
+            json!({"data": {"signal": "approve", "data": {"approved": true}}})
+        );
+        assert_eq!(
+            attributes["output.id"],
+            crate::run_trace::span_output_id(
+                &run_id,
+                &crate::run_trace::trace_id(&run_id),
+                &span_id
+            )
+        );
     }
 
     #[tokio::test]
@@ -1009,7 +1335,7 @@ mod tests {
         let event = json!({"name":"e2e/continue","data":{}});
         let mut connection = pool.acquire().await.unwrap();
         assert_eq!(
-            match_event(&mut connection, &event, EVENT, now_ms())
+            match_event(&mut connection, &event, EVENT, now_ms(), now_ms())
                 .await
                 .unwrap(),
             0
@@ -1017,6 +1343,109 @@ mod tests {
         drop(connection);
         assert_eq!(state(&pool, "r-expired").await.0, "pending");
         assert_eq!(state(&pool, "r-timed-out").await.0, "timed_out");
+    }
+
+    #[tokio::test]
+    async fn resumer_timeout_finishes_event_and_signal_wait_trace_spans() {
+        let pool = trace_pool().await;
+        let now = now_ms();
+        let started_at = now - 20_000;
+        let expires_at = now - 5_000;
+        let cases = [
+            (
+                ulid::Ulid::new().to_string(),
+                "wait".to_owned(),
+                "WaitForEvent",
+            ),
+            (
+                ulid::Ulid::new().to_string(),
+                "signal-wait".to_owned(),
+                "WaitForSignal",
+            ),
+        ];
+        for (run_id, step_id, opcode) in &cases {
+            let identity = crate::run_trace::RunIdentity {
+                run_id: run_id.clone(),
+                account_id: "00000000-0000-4000-8000-000000000001".into(),
+                workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+                app_id: "00000000-0000-4000-8000-000000000003".into(),
+                function_id: "00000000-0000-4000-8000-000000000004".into(),
+            };
+            crate::run_trace::start_run(&pool, &identity, started_at, started_at)
+                .await
+                .unwrap();
+            let waiting_step = match *opcode {
+                "WaitForEvent" => crate::run_trace::WaitingStep::WaitForEvent {
+                    event_name: "e2e/continue",
+                    expression: None,
+                    timeout_ms: expires_at,
+                },
+                _ => crate::run_trace::WaitingStep::WaitForSignal {
+                    signal: "approve",
+                    timeout_ms: expires_at,
+                },
+            };
+            crate::run_trace::record_waiting_step(
+                &pool,
+                &identity,
+                step_id,
+                step_id,
+                0,
+                started_at,
+                waiting_step,
+            )
+            .await
+            .unwrap();
+            crate::run_trace::mark_step_waiting(&pool, run_id, step_id, 0)
+                .await
+                .unwrap();
+            if *opcode == "WaitForEvent" {
+                create(&pool, &pause(run_id, None, expires_at))
+                    .await
+                    .unwrap();
+            } else {
+                create(&pool, &signal_pause(run_id, step_id, "approve", expires_at))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let config = ScheduleStoreConfig {
+            address: "127.0.0.1:1".parse().unwrap(),
+            username: None,
+            password: String::new(),
+            uri: None,
+        };
+        Resumer::new(pool.clone(), config)
+            .settle_due()
+            .await
+            .unwrap();
+
+        for (run_id, step_id, _) in &cases {
+            let (pause_state, applied): (String, i64) =
+                sqlx::query_as("SELECT state, applied FROM native_pauses WHERE run_id = ?")
+                    .bind(run_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(pause_state, "timed_out");
+            assert_eq!(applied, 1);
+
+            let (status, attributes, output): (String, String, Option<String>) = sqlx::query_as(
+                r#"SELECT status, attributes, output FROM spans
+                   WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = ?"#,
+            )
+            .bind(run_id)
+            .bind(step_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let attributes: Value = serde_json::from_str(&attributes).unwrap();
+            assert_eq!(status, "Completed");
+            assert_eq!(attributes["step.timed_out"], true);
+            assert!(attributes.get("step.found_event_id").is_none());
+            assert_eq!(output.as_deref(), Some("null"));
+        }
     }
 
     async fn cancel(pool: &SqlitePool, run: &str, cancel: Value, trigger: Value) {
@@ -1082,7 +1511,7 @@ mod tests {
         let mut connection = pool.acquire().await.unwrap();
         let other = json!({"name":"app/cancel","data":{"id":"u2"}});
         assert_eq!(
-            match_event(&mut connection, &other, EVENT, now_ms())
+            match_event(&mut connection, &other, EVENT, now_ms(), now_ms())
                 .await
                 .unwrap(),
             0
@@ -1090,9 +1519,15 @@ mod tests {
         let matching = json!({"name":"app/cancel","data":{"id":"u1"}});
         // Go handlePause: an event received before the run never cancels it.
         assert_eq!(
-            match_event(&mut connection, &matching, event_between, now_ms())
-                .await
-                .unwrap(),
+            match_event(
+                &mut connection,
+                &matching,
+                event_between,
+                now_ms(),
+                now_ms(),
+            )
+            .await
+            .unwrap(),
             1
         );
         drop(connection);

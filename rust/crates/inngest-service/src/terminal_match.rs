@@ -189,7 +189,7 @@ pub(super) async fn match_generated(
         if event.name == crate::pause::FUNCTION_FINISHED {
             let incoming: Value = serde_json::from_str(&g.delivery_event_json)
                 .map_err(|_| StoreError::InvalidSource)?;
-            crate::pause::match_event(c, &incoming, &g.internal_id, now).await?;
+            crate::pause::match_event(c, &incoming, &g.internal_id, now, now).await?;
         }
         // Go Event.Map(): the `event` of trigger and cancellation expressions.
         let event_value: Value =

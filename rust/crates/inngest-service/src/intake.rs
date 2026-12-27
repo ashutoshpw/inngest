@@ -418,6 +418,7 @@ async fn record_event(
         &event_map(event),
         &ulid_string(internal_id),
         now_ms,
+        now_ms,
     )
     .await
     .map_err(|_| error(500, "could not match event against waiting runs"))?;

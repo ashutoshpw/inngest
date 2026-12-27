@@ -29,6 +29,7 @@ mod rest_api;
 mod run_limit_api;
 mod run_limits;
 mod run_status;
+mod run_trace;
 pub mod schedule_dispatch;
 pub mod schedule_store;
 mod sdk_api;
