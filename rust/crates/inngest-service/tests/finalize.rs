@@ -2,6 +2,7 @@
 //! real Valkey with injected command failures.
 use inngest_service::executor::Executor;
 use inngest_service::finalize::{Finalization, LifecycleEvent, Output, Response, lifecycle_events};
+use native_step_state::pause_store::{PauseKeys, PauseStore};
 use native_step_state::queue_consumer::{Retry, RunError};
 use native_step_state::queue_item::{Item, KIND_EDGE, KIND_SLEEP, hash_id};
 use native_step_state::queue_store::{QueueKeys, QueueStore};
@@ -74,7 +75,8 @@ fn executor(valkey: &Valkey) -> (Exec, Arc<Mutex<Fault>>) {
     };
     let executor = Executor {
         state: RunStateStore::new(connection.clone(), RunStateKeys::default()),
-        queue: QueueStore::new(connection, QueueKeys::default()),
+        queue: QueueStore::new(connection.clone(), QueueKeys::default()),
+        pauses: PauseStore::new(connection, PauseKeys::default()),
     };
     (executor, fault)
 }

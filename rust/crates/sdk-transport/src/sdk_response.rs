@@ -625,11 +625,13 @@ fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
             Err(_) => return Err(SdkResponseError::InvalidSleep),
         },
         // Go handleGeneratorWaitForEvent returns an error (the request is
-        // retried) when the opts or timeout do not parse.
-        "WaitForEvent" => {
-            op.wait_for_event(now_ms())
-                .map_err(|_| SdkResponseError::InvalidWaitForEvent)?;
-        }
+        // retried) when the opts or timeout do not parse. A timeout beyond a
+        // year is admitted so the executor can fail the run with Go's
+        // InngestErrTimeoutTooLong, like Sleep does for its own long timeout.
+        "WaitForEvent" => match op.wait_for_event(now_ms()) {
+            Ok(_) | Err(crate::wait_for_event::WaitForEventError::TimeoutTooLong(_)) => {}
+            Err(_) => return Err(SdkResponseError::InvalidWaitForEvent),
+        },
         // Go handleGeneratorWaitForSignal returns an error (the request is
         // retried) when the opts or timeout do not parse or the signal is empty.
         "WaitForSignal" => {

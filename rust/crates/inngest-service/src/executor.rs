@@ -3,14 +3,22 @@
 //! `pkg/execution/executor/{executor,util,force_step_plan}.go` (`Execute`,
 //! `HandleGeneratorResponse`, `maybeEnqueueDiscoveryStep` and their job IDs).
 //!
-//! The worker does not run on this yet (backlog R008). Not ported here: pause
-//! opcodes (waitForEvent, waitForSignal, invoke; R037), lifecycles, spans, run
-//! validation, cancellation checks and eager timeouts. A failed or completed
-//! run is returned to the caller, which ends it with `finalize`.
+//! The worker does not run on this yet (backlog R008). WaitForEvent pause and
+//! timeout handling are available to direct callers, but event resumption,
+//! signal/invoke pauses, lifecycles, spans, run validation, cancellation
+//! checks and eager timeouts are not. A failed or completed run is returned to
+//! the caller, which ends it with `finalize`.
+//!
+//! The direct WaitForEvent path has no OpenTelemetry carrier, so its pause
+//! metadata is null. The timeout payload follows Go's fields but does not
+//! reproduce a pause carrying trace context.
 
+use native_step_state::pause_store::{Pause, PauseIdentifier, PauseStore, PauseStoreError};
 use native_step_state::queue_consumer::{Retry, RunError};
-use native_step_state::queue_item::{Edge, Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_SLEEP};
-use native_step_state::queue_item::{ParallelMode, PayloadEdge};
+use native_step_state::queue_item::{
+    Edge, Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_PAUSE, KIND_SLEEP, ParallelMode, PayloadEdge,
+    PayloadPauseTimeout,
+};
 use native_step_state::queue_store::{QueueError, QueueStore};
 use native_step_state::run_state::{
     Identifier, MetadataUpdate, REQUEST_VERSION_UNKNOWN, RunMetadata, RunStateError, RunStateStore,
@@ -93,6 +101,43 @@ fn now_ms() -> i64 {
         .map_or(0, |since| since.as_millis() as i64)
 }
 
+/// Go validates every WaitForEvent expression before it writes run state or a
+/// pause. Policy violations only warn; compile failures fail the run early.
+fn validate_wait_expressions(ops: &[GeneratorOpcode], run_id: &str) -> Result<(), Abort> {
+    use crate::expression::{ExpressionError, Policy, validate};
+
+    for op in ops.iter().filter(|op| op.op == "WaitForEvent") {
+        // Read `if` without parsing timeout: Go validates the expression before
+        // it parses Expires, so a compile error takes precedence over a long or
+        // malformed timeout.
+        let Some(expression) = op
+            .opts
+            .as_ref()
+            .and_then(|opts| serde_json::from_str::<Value>(opts.get()).ok())
+            .and_then(|opts| opts.get("if")?.as_str().map(str::to_owned))
+            .filter(|expression| !expression.is_empty())
+        else {
+            continue;
+        };
+        match validate(&expression, Some(&Policy::RESTRICTIVE)) {
+            Ok(()) => {}
+            Err(error @ ExpressionError::Policy(_)) => eprintln!(
+                "inngest-service: run {run_id}: waitForEvent If expression failed validation: {error}"
+            ),
+            Err(error) => {
+                eprintln!(
+                    "inngest-service: run {run_id}: invalid waitForEvent expression: {error}"
+                );
+                return Err(Abort::Fail {
+                    name: "InvalidExpression",
+                    message: "Wait for event If expression failed to compile".into(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Go `Metadata.IdempotencyKey`, the prefix of step job IDs.
 fn job_prefix(identifier: &Identifier) -> String {
     let key = match identifier.key.as_str() {
@@ -139,10 +184,35 @@ fn max_attempts(item: &Item) -> i64 {
     item.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS)
 }
 
+fn parallel_mode_name(mode: ParallelMode) -> Option<&'static str> {
+    match mode {
+        ParallelMode::None => None,
+        ParallelMode::Wait => Some("Wait"),
+        ParallelMode::Race => Some("Race"),
+    }
+}
+
+fn pause_parallel_mode(pause: &Pause) -> ParallelMode {
+    match pause.parallel_mode.as_deref() {
+        Some("Wait") | Some("wait") => ParallelMode::Wait,
+        Some("Race") | Some("race") => ParallelMode::Race,
+        _ => ParallelMode::None,
+    }
+}
+
+fn v1_identifier(identifier: &Identifier) -> Identifier {
+    let mut identifier = identifier.clone();
+    identifier.key.clear();
+    identifier.replay_id = None;
+    identifier.event_id = identifier.event_ids.first().cloned().unwrap_or_default();
+    identifier
+}
+
 #[derive(Clone)]
 pub struct Executor<C> {
     pub state: RunStateStore<C>,
     pub queue: QueueStore<C>,
+    pub pauses: PauseStore<C>,
 }
 
 impl<C> Executor<C>
@@ -252,7 +322,14 @@ where
         if let Some(op) = ops.iter().find(|op| {
             !matches!(
                 op.op.as_str(),
-                "None" | "Step" | "StepRun" | "StepError" | "StepFailed" | "StepPlanned" | "Sleep"
+                "None"
+                    | "Step"
+                    | "StepRun"
+                    | "StepError"
+                    | "StepFailed"
+                    | "StepPlanned"
+                    | "Sleep"
+                    | "WaitForEvent"
             )
         }) {
             return Err(failed(format!("unsupported opcode: {}", op.op)).into());
@@ -261,6 +338,17 @@ where
         if !ops.is_empty() && ops.iter().all(|op| op.op == "None" && op.id.is_empty()) {
             return self.restart_discovery(run).await.map_err(Into::into);
         }
+
+        if ops.len() > MAX_STEPS {
+            return Err(Abort::Fail {
+                name: "InngestErrFunctionOverflowed",
+                message: format!("The function run exceeded the step limit of {MAX_STEPS} steps."),
+            });
+        }
+
+        // Preflight all expressions before request-version metadata, pending
+        // steps, interpolation or pause writes can change the run.
+        validate_wait_expressions(ops, &run.metadata.identifier.run_id)?;
 
         let metadata = &run.metadata;
         let run_id = &metadata.identifier.run_id;
@@ -275,13 +363,6 @@ where
             };
             self.state.update_metadata(run_id, update).await?;
         }
-        if ops.len() > MAX_STEPS {
-            return Err(Abort::Fail {
-                name: "InngestErrFunctionOverflowed",
-                message: format!("The function run exceeded the step limit of {MAX_STEPS} steps."),
-            });
-        }
-
         // The key lets every completion of this batch derive one discovery job
         // ID. It needs the pending set: without it each completion would enqueue
         // that job at once, and the first would run against incomplete state.
@@ -295,7 +376,7 @@ where
             && version >= 2
             && ops
                 .iter()
-                .any(|op| matches!(op.op.as_str(), "StepPlanned" | "Sleep"))
+                .any(|op| matches!(op.op.as_str(), "StepPlanned" | "Sleep" | "WaitForEvent"))
         {
             let ids: Vec<&str> = ops.iter().map(|op| op.id.as_str()).collect();
             coalesce = Some(coalesce_key(run_id, &ids));
@@ -340,6 +421,7 @@ where
             "StepFailed" => self.step_failed(run, op).await,
             "StepPlanned" => Ok(self.step_planned(run, op, coalesce).await?),
             "Sleep" => self.sleep(run, op).await,
+            "WaitForEvent" => self.wait_for_event(run, op, coalesce).await,
             // OpcodeNone ends this branch of a parallel run.
             _ => Ok(()),
         }
@@ -478,6 +560,238 @@ where
         Ok(self.enqueue_step(item, until).await?)
     }
 
+    /// Go `handleGeneratorWaitForEvent`: persist the pause and enqueue its
+    /// timeout item. The event-matching route remains outside this executor.
+    async fn wait_for_event(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+        coalesce: Option<&str>,
+    ) -> Result<(), Abort> {
+        let now = now_ms();
+        let wait = op.wait_for_event(now).map_err(|error| match error {
+            sdk_transport::wait_for_event::WaitForEventError::TimeoutTooLong(timeout) => {
+                Abort::Fail {
+                    name: "InngestErrTimeoutTooLong",
+                    message: format!(
+                        "The wait-for-event timeout {timeout:?} expires more than one year in the future; timeouts may last at most one year."
+                    ),
+                }
+            }
+            error => Abort::Error(failed(format!("{error:?}"))),
+        })?;
+
+        let expression =
+            wait.expression
+                .as_deref()
+                .map(|expression| {
+                    let trigger = run
+                        .events
+                        .first()
+                        .and_then(|event| crate::pause::trigger_event_map(event.as_bytes()));
+                    match trigger {
+                        Some(trigger) => crate::expression::interpolate(expression, &trigger)
+                            .map_err(|error| {
+                                failed(format!(
+                                    "error interpolating wait-for-event expression: {error}"
+                                ))
+                            }),
+                        None => Ok(expression.to_owned()),
+                    }
+                })
+                .transpose()?;
+
+        let identifier = &run.metadata.identifier;
+        let pause_id = Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("{}{}", identifier.run_id, op.id).as_bytes(),
+        )
+        .to_string();
+        let mode = parallel_mode(op);
+        let pause = Pause {
+            id: pause_id.clone(),
+            workspace_id: identifier.env_id.clone(),
+            identifier: PauseIdentifier {
+                run_id: identifier.run_id.clone(),
+                function_id: identifier.function_id.clone(),
+                account_id: identifier.account_id.clone(),
+            },
+            outgoing: op.id.clone(),
+            incoming: run.edge.incoming.clone(),
+            step_name: op.display_name.clone().unwrap_or_else(|| {
+                if op.name.is_empty() {
+                    op.id.clone()
+                } else {
+                    op.name.clone()
+                }
+            }),
+            opcode: Some("WaitForEvent".into()),
+            expires_ms: wait.expires_at_ms,
+            event: Some(wait.event),
+            expression,
+            data_key: op.id.clone(),
+            max_attempts: Some(max_attempts(&run.item)),
+            group_id: run.item.group_id.clone(),
+            // This direct route has no OTel carrier to copy from the SDK call.
+            metadata: Value::Null,
+            parallel_mode: parallel_mode_name(mode).map(Into::into),
+            parallel_coalesce_key: coalesce.unwrap_or_default().into(),
+            created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            ..Pause::default()
+        };
+        match self.pauses.save(pause.clone()).await {
+            Ok(_) | Err(PauseStoreError::AlreadyExists) => {}
+            Err(error) => {
+                return Err(retry_always_message(format!("error saving pause: {error}")).into());
+            }
+        }
+
+        let item = Item {
+            job_id: Some(format!("{}-{}", job_prefix(identifier), op.id)),
+            group_id: run.item.group_id.clone(),
+            env_id: identifier.env_id.clone(),
+            kind: KIND_PAUSE.into(),
+            identifier: v1_identifier(identifier),
+            priority_factor: run.item.priority_factor,
+            concurrency_keys: run.item.concurrency_keys.clone(),
+            parallel_mode: mode,
+            payload: Some(
+                serde_json::value::to_raw_value(&PayloadPauseTimeout { pause_id, pause })
+                    .map_err(failed)?,
+            ),
+            ..Item::default()
+        };
+        match self
+            .queue
+            .enqueue(item, wait.expires_at_ms, now_ms(), None)
+            .await
+        {
+            Ok(_) | Err(QueueError::ItemExists { .. }) => Ok(()),
+            Err(error) => Err(retry_always(error).into()),
+        }
+    }
+
+    /// Go `handlePauseTimeout` / `ResumePauseTimeout` for WaitForEvent. The
+    /// saved state is raw `null`; Go's SDK request loader exposes it as
+    /// `{"data":null}`. A duplicate with different event data means the
+    /// event path won, while an identical timeout retry still enqueues after
+    /// a prior save succeeded.
+    pub async fn handle_pause_timeout(&self, item: &Item) -> Result<(), RunError> {
+        if item.kind != KIND_PAUSE {
+            return Err(failed(format!("not a pause timeout item: {}", item.kind)));
+        }
+        let payload = item
+            .payload
+            .as_ref()
+            .ok_or_else(|| failed("pause timeout item has no payload"))?;
+        let timeout: PayloadPauseTimeout = serde_json::from_str(payload.get()).map_err(failed)?;
+        let pause = timeout.pause;
+        if pause.id != timeout.pause_id || pause.identifier.run_id != item.identifier.run_id {
+            return Err(failed(
+                "pause timeout payload does not match its queue item",
+            ));
+        }
+        if pause.opcode.as_deref() != Some("WaitForEvent") {
+            return Err(failed(format!(
+                "unsupported pause timeout opcode: {:?}",
+                pause.opcode
+            )));
+        }
+        let metadata = self
+            .state
+            .load_metadata(&pause.identifier.run_id)
+            .await
+            .map_err(failed)?;
+        let saved = self
+            .state
+            .save_step(
+                &pause.identifier.function_id,
+                &pause.identifier.run_id,
+                &pause.data_key,
+                b"null",
+                0,
+            )
+            .await;
+        let has_pending = match saved {
+            Ok(SavedStep::New { has_pending } | SavedStep::Idempotent { has_pending }) => {
+                has_pending
+            }
+            Err(RunStateError::DuplicateResponse) => return Ok(()),
+            Err(error) => {
+                return Err(retry_always_message(format!(
+                    "error saving timeout step: {error}"
+                )));
+            }
+        };
+
+        let mode = pause_parallel_mode(&pause);
+        let run_item = Item {
+            kind: KIND_PAUSE.into(),
+            identifier: metadata.identifier.clone(),
+            priority_factor: metadata.identifier.priority_factor,
+            concurrency_keys: metadata.identifier.concurrency_keys.clone(),
+            max_attempts: pause.max_attempts,
+            parallel_mode: mode,
+            parallel_coalesce_key: (!pause.parallel_coalesce_key.is_empty())
+                .then(|| pause.parallel_coalesce_key.clone()),
+            ..Item::default()
+        };
+        let run = Run {
+            metadata,
+            item: run_item,
+            edge: Edge {
+                incoming: "step".into(),
+                outgoing: pause.data_key.clone(),
+                ..Edge::default()
+            },
+            stack_index: 0,
+            events: Vec::new(),
+        };
+        self.enqueue_timeout_discovery(&run, &pause, mode, has_pending)
+            .await?;
+        match self.pauses.delete(&pause).await {
+            Ok(()) | Err(PauseStoreError::NotInBuffer) => Ok(()),
+            Err(error) => Err(retry_always_message(format!(
+                "error deleting timed-out pause: {error}"
+            ))),
+        }
+    }
+
+    async fn enqueue_timeout_discovery(
+        &self,
+        run: &Run,
+        pause: &Pause,
+        mode: ParallelMode,
+        has_pending: bool,
+    ) -> Result<(), RunError> {
+        if !should_enqueue_discovery(has_pending, mode) {
+            return Ok(());
+        }
+        let identifier = &run.metadata.identifier;
+        let job_id = if !pause.parallel_coalesce_key.is_empty() && mode != ParallelMode::Race {
+            format!(
+                "{}-{}-discover",
+                identifier.run_id, pause.parallel_coalesce_key
+            )
+        } else {
+            format!("{}-{}-timeout", job_prefix(identifier), pause.data_key)
+        };
+        let mut item = next_item(run, edge_from(run, &pause.data_key))?;
+        item.job_id = Some(job_id);
+        item.semaphores = step_semaphores(identifier);
+        item.parallel_mode = ParallelMode::None;
+        item.max_attempts = pause.max_attempts;
+        self.reset_force_step_plan(&run.metadata)
+            .await
+            .map_err(|error| {
+                retry_always_message(format!("error resetting force step plan: {error}"))
+            })?;
+        match self.queue.enqueue(item, now_ms(), now_ms(), None).await {
+            Ok(_) | Err(QueueError::ItemExists { .. }) => Ok(()),
+            Err(error) => Err(retry_always(error)),
+        }
+    }
+
     async fn enqueue_step(&self, item: Item, at_ms: i64) -> Result<(), RunError> {
         match self.queue.enqueue(item, at_ms, now_ms(), None).await {
             Ok(_) | Err(QueueError::ItemExists { .. }) => Ok(()),
@@ -561,10 +875,11 @@ fn unchanged(metadata: &RunMetadata) -> MetadataUpdate {
 }
 
 fn retry_always(error: QueueError) -> RunError {
-    RunError::new(
-        Retry::Always,
-        format!("error enqueueing discovery step: {error}"),
-    )
+    retry_always_message(format!("error enqueueing discovery step: {error}"))
+}
+
+fn retry_always_message(message: impl Into<String>) -> RunError {
+    RunError::new(Retry::Always, message)
 }
 
 /// The edge that calls the same function step again, after `outgoing`.
@@ -589,10 +904,7 @@ fn step_semaphores(identifier: &Identifier) -> Vec<native_step_state::run_state:
 /// A fresh `edge` item of this run. Its identifier is Go's `V1FromMetadata`,
 /// which carries neither the idempotency key nor the replay ID.
 fn next_item(run: &Run, edge: Edge) -> Result<Item, RunError> {
-    let mut identifier = run.metadata.identifier.clone();
-    identifier.key.clear();
-    identifier.replay_id = None;
-    identifier.event_id = identifier.event_ids.first().cloned().unwrap_or_default();
+    let identifier = v1_identifier(&run.metadata.identifier);
     Ok(Item {
         group_id: Uuid::new_v4().to_string(),
         env_id: identifier.env_id.clone(),

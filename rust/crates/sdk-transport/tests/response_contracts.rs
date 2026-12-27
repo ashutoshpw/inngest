@@ -702,6 +702,30 @@ fn wait_for_signal_opcode_is_admitted_with_valid_opts() {
     }
 }
 
+#[test]
+fn wait_for_event_beyond_limit_reaches_executor_failed_early_handling() {
+    let decoded = decode(response(
+        206,
+        br#"[{"op":"WaitForEvent","id":"wait","name":"svc/continue","opts":{"timeout":"367d"}}]"#,
+    ))
+    .unwrap();
+    let SdkDisposition::WaitForEvent(op) = decoded.disposition else {
+        panic!("{:?}", decoded.disposition)
+    };
+    assert!(matches!(
+        op.wait_for_event(0),
+        Err(sdk_transport::wait_for_event::WaitForEventError::TimeoutTooLong(_))
+    ));
+
+    let invalid = decode(response(
+        206,
+        br#"[{"op":"WaitForEvent","id":"wait","name":"svc/continue","opts":{"timeout":"soon"}}]"#,
+    ))
+    .unwrap_err();
+    assert_eq!(invalid.error, SdkResponseError::InvalidWaitForEvent);
+    assert!(invalid.retryable());
+}
+
 // The TS SDK sends `opts.type = "step.sendSignal"` for a step it runs itself;
 // the executor treats it as an ordinary planned step.
 #[test]

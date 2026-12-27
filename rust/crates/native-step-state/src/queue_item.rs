@@ -2,7 +2,10 @@
 //! order and omission rules follow the Go structs, so an encoded item is the
 //! bytes Go's `json.Marshal` writes.
 
-use crate::run_state::{CustomConcurrency, Identifier, Semaphore, base36};
+use crate::{
+    pause_store::Pause,
+    run_state::{CustomConcurrency, Identifier, Semaphore, base36},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::collections::BTreeMap;
@@ -98,6 +101,14 @@ pub struct Edge {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PayloadEdge {
     pub edge: Edge,
+}
+
+/// Go `queue.PayloadPauseTimeout`, the payload of a wait/invoke timeout item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PayloadPauseTimeout {
+    #[serde(rename = "pauseID")]
+    pub pause_id: String,
+    pub pause: Pause,
 }
 
 /// Go `queue.Item`.
