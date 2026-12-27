@@ -364,6 +364,7 @@ where
                     | "WaitForEvent"
                     | "WaitForSignal"
                     | "InvokeFunction"
+                    | "DiscoveryRequest"
             )
         }) {
             return Err(failed(format!("unsupported opcode: {}", op.op)).into());
@@ -473,6 +474,19 @@ where
             "WaitForEvent" => self.wait_for_event(run, op, coalesce).await,
             "WaitForSignal" => self.wait_for_signal(run, op, coalesce).await,
             "InvokeFunction" => self.invoke_function(run, op, coalesce, publisher).await,
+            // Go handleGeneratorDiscoveryRequest: schedule a fresh discovery
+            // edge after an asynchronous checkpoint has persisted prior steps.
+            "DiscoveryRequest" => {
+                self.enqueue_discovery(
+                    run,
+                    &op.id,
+                    parallel_mode(op),
+                    false,
+                    run.item.parallel_coalesce_key.as_deref(),
+                )
+                .await?;
+                Ok(())
+            }
             // OpcodeNone ends this branch of a parallel run.
             _ => Ok(()),
         }

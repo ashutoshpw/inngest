@@ -763,3 +763,74 @@ fn invoke_function_opcode_is_admitted_with_valid_opts() {
     assert_eq!(failed.error, SdkResponseError::InvalidInvokeFunction);
     assert!(failed.retryable());
 }
+
+// Go checkpoint SDKs can yield discovery and fall back to buffered outputs in
+// a 206 response. Only the direct worker enables this profile; legacy decoding
+// keeps its existing unsupported-op behavior.
+#[test]
+fn direct_checkpoint_decoder_admits_yield_and_fallback_results_only() {
+    let response_body = br#"[{"op":"DiscoveryRequest"}]"#;
+    assert_eq!(
+        decode(response(206, response_body)).unwrap_err().error,
+        SdkResponseError::UnsupportedOpcode("DiscoveryRequest".into())
+    );
+
+    let decoded = sdk_transport::sdk_response::decode_direct(response(206, response_body)).unwrap();
+    let SdkDisposition::Parallel(ops) = decoded.disposition else {
+        panic!("expected a discovery request")
+    };
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].op, "DiscoveryRequest");
+    assert!(ops[0].id.is_empty());
+
+    let fallback_body = br#"[{"op":"StepRun","id":"saved","data":{"ok":true}},{"op":"StepError","id":"failed","error":{"name":"Error","message":"retry"}},{"op":"DiscoveryRequest","id":"discover"}]"#;
+    assert_eq!(
+        decode(response(206, fallback_body)).unwrap_err().error,
+        SdkResponseError::UnsupportedParallel
+    );
+    let SdkDisposition::Parallel(ops) =
+        sdk_transport::sdk_response::decode_direct(response(206, fallback_body))
+            .unwrap()
+            .disposition
+    else {
+        panic!("expected checkpoint fallback batch")
+    };
+    assert_eq!(
+        ops.iter().map(|op| op.op.as_str()).collect::<Vec<_>>(),
+        ["StepRun", "StepError", "DiscoveryRequest"]
+    );
+    assert_eq!(ops[0].output(), br#"{"data":{"ok":true}}"#);
+
+    let too_many = format!(
+        "[{}]",
+        (0..=sdk_transport::sdk_response::MAX_PARALLEL_OPS)
+            .map(|index| format!(r#"{{"op":"StepPlanned","id":"{index}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(
+        sdk_transport::sdk_response::decode_direct(response(206, too_many.as_bytes()))
+            .unwrap_err()
+            .error,
+        SdkResponseError::ProfileSizeLimit
+    );
+
+    let wrapper_bytes = br#"{"data":""}"#.len();
+    let payload_at_limit = "x".repeat(MAX_M2_OUTPUT_SIZE - wrapper_bytes);
+    let exact_limit = format!(r#"[{{"op":"StepRun","id":"large","data":"{payload_at_limit}"}}]"#);
+    let decoded =
+        sdk_transport::sdk_response::decode_direct(response(206, exact_limit.as_bytes())).unwrap();
+    let SdkDisposition::StepRun(op) = decoded.disposition else {
+        panic!("expected a single direct step result")
+    };
+    assert_eq!(op.output().len(), MAX_M2_OUTPUT_SIZE);
+
+    let payload_over_limit = format!("{payload_at_limit}x");
+    let over_limit = format!(r#"[{{"op":"StepRun","id":"large","data":"{payload_over_limit}"}}]"#);
+    assert_eq!(
+        sdk_transport::sdk_response::decode_direct(response(206, over_limit.as_bytes()))
+            .unwrap_err()
+            .error,
+        SdkResponseError::ProfileSizeLimit
+    );
+}

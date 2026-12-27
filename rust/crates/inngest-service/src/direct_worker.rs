@@ -251,6 +251,30 @@ where
         let client = SdkHttpClient::new(self.address_policy);
         let budget = CallBudget::new(Instant::now() + HTTP_BUDGET, CONNECT_BUDGET)
             .map_err(|error| retry_always(format!("invalid SDK request budget: {error}")))?;
+        let Some(lease_id) = info.current_lease_id().await else {
+            return Ok(DirectRunOutcome::NoRequest);
+        };
+        let mut connection = self.executor.queue.connection_clone();
+        let registered = crate::checkpoint_api::register_dispatch(
+            &mut connection,
+            self.executor.queue.keys(),
+            &info.job_id,
+            info.generation_id,
+            &request_id,
+            &lease_id,
+            &crate::checkpoint_api::CheckpointDispatchIdentity {
+                run_id: &run_identity.run_id,
+                function_id: &run_identity.function_id,
+                account_id: &run_identity.account_id,
+                workspace_id: &run_identity.env_id,
+                app_id: &run_identity.app_id,
+            },
+        )
+        .await
+        .map_err(|error| retry_always(format!("could not register SDK dispatch fence: {error}")))?;
+        if !registered {
+            return Ok(DirectRunOutcome::NoRequest);
+        }
         let response = if run.metadata.request_version == -1 {
             let Some(first_event) = events.first() else {
                 return Err(invariant("scheduled run has no trigger event"));
@@ -330,7 +354,11 @@ where
                 return self.transport_failure(run, configured_attempts, error.to_string());
             }
         };
-        let decoded = match sdk_response::decode(response) {
+        // The direct executor persists StepRun checkpoints and can therefore
+        // honor the SDK's DiscoveryRequest yield after those writes commit.
+        // Legacy owned-SDK decoding intentionally keeps that opcode outside
+        // its admitted response profile.
+        let decoded = match sdk_response::decode_direct(response) {
             Ok(decoded) => decoded,
             Err(failure) => return self.response_failure(run, failure, configured_attempts),
         };
@@ -1006,7 +1034,7 @@ async fn record_response_trace(
                     ))
                 })?;
             }
-            "InvokeFunction" | "None" => {}
+            "InvokeFunction" | "None" | "DiscoveryRequest" => {}
             _ => return Err(invariant("unsupported opcode for direct trace")),
         }
     }

@@ -1,5 +1,6 @@
 mod auth;
 mod batch;
+mod checkpoint_api;
 pub mod cli;
 mod config;
 mod cron;

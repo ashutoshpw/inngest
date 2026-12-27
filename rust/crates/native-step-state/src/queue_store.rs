@@ -341,6 +341,12 @@ where
         &self.keys
     }
 
+    /// Clones the backing connection for another operation in this queue's
+    /// keyspace, such as a request-scoped dispatch fence.
+    pub fn connection_clone(&self) -> C {
+        self.connection.clone()
+    }
+
     /// Go `queueProducer.Enqueue`: builds the queue item, scores it and applies
     /// the priority factor. `idempotency_period` overrides the store's TTL.
     pub async fn enqueue(

@@ -37,8 +37,8 @@ pub enum SdkDisposition {
     /// with `GeneratorOpcode::wait_for_signal`.
     WaitForSignal(GeneratorOpcode),
     /// A parallel batch (e.g. Promise.all), or a single StepPlanned. Every op
-    /// is StepPlanned, Sleep, WaitForEvent, WaitForSignal or InvokeFunction with a distinct
-    /// ID, validated at decode like the single forms.
+    /// is StepPlanned, Sleep, WaitForEvent, WaitForSignal or InvokeFunction;
+    /// direct checkpoint decoding may also include DiscoveryRequest.
     Parallel(Vec<GeneratorOpcode>),
     RunComplete(ParsedOutput),
 }
@@ -200,6 +200,21 @@ impl SdkResponseFailure {
 /// outside the admitted M2 profile are explicit unsupported-profile failures.
 /// No request-version allowlist is invented: preserve actual negotiation.
 pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkResponseFailure> {
+    decode_inner(response, false)
+}
+
+/// Direct worker response decoding admits the SDK's asynchronous checkpoint
+/// yield opcode and checkpoint-fallback result batches. Legacy owned-SDK
+/// decoding keeps its existing unsupported-op behavior until it has an
+/// equivalent durable checkpoint path.
+pub fn decode_direct(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkResponseFailure> {
+    decode_inner(response, true)
+}
+
+fn decode_inner(
+    response: SdkHttpResponse,
+    allow_direct_checkpoint_ops: bool,
+) -> Result<DecodedSdkResponse, SdkResponseFailure> {
     let mut output = None;
     let result = (|| {
         if response.body.len() > MAX_SDK_RESPONSE_BODY_SIZE {
@@ -216,7 +231,7 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
                 return Err(SdkResponseError::NotSdk);
             }
             if ops.len() > 1 || ops[0].op == "StepPlanned" {
-                return decode_parallel(ops);
+                return decode_parallel(ops, allow_direct_checkpoint_ops);
             }
             let op = ops.remove(0);
             // TS SDK 4.x reports the function result as a RunComplete opcode in
@@ -233,6 +248,10 @@ pub fn decode(response: SdkHttpResponse) -> Result<DecodedSdkResponse, SdkRespon
                 } else {
                     ParsedOutput::RawJson(data.as_bytes().to_vec())
                 }));
+            }
+            if op.op == "DiscoveryRequest" && allow_direct_checkpoint_ops {
+                admit_ordinary(&op)?;
+                return Ok(SdkDisposition::Parallel(vec![op]));
             }
             if !matches!(
                 op.op.as_str(),
@@ -656,20 +675,36 @@ fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
     }
     Ok(())
 }
-/// Go HandleGeneratorResponse's multi-opcode case. Only planned steps, sleeps,
-/// waits (for events or signals) and invokes are admitted: batches that carry results (StepRun) are not.
-fn decode_parallel(ops: Vec<GeneratorOpcode>) -> Result<SdkDisposition, SdkResponseError> {
+/// Go HandleGeneratorResponse's multi-opcode case. The legacy profile admits
+/// planned steps, sleeps, waits and invokes. Direct checkpoint decoding also
+/// admits discovery requests and buffered result/error steps for SDK fallback.
+fn decode_parallel(
+    ops: Vec<GeneratorOpcode>,
+    allow_direct_checkpoint_ops: bool,
+) -> Result<SdkDisposition, SdkResponseError> {
     if ops.len() > MAX_PARALLEL_OPS {
         return Err(SdkResponseError::ProfileSizeLimit);
     }
     let mut ids = std::collections::BTreeSet::new();
     for op in &ops {
-        if !matches!(
+        let standard_parallel_op = matches!(
             op.op.as_str(),
-            "StepPlanned" | "Sleep" | "WaitForEvent" | "WaitForSignal" | "InvokeFunction"
-        ) || op.id.is_empty()
+            "StepPlanned"
+                | "Sleep"
+                | "WaitForEvent"
+                | "WaitForSignal"
+                | "InvokeFunction"
+                | "DiscoveryRequest"
+        );
+        let direct_checkpoint_result = allow_direct_checkpoint_ops
+            && matches!(op.op.as_str(), "StepRun" | "StepError" | "StepFailed");
+        if (!standard_parallel_op && !direct_checkpoint_result)
+            || op.id.is_empty()
             || !ids.insert(op.id.as_str())
         {
+            return Err(SdkResponseError::UnsupportedParallel);
+        }
+        if op.op == "DiscoveryRequest" && !allow_direct_checkpoint_ops {
             return Err(SdkResponseError::UnsupportedParallel);
         }
         admit_step(op)?;

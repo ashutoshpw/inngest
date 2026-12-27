@@ -15,8 +15,8 @@ use serde::Serialize;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::{
-    AppState, REGISTRATION_BODY_LIMIT, accept_event, graphql, intake, invoke_api, readback,
-    readiness, rest_api, run_limit_api, run_status, sdk_api, signals, sync, test_api,
+    AppState, REGISTRATION_BODY_LIMIT, accept_event, checkpoint_api, graphql, intake, invoke_api,
+    readback, readiness, rest_api, run_limit_api, run_status, sdk_api, signals, sync, test_api,
 };
 
 /// Go `headers.HeaderKeyServerKind`.
@@ -32,6 +32,18 @@ impl AppState {
             .route("/fn/remove", delete(sync::remove_app))
             .route("/native/v1/runs/{run_id}", get(run_status::read))
             .route("/v1/signals", post(signals::receive))
+            .route(
+                "/v1/checkpoint/{run_id}/async",
+                post(checkpoint_api::async_steps).layer(DefaultBodyLimit::max(
+                    checkpoint_api::MAX_CHECKPOINT_BODY_BYTES,
+                )),
+            )
+            .route(
+                "/v1/http/runs/{run_id}/async",
+                post(checkpoint_api::async_steps).layer(DefaultBodyLimit::max(
+                    checkpoint_api::MAX_CHECKPOINT_BODY_BYTES,
+                )),
+            )
             // Go coreapi, mounted at /v0.
             .route("/v0/gql", get(graphql::handle).post(graphql::handle))
             .route("/v0/runs/{run_id}", delete(sdk_api::cancel))
