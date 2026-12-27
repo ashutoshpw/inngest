@@ -250,8 +250,7 @@ fn prepare_server(
     args: ServerArgs,
 ) -> Result<Option<CliInvocation>, String> {
     let signing_key = settings.get_string("signing-key", args.signing_key.as_deref(), "");
-    let event_keys = settings
-        .get_string_list("event-key", args.event_key.as_deref());
+    let event_keys = settings.get_string_list("event-key", args.event_key.as_deref());
 
     if kind == ServerKind::Cloud {
         validate_start_keys(&signing_key, &event_keys)?;
