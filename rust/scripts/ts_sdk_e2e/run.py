@@ -179,6 +179,8 @@ def main() -> int:
     ap.add_argument("--service-bin", type=pathlib.Path)
     ap.add_argument("--with-retry", action="store_true",
                     help="also run retry-then-ok (waits for the 15s+ Go default backoff)")
+    ap.add_argument("--direct-worker", action="store_true",
+                    help="run the dev-server SDK scenario with the isolated native worker")
     ap.add_argument("--keep-logs", action="store_true")
     args = ap.parse_args()
 
@@ -760,7 +762,10 @@ def main() -> int:
                 # Its own database: the two servers must not share a queue.
                 "INGEST_REDIS_URI": f"redis://:{VALKEY_PASSWORD}@127.0.0.1:{vport}/1",
             })
-            spawn([str(service_bin), "dev"], "dev-service", dev_env)
+            dev_args = [str(service_bin), "dev"]
+            if args.direct_worker:
+                dev_args.append("--direct-worker")
+            dev_service = spawn(dev_args, "dev-service", dev_env)
             wait_for(lambda: http("GET", f"{dev}/ready")[0] == 200, "dev service ready", 15)
             dev_node_env = {k: v for k, v in node_env.items() if not k.startswith("INNGEST_")}
             dev_node_env.update({
@@ -797,6 +802,95 @@ def main() -> int:
             out = wait_for(dev_done, "dev run", 30)["output"]
             good = out == {"first": {"doubled": 40}, "second": {"total": 41}, "done": True}
             results["dev-keyless"] = "PASS" if good else f"FAIL {out}"
+
+            if args.direct_worker:
+                # Direct ownership persists after the process stops. A legacy
+                # restart must refuse this DB rather than silently opening the
+                # legacy queue; the matching direct restart must reuse its
+                # saved native keyspace and continue serving SDK runs.
+                stop(dev_service)
+                legacy_probe = spawn([str(service_bin), "dev"], "dev-legacy-probe", dev_env)
+                deadline = time.monotonic() + 10
+                while legacy_probe.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if legacy_probe.poll() is None:
+                    stop(legacy_probe)
+                legacy_log = (tmp / "dev-legacy-probe.log").read_text(errors="replace")
+                refused = (legacy_probe.returncode is not None and legacy_probe.returncode != 0
+                           and "this SQLite store is direct-owned" in legacy_log)
+                results["dev-legacy-downgrade"] = (
+                    "PASS" if refused else
+                    f"FAIL exit={legacy_probe.returncode} log={legacy_log[-500:]}"
+                )
+
+                dev_service = spawn([str(service_bin), "dev", "--direct-worker"],
+                                    "dev-service-restart", dev_env)
+                wait_for(lambda: http("GET", f"{dev}/ready")[0] == 200,
+                         "direct service restart ready", 15)
+                wait_for(dev_synced, "the app to resync after direct restart", 30)
+
+                before = {ulid(row[0]) for row in dev_db.execute(
+                    "SELECT run_id FROM native_run_status WHERE run_id NOT IN "
+                    "(SELECT run_id FROM function_runs WHERE cron IS NOT NULL)")}
+                status, raw = http("POST", f"{dev}/e/any-key",
+                                   {"name": "e2e/multi", "data": {"n": 21}}, key=None)
+                if status != 200:
+                    raise RuntimeError(f"restart event POST {status} {raw[:200]!r}")
+
+                def restarted_run():
+                    for (blob,) in dev_db.execute(
+                        "SELECT run_id FROM native_run_status WHERE run_id NOT IN "
+                        "(SELECT run_id FROM function_runs WHERE cron IS NOT NULL)"):
+                        rid = ulid(blob)
+                        if rid in before:
+                            continue
+                        s, body = http("GET", f"{dev}/native/v1/runs/{rid}", key=None)
+                        if s == 200:
+                            run = json.loads(body)
+                            if run["status"] == "completed" and "second" in (run.get("output") or {}):
+                                return run
+                    return None
+
+                restarted = wait_for(restarted_run, "direct run after restart", 30)
+                restarted_output = restarted["output"]
+                expected_restart = {
+                    "first": {"doubled": 42}, "second": {"total": 43}, "done": True,
+                }
+                results["dev-direct-restart"] = (
+                    "PASS" if restarted_output == expected_restart
+                    else f"FAIL {restarted_output}"
+                )
+
+            if args.with_retry:
+                before = {ulid(row[0]) for row in dev_db.execute(
+                    "SELECT run_id FROM native_run_status WHERE run_id NOT IN "
+                    "(SELECT run_id FROM function_runs WHERE cron IS NOT NULL)")}
+                status, raw = http("POST", f"{dev}/e/any-key",
+                                   {"name": "e2e/retry", "data": {}}, key=None)
+                if status != 200:
+                    raise RuntimeError(f"dev retry event POST {status} {raw[:200]!r}")
+
+                def dev_retry_done():
+                    for (blob,) in dev_db.execute(
+                        "SELECT run_id FROM native_run_status WHERE run_id NOT IN "
+                        "(SELECT run_id FROM function_runs WHERE cron IS NOT NULL)"):
+                        rid = ulid(blob)
+                        if rid in before:
+                            continue
+                        s, body = http("GET", f"{dev}/native/v1/runs/{rid}", key=None)
+                        if s == 200:
+                            run = json.loads(body)
+                            if run["status"] in ("completed", "failed"):
+                                return run
+                    return None
+
+                retry_run = wait_for(dev_retry_done, "dev retry run", 90)
+                retry_output = retry_run.get("output") or {}
+                results["dev-retry"] = (
+                    "PASS" if retry_run["status"] == "completed"
+                    and retry_output == {"out": {"attempt": 1}}
+                    else f"FAIL status={retry_run['status']} output={retry_output}"
+                )
         except Exception as e:  # noqa: BLE001
             results["dev-keyless"] = f"FAIL {e}"
 
