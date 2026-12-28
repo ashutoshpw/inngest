@@ -998,3 +998,38 @@ skipped 1, failed 0, and timed out 0 across 43/43 files in
 `rust/target/go_e2e/worker-full-20261228-01/`. Both
 `TestStartTimeoutEagerCancellation` and `TestFinishTimeoutEagerCancellation`
 passed in that full run.
+
+## 2026-12-28: R118 direct-worker comparison
+
+The R118 runner now accepts `--direct-worker` for the Rust service and an
+optional `--cpuset-cpus` applied equally to the service, Valkey and SDK-client
+containers. The primary matched matrix used the prior workload: 16 measured
+runs per trial, three Go/Rust pairs, eight workers, four senders, the same
+`inngest-r118-v1` seed, and two validated warmups per trial. Each container
+kept the prior 2 CPU / 2 GiB limits; all containers used CPUs
+`1,3,4,7,9,13,14,15` for this run.
+
+The comparison artifact is
+`rust/target/r118/direct-release-20261228-16x8/comparison.json`. It used the
+frozen release SHA
+`a7d789d9824fa042534b48f2646e25cc175e861ea8c8da98e74af5c27138800c` from
+source revision `4f2eb28e63c94d2d1ca18e4208229a06ba1cb8bd`. All three trials
+matched completed runs, step counts, output digests and SDK request counts;
+there were no errors, SDK errors or retries.
+
+Median trial wall time was 182.7 ms for Go and 794.4 ms for direct Rust. Median
+per-run p50/p95 were 115.7/181.5 ms for Go and 486.1/725.4 ms for Rust. Median
+throughput was 87.6 versus 20.1 runs/s. Median peak service RSS was 114.7 MB
+for Go and 39.2 MB for Rust. The archived Rust 16-run / three-repeat artifact
+`rust/target/r118-post-boundary-release-20261227/comparison.json` measured
+3,054.7 ms median trial wall and 5.24 runs/s, but did not pin CPU sets, so that
+historical comparison is indicative rather than a strict affinity-matched
+delta.
+
+Runtime held project builds/tests during the 10:11–10:12 UTC comparison. At
+10:11:12 UTC the host load average was 7.94 on 32 logical CPUs; a five-second
+`mpstat` sample shortly before the run showed 83.2% average host idle and
+89.4% average idle across the selected CPUs. The matrix is one matched
+comparison with container quotas and an 8-core cpuset, not a general
+performance claim; external host activity remains outside the runner's
+control.

@@ -214,6 +214,8 @@ def run_trial(
     containers: Containers,
     out: pathlib.Path,
     backend: str,
+    direct_worker: bool,
+    cpuset_cpus: str | None,
     trial: int,
     runs: int,
     workers: int,
@@ -237,7 +239,8 @@ def run_trial(
     events_path = logs / f"trial-{trial}.test2json.log"
 
     valkey = containers.create(
-        f"{backend}-valkey-{trial}", "--cpus", str(cpus), "--memory", memory,
+        f"{backend}-valkey-{trial}", *cpu_set_args(cpuset_cpus),
+        "--cpus", str(cpus), "--memory", memory,
         "--network", "none", VALKEY_IMAGE,
         "valkey-server", "--save", "", "--appendonly", "no",
     )
@@ -274,10 +277,13 @@ def run_trial(
             "INGEST_EVENT_KEYS": "test",
             "INGEST_LOG_LEVEL": "warn",
         }
+        if direct_worker:
+            server_cmd.append("--direct-worker")
         binary_path = bin_dir / "rust-inngest"
 
     server = containers.create(
-        f"{backend}-server-{trial}", "--cpus", str(cpus), "--memory", memory,
+        f"{backend}-server-{trial}", *cpu_set_args(cpuset_cpus),
+        "--cpus", str(cpus), "--memory", memory,
         "--network", f"container:{valkey}",
         "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
         *env_args(server_env), "-v", volume(binary_path, "/usr/local/bin/inngest", True),
@@ -306,7 +312,8 @@ def run_trial(
     }
     test_timeout = max(timeout, 60)
     runner = containers.create(
-        f"{backend}-test-{trial}", "--cpus", str(cpus), "--memory", memory,
+        f"{backend}-test-{trial}", *cpu_set_args(cpuset_cpus),
+        "--cpus", str(cpus), "--memory", memory,
         "--network", f"container:{valkey}",
         "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *env_args(runner_env),
         "-v", volume(REPO, "/src", True), "-v", volume(bin_dir, "/e2e", True),
@@ -468,6 +475,10 @@ def positive(value: str) -> int:
     return parsed
 
 
+def cpu_set_args(cpu_set: str | None) -> list[str]:
+    return ["--cpuset-cpus", cpu_set] if cpu_set else []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=pathlib.Path, help="empty output directory (default rust/target/r118/<timestamp>)")
@@ -479,11 +490,20 @@ def main() -> int:
     parser.add_argument("--send-concurrency", type=positive, default=2, help="concurrent event senders")
     parser.add_argument("--repeats", type=positive, default=1, help="fresh trials per service")
     parser.add_argument("--cpus", type=float, default=2.0, help="matched Docker CPU quota for server, Valkey and SDK client")
+    parser.add_argument(
+        "--cpuset-cpus",
+        help="optional matched Docker CPU set for server, Valkey and SDK client (for example 4-7,13-14)",
+    )
     parser.add_argument("--memory", default="2g", help="matched Docker memory limit for server, Valkey and SDK client")
     parser.add_argument("--rust-profile", choices=("debug", "release"), default="release", help="profile used for --rust-binary")
     parser.add_argument("--seed", default="inngest-r118-v1", help="fixed deterministic workload seed")
     parser.add_argument("--timeout", type=positive, default=120, help="seconds per trial")
     parser.add_argument("--backend", choices=("go", "rust", "both"), default="both", help="service(s) to run")
+    parser.add_argument(
+        "--direct-worker",
+        action="store_true",
+        help="start the Rust service with its opt-in direct worker",
+    )
     args = parser.parse_args()
     if args.send_concurrency > 256 or args.workers > 10000 or args.runs > 10000:
         parser.error("runs/send-concurrency/workers exceed harness bounds")
@@ -491,6 +511,8 @@ def main() -> int:
         parser.error("--rust-binary requires --rust-revision so results retain exact source provenance")
     if args.cpus <= 0 or not re.fullmatch(r"[1-9][0-9]*(?:[kKmMgG])?", args.memory):
         parser.error("--cpus must be positive and --memory must be a positive Docker size such as 2g")
+    if args.cpuset_cpus and not re.fullmatch(r"\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", args.cpuset_cpus):
+        parser.error("--cpuset-cpus must be a comma-separated CPU list or range")
     rust_profile_provenance = "cargo_build"
     if args.rust_binary is not None:
         profile_parts = [part for part in args.rust_binary.parts if part in {"debug", "release"}]
@@ -529,7 +551,8 @@ def main() -> int:
                 )
                 results[backend].append(
                     run_trial(
-                        containers, out, backend, trial, args.runs, args.workers,
+                        containers, out, backend, args.direct_worker, args.cpuset_cpus,
+                        trial, args.runs, args.workers,
                         args.send_concurrency, args.seed, args.timeout, images, rust_lock,
                         args.cpus, args.memory,
                     )
@@ -567,7 +590,9 @@ def main() -> int:
             "metadata": {
                 "git_head": git_sha,
                 "rust_source_revision": args.rust_revision or git_sha,
-                "rust_source_kind": "archived_commit" if args.rust_binary is not None else "current_worktree",
+                "rust_source_kind": (
+                    "provided_binary" if args.rust_binary is not None else "current_worktree"
+                ),
                 "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "host_os": platform.system(),
                 "host_release": platform.release(),
@@ -581,7 +606,12 @@ def main() -> int:
                 "worker_count": args.workers,
                 "rust_profile": args.rust_profile,
                 "rust_profile_provenance": rust_profile_provenance,
-                "resource_limits": {"cpus": args.cpus, "memory": args.memory},
+                "rust_worker_mode": "direct" if args.direct_worker else "default",
+                "resource_limits": {
+                    "cpus": args.cpus,
+                    "cpuset_cpus": args.cpuset_cpus,
+                    "memory": args.memory,
+                },
                 "warmup_runs_per_trial": 2,
                 "warmup_policy": "two warmup runs are fully completed and output-validated before measurement; recorder counters and timing/resource markers are reset afterward",
                 "resource_measurement": "service process sampled every 100ms between Go fixture timing markers; wall, CPU and peak RSS are per trial",
