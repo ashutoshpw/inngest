@@ -214,9 +214,17 @@ async fn validate_extension(connection: &mut PgConnection) -> Result<(), String>
     .fetch_one(&mut *connection)
     .await
     .map_err(|error| format!("could not validate PostgreSQL terminal columns: {error}"))?;
-    let operation_index: Option<(bool, bool, bool, i16, String)> = sqlx::query_as(
+    let terminal_total_column_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND table_name = 'inngest_rust_terminal_operations'",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|error| format!("could not count PostgreSQL terminal columns: {error}"))?;
+    let operation_index: Option<(bool, bool, bool, i16, i16, String)> = sqlx::query_as(
         "SELECT index_info.indisunique, index_info.indisvalid, index_info.indisready,
-                index_info.indnkeyatts,
+                index_info.indnkeyatts, index_info.indnatts,
                 pg_get_expr(index_info.indpred, index_info.indrelid)
             FROM pg_index AS index_info
             JOIN pg_class AS index_class ON index_class.oid = index_info.indexrelid
@@ -228,20 +236,23 @@ async fn validate_extension(connection: &mut PgConnection) -> Result<(), String>
               AND index_info.indpred IS NOT NULL
               AND index_info.indisunique AND index_info.indisvalid AND index_info.indisready
               AND index_info.indnkeyatts = 1
+              AND index_info.indnatts = 1
               AND pg_get_indexdef(index_info.indexrelid, 1, TRUE) = 'operation_key'
          ",
     )
     .fetch_optional(&mut *connection)
     .await
     .map_err(|error| format!("could not validate PostgreSQL history index: {error}"))?;
-    let operation_index =
-        operation_index.is_some_and(|(unique, valid, ready, key_columns, predicate)| {
+    let operation_index = operation_index.is_some_and(
+        |(unique, valid, ready, key_columns, total_columns, predicate)| {
             unique
                 && valid
                 && ready
                 && key_columns == 1
+                && total_columns == 1
                 && normalize_sql_definition(&predicate) == "(operation_keyisnotnull)"
-        });
+        },
+    );
     let terminal_unique_index_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT pg_get_indexdef(index_info.indexrelid, 1, TRUE))::bigint
          FROM pg_index AS index_info
@@ -270,6 +281,7 @@ async fn validate_extension(connection: &mut PgConnection) -> Result<(), String>
     if found != 3
         || !terminal_table
         || terminal_column_count != 7
+        || terminal_total_column_count != 7
         || !operation_index
         || terminal_unique_index_count != 3
         || !constraints_match
@@ -277,7 +289,8 @@ async fn validate_extension(connection: &mut PgConnection) -> Result<(), String>
         return Err(format!(
             "Rust PostgreSQL history schema does not match its migration ledger \
              (history_columns={found}, terminal_table={terminal_table}, \
-             terminal_columns={terminal_column_count}, operation_index={operation_index}, \
+             terminal_columns={terminal_column_count}/{terminal_total_column_count}, \
+             operation_index={operation_index}, \
              terminal_unique_indexes={terminal_unique_index_count}, \
              terminal_constraints={constraint_definitions:?})"
         ));
@@ -1039,6 +1052,16 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::query("ALTER TABLE inngest_rust_terminal_operations ADD COLUMN unexpected TEXT")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = migrate(&pool).await.unwrap_err();
+        assert!(error.contains("does not match its migration ledger"));
+        sqlx::query("ALTER TABLE inngest_rust_terminal_operations DROP COLUMN unexpected")
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
             "ALTER TABLE inngest_rust_terminal_operations
              DROP CONSTRAINT inngest_rust_terminal_operations_finish_status_check",
