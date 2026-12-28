@@ -1,11 +1,12 @@
 //! Development Connect gateway listener and the first worker handshake.
 //!
-//! The gateway is deliberately scoped to `ServerKind::Dev`. Connection state
-//! and request forwarding are added by later slices; this module owns the real
-//! WebSocket upgrade, signed worker handshake, app sync, readiness, and drain.
+//! The gateway is deliberately scoped to `ServerKind::Dev`. It owns the real
+//! WebSocket upgrade, signed worker handshake, app sync, request forwarding,
+//! readiness, drain, and persisted connection lifecycle snapshots.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    convert::Infallible,
     future::Future,
     net::{IpAddr, SocketAddr},
     str::FromStr,
@@ -13,16 +14,16 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use axum::{
     Router,
     extract::{
-        State,
+        ConnectInfo, FromRequestParts, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, header, uri::Authority},
+    http::{HeaderMap, StatusCode, header, request::Parts, uri::Authority},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -31,6 +32,7 @@ use prost::Message as ProstMessage;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -136,6 +138,7 @@ struct ConnectWorkerPoolState {
     pending: HashMap<String, PendingWorkerRequest>,
     selection_cursor: u64,
     response_store: Option<Arc<dyn ConnectResponseStore>>,
+    history_pool: Option<sqlx::SqlitePool>,
 }
 
 struct WorkerConnection {
@@ -144,6 +147,7 @@ struct WorkerConnection {
     connection_id: String,
     gateway_id: String,
     instance_id: String,
+    worker_ip: String,
     apps: HashMap<Uuid, SyncedWorkerApp>,
     sdk_language: String,
     sdk_version: String,
@@ -184,6 +188,68 @@ struct PendingWorkerRequest {
     response: oneshot::Sender<Result<SdkHttpResponse, ConnectDispatchError>>,
 }
 
+struct PersistedWorkerConnection {
+    account_id: Uuid,
+    env_id: Uuid,
+    app_name: String,
+    app_id: Option<Uuid>,
+    connection_id: String,
+    gateway_id: String,
+    instance_id: String,
+    status: i32,
+    worker_ip: String,
+    max_worker_concurrency: i64,
+    connected_at_ms: i64,
+    last_heartbeat_at_ms: Option<i64>,
+    disconnected_at_ms: Option<i64>,
+    recorded_at_ms: i64,
+    inserted_at_ms: i64,
+    disconnect_reason: Option<String>,
+    group_hash: String,
+    sdk_lang: String,
+    sdk_version: String,
+    sdk_platform: String,
+    sync_id: Option<String>,
+    app_version: Option<String>,
+    function_count: i32,
+    cpu_cores: i32,
+    mem_bytes: i64,
+    os: String,
+}
+
+fn unix_time_ms() -> Result<i64, String> {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock is before the Unix epoch".to_owned())
+        .and_then(|time| {
+            i64::try_from(time.as_millis())
+                .map_err(|_| "system timestamp is out of range".to_owned())
+        })
+}
+
+fn history_decode_error(column: &'static str) -> impl Fn(sqlx::Error) -> String {
+    move |error| format!("could not decode Connect worker history {column}: {error}")
+}
+
+async fn persist_connection_history(
+    pool: &ConnectWorkerPool,
+    connection_id: &str,
+    status: Option<i32>,
+    disconnect_reason: Option<&str>,
+) {
+    if let Err(error) = pool
+        .persist_history(connection_id, status, disconnect_reason)
+        .await
+    {
+        eprintln!("inngest-service: Connect history write failed: {error}");
+    }
+}
+
+async fn persist_disconnect_history(pool: &ConnectWorkerPool, connection_id: &str, reason: &str) {
+    persist_connection_history(pool, connection_id, Some(3), Some(reason)).await;
+    persist_connection_history(pool, connection_id, Some(4), Some(reason)).await;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReplyDisposition {
     Accepted,
@@ -192,6 +258,295 @@ enum ReplyDisposition {
 }
 
 impl ConnectWorkerPool {
+    fn set_history_pool(&self, pool: sqlx::SqlitePool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.history_pool = Some(pool);
+    }
+
+    async fn persist_history(
+        &self,
+        connection_id: &str,
+        status: Option<i32>,
+        disconnect_reason: Option<&str>,
+    ) -> Result<(), String> {
+        let (pool, rows) =
+            (|| -> Result<(Option<sqlx::SqlitePool>, Vec<PersistedWorkerConnection>), String> {
+                let state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "worker registry is unavailable".to_owned())?;
+                let Some(pool) = state.history_pool.clone() else {
+                    return Ok((None, Vec::new()));
+                };
+                let Some(worker) = state.workers.get(connection_id) else {
+                    return Ok((Some(pool), Vec::new()));
+                };
+                let status = status.unwrap_or_else(|| {
+                    if worker.draining {
+                        2
+                    } else if worker.ready {
+                        1
+                    } else {
+                        0
+                    }
+                });
+                let id = ulid::Ulid::from_string(connection_id)
+                    .map_err(|_| "worker registry contains an invalid connection ID".to_owned())?;
+                let connected_at_ms = i64::try_from(id.timestamp_ms())
+                    .map_err(|_| "worker connection timestamp is out of range".to_owned())?;
+                let now_ms = unix_time_ms()?;
+                let last_heartbeat_at_ms = if status >= 3 {
+                    Some(now_ms)
+                } else {
+                    worker
+                        .last_heartbeat_at
+                        .duration_since(UNIX_EPOCH)
+                        .ok()
+                        .and_then(|time| i64::try_from(time.as_millis()).ok())
+                };
+                let disconnected_at_ms = (status == 4).then_some(now_ms);
+                let (cpu_cores, mem_bytes, os) =
+                    worker
+                        .attributes
+                        .as_ref()
+                        .map_or((0, 0, String::new()), |attributes| {
+                            (
+                                attributes.cpu_cores,
+                                attributes.mem_bytes,
+                                attributes.os.clone(),
+                            )
+                        });
+                let rows = worker
+                    .apps
+                    .iter()
+                    .map(|(app_id, app)| PersistedWorkerConnection {
+                        account_id: worker.account_id,
+                        env_id: worker.env_id,
+                        app_name: app.name.clone(),
+                        app_id: Some(*app_id),
+                        connection_id: worker.connection_id.clone(),
+                        gateway_id: worker.gateway_id.clone(),
+                        instance_id: worker.instance_id.clone(),
+                        status,
+                        worker_ip: worker.worker_ip.clone(),
+                        max_worker_concurrency: worker.max_worker_concurrency,
+                        connected_at_ms,
+                        last_heartbeat_at_ms,
+                        disconnected_at_ms,
+                        recorded_at_ms: now_ms,
+                        inserted_at_ms: now_ms,
+                        disconnect_reason: disconnect_reason.map(str::to_owned),
+                        group_hash: app.group_hash.clone(),
+                        sdk_lang: worker.sdk_language.clone(),
+                        sdk_version: worker.sdk_version.clone(),
+                        sdk_platform: worker.sdk_platform.clone(),
+                        sync_id: Some(app.sync_id.clone()),
+                        app_version: app.app_version.clone(),
+                        function_count: i32::try_from(app.function_ids.len()).unwrap_or(i32::MAX),
+                        cpu_cores,
+                        mem_bytes,
+                        os: os.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                Ok((Some(pool), rows))
+            })()?;
+        let Some(pool) = pool else {
+            return Ok(());
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut transaction = pool
+            .begin()
+            .await
+            .map_err(|error| format!("could not begin Connect worker history write: {error}"))?;
+
+        for row in rows {
+            sqlx::query(
+                "INSERT INTO worker_connections (
+                    account_id, workspace_id, app_name, app_id, id, gateway_id, instance_id,
+                    status, worker_ip, max_worker_concurrency, connected_at, last_heartbeat_at,
+                    disconnected_at, recorded_at, inserted_at, disconnect_reason, group_hash,
+                    sdk_lang, sdk_version, sdk_platform, sync_id, app_version, function_count,
+                    cpu_cores, mem_bytes, os
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id, app_name) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    workspace_id = excluded.workspace_id,
+                    app_id = excluded.app_id,
+                    gateway_id = excluded.gateway_id,
+                    instance_id = excluded.instance_id,
+                    status = excluded.status,
+                    worker_ip = excluded.worker_ip,
+                    max_worker_concurrency = excluded.max_worker_concurrency,
+                    connected_at = excluded.connected_at,
+                    last_heartbeat_at = excluded.last_heartbeat_at,
+                    disconnected_at = excluded.disconnected_at,
+                    recorded_at = excluded.recorded_at,
+                    inserted_at = excluded.inserted_at,
+                    disconnect_reason = excluded.disconnect_reason,
+                    group_hash = excluded.group_hash,
+                    sdk_lang = excluded.sdk_lang,
+                    sdk_version = excluded.sdk_version,
+                    sdk_platform = excluded.sdk_platform,
+                    sync_id = excluded.sync_id,
+                    app_version = excluded.app_version,
+                    function_count = excluded.function_count,
+                    cpu_cores = excluded.cpu_cores,
+                    mem_bytes = excluded.mem_bytes,
+                    os = excluded.os",
+            )
+            .bind(row.account_id.to_string())
+            .bind(row.env_id.to_string())
+            .bind(row.app_name)
+            .bind(row.app_id.map(|id| id.to_string()))
+            .bind(row.connection_id)
+            .bind(row.gateway_id)
+            .bind(row.instance_id)
+            .bind(row.status)
+            .bind(row.worker_ip)
+            .bind(row.max_worker_concurrency)
+            .bind(row.connected_at_ms)
+            .bind(row.last_heartbeat_at_ms)
+            .bind(row.disconnected_at_ms)
+            .bind(row.recorded_at_ms)
+            .bind(row.inserted_at_ms)
+            .bind(row.disconnect_reason)
+            .bind(row.group_hash.into_bytes())
+            .bind(row.sdk_lang)
+            .bind(row.sdk_version)
+            .bind(row.sdk_platform)
+            .bind(row.sync_id)
+            .bind(row.app_version)
+            .bind(row.function_count)
+            .bind(row.cpu_cores)
+            .bind(row.mem_bytes)
+            .bind(row.os)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| format!("could not persist Connect worker history: {error}"))?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| format!("could not commit Connect worker history: {error}"))?;
+        Ok(())
+    }
+
+    async fn history_rows(
+        &self,
+        account_id: Uuid,
+        env_id: Uuid,
+        app_ids: &[Uuid],
+    ) -> Result<Option<Vec<crate::connect_api::WorkerConnectionSnapshot>>, String> {
+        let pool = self
+            .state
+            .lock()
+            .map_err(|_| "worker registry is unavailable".to_owned())?
+            .history_pool
+            .clone();
+        let Some(pool) = pool else {
+            return Ok(None);
+        };
+        let rows = sqlx::query(
+            "SELECT id, gateway_id, instance_id, worker_ip, status, max_worker_concurrency,
+                    connected_at, last_heartbeat_at, disconnected_at, app_id, app_name,
+                    group_hash, sdk_lang, sdk_version, sdk_platform, sync_id, app_version,
+                    function_count, cpu_cores, mem_bytes, os, disconnect_reason
+             FROM worker_connections WHERE account_id = ? AND workspace_id = ?
+             ORDER BY id, app_name",
+        )
+        .bind(account_id.to_string())
+        .bind(env_id.to_string())
+        .fetch_all(&pool)
+        .await
+        .map_err(|error| format!("could not read Connect worker history: {error}"))?;
+        let mut snapshots = Vec::with_capacity(rows.len());
+        for row in rows {
+            let app_id = row
+                .try_get::<Option<String>, _>("app_id")
+                .map_err(|error| format!("could not decode Connect worker app ID: {error}"))?
+                .map(|id| {
+                    Uuid::parse_str(&id)
+                        .map_err(|error| format!("could not decode Connect worker app ID: {error}"))
+                })
+                .transpose()?;
+            if !app_ids.is_empty() && !app_id.is_some_and(|id| app_ids.contains(&id)) {
+                continue;
+            }
+            let sync_id = row
+                .try_get::<Option<String>, _>("sync_id")
+                .map_err(|error| format!("could not decode Connect worker sync ID: {error}"))?
+                .and_then(|id| Uuid::parse_str(&id).ok());
+            snapshots.push(crate::connect_api::WorkerConnectionSnapshot {
+                id: row.try_get("id").map_err(history_decode_error("id"))?,
+                gateway_id: row
+                    .try_get("gateway_id")
+                    .map_err(history_decode_error("gateway_id"))?,
+                instance_id: row
+                    .try_get("instance_id")
+                    .map_err(history_decode_error("instance_id"))?,
+                worker_ip: row
+                    .try_get("worker_ip")
+                    .map_err(history_decode_error("worker_ip"))?,
+                status: row
+                    .try_get("status")
+                    .map_err(history_decode_error("status"))?,
+                max_worker_concurrency: row
+                    .try_get("max_worker_concurrency")
+                    .map_err(history_decode_error("max_worker_concurrency"))?,
+                connected_at_ms: row
+                    .try_get("connected_at")
+                    .map_err(history_decode_error("connected_at"))?,
+                last_heartbeat_at_ms: row
+                    .try_get("last_heartbeat_at")
+                    .map_err(history_decode_error("last_heartbeat_at"))?,
+                disconnected_at_ms: row
+                    .try_get("disconnected_at")
+                    .map_err(history_decode_error("disconnected_at"))?,
+                app_id,
+                app_name: row
+                    .try_get("app_name")
+                    .map_err(history_decode_error("app_name"))?,
+                group_hash: String::from_utf8_lossy(
+                    &row.try_get::<Vec<u8>, _>("group_hash")
+                        .map_err(history_decode_error("group_hash"))?,
+                )
+                .into_owned(),
+                sdk_lang: row
+                    .try_get("sdk_lang")
+                    .map_err(history_decode_error("sdk_lang"))?,
+                sdk_version: row
+                    .try_get("sdk_version")
+                    .map_err(history_decode_error("sdk_version"))?,
+                sdk_platform: row
+                    .try_get("sdk_platform")
+                    .map_err(history_decode_error("sdk_platform"))?,
+                sync_id,
+                app_version: row
+                    .try_get("app_version")
+                    .map_err(history_decode_error("app_version"))?,
+                function_count: row
+                    .try_get("function_count")
+                    .map_err(history_decode_error("function_count"))?,
+                cpu_cores: row
+                    .try_get("cpu_cores")
+                    .map_err(history_decode_error("cpu_cores"))?,
+                mem_bytes: row
+                    .try_get("mem_bytes")
+                    .map_err(history_decode_error("mem_bytes"))?,
+                os: row.try_get("os").map_err(history_decode_error("os"))?,
+                disconnect_reason: row
+                    .try_get("disconnect_reason")
+                    .map_err(history_decode_error("disconnect_reason"))?,
+            });
+        }
+        Ok(Some(snapshots))
+    }
+
     fn app_semaphore_level(&self, account_id: Uuid, app_id: Uuid) -> Result<(i64, i64), String> {
         let state = self
             .state
@@ -246,12 +601,11 @@ impl ConnectWorkerPool {
     fn set_ready(&self, connection_id: &str, ready: bool) {
         if let Ok(mut state) = self.state.lock()
             && let Some(worker) = state.workers.get_mut(connection_id)
+            && !worker.draining
         {
-            if !worker.draining {
-                worker.ready = ready;
-                worker.last_heartbeat = Instant::now();
-                worker.last_heartbeat_at = std::time::SystemTime::now();
-            }
+            worker.ready = ready;
+            worker.last_heartbeat = Instant::now();
+            worker.last_heartbeat_at = std::time::SystemTime::now();
         }
     }
 
@@ -636,7 +990,7 @@ impl Drop for RegisteredConnectionGuard {
 
 impl PendingWorkerRequest {
     fn matches_ack(&self, ack: &WorkerRequestAckData) -> bool {
-        ack.request_id.len() > 0
+        !ack.request_id.is_empty()
             && ack.account_id == self.account_id.to_string()
             && ack.env_id == self.env_id.to_string()
             && ack.app_id == self.app_id.to_string()
@@ -846,15 +1200,18 @@ impl DevConnectGateway {
         let (stop, stop_rx) = oneshot::channel::<()>();
         let shutdown_state = state.clone();
         let server = tokio::spawn(async move {
-            axum::serve(self.listener, router)
-                .with_graceful_shutdown(async move {
-                    tokio::select! {
-                        () = shutdown => {}
-                        _ = stop_rx => {}
-                    }
-                    shutdown_state.begin_drain();
-                })
-                .await
+            axum::serve(
+                self.listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    () = shutdown => {}
+                    _ = stop_rx => {}
+                }
+                shutdown_state.begin_drain();
+            })
+            .await
         });
 
         if let Err(error) = probe_gateway_websocket(state.shared.address).await {
@@ -887,6 +1244,10 @@ struct DevConnectGatewayRegistry {
 }
 
 impl ConnectGatewayRegistry for DevConnectGatewayRegistry {
+    fn set_history_pool(&self, pool: sqlx::SqlitePool) {
+        self.shared.workers.set_history_pool(pool);
+    }
+
     fn select<'a>(
         &'a self,
         _account_id: Uuid,
@@ -925,6 +1286,7 @@ impl ConnectGatewayRegistry for DevConnectGatewayRegistry {
 
     fn connections<'a>(
         &'a self,
+        account_id: Uuid,
         env_id: Uuid,
         app_id: Option<Uuid>,
     ) -> ConnectFuture<'a, Vec<Value>> {
@@ -939,7 +1301,7 @@ impl ConnectGatewayRegistry for DevConnectGatewayRegistry {
             for worker in state
                 .workers
                 .values()
-                .filter(|worker| worker.env_id == env_id)
+                .filter(|worker| worker.account_id == account_id && worker.env_id == env_id)
             {
                 if app_id.is_some_and(|id| !worker.apps.contains_key(&id)) {
                     continue;
@@ -988,8 +1350,102 @@ impl ConnectGatewayRegistry for DevConnectGatewayRegistry {
         })
     }
 
+    fn worker_connections<'a>(
+        &'a self,
+        account_id: Uuid,
+        env_id: Uuid,
+        app_ids: &'a [Uuid],
+    ) -> ConnectFuture<'a, Vec<crate::connect_api::WorkerConnectionSnapshot>> {
+        Box::pin(async move {
+            if let Some(snapshots) = self
+                .shared
+                .workers
+                .history_rows(account_id, env_id, app_ids)
+                .await?
+            {
+                return Ok(snapshots);
+            }
+            let state = self
+                .shared
+                .workers
+                .state
+                .lock()
+                .map_err(|_| "worker registry is unavailable".to_owned())?;
+            let mut connections = Vec::new();
+            for worker in state
+                .workers
+                .values()
+                .filter(|worker| worker.account_id == account_id && worker.env_id == env_id)
+            {
+                let id = ulid::Ulid::from_string(&worker.connection_id)
+                    .map_err(|_| "worker registry contains an invalid connection ID".to_owned())?;
+                let connected_at_ms = i64::try_from(id.timestamp_ms())
+                    .map_err(|_| "worker connection timestamp is out of range".to_owned())?;
+                let last_heartbeat_at_ms = worker
+                    .last_heartbeat_at
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|time| i64::try_from(time.as_millis()).ok());
+                let status = if worker.draining {
+                    2
+                } else if worker.ready {
+                    1
+                } else {
+                    0
+                };
+                let (cpu_cores, mem_bytes, os) =
+                    worker
+                        .attributes
+                        .as_ref()
+                        .map_or((0, 0, String::new()), |attributes| {
+                            (
+                                attributes.cpu_cores,
+                                attributes.mem_bytes,
+                                attributes.os.clone(),
+                            )
+                        });
+                for (app_id, app) in &worker.apps {
+                    if !app_ids.is_empty() && !app_ids.contains(app_id) {
+                        continue;
+                    }
+                    connections.push(crate::connect_api::WorkerConnectionSnapshot {
+                        id: worker.connection_id.clone(),
+                        gateway_id: worker.gateway_id.clone(),
+                        instance_id: worker.instance_id.clone(),
+                        worker_ip: worker.worker_ip.clone(),
+                        status,
+                        max_worker_concurrency: worker.max_worker_concurrency,
+                        connected_at_ms,
+                        last_heartbeat_at_ms,
+                        disconnected_at_ms: None,
+                        app_id: Some(*app_id),
+                        app_name: app.name.clone(),
+                        group_hash: app.group_hash.clone(),
+                        sdk_lang: worker.sdk_language.clone(),
+                        sdk_version: worker.sdk_version.clone(),
+                        sdk_platform: worker.sdk_platform.clone(),
+                        sync_id: Uuid::parse_str(&app.sync_id).ok(),
+                        app_version: app.app_version.clone(),
+                        function_count: i32::try_from(app.function_ids.len()).unwrap_or(i32::MAX),
+                        cpu_cores,
+                        mem_bytes,
+                        os: os.clone(),
+                        disconnect_reason: None,
+                    });
+                }
+            }
+            connections.sort_by(|left, right| {
+                left.id
+                    .cmp(&right.id)
+                    .then_with(|| left.app_id.cmp(&right.app_id))
+            });
+            Ok(connections)
+        })
+    }
+
     fn worker_group<'a>(
         &'a self,
+        account_id: Uuid,
         env_id: Uuid,
         group_id: &'a str,
     ) -> ConnectFuture<'a, Option<Value>> {
@@ -1005,7 +1461,7 @@ impl ConnectGatewayRegistry for DevConnectGatewayRegistry {
             for worker in state
                 .workers
                 .values()
-                .filter(|worker| worker.env_id == env_id)
+                .filter(|worker| worker.account_id == account_id && worker.env_id == env_id)
             {
                 for (app_id, app) in &worker.apps {
                     if app.group_hash != group_id {
@@ -1130,9 +1586,28 @@ async fn gateway_root() -> &'static str {
     "."
 }
 
+struct OptionalConnectPeer(Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for OptionalConnectPeer
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(address)| *address),
+        ))
+    }
+}
+
 async fn websocket_upgrade(
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    peer: OptionalConnectPeer,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     if state.shared.draining.load(Ordering::Acquire) {
@@ -1149,14 +1624,18 @@ async fn websocket_upgrade(
     if !supports_protocol {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let worker_ip = peer
+        .0
+        .map(|address| address.ip().to_string())
+        .unwrap_or_default();
     upgrade
         .protocols([GATEWAY_SUBPROTOCOL])
         .max_message_size(MAX_GATEWAY_MESSAGE_BYTES)
         .max_frame_size(MAX_GATEWAY_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_worker_connection(socket, state))
+        .on_upgrade(move |socket| handle_worker_connection(socket, state, worker_ip))
 }
 
-async fn handle_worker_connection(mut socket: WebSocket, state: GatewayState) {
+async fn handle_worker_connection(mut socket: WebSocket, state: GatewayState, worker_ip: String) {
     let mut draining = state.shared.drain.subscribe();
     // A receiver created after the drain notification gets the current value
     // but no pending `changed` event, so check both before the first write.
@@ -1241,6 +1720,7 @@ async fn handle_worker_connection(mut socket: WebSocket, state: GatewayState) {
             connection_id: connection_id.clone(),
             gateway_id: state.shared.gateway_id.clone(),
             instance_id: request.instance_id.clone(),
+            worker_ip,
             apps: synced_apps,
             sdk_language: request.sdk_language.clone(),
             sdk_version: request.sdk_version.clone(),
@@ -1264,6 +1744,7 @@ async fn handle_worker_connection(mut socket: WebSocket, state: GatewayState) {
         pool: state.shared.workers.clone(),
         connection_id: connection_id.clone(),
     };
+    persist_connection_history(&state.shared.workers, &connection_id, None, None).await;
     let ready = GatewayConnectionReadyData {
         heartbeat_interval: WORKER_HEARTBEAT_INTERVAL.to_owned(),
         extend_lease_interval: REQUEST_EXTEND_INTERVAL.to_owned(),
@@ -1277,34 +1758,41 @@ async fn handle_worker_connection(mut socket: WebSocket, state: GatewayState) {
     .await
     .is_err()
     {
-        state.shared.workers.remove(&connection_id);
+        persist_disconnect_history(
+            &state.shared.workers,
+            &connection_id,
+            "gateway_connection_ready_failed",
+        )
+        .await;
         return;
     }
     if !request.worker_manual_readiness_ack {
         state.shared.workers.set_ready(&connection_id, true);
+        persist_connection_history(&state.shared.workers, &connection_id, None, None).await;
     }
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
+    let disconnect_reason = 'connection: loop {
         tokio::select! {
             biased;
             changed = draining.changed() => {
                 if changed.is_ok() || *draining.borrow() {
+                    state.shared.workers.mark_draining(&connection_id);
+                    persist_connection_history(&state.shared.workers, &connection_id, None, None).await;
                     send_gateway_closing(&mut socket).await;
-                    return;
+                    break 'connection "gateway_shutdown".to_owned();
                 }
             }
             _ = heartbeat.tick() => {
                 if send_gateway_message(&mut socket, GatewayMessageType::GatewayHeartbeat, Vec::new()).await.is_err() {
-                    return;
+                    break 'connection "gateway_heartbeat_write_failed".to_owned();
                 }
             }
             outgoing = outgoing_messages.recv() => {
-                let Some(bytes) = outgoing else { return };
+                let Some(bytes) = outgoing else { break 'connection "worker_queue_closed".to_owned() };
                 if socket.send(Message::Binary(bytes.into())).await.is_err() {
-                    state.shared.workers.remove(&connection_id);
-                    return;
+                    break 'connection "worker_message_write_failed".to_owned();
                 }
             }
             incoming = socket.recv() => {
@@ -1314,13 +1802,19 @@ async fn handle_worker_connection(mut socket: WebSocket, state: GatewayState) {
                         match GatewayMessageType::try_from(message.kind) {
                             Ok(GatewayMessageType::WorkerHeartbeat) => {
                                 state.shared.workers.heartbeat(&connection_id);
+                                persist_connection_history(&state.shared.workers, &connection_id, None, None).await;
                             }
                             Ok(GatewayMessageType::WorkerReady) => {
                                 state.shared.workers.set_ready(&connection_id, true);
+                                persist_connection_history(&state.shared.workers, &connection_id, None, None).await;
                             }
                             Ok(GatewayMessageType::WorkerStatus) => {
                                 if let Ok(status) = WorkerStatusData::decode(message.payload.as_slice()) {
+                                    let draining = status.shutdown_requested;
                                     state.shared.workers.status(&connection_id, status);
+                                    if draining {
+                                        persist_connection_history(&state.shared.workers, &connection_id, None, None).await;
+                                    }
                                 }
                             }
                             Ok(GatewayMessageType::WorkerRequestAck) => {
@@ -1359,21 +1853,31 @@ async fn handle_worker_connection(mut socket: WebSocket, state: GatewayState) {
                             }
                             Ok(GatewayMessageType::WorkerPause) => {
                                 state.shared.workers.mark_draining(&connection_id);
+                                persist_connection_history(&state.shared.workers, &connection_id, None, Some("worker_pause")).await;
                                 send_gateway_closing(&mut socket).await;
-                                return;
+                                break 'connection "worker_pause".to_owned();
                             }
                             _ => {}
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() { return; }
+                        if socket.send(Message::Pong(payload)).await.is_err() { break 'connection "websocket_pong_write_failed".to_owned(); }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                    Some(Ok(Message::Close(frame))) => {
+                        let reason = frame
+                            .map(|frame| frame.reason.to_string())
+                            .filter(|reason| !reason.is_empty())
+                            .unwrap_or_else(|| "worker_disconnected".to_owned());
+                        break 'connection reason;
+                    }
+                    None => break 'connection "worker_disconnected".to_owned(),
+                    Some(Err(_)) => break 'connection "websocket_read_failed".to_owned(),
                     _ => {}
                 }
             }
         }
-    }
+    };
+    persist_disconnect_history(&state.shared.workers, &connection_id, &disconnect_reason).await;
 }
 
 fn validate_worker_connect(request: &WorkerConnectRequestData) -> Result<ConnectIdentity, String> {
@@ -2217,6 +2721,130 @@ mod tests {
     };
     use tokio::{sync::mpsc, time::timeout};
 
+    fn test_worker(
+        account_id: Uuid,
+        env_id: Uuid,
+        app_id: Uuid,
+        connection_id: String,
+    ) -> WorkerConnection {
+        let (outgoing, _outgoing_rx) = mpsc::unbounded_channel();
+        WorkerConnection {
+            account_id,
+            env_id,
+            connection_id,
+            gateway_id: ulid::Ulid::new().to_string(),
+            instance_id: "instance-history-test".to_owned(),
+            worker_ip: "127.0.0.1".to_owned(),
+            apps: HashMap::from([(
+                app_id,
+                SyncedWorkerApp {
+                    name: "history-app".to_owned(),
+                    function_slugs: HashSet::from(["history-function".to_owned()]),
+                    function_ids: vec!["history-function".to_owned()],
+                    group_hash: "history-group".to_owned(),
+                    app_version: Some("release-1".to_owned()),
+                    sync_id: "00000000-0000-4000-c000-000000000001".to_owned(),
+                    feature_observations_hash: None,
+                    created_at: SystemTime::now(),
+                },
+            )]),
+            sdk_language: "ts".to_owned(),
+            sdk_version: "1.2.3".to_owned(),
+            sdk_platform: "linux".to_owned(),
+            attributes: Some(SystemAttributesData {
+                cpu_cores: 4,
+                mem_bytes: 4096,
+                os: "linux".to_owned(),
+            }),
+            max_worker_concurrency: 4,
+            ready: false,
+            draining: false,
+            last_heartbeat: Instant::now(),
+            last_heartbeat_at: SystemTime::now(),
+            local_in_flight: HashSet::new(),
+            reported_in_flight: HashSet::new(),
+            outgoing,
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_connection_history_is_durable_and_account_scoped() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let account_id = Uuid::parse_str("00000000-0000-4000-a000-000000000001").unwrap();
+        let other_account_id = Uuid::parse_str("00000000-0000-4000-a000-000000000002").unwrap();
+        let env_id = Uuid::parse_str("00000000-0000-4000-b000-000000000001").unwrap();
+        let app_id = Uuid::parse_str("00000000-0000-4000-d000-000000000001").unwrap();
+        let first_id = ulid::Ulid::new().to_string();
+        let second_id = ulid::Ulid::new().to_string();
+        let workers = ConnectWorkerPool::default();
+        workers.set_history_pool(db.clone());
+        workers
+            .register(test_worker(account_id, env_id, app_id, first_id.clone()))
+            .unwrap();
+        workers
+            .register(test_worker(
+                other_account_id,
+                env_id,
+                app_id,
+                second_id.clone(),
+            ))
+            .unwrap();
+        workers
+            .persist_history(&first_id, None, None)
+            .await
+            .unwrap();
+        workers
+            .persist_history(&second_id, None, None)
+            .await
+            .unwrap();
+        workers
+            .persist_history(&first_id, Some(1), None)
+            .await
+            .unwrap();
+        workers
+            .persist_history(&first_id, Some(3), Some("client_disconnect"))
+            .await
+            .unwrap();
+        workers
+            .persist_history(&first_id, Some(4), Some("client_disconnect"))
+            .await
+            .unwrap();
+        workers.remove(&first_id);
+
+        // A newly-created registry has no in-memory worker, so these rows can
+        // only come from the durable SQLite history table.
+        let restored_workers = ConnectWorkerPool::default();
+        restored_workers.set_history_pool(db.clone());
+        let snapshots = restored_workers
+            .history_rows(account_id, env_id, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].id, first_id);
+        assert_eq!(snapshots[0].status, 4);
+        assert!(snapshots[0].disconnected_at_ms.is_some());
+        assert_eq!(
+            snapshots[0].disconnect_reason.as_deref(),
+            Some("client_disconnect")
+        );
+
+        let other_snapshots = restored_workers
+            .history_rows(other_account_id, env_id, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other_snapshots.len(), 1);
+        assert_eq!(other_snapshots[0].id, second_id);
+        assert_eq!(other_snapshots[0].status, 0);
+        assert_eq!(other_snapshots[0].disconnected_at_ms, None);
+    }
+
     struct TestResponseStore {
         values: Mutex<HashMap<(Uuid, String), Vec<u8>>>,
         writes: Mutex<Vec<(Uuid, String, Vec<u8>)>>,
@@ -2288,15 +2916,15 @@ mod tests {
         }
     }
 
-    fn pending_dispatch(
-        store: Arc<dyn ConnectResponseStore>,
-    ) -> (
+    type PendingDispatch = (
         ConnectWorkerPool,
         String,
         oneshot::Receiver<Result<(), ConnectDispatchError>>,
         oneshot::Receiver<Result<SdkHttpResponse, ConnectDispatchError>>,
         SdkResponse,
-    ) {
+    );
+
+    fn pending_dispatch(store: Arc<dyn ConnectResponseStore>) -> PendingDispatch {
         let pool = ConnectWorkerPool::default();
         pool.set_response_store(store).unwrap();
         let account_id = Uuid::parse_str("00000000-0000-4000-a000-000000000001").unwrap();
@@ -2314,6 +2942,7 @@ mod tests {
             connection_id: connection_id.clone(),
             gateway_id: ulid::Ulid::new().to_string(),
             instance_id: "instance-test".to_owned(),
+            worker_ip: "127.0.0.1".to_owned(),
             apps: HashMap::new(),
             sdk_language: "ts".to_owned(),
             sdk_version: "1.2.3".to_owned(),
@@ -2537,6 +3166,13 @@ mod tests {
         )
         .await
         .unwrap();
+        let history_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&history_pool).await.unwrap();
+        gateway.state.shared.workers.set_history_pool(history_pool);
         let address = gateway.address();
         let response_store = Arc::new(TestResponseStore::new(false));
         gateway
@@ -2856,6 +3492,13 @@ mod tests {
         let registry = DevConnectGatewayRegistry {
             shared: state.shared.clone(),
         };
+        let history_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&history_pool).await.unwrap();
+        state.shared.workers.set_history_pool(history_pool.clone());
         assert!(
             registry
                 .select(Uuid::nil(), Uuid::nil(), &[], "dev.test:1234")
@@ -3032,6 +3675,12 @@ mod tests {
         assert_eq!(ready.heartbeat_interval, WORKER_HEARTBEAT_INTERVAL);
         assert_eq!(ready.extend_lease_interval, REQUEST_EXTEND_INTERVAL);
         assert_eq!(ready.status_interval, WORKER_STATUS_INTERVAL);
+        let connected = registry
+            .worker_connections(identity.account_id, identity.env_id, &[])
+            .await
+            .unwrap();
+        assert_eq!(connected.len(), 1);
+        assert_eq!(connected[0].status, 1);
 
         stop_tx.send(()).unwrap();
         let closing = timeout(Duration::from_secs(3), async {
@@ -3054,6 +3703,18 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+        let history = registry
+            .worker_connections(identity.account_id, identity.env_id, &[])
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, worker.connection_id);
+        assert_eq!(history[0].status, 4);
+        assert!(history[0].disconnected_at_ms.is_some());
+        assert_eq!(
+            history[0].disconnect_reason.as_deref(),
+            Some("gateway_shutdown")
+        );
         assert_eq!(
             gateway_readiness(State(state)).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
@@ -3121,6 +3782,7 @@ mod tests {
             connection_id: connection_id.clone(),
             gateway_id: ulid::Ulid::new().to_string(),
             instance_id: "instance-admin-test".to_owned(),
+            worker_ip: "127.0.0.1".to_owned(),
             apps: HashMap::from([(
                 app_id,
                 SyncedWorkerApp {
@@ -3167,15 +3829,30 @@ mod tests {
             },
         };
 
-        let connections = registry.connections(env_id, None).await.unwrap();
+        let connections = registry
+            .connections(account_id, env_id, None)
+            .await
+            .unwrap();
         assert_eq!(connections.len(), 1);
         assert_eq!(connections[0]["id"], connection_id);
         assert_eq!(connections[0]["status"], 1);
         assert_eq!(connections[0]["all_worker_groups"]["demo-app"], group_hash);
         assert_eq!(connections[0]["attributes"]["cpu_cores"], 4);
+        let worker_connections = registry
+            .worker_connections(account_id, env_id, &[])
+            .await
+            .unwrap();
+        assert_eq!(worker_connections.len(), 1);
+        assert_eq!(worker_connections[0].id, connection_id);
+        assert_eq!(worker_connections[0].status, 1);
+        assert_eq!(worker_connections[0].app_id, Some(app_id));
+        assert_eq!(worker_connections[0].app_name, "demo-app");
+        assert_eq!(worker_connections[0].group_hash, group_hash);
+        assert_eq!(worker_connections[0].function_count, 1);
+        assert_eq!(worker_connections[0].cpu_cores, 4);
         assert_eq!(
             registry
-                .connections(env_id, Some(app_id))
+                .connections(account_id, env_id, Some(app_id))
                 .await
                 .unwrap()
                 .len(),
@@ -3183,17 +3860,36 @@ mod tests {
         );
         assert!(
             registry
-                .connections(env_id, Some(Uuid::nil()))
+                .connections(account_id, env_id, Some(Uuid::nil()))
                 .await
                 .unwrap()
                 .is_empty()
         );
         registry.shared.workers.mark_draining(&connection_id);
-        let draining = registry.connections(env_id, Some(app_id)).await.unwrap();
+        let draining = registry
+            .connections(account_id, env_id, Some(app_id))
+            .await
+            .unwrap();
         assert_eq!(draining[0]["status"], 2);
+        assert_eq!(
+            registry
+                .worker_connections(account_id, env_id, &[Uuid::nil()])
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            registry
+                .worker_connections(account_id, env_id, &[])
+                .await
+                .unwrap()[0]
+                .status,
+            2
+        );
 
         let group = registry
-            .worker_group(env_id, "group-hash-abc")
+            .worker_group(account_id, env_id, "group-hash-abc")
             .await
             .unwrap()
             .unwrap();
@@ -3205,7 +3901,7 @@ mod tests {
         assert_eq!(group["conns"], json!([connection_id]));
         assert!(
             registry
-                .worker_group(env_id, "missing")
+                .worker_group(account_id, env_id, "missing")
                 .await
                 .unwrap()
                 .is_none()
@@ -3339,6 +4035,7 @@ mod tests {
             connection_id: connection_id.clone(),
             gateway_id: "gateway-test".to_owned(),
             instance_id: "instance-test".to_owned(),
+            worker_ip: "127.0.0.1".to_owned(),
             apps: HashMap::from([
                 (app_id, synced_app("app")),
                 (other_app_id, synced_app("other-app")),

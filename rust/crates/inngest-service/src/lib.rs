@@ -210,6 +210,7 @@ impl AppState {
     /// Endpoints stay absent unless a caller provides an authenticator and a
     /// real gateway registry, so Start cannot return an unusable gateway URL.
     pub fn with_connect_api(mut self, api: connect_api::ConnectApi) -> Self {
+        api.set_history_pool(self.db.clone());
         self.connect_api = Some(api);
         self
     }
@@ -306,6 +307,11 @@ impl ServiceSession {
         if state.server_kind != ServerKind::Dev {
             return Err("the local Connect gateway is available only in dev mode".to_owned());
         }
+        let history_pool =
+            self.db.as_ref().cloned().ok_or_else(|| {
+                "initialize the service before installing Connect history".to_owned()
+            })?;
+        api.set_history_pool(history_pool);
         state.connect_api = Some(api);
         Ok(())
     }

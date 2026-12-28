@@ -9,6 +9,7 @@ use axum::{
 use base64::Engine as _;
 use inngest_service::{
     AppState, Config, ServerKind, ValkeyConfig,
+    connect_gateway::{DevConnectGateway, DevConnectGatewayOptions},
     direct_worker::{DirectRequestAdapter, DirectRunOutcome},
     executor::Executor,
     schedule_dispatch::effect_dispatch::direct_terminal::{
@@ -1205,6 +1206,53 @@ async fn app_and_function_queries_use_sqlite_and_match_the_go_client_shape() {
     let body = response_json(connect_filter).await;
     assert_eq!(body["data"]["apps"], json!([]));
 
+    let worker_connection_id = Ulid::new().to_string();
+    let worker_connections = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"{ workerConnections(first: 10, orderBy: [], filter: {}) { edges { cursor node { id status } } pageInfo { hasNextPage hasPreviousPage startCursor endCursor } totalCount } }"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(worker_connections.status(), 200);
+    let worker_connections = response_json(worker_connections).await;
+    assert!(
+        worker_connections.get("errors").is_none(),
+        "{worker_connections}"
+    );
+    assert_eq!(
+        worker_connections["data"]["workerConnections"]["edges"],
+        json!([])
+    );
+    assert_eq!(
+        worker_connections["data"]["workerConnections"]["totalCount"],
+        0
+    );
+    let missing_worker_connection = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query WorkerConnection($id: ULID!) { workerConnection(connectionId: $id) { id } }",
+                "variables":{"id":worker_connection_id}
+            }),
+        ))
+        .await
+        .unwrap();
+    let missing_worker_connection = response_json(missing_worker_connection).await;
+    assert!(missing_worker_connection["data"]["workerConnection"].is_null());
+    assert_eq!(
+        missing_worker_connection["errors"][0]["message"],
+        "worker connection not found"
+    );
+
     let get_query = router
         .clone()
         .oneshot(
@@ -1233,6 +1281,196 @@ async fn app_and_function_queries_use_sqlite_and_match_the_go_client_shape() {
     assert!(html.contains("/v0/gql"));
 
     state.close().await;
+}
+
+#[tokio::test]
+async fn signed_worker_connection_history_is_durable_and_account_scoped() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-connect-history.sqlite");
+    let valkey = ValkeyConfig {
+        host: "127.0.0.1".into(),
+        port: store.config.address.port(),
+        username: None,
+        password: store.config.password.clone(),
+        connect_timeout: Duration::from_millis(500),
+        command_timeout: Duration::from_millis(500),
+        uri: None,
+    };
+    let config = Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Dev,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: valkey.clone(),
+    };
+    let gateway = DevConnectGateway::bind(
+        DevConnectGatewayOptions {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            public_host: None,
+        },
+        "http://127.0.0.1:8288".to_owned(),
+    )
+    .await
+    .unwrap();
+    let api = gateway.connect_api(SIGNING_KEY, &valkey).unwrap();
+    let state = AppState::open(&config).await.unwrap().with_connect_api(api);
+    let router = state.router();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    let app_id = "00000000-0000-4000-8000-0000000000a1";
+    let dev_account = "00000000-0000-4000-a000-000000000000";
+    let other_account = "00000000-0000-4000-a000-000000000099";
+    let dev_env = "00000000-0000-4000-b000-000000000000";
+    let visible_id = Ulid::new().to_string();
+    let hidden_id = Ulid::new().to_string();
+    let nullable_app_id = Ulid::new().to_string();
+    let gateway_id = Ulid::new().to_string();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for (account_id, id, status, disconnected_at, reason, row_app_id) in [
+        (
+            dev_account,
+            visible_id.as_str(),
+            4,
+            Some(now_ms),
+            Some("client_disconnect"),
+            Some(app_id),
+        ),
+        (
+            other_account,
+            hidden_id.as_str(),
+            1,
+            None,
+            None,
+            Some(app_id),
+        ),
+        (dev_account, nullable_app_id.as_str(), 1, None, None, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO worker_connections (
+                account_id, workspace_id, app_name, app_id, id, gateway_id, instance_id,
+                status, worker_ip, max_worker_concurrency, connected_at, last_heartbeat_at,
+                disconnected_at, recorded_at, inserted_at, disconnect_reason, group_hash,
+                sdk_lang, sdk_version, sdk_platform, sync_id, app_version, function_count,
+                cpu_cores, mem_bytes, os
+             ) VALUES (?, ?, 'connection-history-app', ?, ?, ?, 'instance', ?, '127.0.0.1',
+                       4, ?, ?, ?, ?, ?, ?, ?, 'ts', '1.2.3', 'node', NULL, 'build-1', 1,
+                       4, 4096, 'linux')",
+        )
+        .bind(account_id)
+        .bind(dev_env)
+        .bind(row_app_id)
+        .bind(id)
+        .bind(&gateway_id)
+        .bind(status)
+        .bind(now_ms - 1_000)
+        .bind(now_ms)
+        .bind(disconnected_at)
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(reason)
+        .bind(b"history-group".as_slice())
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let list_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"{ workerConnections(first: 10, orderBy: [], filter: {}) { totalCount edges { node { id status appID app { id } disconnectedAt disconnectReason } } } }"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list_response.status(), StatusCode::OK);
+    let list = response_json(list_response).await;
+    assert!(list.get("errors").is_none(), "{list}");
+    assert_eq!(list["data"]["workerConnections"]["totalCount"], 2);
+    let edges = list["data"]["workerConnections"]["edges"]
+        .as_array()
+        .unwrap();
+    let visible_node = edges
+        .iter()
+        .find(|edge| edge["node"]["id"] == visible_id)
+        .map(|edge| &edge["node"])
+        .expect("visible worker connection should be present");
+    assert_eq!(visible_node["status"], "DISCONNECTED");
+    assert_eq!(visible_node["appID"], app_id);
+    assert_eq!(visible_node["disconnectReason"], "client_disconnect");
+    let nullable_node = edges
+        .iter()
+        .find(|edge| edge["node"]["id"] == nullable_app_id)
+        .map(|edge| &edge["node"])
+        .expect("worker connection with nullable app ID should be present");
+    assert!(nullable_node["appID"].is_null());
+    assert!(nullable_node["app"].is_null());
+    assert_ne!(visible_id, hidden_id);
+
+    let detail_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query WorkerConnection($id: ULID!) { workerConnection(connectionId: $id) { id status disconnectedAt disconnectReason } }",
+                "variables":{"id":visible_id}
+            }),
+        ))
+        .await
+        .unwrap();
+    let detail = response_json(detail_response).await;
+    assert!(detail.get("errors").is_none(), "{detail}");
+    assert_eq!(
+        detail["data"]["workerConnection"]["disconnectedAt"],
+        visible_node["disconnectedAt"]
+    );
+
+    let hidden_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query WorkerConnection($id: ULID!) { workerConnection(connectionId: $id) { id } }",
+                "variables":{"id":hidden_id}
+            }),
+        ))
+        .await
+        .unwrap();
+    let hidden = response_json(hidden_response).await;
+    assert!(hidden["data"]["workerConnection"].is_null());
+    assert_eq!(
+        hidden["errors"][0]["message"],
+        "worker connection not found"
+    );
+
+    let unsigned = router
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            None,
+            json!({
+                "query":"{ workerConnections(first: 10, orderBy: [], filter: {}) { totalCount } }"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+    db.close().await;
 }
 
 #[tokio::test]
@@ -1350,6 +1588,33 @@ async fn event_graphql_queries_match_go_filter_pagination_and_run_associations()
     .execute(&db)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO function_runs
+         (run_id, function_id, function_version, trigger_type, event_id, workspace_id, cron)
+         VALUES (?, ?, 1, 'event', ?, ?, '0 * * * *')",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .bind(FUNCTION_ID)
+    .bind(second_event.to_bytes().as_slice())
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+    let legacy_internal_id = Ulid::new();
+    let legacy_event_id = Ulid::new();
+    sqlx::query(
+        "INSERT INTO events
+         (internal_id, account_id, workspace_id, received_at, event_id, event_name,
+          event_data, event_user, event_v, event_ts)
+         VALUES (?, '00000000-0000-4000-a000-000000000000',
+                 '00000000-0000-4000-b000-000000000000', CURRENT_TIMESTAMP,
+                 ?, 'graphql/legacy', '{\"legacy\":true}', '{}', NULL, 0)",
+    )
+    .bind(legacy_internal_id.to_bytes().as_slice())
+    .bind(legacy_event_id.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
     db.close().await;
 
     let router = state.router();
@@ -1427,6 +1692,83 @@ async fn event_graphql_queries_match_go_filter_pagination_and_run_associations()
     let event = response_json(event_response).await;
     assert!(event.get("errors").is_none(), "{event}");
     assert_eq!(event["data"]["eventV2"]["id"], second_event.to_string());
+
+    let stream_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"{ stream(query: {limit: 10}) { id trigger type createdAt inBatch runs { id cron } } }"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stream_response.status(), 200);
+    let stream = response_json(stream_response).await;
+    assert!(stream.get("errors").is_none(), "{stream}");
+    let items = stream["data"]["stream"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let cron_item = items
+        .iter()
+        .find(|item| item["id"] == second_event.to_string())
+        .unwrap();
+    assert_eq!(cron_item["type"], "CRON");
+    assert_eq!(cron_item["trigger"], "0 * * * *");
+    assert_eq!(cron_item["runs"][0]["id"], run_id.to_string());
+    assert_eq!(cron_item["inBatch"], false);
+
+    let include_internal_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"{ stream(query: {limit: 10, includeInternalEvents: true}) { id } }"
+            }),
+        ))
+        .await
+        .unwrap();
+    let include_internal = response_json(include_internal_response).await;
+    assert!(
+        include_internal.get("errors").is_none(),
+        "{include_internal}"
+    );
+    assert_eq!(
+        include_internal["data"]["stream"].as_array().unwrap().len(),
+        2
+    );
+    assert!(
+        include_internal["data"]["stream"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == internal_event.to_string())
+    );
+
+    let legacy_events_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"{ events(query: {}) { id externalID name createdAt payload raw } }"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(legacy_events_response.status(), 200);
+    let legacy_events = response_json(legacy_events_response).await;
+    assert!(legacy_events.get("errors").is_none(), "{legacy_events}");
+    let legacy_event = &legacy_events["data"]["events"][0];
+    assert_eq!(legacy_event["id"], legacy_event_id.to_string());
+    assert_eq!(legacy_event["name"], "graphql/legacy");
+    assert_eq!(legacy_event["payload"], r#"{"legacy":true}"#);
+    assert!(legacy_event["externalID"].is_null());
+    assert!(legacy_event["raw"].is_null());
 
     state.close().await;
 }

@@ -177,6 +177,8 @@ pub trait ConnectRequestAuthenticator: Send + Sync {
 }
 
 pub trait ConnectGatewayRegistry: Send + Sync {
+    fn set_history_pool(&self, _pool: sqlx::SqlitePool) {}
+
     fn select<'a>(
         &'a self,
         account_id: Uuid,
@@ -187,19 +189,59 @@ pub trait ConnectGatewayRegistry: Send + Sync {
 
     fn connections<'a>(
         &'a self,
+        _account_id: Uuid,
         _env_id: Uuid,
         _app_id: Option<Uuid>,
     ) -> ConnectFuture<'a, Vec<Value>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    fn worker_connections<'a>(
+        &'a self,
+        _account_id: Uuid,
+        _env_id: Uuid,
+        _app_ids: &'a [Uuid],
+    ) -> ConnectFuture<'a, Vec<WorkerConnectionSnapshot>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn worker_group<'a>(
         &'a self,
+        _account_id: Uuid,
         _env_id: Uuid,
         _group_id: &'a str,
     ) -> ConnectFuture<'a, Option<Value>> {
         Box::pin(async { Ok(None) })
     }
+}
+
+/// A read-only view of one app's participation in a live worker connection.
+/// Connect workers can sync more than one app on a socket, and Go persists one
+/// worker connection history row per app group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerConnectionSnapshot {
+    pub id: String,
+    pub gateway_id: String,
+    pub instance_id: String,
+    pub worker_ip: String,
+    pub status: i32,
+    pub max_worker_concurrency: i64,
+    pub connected_at_ms: i64,
+    pub last_heartbeat_at_ms: Option<i64>,
+    pub disconnected_at_ms: Option<i64>,
+    pub app_id: Option<Uuid>,
+    pub app_name: String,
+    pub group_hash: String,
+    pub sdk_lang: String,
+    pub sdk_version: String,
+    pub sdk_platform: String,
+    pub sync_id: Option<Uuid>,
+    pub app_version: Option<String>,
+    pub function_count: i32,
+    pub cpu_cores: i32,
+    pub mem_bytes: i64,
+    pub os: String,
+    pub disconnect_reason: Option<String>,
 }
 
 /// Saves the protobuf SDK response once. `Ok(false)` means the request ID was
@@ -270,6 +312,21 @@ impl ConnectApi {
             clock,
             ids,
         }
+    }
+
+    pub(crate) async fn worker_connections(
+        &self,
+        account_id: Uuid,
+        env_id: Uuid,
+        app_ids: &[Uuid],
+    ) -> Result<Vec<WorkerConnectionSnapshot>, String> {
+        self.gateways
+            .worker_connections(account_id, env_id, app_ids)
+            .await
+    }
+
+    pub(crate) fn set_history_pool(&self, pool: sqlx::SqlitePool) {
+        self.gateways.set_history_pool(pool)
     }
 }
 
@@ -364,7 +421,11 @@ async fn connections_with_api(
         },
         None => None,
     };
-    match api.gateways.connections(identity.env_id, app_id).await {
+    match api
+        .gateways
+        .connections(identity.account_id, identity.env_id, app_id)
+        .await
+    {
         Ok(connections) => Json(serde_json::json!({"data": connections})).into_response(),
         Err(error) => {
             eprintln!("inngest-service: Connect connections lookup: {error}");
@@ -401,7 +462,11 @@ async fn worker_group_with_api(api: &ConnectApi, group_id: String, headers: Head
             return public_error(StatusCode::UNAUTHORIZED, "authentication failed");
         }
     };
-    match api.gateways.worker_group(identity.env_id, &group_id).await {
+    match api
+        .gateways
+        .worker_group(identity.account_id, identity.env_id, &group_id)
+        .await
+    {
         Ok(Some(group)) => Json(serde_json::json!({"data": group})).into_response(),
         Ok(None) => public_error(StatusCode::NOT_FOUND, "error retrieving worker group"),
         Err(error) => {
@@ -876,9 +941,13 @@ mod tests {
     const CONNECTION_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const SESSION_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 
+    type AuthCalls = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    type GatewayCalls = Arc<Mutex<Vec<(Uuid, Uuid, Vec<String>, String)>>>;
+    type ConnectionQueries = Arc<Mutex<Vec<(Uuid, Uuid, Option<Uuid>)>>>;
+
     #[derive(Clone)]
     struct TestAuth {
-        calls: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        calls: AuthCalls,
         identity: Option<ConnectIdentity>,
     }
 
@@ -901,12 +970,12 @@ mod tests {
 
     #[derive(Clone)]
     struct TestGateways {
-        calls: Arc<Mutex<Vec<(Uuid, Uuid, Vec<String>, String)>>>,
+        calls: GatewayCalls,
         gateway: GatewaySelection,
         admin_connections: Arc<Mutex<Vec<Value>>>,
         admin_groups: Arc<Mutex<HashMap<String, Value>>>,
-        connection_queries: Arc<Mutex<Vec<(Uuid, Option<Uuid>)>>>,
-        group_queries: Arc<Mutex<Vec<(Uuid, String)>>>,
+        connection_queries: ConnectionQueries,
+        group_queries: Arc<Mutex<Vec<(Uuid, Uuid, String)>>>,
     }
 
     impl ConnectGatewayRegistry for TestGateways {
@@ -932,19 +1001,21 @@ mod tests {
 
         fn connections<'a>(
             &'a self,
+            account_id: Uuid,
             env_id: Uuid,
             app_id: Option<Uuid>,
         ) -> ConnectFuture<'a, Vec<Value>> {
             let values = self.admin_connections.clone();
             let queries = self.connection_queries.clone();
             Box::pin(async move {
-                queries.lock().unwrap().push((env_id, app_id));
+                queries.lock().unwrap().push((account_id, env_id, app_id));
                 Ok(values.lock().unwrap().clone())
             })
         }
 
         fn worker_group<'a>(
             &'a self,
+            account_id: Uuid,
             env_id: Uuid,
             group_id: &'a str,
         ) -> ConnectFuture<'a, Option<Value>> {
@@ -952,7 +1023,10 @@ mod tests {
             let queries = self.group_queries.clone();
             let group_id = group_id.to_owned();
             Box::pin(async move {
-                queries.lock().unwrap().push((env_id, group_id.clone()));
+                queries
+                    .lock()
+                    .unwrap()
+                    .push((account_id, env_id, group_id.clone()));
                 Ok(values.lock().unwrap().get(&group_id).cloned())
             })
         }
@@ -1061,8 +1135,8 @@ mod tests {
 
     fn test_api(
         store: Arc<MemoryResponseStore>,
-        auth_calls: Arc<Mutex<Vec<(String, Option<String>)>>>,
-        gateway_calls: Arc<Mutex<Vec<(Uuid, Uuid, Vec<String>, String)>>>,
+        auth_calls: AuthCalls,
+        gateway_calls: GatewayCalls,
         notifier: TestNotifier,
         gateway: GatewaySelection,
     ) -> ConnectApi {
@@ -1083,7 +1157,7 @@ mod tests {
 
     fn test_api_with_gateways(
         store: Arc<MemoryResponseStore>,
-        auth_calls: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        auth_calls: AuthCalls,
         notifier: TestNotifier,
         gateways: TestGateways,
     ) -> ConnectApi {
@@ -1448,8 +1522,12 @@ mod tests {
         assert_eq!(
             connection_queries.lock().unwrap().as_slice(),
             [
-                (identity().env_id, None),
-                (identity().env_id, Some(Uuid::parse_str(app_id).unwrap()))
+                (identity().account_id, identity().env_id, None),
+                (
+                    identity().account_id,
+                    identity().env_id,
+                    Some(Uuid::parse_str(app_id).unwrap())
+                )
             ]
         );
 
@@ -1475,7 +1553,11 @@ mod tests {
         assert_eq!(body, serde_json::json!({"data": group}));
         assert_eq!(
             group_queries.lock().unwrap().as_slice(),
-            [(identity().env_id, group_id.to_owned())]
+            [(
+                identity().account_id,
+                identity().env_id,
+                group_id.to_owned()
+            )]
         );
 
         let missing = routes

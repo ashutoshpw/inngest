@@ -16,8 +16,8 @@ use cel::{Context as CelContext, Program as CelProgram, Value as CelValue};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use native_step_state::queue_store::QueueKeys;
 use redis::aio::MultiplexedConnection;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
 use std::{
@@ -83,6 +83,7 @@ pub(crate) async fn handle(
                 state.direct_keyspace.is_some(),
                 state.server_kind(),
                 state.signing_key(),
+                state.connect_api.clone(),
             ));
             axum::Json(state.graphql.execute(graphql_request).await).into_response()
         }
@@ -365,6 +366,52 @@ struct RerunFromStepInput {
 
 #[Object(name = "Query")]
 impl QueryRoot {
+    #[graphql(name = "workerConnections")]
+    async fn worker_connections(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(default = 100)] first: i32,
+        after: Option<String>,
+        order_by: Vec<WorkerConnectionsOrderBy>,
+        filter: WorkerConnectionsFilter,
+    ) -> async_graphql::Result<WorkerConnectionsConnection> {
+        load_worker_connections(ctx, first, after, order_by, filter).await
+    }
+
+    #[graphql(name = "workerConnection")]
+    async fn worker_connection(
+        &self,
+        ctx: &Context<'_>,
+        connection_id: GraphqlUlid,
+    ) -> async_graphql::Result<Option<WorkerConnection>> {
+        let runtime = ctx.data::<GraphqlRuntimeContext>()?;
+        let api = runtime
+            .connect_api
+            .as_ref()
+            .ok_or_else(|| Error::new("worker connection not found"))?;
+        let env_id = Uuid::parse_str(DEV_WORKSPACE_ID)
+            .map_err(|error| Error::new(format!("invalid dev environment ID: {error}")))?;
+        let account_id = Uuid::parse_str(DEV_ACCOUNT_ID)
+            .map_err(|error| Error::new(format!("invalid dev account ID: {error}")))?;
+        let snapshots = api
+            .worker_connections(account_id, env_id, &[])
+            .await
+            .map_err(Error::new)?;
+        let snapshot = snapshots
+            .into_iter()
+            .find(|snapshot| snapshot.id == connection_id.0)
+            .ok_or_else(|| Error::new("worker connection not found"))?;
+        Ok(Some(WorkerConnection::new(snapshot)))
+    }
+
+    async fn stream(
+        &self,
+        ctx: &Context<'_>,
+        query: StreamQuery,
+    ) -> async_graphql::Result<Vec<StreamItem>> {
+        load_stream(ctx.data::<SqlitePool>()?, query).await
+    }
+
     async fn event(
         &self,
         ctx: &Context<'_>,
@@ -374,6 +421,17 @@ impl QueryRoot {
         let id = Ulid::from_string(query.event_id.as_str())
             .map_err(|error| Error::new(format!("invalid event ID: {error}")))?;
         load_legacy_event(ctx.data::<SqlitePool>()?, id)
+            .await
+            .map(Some)
+    }
+
+    async fn events(
+        &self,
+        ctx: &Context<'_>,
+        query: EventsQuery,
+    ) -> async_graphql::Result<Option<Vec<Event>>> {
+        let _ignored_workspace_and_cursor = (query.workspace_id, query.last_event_id);
+        load_legacy_events(ctx.data::<SqlitePool>()?)
             .await
             .map(Some)
     }
@@ -674,6 +732,547 @@ struct EventsFilter {
     until: Option<GraphqlTime>,
 }
 
+#[derive(InputObject)]
+struct StreamQuery {
+    after: Option<ID>,
+    before: Option<ID>,
+    #[graphql(default = 20)]
+    limit: i32,
+    include_internal_events: Option<bool>,
+}
+
+#[derive(InputObject)]
+struct EventsQuery {
+    #[graphql(default_with = "local_workspace_id()")]
+    workspace_id: ID,
+    last_event_id: Option<ID>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Enum)]
+enum WorkerConnectionStatus {
+    #[default]
+    #[graphql(name = "CONNECTED")]
+    Connected,
+    #[graphql(name = "READY")]
+    Ready,
+    #[graphql(name = "DRAINING")]
+    Draining,
+    #[graphql(name = "DISCONNECTING")]
+    Disconnecting,
+    #[graphql(name = "DISCONNECTED")]
+    Disconnected,
+}
+
+impl WorkerConnectionStatus {
+    fn from_registry(status: i32) -> Self {
+        match status {
+            1 => Self::Ready,
+            2 => Self::Draining,
+            3 => Self::Disconnecting,
+            4 => Self::Disconnected,
+            _ => Self::Connected,
+        }
+    }
+
+    fn as_registry(self) -> i32 {
+        match self {
+            Self::Connected => 0,
+            Self::Ready => 1,
+            Self::Draining => 2,
+            Self::Disconnecting => 3,
+            Self::Disconnected => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Enum)]
+enum WorkerConnectionsOrderByField {
+    #[default]
+    #[graphql(name = "CONNECTED_AT")]
+    ConnectedAt,
+    #[graphql(name = "LAST_HEARTBEAT_AT")]
+    LastHeartbeatAt,
+    #[graphql(name = "DISCONNECTED_AT")]
+    DisconnectedAt,
+}
+
+impl WorkerConnectionsOrderByField {
+    fn cursor_key(self) -> &'static str {
+        match self {
+            Self::ConnectedAt => "connected_at",
+            Self::LastHeartbeatAt => "last_heartbeat_at",
+            Self::DisconnectedAt => "disconnected_at",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum WorkerConnectionsOrderByDirection {
+    #[graphql(name = "ASC")]
+    Asc,
+    #[graphql(name = "DESC")]
+    Desc,
+}
+
+#[derive(InputObject)]
+struct WorkerConnectionsFilter {
+    from: Option<GraphqlTime>,
+    until: Option<GraphqlTime>,
+    #[graphql(default)]
+    time_field: WorkerConnectionsOrderByField,
+    status: Option<Vec<WorkerConnectionStatus>>,
+    #[graphql(name = "appIDs")]
+    app_ids: Option<Vec<GraphqlUuid>>,
+}
+
+#[derive(InputObject)]
+struct WorkerConnectionsOrderBy {
+    field: WorkerConnectionsOrderByField,
+    direction: WorkerConnectionsOrderByDirection,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct WorkerConnectionPageCursor {
+    id: String,
+    #[serde(rename = "c", default)]
+    cursors: BTreeMap<String, WorkerConnectionCursor>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct WorkerConnectionCursor {
+    #[serde(rename = "f")]
+    field: String,
+    #[serde(rename = "v")]
+    value: i64,
+}
+
+struct WorkerConnectionsConnection {
+    edges: Vec<WorkerConnectionEdge>,
+    page_info: EventsPageInfo,
+    total_count: i32,
+}
+
+#[Object(name = "ConnectV1WorkerConnectionsConnection")]
+impl WorkerConnectionsConnection {
+    async fn edges(&self) -> &[WorkerConnectionEdge] {
+        &self.edges
+    }
+
+    #[graphql(name = "pageInfo")]
+    async fn page_info(&self) -> &EventsPageInfo {
+        &self.page_info
+    }
+
+    #[graphql(name = "totalCount")]
+    async fn total_count(&self) -> i32 {
+        self.total_count
+    }
+}
+
+struct WorkerConnectionEdge {
+    node: WorkerConnection,
+    cursor: String,
+}
+
+#[Object(name = "ConnectV1WorkerConnectionEdge")]
+impl WorkerConnectionEdge {
+    async fn node(&self) -> &WorkerConnection {
+        &self.node
+    }
+
+    async fn cursor(&self) -> &str {
+        &self.cursor
+    }
+}
+
+struct WorkerConnection {
+    snapshot: crate::connect_api::WorkerConnectionSnapshot,
+}
+
+impl WorkerConnection {
+    fn new(snapshot: crate::connect_api::WorkerConnectionSnapshot) -> Self {
+        Self { snapshot }
+    }
+}
+
+async fn load_worker_connections(
+    ctx: &Context<'_>,
+    first: i32,
+    after: Option<String>,
+    order_by: Vec<WorkerConnectionsOrderBy>,
+    filter: WorkerConnectionsFilter,
+) -> async_graphql::Result<WorkerConnectionsConnection> {
+    let api = ctx
+        .data_opt::<GraphqlRuntimeContext>()
+        .and_then(|runtime| runtime.connect_api.as_ref());
+    let env_id = Uuid::parse_str(DEV_WORKSPACE_ID)
+        .map_err(|error| Error::new(format!("invalid dev environment ID: {error}")))?;
+    let account_id = Uuid::parse_str(DEV_ACCOUNT_ID)
+        .map_err(|error| Error::new(format!("invalid dev account ID: {error}")))?;
+    let app_ids = filter
+        .app_ids
+        .as_ref()
+        .map(|ids| ids.iter().map(|id| id.0).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let snapshots = match api {
+        Some(api) => api
+            .worker_connections(account_id, env_id, &app_ids)
+            .await
+            .map_err(Error::new)?,
+        None => Vec::new(),
+    };
+
+    paginate_worker_connections(snapshots, first, after, order_by, filter)
+}
+
+fn paginate_worker_connections(
+    mut snapshots: Vec<crate::connect_api::WorkerConnectionSnapshot>,
+    first: i32,
+    after: Option<String>,
+    order_by: Vec<WorkerConnectionsOrderBy>,
+    filter: WorkerConnectionsFilter,
+) -> async_graphql::Result<WorkerConnectionsConnection> {
+    let from = filter
+        .from
+        .as_ref()
+        .map(|time| time.0.timestamp_millis())
+        .unwrap_or(i64::MIN);
+    let until = filter
+        .until
+        .as_ref()
+        .map(|time| time.0.timestamp_millis())
+        .unwrap_or_else(|| Utc::now().timestamp_millis());
+    let statuses = filter.status.as_deref().unwrap_or_default();
+    let app_ids = filter.app_ids.as_deref().unwrap_or_default();
+    snapshots.retain(|snapshot| {
+        worker_connection_time(snapshot, filter.time_field)
+            .is_some_and(|timestamp| timestamp >= from && timestamp < until)
+            && (app_ids.is_empty()
+                || snapshot
+                    .app_id
+                    .is_some_and(|app_id| app_ids.iter().any(|id| id.0 == app_id)))
+            && (statuses.is_empty()
+                || statuses
+                    .iter()
+                    .any(|status| status.as_registry() == snapshot.status))
+    });
+
+    let mut normalized_order = Vec::<(
+        WorkerConnectionsOrderByField,
+        WorkerConnectionsOrderByDirection,
+    )>::new();
+    for order in &order_by {
+        if let Some((_, direction)) = normalized_order
+            .iter_mut()
+            .find(|(field, _)| *field == order.field)
+        {
+            *direction = order.direction;
+        } else {
+            normalized_order.push((order.field, order.direction));
+        }
+    }
+
+    let request_cursor = after
+        .as_deref()
+        .and_then(|cursor| {
+            base64::engine::general_purpose::STANDARD
+                .decode(cursor)
+                .ok()
+        })
+        .and_then(|bytes| serde_json::from_slice::<WorkerConnectionPageCursor>(&bytes).ok());
+    if let Some(cursor) = request_cursor.as_ref() {
+        if !cursor.id.is_empty() {
+            snapshots.retain(|snapshot| {
+                normalized_order.iter().all(|(field, direction)| {
+                    let Some(cursor_value) = cursor.cursors.get(field.cursor_key()) else {
+                        return true;
+                    };
+                    let Some(value) = worker_connection_time(snapshot, *field) else {
+                        return false;
+                    };
+                    match direction {
+                        WorkerConnectionsOrderByDirection::Asc => {
+                            value > cursor_value.value
+                                || (value == cursor_value.value && snapshot.id > cursor.id)
+                        }
+                        WorkerConnectionsOrderByDirection::Desc => {
+                            value < cursor_value.value
+                                || (value == cursor_value.value && snapshot.id > cursor.id)
+                        }
+                    }
+                })
+            });
+        }
+    }
+
+    snapshots.sort_by(|left, right| {
+        for (field, direction) in &normalized_order {
+            let left_value = worker_connection_time(left, *field).unwrap_or_default();
+            let right_value = worker_connection_time(right, *field).unwrap_or_default();
+            let ordering = left_value.cmp(&right_value);
+            let ordering = match direction {
+                WorkerConnectionsOrderByDirection::Asc => ordering,
+                WorkerConnectionsOrderByDirection::Desc => ordering.reverse(),
+            };
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+        }
+        left.id
+            .cmp(&right.id)
+            .then_with(|| left.app_id.cmp(&right.app_id))
+    });
+
+    let total_count = i32::try_from(snapshots.len())
+        .map_err(|_| Error::new("worker connection count exceeds GraphQL Int range"))?;
+    let page_size = if first > 0 && first < 400 {
+        first as usize
+    } else {
+        40
+    };
+    let page = snapshots.into_iter().take(page_size).collect::<Vec<_>>();
+    let edges = page
+        .iter()
+        .map(|snapshot| {
+            let cursor = encode_worker_connection_cursor(snapshot, &normalized_order)?;
+            Ok(WorkerConnectionEdge {
+                node: WorkerConnection::new(snapshot.clone()),
+                cursor,
+            })
+        })
+        .collect::<async_graphql::Result<Vec<_>>>()?;
+    let start_cursor = edges.first().map(|edge| edge.cursor.clone());
+    let end_cursor = edges.last().map(|edge| edge.cursor.clone());
+    let has_next_page = edges.len() == page_size;
+    Ok(WorkerConnectionsConnection {
+        edges,
+        page_info: EventsPageInfo {
+            has_next_page,
+            has_previous_page: false,
+            start_cursor,
+            end_cursor,
+        },
+        total_count,
+    })
+}
+
+fn worker_connection_time(
+    snapshot: &crate::connect_api::WorkerConnectionSnapshot,
+    field: WorkerConnectionsOrderByField,
+) -> Option<i64> {
+    match field {
+        WorkerConnectionsOrderByField::ConnectedAt => Some(snapshot.connected_at_ms),
+        WorkerConnectionsOrderByField::LastHeartbeatAt => snapshot.last_heartbeat_at_ms,
+        WorkerConnectionsOrderByField::DisconnectedAt => snapshot.disconnected_at_ms,
+    }
+}
+
+fn encode_worker_connection_cursor(
+    snapshot: &crate::connect_api::WorkerConnectionSnapshot,
+    order_by: &[(
+        WorkerConnectionsOrderByField,
+        WorkerConnectionsOrderByDirection,
+    )],
+) -> async_graphql::Result<String> {
+    let mut cursors = BTreeMap::new();
+    for (field, _) in order_by {
+        cursors.insert(
+            field.cursor_key().to_owned(),
+            WorkerConnectionCursor {
+                field: field.cursor_key().to_owned(),
+                value: worker_connection_time(snapshot, *field).unwrap_or_default(),
+            },
+        );
+    }
+    let bytes = serde_json::to_vec(&WorkerConnectionPageCursor {
+        id: snapshot.id.clone(),
+        cursors,
+    })
+    .map_err(|error| {
+        Error::new(format!(
+            "could not encode worker connection cursor: {error}"
+        ))
+    })?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[Object(name = "ConnectV1WorkerConnection")]
+impl WorkerConnection {
+    async fn id(&self) -> GraphqlUlid {
+        GraphqlUlid(self.snapshot.id.clone())
+    }
+
+    #[graphql(name = "gatewayId")]
+    async fn gateway_id(&self) -> GraphqlUlid {
+        GraphqlUlid(self.snapshot.gateway_id.clone())
+    }
+
+    #[graphql(name = "instanceId")]
+    async fn instance_id(&self) -> &str {
+        &self.snapshot.instance_id
+    }
+
+    #[graphql(name = "workerIp")]
+    async fn worker_ip(&self) -> &str {
+        &self.snapshot.worker_ip
+    }
+
+    #[graphql(name = "maxWorkerConcurrency")]
+    async fn max_worker_concurrency(&self) -> GraphqlInt64 {
+        GraphqlInt64(self.snapshot.max_worker_concurrency)
+    }
+
+    #[graphql(name = "appName")]
+    async fn app_name(&self) -> Option<&str> {
+        Some(&self.snapshot.app_name)
+    }
+
+    #[graphql(name = "appID")]
+    async fn app_id(&self) -> Option<GraphqlUuid> {
+        self.snapshot.app_id.map(GraphqlUuid)
+    }
+
+    async fn app(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<App>> {
+        let Some(app_id) = self.snapshot.app_id else {
+            return Ok(None);
+        };
+        load_app(ctx.data::<SqlitePool>()?, &app_id.to_string()).await
+    }
+
+    #[graphql(name = "connectedAt")]
+    async fn connected_at(&self) -> async_graphql::Result<GraphqlTime> {
+        Ok(GraphqlTime(time_from_ms(self.snapshot.connected_at_ms)?))
+    }
+
+    #[graphql(name = "lastHeartbeatAt")]
+    async fn last_heartbeat_at(&self) -> async_graphql::Result<Option<GraphqlTime>> {
+        self.snapshot
+            .last_heartbeat_at_ms
+            .filter(|timestamp| *timestamp > 0)
+            .map(|timestamp| time_from_ms(timestamp).map(GraphqlTime))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    async fn disconnected_at(&self) -> Option<GraphqlTime> {
+        self.snapshot
+            .disconnected_at_ms
+            .filter(|timestamp| *timestamp > 0)
+            .and_then(|timestamp| time_from_ms(timestamp).ok())
+            .map(GraphqlTime)
+    }
+
+    #[graphql(name = "disconnectReason")]
+    async fn disconnect_reason(&self) -> Option<&str> {
+        self.snapshot.disconnect_reason.as_deref()
+    }
+
+    async fn status(&self) -> WorkerConnectionStatus {
+        WorkerConnectionStatus::from_registry(self.snapshot.status)
+    }
+
+    #[graphql(name = "groupHash")]
+    async fn group_hash(&self) -> &str {
+        &self.snapshot.group_hash
+    }
+
+    #[graphql(name = "sdkLang")]
+    async fn sdk_lang(&self) -> &str {
+        &self.snapshot.sdk_lang
+    }
+
+    #[graphql(name = "sdkVersion")]
+    async fn sdk_version(&self) -> &str {
+        &self.snapshot.sdk_version
+    }
+
+    #[graphql(name = "sdkPlatform")]
+    async fn sdk_platform(&self) -> &str {
+        &self.snapshot.sdk_platform
+    }
+
+    #[graphql(name = "syncId")]
+    async fn sync_id(&self) -> Option<GraphqlUuid> {
+        self.snapshot.sync_id.map(GraphqlUuid)
+    }
+
+    #[graphql(name = "buildId")]
+    async fn build_id(&self) -> Option<&str> {
+        self.snapshot.app_version.as_deref()
+    }
+
+    #[graphql(name = "appVersion")]
+    async fn app_version(&self) -> Option<&str> {
+        self.snapshot.app_version.as_deref()
+    }
+
+    #[graphql(name = "functionCount")]
+    async fn function_count(&self) -> i32 {
+        self.snapshot.function_count
+    }
+
+    #[graphql(name = "cpuCores")]
+    async fn cpu_cores(&self) -> i32 {
+        self.snapshot.cpu_cores
+    }
+
+    #[graphql(name = "memBytes")]
+    async fn mem_bytes(&self) -> GraphqlInt64 {
+        GraphqlInt64(self.snapshot.mem_bytes)
+    }
+
+    async fn os(&self) -> &str {
+        &self.snapshot.os
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum StreamType {
+    #[graphql(name = "EVENT")]
+    Event,
+    #[graphql(name = "CRON")]
+    Cron,
+}
+
+struct StreamItem {
+    id: ID,
+    trigger: String,
+    kind: StreamType,
+    created_at: GraphqlTime,
+    runs: Vec<Option<FunctionRun>>,
+    in_batch: bool,
+}
+
+#[Object(name = "StreamItem")]
+impl StreamItem {
+    async fn id(&self) -> &ID {
+        &self.id
+    }
+
+    async fn trigger(&self) -> &str {
+        &self.trigger
+    }
+
+    #[graphql(name = "type")]
+    async fn stream_type(&self) -> StreamType {
+        self.kind
+    }
+
+    #[graphql(name = "createdAt")]
+    async fn created_at(&self) -> &GraphqlTime {
+        &self.created_at
+    }
+
+    async fn runs(&self) -> &[Option<FunctionRun>] {
+        &self.runs
+    }
+
+    #[graphql(name = "inBatch")]
+    async fn in_batch(&self) -> bool {
+        self.in_batch
+    }
+}
+
 fn local_workspace_id() -> ID {
     ID::from("local")
 }
@@ -686,6 +1285,7 @@ struct GraphqlRuntimeContext {
     direct_mode: bool,
     server_kind: crate::ServerKind,
     signing_key: Arc<String>,
+    connect_api: Option<crate::connect_api::ConnectApi>,
     connection: Arc<tokio::sync::OnceCell<Option<MultiplexedConnection>>>,
 }
 
@@ -697,6 +1297,7 @@ impl GraphqlRuntimeContext {
         direct_mode: bool,
         server_kind: crate::ServerKind,
         signing_key: Arc<String>,
+        connect_api: Option<crate::connect_api::ConnectApi>,
     ) -> Self {
         Self {
             valkey_config,
@@ -705,6 +1306,7 @@ impl GraphqlRuntimeContext {
             direct_mode,
             server_kind,
             signing_key,
+            connect_api,
             connection: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
@@ -1707,6 +2309,49 @@ impl ScalarType for GraphqlUlid {
 
     fn to_value(&self) -> async_graphql::Value {
         async_graphql::Value::String(self.0.clone())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GraphqlUuid(Uuid);
+
+#[Scalar(name = "UUID")]
+impl ScalarType for GraphqlUuid {
+    fn parse(value: async_graphql::Value) -> InputValueResult<Self> {
+        let async_graphql::Value::String(value) = value else {
+            return Err(InputValueError::expected_type(value));
+        };
+        Uuid::parse_str(&value)
+            .map(Self)
+            .map_err(|error| InputValueError::custom(error.to_string()))
+    }
+
+    fn to_value(&self) -> async_graphql::Value {
+        async_graphql::Value::String(self.0.to_string())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GraphqlInt64(i64);
+
+#[Scalar(name = "Int64")]
+impl ScalarType for GraphqlInt64 {
+    fn parse(value: async_graphql::Value) -> InputValueResult<Self> {
+        match value {
+            async_graphql::Value::Number(value) => value
+                .as_i64()
+                .map(Self)
+                .ok_or_else(|| InputValueError::custom("expected a signed 64-bit integer")),
+            async_graphql::Value::String(value) => value
+                .parse::<i64>()
+                .map(Self)
+                .map_err(|error| InputValueError::custom(error.to_string())),
+            value => Err(InputValueError::expected_type(value)),
+        }
+    }
+
+    fn to_value(&self) -> async_graphql::Value {
+        async_graphql::Value::Number(self.0.into())
     }
 }
 
@@ -3450,19 +4095,26 @@ async fn load_legacy_event(db: &SqlitePool, id: Ulid) -> async_graphql::Result<E
     .fetch_optional(db)
     .await?
     .ok_or_else(|| Error::new("event not found"))?;
-    legacy_event_from_row(row, false, true)
+    legacy_event_from_row(row, false, true, false)
 }
 
 fn legacy_event_from_row(
     row: SqliteRow,
     use_received_at: bool,
     include_root_fields: bool,
+    external_ulid_id: bool,
 ) -> async_graphql::Result<Event> {
-    let id: Vec<u8> = row.try_get("internal_id")?;
-    let id = <[u8; 16]>::try_from(id.as_slice())
+    let internal_id: Vec<u8> = row.try_get("internal_id")?;
+    let internal_id = <[u8; 16]>::try_from(internal_id.as_slice())
         .map(Ulid::from_bytes)
         .map_err(|_| Error::new("stored event internal ID is not a ULID"))?;
     let external_id: String = row.try_get("event_id")?;
+    let id = if external_ulid_id {
+        Ulid::from_string(&external_id)
+            .map_err(|error| Error::new(format!("stored event ID is not a ULID: {error}")))?
+    } else {
+        internal_id
+    };
     let name: String = row.try_get("event_name")?;
     let data_json: String = row.try_get("event_data")?;
     let data: serde_json::Value = serde_json::from_str(&data_json)
@@ -3609,7 +4261,7 @@ async fn load_legacy_run_event(
     .bind(parsed.to_bytes().as_slice())
     .fetch_optional(db)
     .await?;
-    row.map(|row| legacy_event_from_row(row, true, false))
+    row.map(|row| legacy_event_from_row(row, true, false, false))
         .transpose()
 }
 
@@ -3662,8 +4314,190 @@ async fn load_legacy_run_events(
     separated.push_unseparated(")");
     let rows = query.build().fetch_all(db).await?;
     rows.into_iter()
-        .map(|row| legacy_event_from_row(row, true, false))
+        .map(|row| legacy_event_from_row(row, true, false, false))
         .collect()
+}
+
+async fn load_legacy_events(db: &SqlitePool) -> async_graphql::Result<Vec<Event>> {
+    let newest = Utc::now();
+    let oldest = newest - chrono::Duration::hours(1);
+    let rows = sqlx::query(
+        "SELECT CAST(internal_id AS BLOB) AS internal_id,
+                event_id, event_name, CAST(event_data AS TEXT) AS event_data,
+                CAST(event_user AS TEXT) AS event_user, event_v,
+                CAST(event_ts AS TEXT) AS event_ts,
+                CAST(received_at AS TEXT) AS received_at
+         FROM events
+         WHERE account_id = ? AND workspace_id = ?
+           AND received_at >= ? AND received_at <= ?
+           AND event_name NOT LIKE 'inngest/%'
+         ORDER BY internal_id DESC
+         LIMIT ?",
+    )
+    .bind(DEV_ACCOUNT_ID)
+    .bind(DEV_WORKSPACE_ID)
+    .bind(sqlite_time(&oldest))
+    .bind(sqlite_time(&newest))
+    .bind(i64::from(MAX_EVENTS))
+    .fetch_all(db)
+    .await?;
+
+    let mut events = Vec::with_capacity(rows.len());
+    for row in rows {
+        let external_id: String = row.try_get("event_id")?;
+        // The Go resolver uses EventID as the returned ID and skips rows for
+        // which that legacy field is not a ULID.
+        if Ulid::from_string(&external_id).is_err() {
+            continue;
+        }
+        events.push(legacy_event_from_row(row, false, false, true)?);
+    }
+    events.sort_by(|left, right| right.id.0.cmp(&left.id.0));
+    Ok(events)
+}
+
+async fn load_stream(
+    db: &SqlitePool,
+    query: StreamQuery,
+) -> async_graphql::Result<Vec<StreamItem>> {
+    if query.limit < 0 {
+        return Err(Error::new("stream limit must not be negative"));
+    }
+    let after = query
+        .after
+        .as_ref()
+        .map(|value| Ulid::from_string(value.as_str()))
+        .transpose()
+        .map_err(|error| Error::new(format!("invalid stream after ID: {error}")))?
+        .unwrap_or_else(Ulid::nil);
+    let before = query
+        .before
+        .as_ref()
+        .map(|value| Ulid::from_string(value.as_str()))
+        .transpose()
+        .map_err(|error| Error::new(format!("invalid stream before ID: {error}")))?
+        .unwrap_or_else(|| {
+            let mut end = [0; 16];
+            end[0] = b'Z';
+            Ulid::from_bytes(end)
+        });
+    let include_internal_events = query.include_internal_events.unwrap_or(false);
+
+    let rows = sqlx::query(
+        "SELECT DISTINCT CAST(event.internal_id AS BLOB) AS internal_id,
+                event.event_id, event.event_name,
+                CAST(event.event_data AS TEXT) AS event_data,
+                CAST(event.event_user AS TEXT) AS event_user, event.event_v,
+                CAST(event.event_ts AS TEXT) AS event_ts,
+                CAST(event.received_at AS TEXT) AS received_at
+         FROM events AS event
+         LEFT JOIN function_runs AS run ON run.event_id = event.internal_id
+         WHERE event.internal_id > ? AND event.internal_id < ?
+           AND (
+             run.run_id IS NOT NULL
+             OR CASE WHEN event.event_name LIKE 'inngest/%' THEN 1 ELSE 0 END = ?
+           )
+         ORDER BY event.internal_id DESC
+         LIMIT ?",
+    )
+    .bind(after.to_bytes().as_slice())
+    .bind(before.to_bytes().as_slice())
+    .bind(i64::from(include_internal_events))
+    .bind(i64::from(query.limit))
+    .fetch_all(db)
+    .await?;
+
+    let mut event_ids = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: Vec<u8> = row.try_get("internal_id")?;
+        let id = <[u8; 16]>::try_from(id.as_slice())
+            .map_err(|_| Error::new("stored event internal ID is not a ULID"))?;
+        event_ids.push(id);
+    }
+    let mut runs_by_event = HashMap::<[u8; 16], Vec<FunctionRun>>::new();
+    if !event_ids.is_empty() {
+        let mut runs_query = QueryBuilder::<Sqlite>::new(
+            "SELECT run.run_id, run.function_id, run.event_id, run.run_started_at, run.cron,
+                    finish.status AS finish_status,
+                    finish.output AS finish_output, finish.created_at AS finish_created_at,
+                    run.batch_id
+             FROM function_runs run
+             LEFT JOIN function_finishes finish ON finish.run_id = run.run_id
+             WHERE run.event_id IN (",
+        );
+        let mut separated = runs_query.separated(", ");
+        for event_id in &event_ids {
+            separated.push_bind(event_id.to_vec());
+        }
+        separated.push_unseparated(")");
+        let run_rows = runs_query.build().fetch_all(db).await?;
+        let mut existing_functions = HashSet::new();
+        for row in run_rows {
+            let event_id: Vec<u8> = row.try_get("event_id")?;
+            let event_id = <[u8; 16]>::try_from(event_id.as_slice())
+                .map_err(|_| Error::new("stored run event ID is not a ULID"))?;
+            let run = function_run_from_row(row)?;
+            let function_exists = if existing_functions.contains(&run.function_id) {
+                true
+            } else if let Some(_function) = load_function_by_id(db, &run.function_id).await? {
+                existing_functions.insert(run.function_id.clone());
+                true
+            } else {
+                false
+            };
+            if function_exists {
+                runs_by_event.entry(event_id).or_default().push(run);
+            }
+        }
+    }
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let internal_id: Vec<u8> = row.try_get("internal_id")?;
+        let internal_id = <[u8; 16]>::try_from(internal_id.as_slice())
+            .map(Ulid::from_bytes)
+            .map_err(|_| Error::new("stored event internal ID is not a ULID"))?;
+        let trigger: String = row.try_get("event_name")?;
+        let timestamp = event_timestamp_ms(&row)?;
+        let created_at = time_from_ms(timestamp)?;
+        let mut run_items = runs_by_event
+            .remove(&internal_id.to_bytes())
+            .unwrap_or_default();
+        let mut kind = StreamType::Event;
+        let mut trigger = trigger;
+        if let Some(cron) = run_items
+            .iter()
+            .find_map(|run| run.cron.as_deref().filter(|cron| !cron.is_empty()))
+        {
+            kind = StreamType::Cron;
+            trigger = cron.to_owned();
+        }
+        items.push(StreamItem {
+            id: ID::from(internal_id.to_string()),
+            trigger,
+            kind,
+            created_at: GraphqlTime(created_at),
+            runs: run_items.drain(..).map(Some).collect(),
+            in_batch: false,
+        });
+    }
+
+    items.sort_by(|left, right| right.created_at.0.cmp(&left.created_at.0));
+    if items.len() > query.limit as usize {
+        items.truncate(query.limit as usize);
+    }
+    Ok(items)
+}
+
+fn event_timestamp_ms(row: &SqliteRow) -> async_graphql::Result<i64> {
+    let value: String = row.try_get("event_ts")?;
+    if let Ok(timestamp) = value.parse::<i64>() {
+        Ok(timestamp)
+    } else {
+        parse_db_time(&value)
+            .map(|timestamp| timestamp.timestamp_millis())
+            .ok_or_else(|| Error::new("stored event timestamp is invalid"))
+    }
 }
 
 async fn load_legacy_batch_created_at(
@@ -5027,11 +5861,17 @@ async fn load_functions(
 #[cfg(test)]
 mod tests {
     use super::{
-        FunctionRunStatus, GraphSchema, StoredSpan, TraceStepOp, build_span, function_run_status,
-        schema,
+        FunctionRunStatus, GraphSchema, GraphqlTime, GraphqlUuid, StoredSpan, TraceStepOp,
+        WorkerConnectionPageCursor, WorkerConnectionStatus, WorkerConnectionsFilter,
+        WorkerConnectionsOrderBy, WorkerConnectionsOrderByDirection, WorkerConnectionsOrderByField,
+        build_span, function_run_status, paginate_worker_connections, schema,
     };
+    use crate::connect_api::WorkerConnectionSnapshot;
+    use base64::Engine as _;
+    use chrono::{DateTime, Utc};
     use sqlx::sqlite::SqlitePoolOptions;
     use std::collections::BTreeMap;
+    use uuid::Uuid;
 
     const GO_QUERY_SDL: &str = include_str!("../../../../pkg/coreapi/gql.query.graphql");
     const GO_MUTATIONS_SDL: &str = include_str!("../../../../pkg/coreapi/gql.mutations.graphql");
@@ -5736,6 +6576,155 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worker_connections_match_go_filter_count_and_cursor_ordering() {
+        let app_a = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+        let app_b = Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap();
+        let connection = |millis: u64, app_id: Uuid, status: i32| WorkerConnectionSnapshot {
+            id: ulid::Ulid::from_parts(millis, 0).to_string(),
+            gateway_id: ulid::Ulid::from_parts(millis + 10, 0).to_string(),
+            instance_id: format!("worker-{millis}"),
+            worker_ip: "127.0.0.1".to_owned(),
+            status,
+            max_worker_concurrency: 128,
+            connected_at_ms: millis as i64,
+            last_heartbeat_at_ms: Some(millis as i64 + 10),
+            disconnected_at_ms: None,
+            app_id: Some(app_id),
+            app_name: format!("app-{app_id}"),
+            group_hash: format!("group-{millis}"),
+            sdk_lang: "ts".to_owned(),
+            sdk_version: "1.2.3".to_owned(),
+            sdk_platform: "node".to_owned(),
+            sync_id: Some(app_id),
+            app_version: Some("build-1".to_owned()),
+            function_count: 2,
+            cpu_cores: 4,
+            mem_bytes: 4096,
+            os: "linux".to_owned(),
+            disconnect_reason: None,
+        };
+        let snapshots = vec![
+            connection(1_000, app_a, 1),
+            connection(2_000, app_b, 1),
+            connection(2_500, app_a, 0),
+            connection(3_000, app_a, 1),
+        ];
+        let filter = || WorkerConnectionsFilter {
+            from: Some(GraphqlTime(
+                DateTime::<Utc>::from_timestamp_millis(1_000).unwrap(),
+            )),
+            until: Some(GraphqlTime(
+                DateTime::<Utc>::from_timestamp_millis(3_000).unwrap(),
+            )),
+            time_field: WorkerConnectionsOrderByField::ConnectedAt,
+            status: Some(vec![WorkerConnectionStatus::Ready]),
+            app_ids: None,
+        };
+        let order = || {
+            vec![WorkerConnectionsOrderBy {
+                field: WorkerConnectionsOrderByField::ConnectedAt,
+                direction: WorkerConnectionsOrderByDirection::Desc,
+            }]
+        };
+
+        let first =
+            paginate_worker_connections(snapshots.clone(), 1, None, order(), filter()).unwrap();
+        assert_eq!(first.total_count, 2);
+        assert_eq!(first.edges.len(), 1);
+        assert!(first.page_info.has_next_page);
+        assert!(!first.page_info.has_previous_page);
+        let first_edge = &first.edges[0];
+        assert_eq!(first_edge.node.snapshot.id, snapshots[1].id);
+        let cursor_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&first_edge.cursor)
+            .unwrap();
+        let cursor: WorkerConnectionPageCursor = serde_json::from_slice(&cursor_bytes).unwrap();
+        assert_eq!(cursor.id, snapshots[1].id);
+        assert_eq!(cursor.cursors["connected_at"].field, "connected_at");
+        assert_eq!(cursor.cursors["connected_at"].value, 2_000);
+
+        let second = paginate_worker_connections(
+            snapshots.clone(),
+            1,
+            Some(first_edge.cursor.clone()),
+            order(),
+            filter(),
+        )
+        .unwrap();
+        assert_eq!(second.total_count, 1);
+        assert_eq!(second.edges.len(), 1);
+        assert_eq!(second.edges[0].node.snapshot.id, snapshots[0].id);
+        // Go reports a next page whenever the returned row count equals the
+        // requested page size, including a full final page.
+        assert!(second.page_info.has_next_page);
+        assert_eq!(second.page_info.start_cursor, second.page_info.end_cursor);
+
+        let app_filtered = paginate_worker_connections(
+            snapshots,
+            10,
+            None,
+            order(),
+            WorkerConnectionsFilter {
+                app_ids: Some(vec![GraphqlUuid(app_a)]),
+                ..filter()
+            },
+        )
+        .unwrap();
+        assert_eq!(app_filtered.total_count, 1);
+        assert_eq!(app_filtered.edges[0].node.snapshot.app_id, Some(app_a));
+
+        let mut disconnected = connection(1_500, app_a, 4);
+        disconnected.disconnected_at_ms = Some(1_500);
+        let disconnected_filter = WorkerConnectionsFilter {
+            from: Some(GraphqlTime(
+                DateTime::<Utc>::from_timestamp_millis(1_000).unwrap(),
+            )),
+            until: Some(GraphqlTime(
+                DateTime::<Utc>::from_timestamp_millis(2_000).unwrap(),
+            )),
+            time_field: WorkerConnectionsOrderByField::DisconnectedAt,
+            status: None,
+            app_ids: None,
+        };
+        let disconnected_page = paginate_worker_connections(
+            vec![disconnected, connection(1_600, app_b, 1)],
+            10,
+            None,
+            Vec::new(),
+            disconnected_filter,
+        )
+        .unwrap();
+        assert_eq!(disconnected_page.total_count, 1);
+        assert_eq!(disconnected_page.edges.len(), 1);
+        assert_eq!(
+            disconnected_page.edges[0].node.snapshot.disconnected_at_ms,
+            Some(1_500)
+        );
+
+        let mut no_heartbeat = connection(1_600, app_b, 1);
+        no_heartbeat.last_heartbeat_at_ms = None;
+        let heartbeat_page = paginate_worker_connections(
+            vec![connection(1_500, app_a, 1), no_heartbeat],
+            10,
+            None,
+            Vec::new(),
+            WorkerConnectionsFilter {
+                time_field: WorkerConnectionsOrderByField::LastHeartbeatAt,
+                ..filter()
+            },
+        )
+        .unwrap();
+        assert_eq!(heartbeat_page.total_count, 1);
+        assert!(
+            heartbeat_page.edges[0]
+                .node
+                .snapshot
+                .last_heartbeat_at_ms
+                .is_some()
+        );
+    }
+
     #[tokio::test]
     async fn app_and_function_sdl_matches_the_go_slice() {
         let db = SqlitePoolOptions::new()
@@ -5764,7 +6753,9 @@ mod tests {
                 "type",
                 "Query",
                 &[
+                    "stream",
                     "event",
+                    "events",
                     "eventV2",
                     "eventsV2",
                     "apps",
@@ -5777,7 +6768,92 @@ mod tests {
                     "runTrigger",
                     "runTraceSpanOutputByID",
                     "runTrace",
+                    "workerConnections",
+                    "workerConnection",
                 ][..],
+            ),
+            (
+                "type",
+                "StreamItem",
+                &["id", "trigger", "type", "createdAt", "runs", "inBatch"][..],
+            ),
+            ("enum", "StreamType", &["EVENT", "CRON"][..]),
+            (
+                "input",
+                "StreamQuery",
+                &["after", "before", "limit", "includeInternalEvents"][..],
+            ),
+            ("input", "EventsQuery", &["workspaceId", "lastEventId"][..]),
+            (
+                "type",
+                "ConnectV1WorkerConnection",
+                &[
+                    "id",
+                    "gatewayId",
+                    "instanceId",
+                    "workerIp",
+                    "maxWorkerConcurrency",
+                    "appName",
+                    "appID",
+                    "app",
+                    "connectedAt",
+                    "lastHeartbeatAt",
+                    "disconnectedAt",
+                    "disconnectReason",
+                    "status",
+                    "groupHash",
+                    "sdkLang",
+                    "sdkVersion",
+                    "sdkPlatform",
+                    "syncId",
+                    "buildId",
+                    "appVersion",
+                    "functionCount",
+                    "cpuCores",
+                    "memBytes",
+                    "os",
+                ][..],
+            ),
+            (
+                "type",
+                "ConnectV1WorkerConnectionsConnection",
+                &["edges", "pageInfo", "totalCount"][..],
+            ),
+            (
+                "type",
+                "ConnectV1WorkerConnectionEdge",
+                &["node", "cursor"][..],
+            ),
+            (
+                "input",
+                "ConnectV1WorkerConnectionsFilter",
+                &["from", "until", "timeField", "status", "appIDs"][..],
+            ),
+            (
+                "input",
+                "ConnectV1WorkerConnectionsOrderBy",
+                &["field", "direction"][..],
+            ),
+            (
+                "enum",
+                "ConnectV1ConnectionStatus",
+                &[
+                    "CONNECTED",
+                    "READY",
+                    "DRAINING",
+                    "DISCONNECTING",
+                    "DISCONNECTED",
+                ][..],
+            ),
+            (
+                "enum",
+                "ConnectV1WorkerConnectionsOrderByField",
+                &["CONNECTED_AT", "LAST_HEARTBEAT_AT", "DISCONNECTED_AT"][..],
+            ),
+            (
+                "enum",
+                "ConnectV1WorkerConnectionsOrderByDirection",
+                &["ASC", "DESC"][..],
             ),
             (
                 "type",

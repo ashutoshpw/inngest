@@ -969,16 +969,36 @@ with `base_cqrs.NewHistoryDriver`, whose `Write` inserts typed rows, so returnin
 empty history for a live Rust run is still not parity. The next slice is wiring
 the store to run scheduling, starts, generated child scheduling and terminal
 transitions, followed by a real signed service-run-to-GraphQL history gate.
-R066 mutations and legacy `cancelRun`/rerun remain separate unimplemented
-resolvers.
+R066 app mutations and invocation, signed `cancelRun`, and source-bound rerun
+resolvers are now implemented in later slices. Remaining GraphQL work is the
+other application API parity and cutover checks, not these resolver families.
 
 The broader migration remains partial: account/function-run concurrency and
 step throttle plus cross-process constraint state; defers and remaining
-lifecycle events; CEL semantic gaps; production history and GraphQL mutations;
+lifecycle events; CEL semantic gaps; remaining GraphQL/REST API parity;
 Postgres/throughput; process-local Realtime, SSE/tee, Durable Endpoints and
 complete observability; CLI/release/cutover. The direct-worker path remains
 opt-in, so this readback commit does not claim the default service has moved
 off the journaled path.
+
+## 2026-12-28: dev Connect worker connection history
+
+The dev Connect registry now writes one `worker_connections` row per synced
+app for CONNECTED, READY, DRAINING, DISCONNECTING and DISCONNECTED transitions.
+Rows use the existing baseline schema; no migration is required. Each status
+write updates all of a socket's app rows in one SQLite transaction. Readback is
+scoped by both account and workspace, and signed GraphQL worker connection
+queries use the fixed dev account/workspace. Nullable `app_id` values remain
+GraphQL null for both `appID` and `app`.
+
+This history is local to the dev service's SQLite database and the single
+process-local gateway registry. Connections with no synced apps produce no
+per-app rows. History writes are best effort and logged on failure, so an
+SQLite error can leave the last persisted status behind the live socket; the
+write does not close an otherwise healthy worker connection. Tests passed for
+durable readback/account isolation, the real WebSocket lifecycle, signed route
+readback, and nullable app IDs; the full GraphQL integration target passed
+13/13.
 
 ## 2026-12-28: cancellation recovery and full direct-worker suite
 
