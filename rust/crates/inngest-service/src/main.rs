@@ -1,8 +1,9 @@
 use inngest_service::{
     ServiceSession, ShutdownContext,
-    cli::{self, CliInvocation},
+    cli::{self, CliAction, CliInvocation},
     connect_gateway::{DevConnectGateway, DevConnectGatewayOptions},
     debug_api::DebugApi,
+    store_mode,
 };
 use sdk_transport::sdk_http::AddressPolicy;
 use std::{
@@ -16,13 +17,17 @@ fn main() -> ExitCode {
     // Rust 2024 marks process-environment mutation unsafe; this is before any
     // runtime or other threads exist, so the process-wide timezone is stable.
     unsafe { std::env::set_var("TZ", "UTC") };
-    let invocation = match cli::parse() {
-        Ok(Some(invocation)) => invocation,
+    let action = match cli::parse() {
+        Ok(Some(action)) => action,
         Ok(None) => return ExitCode::SUCCESS,
         Err(error) => {
             println!("{error}");
             return ExitCode::FAILURE;
         }
+    };
+    let invocation = match action {
+        CliAction::Server(invocation) => invocation,
+        CliAction::InspectStoreMode { path, json } => return inspect_store_mode(&path, json),
     };
     let context = ShutdownContext::new();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -98,6 +103,39 @@ fn main() -> ExitCode {
     }
 }
 
+fn inspect_store_mode(path: &std::path::Path, json: bool) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("inngest: could not build runtime for read-only store inspection");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(store_mode::inspect_path(path)) {
+        Ok(report) if json => match serde_json::to_string_pretty(&report) {
+            Ok(output) => {
+                println!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("inngest: could not encode store inspection report");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(report) => {
+            print!("{}", store_mode::render_human(path, &report));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("inngest store mode: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn run(
     session: &mut ServiceSession,
     context: ShutdownContext,
@@ -106,6 +144,44 @@ async fn run(
     validate_startup(invocation)?;
     let config = &invocation.config;
     let mut shutdown = Box::pin(shutdown_signal(context.clone())?);
+
+    // Reserve every configured listener before SessionLease can persist the
+    // direct-store identity. An occupied HTTP, Connect, or DEBUG port is an
+    // invalid startup and must not leave the SQLite store in direct mode.
+    let listener = tokio::select! {
+        biased;
+        result = &mut shutdown => { result?; return Ok(()); }
+        result = TcpListener::bind(config.listen_addr) =>
+            result.map_err(|_| "could not bind configured HTTP listener".to_owned())?,
+    };
+    let (gateway, connect_api, app_semaphore_reader) = match DevConnectGatewayOptions::from_env(
+        config.server_kind,
+    )? {
+        Some(options) => {
+            let api_addr = listener
+                .local_addr()
+                .map_err(|_| "could not inspect HTTP listener for Connect sync".to_owned())?;
+            let gateway = tokio::select! {
+                biased;
+                result = &mut shutdown => { result?; return Ok(()); }
+                result = DevConnectGateway::bind(options, local_api_base_url(api_addr)) => result?,
+            };
+            let app_semaphore_reader = gateway.app_semaphore_reader();
+            let api = gateway.connect_api(&config.signing_key, &config.valkey)?;
+            (Some(gateway), Some(api), Some(app_semaphore_reader))
+        }
+        None => (None, None, None),
+    };
+    let debug_api = DebugApi::from_env(config.server_kind, app_semaphore_reader)?;
+    let debug_listener = match &debug_api {
+        Some(debug_api) => Some(tokio::select! {
+            biased;
+            result = &mut shutdown => { result?; return Ok(()); }
+            result = debug_api.bind_listener() => result?,
+        }),
+        None => None,
+    };
+
     if !session.initialize(config, &mut shutdown).await? {
         return Ok(());
     }
@@ -122,65 +198,54 @@ async fn run(
     session.set_queue_workers(invocation.queue_workers);
     session.set_tick_millis(invocation.tick_millis);
     session.set_retry_interval_seconds(invocation.retry_interval_seconds);
-    let listener = tokio::select! {
-        biased;
-        result = &mut shutdown => { result?; return Ok(()); }
-        result = TcpListener::bind(config.listen_addr) =>
-            result.map_err(|_| "could not bind configured HTTP listener".to_owned())?,
-    };
-    let (gateway, app_semaphore_reader) =
-        match DevConnectGatewayOptions::from_env(config.server_kind)? {
-            Some(options) => {
-                let api_addr = listener
-                    .local_addr()
-                    .map_err(|_| "could not inspect HTTP listener for Connect sync".to_owned())?;
-                let gateway =
-                    DevConnectGateway::bind(options, local_api_base_url(api_addr)).await?;
-                let app_semaphore_reader = gateway.app_semaphore_reader();
-                let api = gateway.connect_api(&config.signing_key, &config.valkey)?;
-                session.install_connect_api(api)?;
-                if invocation.direct_worker {
-                    session.install_connect_gateway(&gateway)?;
-                }
-                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-                let gateway_context = context.clone();
-                let task = tokio::spawn(async move {
-                    let shutdown_context = gateway_context.clone();
-                    let result = gateway
-                        .serve(
-                            async move { shutdown_context.cancelled().await },
-                            started_tx,
-                        )
-                        .await;
-                    if result.is_err() {
-                        gateway_context.begin_stop();
-                    }
-                    result
-                });
-                let address = tokio::select! {
-                    biased;
-                    result = started_rx => result
-                        .map_err(|_| "Connect gateway failed before readiness".to_owned())?,
-                    result = &mut shutdown => {
-                        context.begin_stop();
-                        result?;
-                        let _ = task.await;
-                        return Ok(());
-                    }
-                };
-                eprintln!("inngest-service Connect gateway ready on {address}");
-                (Some(task), Some(app_semaphore_reader))
+
+    let gateway = match (gateway, connect_api) {
+        (Some(gateway), Some(api)) => {
+            session.install_connect_api(api)?;
+            if invocation.direct_worker {
+                session.install_connect_gateway(&gateway)?;
             }
-            None => (None, None),
-        };
-    let debug_api_task = match DebugApi::from_env(config.server_kind, app_semaphore_reader)? {
-        Some(debug_api) => {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let gateway_context = context.clone();
+            let task = tokio::spawn(async move {
+                let shutdown_context = gateway_context.clone();
+                let result = gateway
+                    .serve(
+                        async move { shutdown_context.cancelled().await },
+                        started_tx,
+                    )
+                    .await;
+                if result.is_err() {
+                    gateway_context.begin_stop();
+                }
+                result
+            });
+            let address = tokio::select! {
+                biased;
+                result = started_rx => result
+                    .map_err(|_| "Connect gateway failed before readiness".to_owned())?,
+                result = &mut shutdown => {
+                    context.begin_stop();
+                    result?;
+                    let _ = task.await;
+                    return Ok(());
+                }
+            };
+            eprintln!("inngest-service Connect gateway ready on {address}");
+            Some(task)
+        }
+        (None, None) => None,
+        _ => return Err("Connect startup produced incomplete dependencies".to_owned()),
+    };
+    let debug_api_task = match (debug_api, debug_listener) {
+        (Some(debug_api), Some(listener)) => {
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let debug_context = context.clone();
             let task = tokio::spawn(async move {
                 let shutdown_context = debug_context.clone();
                 let result = debug_api
-                    .serve(
+                    .serve_on(
+                        listener,
                         async move { shutdown_context.cancelled().await },
                         started_tx,
                     )
@@ -207,8 +272,10 @@ async fn run(
             eprintln!("inngest-service debug gRPC ready on {address}");
             Some(task)
         }
-        None => None,
+        (None, None) => None,
+        _ => return Err("debug startup produced incomplete listener state".to_owned()),
     };
+
     // Install the Connect response store and start the gateway before the
     // direct queue consumer can claim a Connect function's first SDK request.
     session.start_worker(config, policy)?;
@@ -262,6 +329,9 @@ fn local_api_base_url(address: std::net::SocketAddr) -> String {
 }
 
 fn validate_startup(invocation: &CliInvocation) -> Result<(), String> {
+    if invocation.direct_worker && invocation.legacy_worker {
+        return Err("--direct-worker and --legacy-worker cannot be used together".to_owned());
+    }
     if invocation.direct_worker {
         native_step_state::queue_consumer::validate_worker_count(invocation.queue_workers)
             .map_err(|error| error.to_string())?;
@@ -308,6 +378,63 @@ mod tests {
     use std::{net::SocketAddr, time::Duration};
 
     #[tokio::test]
+    async fn occupied_http_listener_does_not_persist_direct_store_identity() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sqlite_path = std::env::temp_dir().join(format!(
+            "inngest-direct-listener-conflict-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let config = Config {
+            listen_addr: occupied.local_addr().unwrap(),
+            sqlite_path: sqlite_path.clone(),
+            server_kind: ServerKind::Cloud,
+            signing_key: "0123456789abcdef".to_owned(),
+            event_keys: vec!["event-key".to_owned()],
+            valkey: ValkeyConfig {
+                host: "127.0.0.1".into(),
+                port: 6379,
+                username: None,
+                password: String::new(),
+                connect_timeout: Duration::from_secs(1),
+                command_timeout: Duration::from_secs(1),
+                uri: None,
+            },
+        };
+        let invocation = CliInvocation {
+            config,
+            polling: PollOptions {
+                urls: Vec::new(),
+                poll: false,
+                interval: Duration::from_secs(5),
+                autodiscover: false,
+                ports: Vec::new(),
+            },
+            queue_workers: 5,
+            tick_millis: 150,
+            retry_interval_seconds: 0,
+            cleanup_sqlite: None,
+            direct_worker: true,
+            legacy_worker: false,
+            no_ui: false,
+        };
+        let shutdown = ShutdownContext::new();
+        let mut session = ServiceSession::new_direct(shutdown.clone());
+
+        let error = run(&mut session, shutdown, &invocation)
+            .await
+            .expect_err("occupied listener must fail before direct ownership is recorded");
+
+        assert!(
+            error.contains("could not bind configured HTTP listener"),
+            "{error}"
+        );
+        assert!(
+            !sqlite_path.exists(),
+            "a bind failure must not create SQLite or persist direct ownership"
+        );
+    }
+
+    #[tokio::test]
     async fn invalid_direct_worker_count_does_not_persist_direct_store_identity() {
         let sqlite_path = std::env::temp_dir().join(format!(
             "inngest-invalid-direct-worker-{}.sqlite",
@@ -343,6 +470,7 @@ mod tests {
             retry_interval_seconds: 0,
             cleanup_sqlite: None,
             direct_worker: true,
+            legacy_worker: false,
             no_ui: false,
         };
         let shutdown = ShutdownContext::new();

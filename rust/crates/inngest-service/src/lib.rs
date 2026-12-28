@@ -64,6 +64,7 @@ mod server;
 pub(crate) mod settings;
 mod signals;
 mod singleton;
+pub mod store_mode;
 mod sync;
 mod terminal_retention;
 mod test_api;

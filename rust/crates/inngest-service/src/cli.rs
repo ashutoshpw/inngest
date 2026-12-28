@@ -53,13 +53,41 @@ enum Command {
     Start(StartArgs),
     /// Show the Inngest CLI version.
     Version,
+    /// Inspect persisted SQLite worker ownership without changing it.
+    Store(StoreArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct StoreArgs {
+    #[command(subcommand)]
+    command: StoreCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum StoreCommand {
+    /// Report worker mode, active leases, and blockers for an existing store.
+    Mode(StoreModeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct StoreModeArgs {
+    /// Existing SQLite database file to inspect. This command never creates it.
+    #[arg(long, required = true)]
+    sqlite_path: PathBuf,
 }
 
 #[derive(Debug, clap::Args)]
 struct DevArgs {
     /// Runs the isolated native queue consumer for this dev server instance.
-    #[arg(long, help = "Run the isolated native worker for development")]
+    #[arg(
+        long,
+        conflicts_with = "legacy_worker",
+        help = "Run the isolated native worker for development"
+    )]
     direct_worker: bool,
+    /// Keep the legacy dispatcher for this dev server instance.
+    #[arg(long, conflicts_with = "direct_worker")]
+    legacy_worker: bool,
     #[arg(short = 'u', long = "sdk-url", value_delimiter = ',', action = ArgAction::Append)]
     sdk_url: Option<Vec<String>>,
     #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -102,6 +130,16 @@ struct DevArgs {
 
 #[derive(Debug, clap::Args)]
 struct StartArgs {
+    /// Runs the isolated native queue consumer for this server instance.
+    #[arg(
+        long,
+        conflicts_with = "legacy_worker",
+        help = "Run the isolated native worker"
+    )]
+    direct_worker: bool,
+    /// Keep the legacy dispatcher for this server instance.
+    #[arg(long, conflicts_with = "direct_worker")]
+    legacy_worker: bool,
     #[arg(long)]
     config: Option<String>,
     #[arg(long)]
@@ -149,11 +187,18 @@ pub struct CliInvocation {
     pub retry_interval_seconds: u64,
     pub cleanup_sqlite: Option<PathBuf>,
     pub direct_worker: bool,
+    /// Explicitly retain the legacy worker when future auto selection is enabled.
+    pub legacy_worker: bool,
     pub no_ui: bool,
 }
 
+pub enum CliAction {
+    Server(CliInvocation),
+    InspectStoreMode { path: PathBuf, json: bool },
+}
+
 /// Parse the CLI and resolve config, environment, and flags before a runtime is built.
-pub fn parse() -> Result<Option<CliInvocation>, String> {
+pub fn parse() -> Result<Option<CliAction>, String> {
     let cli = Cli::parse();
     // R095 owns configuring log handlers; these global flags are parsed here
     // so they remain valid before or after a subcommand.
@@ -172,8 +217,16 @@ pub fn parse() -> Result<Option<CliInvocation>, String> {
             println!("{VERSION}");
             Ok(None)
         }
-        Command::Dev(args) => prepare_dev(args),
-        Command::Start(args) => prepare_start(args),
+        Command::Store(args) => match args.command {
+            StoreCommand::Mode(args) => Ok(Some(CliAction::InspectStoreMode {
+                path: args.sqlite_path,
+                json: cli.json,
+            })),
+        },
+        Command::Dev(args) => prepare_dev(args).map(|invocation| invocation.map(CliAction::Server)),
+        Command::Start(args) => {
+            prepare_start(args).map(|invocation| invocation.map(CliAction::Server))
+        }
     }
 }
 
@@ -184,6 +237,7 @@ fn prepare_dev(args: DevArgs) -> Result<Option<CliInvocation>, String> {
         ServerKind::Dev,
         ServerArgs {
             direct_worker: args.direct_worker,
+            legacy_worker: args.legacy_worker,
             host: args.host,
             port: args.port,
             sdk_url: args.sdk_url,
@@ -214,7 +268,8 @@ fn prepare_start(args: StartArgs) -> Result<Option<CliInvocation>, String> {
         &settings,
         ServerKind::Cloud,
         ServerArgs {
-            direct_worker: false,
+            direct_worker: args.direct_worker,
+            legacy_worker: args.legacy_worker,
             host: args.host,
             port: args.port,
             sdk_url: args.sdk_url,
@@ -241,6 +296,7 @@ fn prepare_start(args: StartArgs) -> Result<Option<CliInvocation>, String> {
 
 struct ServerArgs {
     direct_worker: bool,
+    legacy_worker: bool,
     host: Option<String>,
     port: Option<i64>,
     sdk_url: Option<Vec<String>>,
@@ -268,6 +324,9 @@ fn prepare_server(
     kind: ServerKind,
     args: ServerArgs,
 ) -> Result<Option<CliInvocation>, String> {
+    if args.direct_worker && args.legacy_worker {
+        return Err("--direct-worker and --legacy-worker cannot be used together".to_owned());
+    }
     let signing_key = settings.get_string("signing-key", args.signing_key.as_deref(), "");
     let event_keys = settings.get_string_list("event-key", args.event_key.as_deref());
     let no_ui = settings.get_bool("no-ui", args.no_ui, false);
@@ -435,7 +494,8 @@ fn prepare_server(
         tick_millis,
         retry_interval_seconds,
         cleanup_sqlite,
-        direct_worker: kind == ServerKind::Dev && args.direct_worker,
+        direct_worker: args.direct_worker,
+        legacy_worker: args.legacy_worker,
         no_ui,
     }))
 }
@@ -628,13 +688,13 @@ pub fn cleanup(invocation: &CliInvocation) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Command, ServerArgs, prepare_server};
+    use super::{Cli, Command, ServerArgs, StoreCommand, prepare_server};
     use crate::{
         ServerKind,
         settings::{Command as SettingsCommand, LoadInput, Settings},
     };
     use clap::Parser;
-    use std::net::TcpListener;
+    use std::{net::TcpListener, path::PathBuf};
     use tempfile::TempDir;
 
     #[test]
@@ -657,6 +717,28 @@ mod tests {
         assert!(after.json && after.verbose);
         assert_eq!(after.log_level, "warn");
         assert!(matches!(after.command, Some(Command::Start(_))));
+    }
+
+    #[test]
+    fn store_mode_requires_an_explicit_existing_sqlite_path() {
+        let cli = Cli::try_parse_from([
+            "inngest",
+            "--json",
+            "store",
+            "mode",
+            "--sqlite-path",
+            "/var/lib/inngest/main.db",
+        ])
+        .unwrap();
+        let json = cli.json;
+        let Some(Command::Store(args)) = cli.command else {
+            panic!("expected store command");
+        };
+        let StoreCommand::Mode(args) = args.command;
+        assert_eq!(args.sqlite_path, PathBuf::from("/var/lib/inngest/main.db"));
+        assert!(json);
+
+        assert!(Cli::try_parse_from(["inngest", "store", "mode"]).is_err());
     }
 
     #[test]
@@ -688,13 +770,38 @@ mod tests {
     }
 
     #[test]
-    fn direct_worker_is_an_explicit_dev_only_flag() {
+    fn direct_and_legacy_worker_modes_are_explicit_and_mutually_exclusive() {
         let cli = Cli::try_parse_from(["inngest", "dev", "--direct-worker"]).unwrap();
         let Some(Command::Dev(args)) = cli.command else {
             panic!("expected dev command");
         };
         assert!(args.direct_worker);
-        assert!(Cli::try_parse_from(["inngest", "start", "--direct-worker"]).is_err());
+        assert!(!args.legacy_worker);
+
+        let cli = Cli::try_parse_from(["inngest", "dev", "--legacy-worker"]).unwrap();
+        let Some(Command::Dev(args)) = cli.command else {
+            panic!("expected dev command");
+        };
+        assert!(!args.direct_worker);
+        assert!(args.legacy_worker);
+
+        let cli = Cli::try_parse_from(["inngest", "start", "--direct-worker"]).unwrap();
+        let Some(Command::Start(args)) = cli.command else {
+            panic!("expected start command");
+        };
+        assert!(args.direct_worker);
+        assert!(!args.legacy_worker);
+
+        let cli = Cli::try_parse_from(["inngest", "start", "--legacy-worker"]).unwrap();
+        let Some(Command::Start(args)) = cli.command else {
+            panic!("expected start command");
+        };
+        assert!(!args.direct_worker);
+        assert!(args.legacy_worker);
+        assert!(
+            Cli::try_parse_from(["inngest", "start", "--direct-worker", "--legacy-worker"])
+                .is_err()
+        );
     }
 
     #[test]
@@ -702,6 +809,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "inngest",
             "start",
+            "--direct-worker",
             "--signing-key",
             "0123456789abcdef",
             "--event-key",
@@ -718,6 +826,8 @@ mod tests {
         let Some(Command::Start(args)) = cli.command else {
             panic!("expected start command");
         };
+        assert!(args.direct_worker);
+        assert!(!args.legacy_worker);
         assert_eq!(args.signing_key.as_deref(), Some("0123456789abcdef"));
         assert_eq!(args.event_key.unwrap(), ["one", "two", "three"]);
         assert_eq!(args.postgres_uri.as_deref(), Some("postgres://example/db"));
@@ -745,6 +855,7 @@ mod tests {
             ServerKind::Cloud,
             ServerArgs {
                 direct_worker: false,
+                legacy_worker: false,
                 host: None,
                 port: None,
                 sdk_url: Some(vec![" http://one".to_owned(), "http://two ".to_owned()]),
@@ -773,6 +884,7 @@ mod tests {
         assert_eq!(invocation.config.event_keys, [" event-key "]);
         assert_eq!(invocation.polling.urls, [" http://one", "http://two "]);
         assert!(!invocation.direct_worker);
+        assert!(!invocation.legacy_worker);
     }
 
     #[test]
@@ -795,6 +907,7 @@ mod tests {
             ServerKind::Dev,
             ServerArgs {
                 direct_worker: true,
+                legacy_worker: false,
                 host: None,
                 port: None,
                 sdk_url: None,

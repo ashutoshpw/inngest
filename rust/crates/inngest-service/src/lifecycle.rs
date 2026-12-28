@@ -3995,6 +3995,13 @@ mod tests {
             .unwrap();
         crate::migrations::migrate(&pool).await.unwrap();
 
+        let before_transition = crate::store_mode::inspect_pool(&pool, 1_000).await.unwrap();
+        assert_eq!(before_transition.mode, crate::store_mode::StoreMode::Legacy);
+        assert!(before_transition.direct_store_id.is_none());
+        assert!(before_transition.direct_start_ready);
+        assert!(before_transition.legacy_start_ready);
+        assert!(before_transition.active_sessions.is_empty());
+
         let (first_lease, first_keyspace) = SessionLease::acquire_with_ids(
             &pool,
             SessionMode::Direct,
@@ -4005,6 +4012,15 @@ mod tests {
         .await
         .unwrap();
         let first_keyspace = first_keyspace.unwrap();
+        let after_transition = crate::store_mode::inspect_pool(&pool, 1_001).await.unwrap();
+        assert_eq!(after_transition.mode, crate::store_mode::StoreMode::Direct);
+        assert_eq!(
+            after_transition.direct_store_id.as_deref(),
+            Some("00000000-0000-4000-8000-000000000001")
+        );
+        assert!(after_transition.direct_start_ready);
+        assert!(!after_transition.legacy_start_ready);
+        assert_eq!(after_transition.active_sessions.len(), 1);
         let direct_peer = SessionLease::acquire_with_ids(
             &pool,
             SessionMode::Direct,
@@ -4018,6 +4034,10 @@ mod tests {
             direct_peer.1.unwrap().queue.prefix,
             first_keyspace.queue.prefix
         );
+        let with_direct_peer = crate::store_mode::inspect_pool(&pool, 1_002).await.unwrap();
+        assert_eq!(with_direct_peer.active_sessions.len(), 2);
+        assert!(with_direct_peer.direct_start_ready);
+        assert!(!with_direct_peer.legacy_start_ready);
         direct_peer.0.release().await.unwrap();
 
         let legacy = SessionLease::acquire_with_ids(
@@ -4066,6 +4086,16 @@ mod tests {
         )
         .await;
         assert!(legacy.err().unwrap().contains("start with --direct-worker"));
+        let after_legacy_rejection = crate::store_mode::inspect_pool(&pool, 1_004).await.unwrap();
+        assert_eq!(
+            after_legacy_rejection.mode,
+            crate::store_mode::StoreMode::Direct
+        );
+        assert_eq!(
+            after_legacy_rejection.direct_store_id.as_deref(),
+            Some("00000000-0000-4000-8000-000000000001")
+        );
+        assert!(!after_legacy_rejection.legacy_start_ready);
 
         let (restarted, restarted_keyspace) = SessionLease::acquire_with_ids(
             &pool,
@@ -4093,6 +4123,18 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(saved_id, "00000000-0000-4000-8000-000000000001");
+        let after_recovery_inspection =
+            crate::store_mode::inspect_pool(&pool, 1_006).await.unwrap();
+        assert_eq!(
+            after_recovery_inspection.mode,
+            crate::store_mode::StoreMode::Direct
+        );
+        assert_eq!(
+            after_recovery_inspection.untouched_legacy_schedule_assignments,
+            1
+        );
+        assert!(after_recovery_inspection.direct_start_ready);
+        assert!(!after_recovery_inspection.legacy_start_ready);
         restarted.release().await.unwrap();
         pool.close().await;
     }
@@ -4114,6 +4156,19 @@ mod tests {
         )
         .await
         .unwrap();
+        let while_legacy_active = crate::store_mode::inspect_pool(&pool, 1_001).await.unwrap();
+        assert_eq!(
+            while_legacy_active.mode,
+            crate::store_mode::StoreMode::Legacy
+        );
+        assert!(!while_legacy_active.direct_start_ready);
+        assert!(while_legacy_active.legacy_start_ready);
+        assert!(
+            while_legacy_active
+                .blockers
+                .iter()
+                .any(|blocker| { blocker.contains("live legacy service session") })
+        );
         let blocked = SessionLease::acquire_with_ids(
             &pool,
             SessionMode::Direct,
@@ -4131,6 +4186,10 @@ mod tests {
         };
         assert!(error.contains("active legacy service session"));
         legacy.release().await.unwrap();
+        let after_legacy_drain = crate::store_mode::inspect_pool(&pool, 1_002).await.unwrap();
+        assert!(after_legacy_drain.direct_start_ready);
+        assert!(after_legacy_drain.legacy_start_ready);
+        assert!(after_legacy_drain.blockers.is_empty());
 
         let (direct, keyspace) = SessionLease::acquire_with_ids(
             &pool,
@@ -4169,6 +4228,20 @@ mod tests {
         .await
         .unwrap();
 
+        let before_direct_attempt = crate::store_mode::inspect_pool(&pool, 1_000).await.unwrap();
+        assert_eq!(
+            before_direct_attempt.mode,
+            crate::store_mode::StoreMode::Legacy
+        );
+        assert_eq!(before_direct_attempt.expired_sessions, 1);
+        assert_eq!(before_direct_attempt.legacy_schedule_assignments, 1);
+        assert_eq!(
+            before_direct_attempt.untouched_legacy_schedule_assignments,
+            1
+        );
+        assert!(!before_direct_attempt.direct_start_ready);
+        assert!(before_direct_attempt.legacy_start_ready);
+
         let result = SessionLease::acquire_with_ids(
             &pool,
             SessionMode::Direct,
@@ -4196,6 +4269,15 @@ mod tests {
             remaining_expired_lease, 1,
             "failed acquisition rolls back lease cleanup"
         );
+        let after_direct_attempt = crate::store_mode::inspect_pool(&pool, 1_000).await.unwrap();
+        assert_eq!(
+            after_direct_attempt.mode,
+            crate::store_mode::StoreMode::Legacy
+        );
+        assert_eq!(after_direct_attempt.expired_sessions, 1);
+        assert_eq!(after_direct_attempt.legacy_schedule_assignments, 1);
+        assert!(after_direct_attempt.direct_store_id.is_none());
+        assert!(!after_direct_attempt.direct_start_ready);
         pool.close().await;
     }
 
