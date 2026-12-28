@@ -16,6 +16,7 @@ mod direct_signal;
 pub mod direct_worker;
 mod discovery;
 mod event_delivery;
+mod event_run_store;
 mod eventstream;
 pub mod executor;
 mod expression;
@@ -37,6 +38,9 @@ mod pause;
 #[cfg(feature = "postgres-repositories")]
 #[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
 mod postgres_app_function_store;
+#[cfg(feature = "postgres-repositories")]
+#[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
+mod postgres_event_run_store;
 #[cfg(feature = "postgres-history")]
 #[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
 mod postgres_history;

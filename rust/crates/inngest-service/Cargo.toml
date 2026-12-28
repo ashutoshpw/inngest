@@ -8,7 +8,7 @@ autobins = false
 
 [features]
 postgres-history = ["postgres-repositories"]
-postgres-repositories = ["sqlx/postgres"]
+postgres-repositories = ["sqlx/postgres", "sqlx/uuid"]
 
 [[bin]]
 name = "inngest"

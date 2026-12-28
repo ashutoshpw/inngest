@@ -19,6 +19,10 @@ use std::{
 
 use axum::body::Bytes;
 
+use crate::event_run_store::{
+    EventBatchRow, EventRow, EventRunSchedulingRepository, FunctionEventReservation,
+    ScheduledRunRow, SqliteEventRunRepository,
+};
 use crate::{eventstream, inbound};
 
 /// Go bounds each event but not the request; the body is buffered here, so it
@@ -538,26 +542,25 @@ async fn record_event(
         .map(|meta| serde_json::to_string(&meta))
         .transpose()
         .map_err(|_| error(500, "could not encode normalized event metadata"))?;
-    let event_timestamp = sqlite_timestamp(event.timestamp_ms);
-    let event_rowid = sqlx::query(
-        "INSERT INTO events
-         (internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(internal_id.as_slice())
-    .bind(sqlite_timestamp(now_ms))
-    .bind(&event.external_id)
-    .bind(&event.name)
-    .bind(&data_json)
-    .bind(&user_json)
-    .bind(&event.version)
-    .bind(event_timestamp)
-    .execute(&mut *transaction)
-    .await
-    .map_err(|_| error(500, "could not persist event"))?;
+    let event_rowid = SqliteEventRunRepository
+        .insert_event(
+            transaction,
+            &EventRow {
+                internal_id: *internal_id,
+                received_at_ms: now_ms,
+                event_id: event.external_id.clone(),
+                event_name: event.name.clone(),
+                event_data: data_json,
+                event_user: user_json,
+                event_v: event.version.clone(),
+                event_ts_ms: event.timestamp_ms,
+            },
+        )
+        .await
+        .map_err(|_| error(500, "could not persist event"))?;
     crate::event_delivery::enqueue_if_direct_owner_in(
         transaction,
-        event_rowid.last_insert_rowid(),
+        event_rowid,
         internal_id,
         ACCOUNT_ID,
         WORKSPACE_ID,
@@ -783,7 +786,6 @@ async fn schedule_runs(
     } = timing;
     // An outbox becomes eligible at receipt time. The immutable source keeps
     // future scheduling separately, so state can exist before its queue is due.
-    let available_at = sqlite_timestamp(now_ms);
     let function_event_id = event.external_id.as_str();
     let mut rate_limited = false;
     for schedule in schedules {
@@ -858,31 +860,26 @@ async fn schedule_runs(
         // A batch's events were not judged by the event-ID key; the batch is
         // the unit (its ID is the run's idempotency key).
         let claimed = if origin.skips_event_dedupe() {
-            1
+            true
         } else {
-            sqlx::query(
-                "INSERT INTO native_function_event_dedupe
-             (account_id, workspace_id, function_id, event_id, run_id, created_at_ms, expires_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (account_id, workspace_id, function_id, event_id) DO UPDATE SET
-               run_id = excluded.run_id,
-               created_at_ms = excluded.created_at_ms,
-               expires_at_ms = excluded.expires_at_ms
-             WHERE native_function_event_dedupe.expires_at_ms < excluded.created_at_ms",
-            )
-            .bind(ACCOUNT_ID)
-            .bind(WORKSPACE_ID)
-            .bind(&schedule.function_id)
-            .bind(function_event_id)
-            .bind(run_id.as_slice())
-            .bind(idempotency_now_ms)
-            .bind(idempotency_now_ms.saturating_add(FUNCTION_EVENT_IDEMPOTENCY_MS))
-            .execute(&mut *transaction)
-            .await
-            .map_err(|_| error(500, "could not reserve function event idempotency key"))?
-            .rows_affected()
+            SqliteEventRunRepository
+                .reserve_function_event(
+                    transaction,
+                    &FunctionEventReservation {
+                        account_id: ACCOUNT_ID.to_owned(),
+                        workspace_id: WORKSPACE_ID.to_owned(),
+                        function_id: schedule.function_id.clone(),
+                        event_id: function_event_id.to_owned(),
+                        run_id,
+                        created_at_ms: idempotency_now_ms,
+                        expires_at_ms: idempotency_now_ms
+                            .saturating_add(FUNCTION_EVENT_IDEMPOTENCY_MS),
+                    },
+                )
+                .await
+                .map_err(|_| error(500, "could not reserve function event idempotency key"))?
         };
-        if claimed == 0 {
+        if !claimed {
             continue;
         }
         // Go executor.schedule: a rate-limited event starts no run. The
@@ -941,8 +938,7 @@ async fn schedule_runs(
             RunOrigin::Batch(batch) => Some(
                 ulid::Ulid::from_string(&batch.id)
                     .expect("batch IDs are generated as ULIDs")
-                    .to_bytes()
-                    .to_vec(),
+                    .to_bytes(),
             ),
             _ => None,
         };
@@ -950,117 +946,61 @@ async fn schedule_runs(
             RunOrigin::Rerun(rerun) => Some(
                 ulid::Ulid::from_string(&rerun.provenance.original_run_id)
                     .expect("rerun source validates original run ULID")
-                    .to_bytes()
-                    .to_vec(),
+                    .to_bytes(),
             ),
             _ => None,
         };
-        sqlx::query(
-            "INSERT INTO function_runs
-             (run_id, function_id, function_version, trigger_type, event_id, batch_id, original_run_id, workspace_id, cron)
-             VALUES (?, ?, ?, 'event', ?, ?, ?, ?, ?)",
-        )
-        .bind(run_id.as_slice())
-        .bind(&schedule.function_id)
-        .bind(schedule.function_version)
-        .bind(internal_id.as_slice())
-        .bind(batch_id.as_deref())
-        .bind(original_run_id.as_deref())
-        .bind(WORKSPACE_ID)
-        .bind(match origin {
-            RunOrigin::Cron(expression) => Some(expression),
-            _ => None,
-        })
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| error(500, "could not persist scheduled run"))?;
-        if let RunOrigin::Batch(batch) = origin {
-            let batch_ulid =
-                ulid::Ulid::from_string(&batch.id).expect("batch IDs are generated as ULIDs");
-            let event_ids = std::iter::once(ulid_string(internal_id))
-                .chain(
-                    batch
-                        .rest
-                        .iter()
-                        .map(|event| event.internal_event_id.clone()),
-                )
-                .collect::<Vec<_>>()
-                .join(",");
-            let inserted = sqlx::query(
-                "INSERT INTO event_batches
-                 (id, account_id, workspace_id, app_id, workflow_id, run_id,
-                  started_at, executed_at, event_ids)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(id) DO NOTHING",
-            )
-            .bind(batch_ulid.to_string())
-            .bind(ACCOUNT_ID)
-            .bind(WORKSPACE_ID)
-            .bind(&schedule.app_id)
-            .bind(&schedule.function_id)
-            .bind(&run_id_text)
-            .bind(crate::run_trace::sqlite_timestamp(
-                batch_ulid.timestamp_ms() as i64,
-            ))
-            .bind(crate::run_trace::sqlite_timestamp(
-                ulid::Ulid::from_bytes(run_id).timestamp_ms() as i64,
-            ))
-            .bind(event_ids.as_bytes())
-            .execute(&mut *transaction)
-            .await
-            .map_err(|_| error(500, "could not persist batch event association"))?;
-            if inserted.rows_affected() == 0 {
-                let existing = sqlx::query(
-                    "SELECT account_id, workspace_id, app_id, workflow_id, run_id, event_ids
-                     FROM event_batches WHERE id = ?",
-                )
-                .bind(batch_ulid.to_string())
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(|_| error(500, "could not verify existing batch association"))?;
-                let matches = existing.is_some_and(|row| {
-                    row.try_get::<String, _>("account_id").ok().as_deref() == Some(ACCOUNT_ID)
-                        && row.try_get::<String, _>("workspace_id").ok().as_deref()
-                            == Some(WORKSPACE_ID)
-                        && row.try_get::<String, _>("app_id").ok().as_deref()
-                            == Some(schedule.app_id.as_str())
-                        && row.try_get::<String, _>("workflow_id").ok().as_deref()
-                            == Some(schedule.function_id.as_str())
-                        && row.try_get::<String, _>("run_id").ok().as_deref()
-                            == Some(run_id_text.as_str())
-                        && row.try_get::<Vec<u8>, _>("event_ids").ok().as_deref()
-                            == Some(event_ids.as_bytes())
-                });
-                if !matches {
-                    return Err(error(
-                        500,
-                        "batch ID conflicts with a different persisted event association",
-                    ));
-                }
+        let batch_row = match origin {
+            RunOrigin::Batch(batch) => {
+                let batch_ulid =
+                    ulid::Ulid::from_string(&batch.id).expect("batch IDs are generated as ULIDs");
+                let event_ids = std::iter::once(ulid_string(internal_id))
+                    .chain(
+                        batch
+                            .rest
+                            .iter()
+                            .map(|event| event.internal_event_id.clone()),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Some(EventBatchRow {
+                    id: batch_ulid.to_string(),
+                    account_id: ACCOUNT_ID.to_owned(),
+                    workspace_id: WORKSPACE_ID.to_owned(),
+                    app_id: schedule.app_id.clone(),
+                    function_id: schedule.function_id.clone(),
+                    run_id: run_id_text.clone(),
+                    started_at_ms: batch_ulid.timestamp_ms() as i64,
+                    executed_at_ms: ulid::Ulid::from_bytes(run_id).timestamp_ms() as i64,
+                    event_ids: event_ids.into_bytes(),
+                })
             }
-        }
-        sqlx::query(
-            "INSERT INTO native_run_status (run_id, function_id, event_internal_id, status)
-             VALUES (?, ?, ?, 'queued')",
-        )
-        .bind(run_id.as_slice())
-        .bind(&schedule.function_id)
-        .bind(internal_id.as_slice())
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| error(500, "could not persist run status"))?;
-        sqlx::query(
-            "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload, available_at)
-             VALUES (?, ?, ?, 'schedule_run', ?, ?)",
-        )
-        .bind(ACCOUNT_ID)
-        .bind(WORKSPACE_ID)
-        .bind(format!("schedule:{run_id_text}"))
-        .bind(payload)
-        .bind(&available_at)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| error(500, "could not persist schedule source"))?;
+            _ => None,
+        };
+        SqliteEventRunRepository
+            .persist_scheduled_run(
+                transaction,
+                &ScheduledRunRow {
+                    account_id: ACCOUNT_ID.to_owned(),
+                    workspace_id: WORKSPACE_ID.to_owned(),
+                    app_id: schedule.app_id.clone(),
+                    function_id: schedule.function_id.clone(),
+                    function_version: schedule.function_version,
+                    run_id,
+                    event_internal_id: *internal_id,
+                    batch_id,
+                    original_run_id,
+                    cron: match origin {
+                        RunOrigin::Cron(expression) => Some(expression.to_owned()),
+                        _ => None,
+                    },
+                    available_at_ms: now_ms,
+                    source_payload: payload,
+                    batch: batch_row,
+                },
+            )
+            .await
+            .map_err(|_| error(500, "could not persist scheduled run and source"))?;
         // Go Schedule -> createCancellationPauses, before the run starts.
         crate::pause::create_cancellations(
             &mut *transaction,
@@ -1098,17 +1038,10 @@ async fn release_function_event_key(
     function_id: &str,
     event_id: &str,
 ) -> Result<(), IntakeError> {
-    sqlx::query(
-        "DELETE FROM native_function_event_dedupe
-         WHERE account_id = ? AND workspace_id = ? AND function_id = ? AND event_id = ?",
-    )
-    .bind(ACCOUNT_ID)
-    .bind(WORKSPACE_ID)
-    .bind(function_id)
-    .bind(event_id)
-    .execute(transaction)
-    .await
-    .map_err(|_| error(500, "could not release function event idempotency key"))?;
+    SqliteEventRunRepository
+        .release_function_event(transaction, ACCOUNT_ID, WORKSPACE_ID, function_id, event_id)
+        .await
+        .map_err(|_| error(500, "could not release function event idempotency key"))?;
     Ok(())
 }
 
@@ -1223,8 +1156,8 @@ pub(crate) async fn schedule_rerun(
     function_id: &str,
     internal_id: &[u8; 16],
     event: &EventInput,
-    from_step: Option<native_step_state::schedule::RerunFromStepV1>,
     provenance: RerunProvenanceV1,
+    from_step: Option<native_step_state::schedule::RerunFromStepV1>,
     now_ms: i64,
 ) -> Result<String, IntakeError> {
     let schedule = match current_schedule(&mut *transaction, function_id)
@@ -2304,17 +2237,10 @@ pub(crate) async fn prune_expired_function_event_keys(
     transaction: &mut sqlx::SqliteConnection,
     now_ms: i64,
 ) -> Result<(), IntakeError> {
-    sqlx::query(
-        "DELETE FROM native_function_event_dedupe
-         WHERE rowid IN (
-             SELECT rowid FROM native_function_event_dedupe
-             WHERE expires_at_ms < ? ORDER BY expires_at_ms LIMIT 256
-         )",
-    )
-    .bind(now_ms)
-    .execute(&mut *transaction)
-    .await
-    .map_err(|_| error(500, "could not prune expired function event keys"))?;
+    SqliteEventRunRepository
+        .prune_expired_function_events(transaction, now_ms)
+        .await
+        .map_err(|_| error(500, "could not prune expired function event keys"))?;
     Ok(())
 }
 
