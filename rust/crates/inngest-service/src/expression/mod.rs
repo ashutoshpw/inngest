@@ -127,6 +127,17 @@ pub(crate) fn go_compile_error_stack(source: &str, error: &ExpressionError) -> S
         return native;
     }
 
+    let recoverable_lexical = diagnostics
+        .get(..diagnostics.len().saturating_sub(1))
+        .and_then(|preceding| {
+            preceding.iter().position(|(line, column, diagnostic)| {
+                is_lexical_diagnostic(source, *line, *column, diagnostic)
+                    && source_without_lexical_rune_parses(source, *line, *column)
+            })
+        });
+    let diagnostics = recoverable_lexical
+        .map(|last| &diagnostics[..=last])
+        .unwrap_or(&diagnostics);
     let rendered = diagnostics
         .iter()
         .filter_map(|(line, column, diagnostic)| {
@@ -138,6 +149,39 @@ pub(crate) fn go_compile_error_stack(source: &str, error: &ExpressionError) -> S
     } else {
         format!("error compiling expression: {}", rendered.join("\n"))
     }
+}
+
+/// The Rust parser may report syntax errors after a character that cel-go
+/// reports as a lexer error. When deleting that one invalid rune makes the
+/// source parse, those later errors are recovery artifacts rather than errors
+/// in the input that cel-go parsed. Keep diagnostics through the lexical
+/// error, but omit only those later recovery artifacts.
+fn source_without_lexical_rune_parses(source: &str, line: usize, column: usize) -> bool {
+    let mut line_start = 0;
+    for _ in 1..line {
+        let Some(newline) = source[line_start..].find('\n') else {
+            return false;
+        };
+        line_start += newline + 1;
+    }
+    let line_with_newline = source[line_start..]
+        .split_once('\n')
+        .map_or(&source[line_start..], |(line, _)| line);
+    let source_line = line_with_newline
+        .strip_suffix('\r')
+        .unwrap_or(line_with_newline);
+    let byte_offset = column.saturating_sub(1);
+    let Some(offending) = source_line
+        .get(byte_offset..)
+        .and_then(|tail| tail.chars().next())
+    else {
+        return false;
+    };
+    let absolute_offset = line_start + byte_offset;
+    let mut repaired = String::with_capacity(source.len() - offending.len_utf8());
+    repaired.push_str(&source[..absolute_offset]);
+    repaired.push_str(&source[absolute_offset + offending.len_utf8()..]);
+    syntax_tree(&repaired).is_ok()
 }
 
 fn is_lexical_diagnostic(source: &str, line: usize, column: usize, diagnostic: &str) -> bool {
@@ -500,6 +544,20 @@ mod tests {
             stack.contains("ERROR: <input>:1:5: mismatched input 'b' expecting <EOF>"),
             "{stack}"
         );
+    }
+
+    #[test]
+    fn go_compile_stack_omits_recovery_errors_after_repairable_lexical_errors() {
+        for source in ["a === b", "event.data.userId === async.data.userId"] {
+            let error = validate(source, None).unwrap_err();
+            let stack = go_compile_error_stack(source, &error);
+            assert_eq!(stack.matches("ERROR: <input>").count(), 1, "{stack}");
+            assert!(
+                stack.contains("Syntax error: token recognition error at: '= '")
+                    || stack.contains("Syntax error: token recognition error at: '='"),
+                "{stack}"
+            );
+        }
     }
 
     fn run(text: &str, event: Value, incoming: Value) -> Result<bool, ExpressionError> {
