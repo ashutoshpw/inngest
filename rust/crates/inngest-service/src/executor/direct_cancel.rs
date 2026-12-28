@@ -55,6 +55,21 @@ pub enum DirectCancelError {
     Store(String),
 }
 
+/// Outcome of an authenticated direct GraphQL cancellation request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GraphqlCancelOutcome {
+    Requested {
+        function_id: String,
+        account_id: String,
+    },
+    AlreadyCancelled {
+        function_id: String,
+    },
+    Ended {
+        function_id: String,
+    },
+}
+
 type TimeoutRow = (String, String, Option<i64>);
 
 impl fmt::Display for DirectCancelError {
@@ -67,6 +82,211 @@ impl fmt::Display for DirectCancelError {
 }
 
 impl std::error::Error for DirectCancelError {}
+
+/// Validates the retained direct schedule authority and records a durable
+/// cancellation pause for GraphQL `cancelRun`. The caller wakes the native
+/// queue only after this transaction commits.
+pub(crate) async fn request_graphql_cancellation(
+    pool: &SqlitePool,
+    run_id: &str,
+    expected_account_id: &str,
+    expected_workspace_id: &str,
+    now_ms: i64,
+) -> Result<GraphqlCancelOutcome, DirectCancelError> {
+    let run = Ulid::from_string(run_id)
+        .map_err(|_| DirectCancelError::Invalid("cancel target run ID is invalid"))?;
+    if run.to_string() != run_id {
+        return Err(DirectCancelError::Invalid(
+            "cancel target run ID is not canonical",
+        ));
+    }
+
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|error| store_error("open GraphQL cancel transaction", error))?;
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| store_error("begin GraphQL cancel transaction", error))?;
+
+    let source_rows = sqlx::query(
+        "SELECT id, account_id, workspace_id, payload, prepared_payload, prepared_sha256
+         FROM native_outbox
+         WHERE kind = 'schedule_run' AND dedupe_key = ?
+         ORDER BY id LIMIT 2",
+    )
+    .bind(format!("schedule:{run_id}"))
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| store_error("load GraphQL cancel source", error))?;
+    if source_rows.len() != 1 {
+        return Err(DirectCancelError::Invalid(
+            "cancel target has no unique retained direct schedule source",
+        ));
+    }
+    let row = &source_rows[0];
+    let outbox_id: i64 = row
+        .try_get("id")
+        .map_err(|error| store_error("read GraphQL cancel source outbox ID", error))?;
+    let owners: Vec<(String, String)> = sqlx::query_as(
+        "SELECT run_id, owner FROM native_run_owners WHERE outbox_id = ? ORDER BY run_id LIMIT 2",
+    )
+    .bind(outbox_id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| store_error("load GraphQL cancel owner", error))?;
+    let [(owner_run_id, owner_kind)] = owners.as_slice() else {
+        return Err(DirectCancelError::Invalid(
+            "cancel target has no unique durable schedule owner",
+        ));
+    };
+    if owner_run_id != run_id || owner_kind != "direct" {
+        return Err(DirectCancelError::Invalid(
+            "cancel target is not owned by the direct worker",
+        ));
+    }
+
+    let payload: String = row
+        .try_get("payload")
+        .map_err(|error| store_error("read GraphQL cancel source", error))?;
+    let source = ScheduleSourceV1::from_bytes(payload.as_bytes())
+        .map_err(|_| DirectCancelError::Invalid("retained cancel source is invalid"))?;
+    let canonical = source
+        .to_bytes()
+        .map_err(|_| DirectCancelError::Invalid("retained cancel source is invalid"))?;
+    let prepared_payload: Option<String> = row
+        .try_get("prepared_payload")
+        .map_err(|error| store_error("read GraphQL cancel witness", error))?;
+    let prepared_sha256: Option<String> = row
+        .try_get("prepared_sha256")
+        .map_err(|error| store_error("read GraphQL cancel witness hash", error))?;
+    let witness_source_digest = match (prepared_payload, prepared_sha256) {
+        (Some(payload), Some(digest)) => {
+            let prepared =
+                PreparedScheduleV1::from_bytes(payload.as_bytes(), &digest).map_err(|_| {
+                    DirectCancelError::Invalid("retained cancel source witness is invalid")
+                })?;
+            Some(prepared.source_digest().to_owned())
+        }
+        (None, None) => None,
+        _ => {
+            return Err(DirectCancelError::Invalid(
+                "retained cancel source witness is incomplete",
+            ));
+        }
+    };
+    let account_id: String = row
+        .try_get("account_id")
+        .map_err(|error| store_error("read GraphQL cancel account", error))?;
+    let workspace_id: String = row
+        .try_get("workspace_id")
+        .map_err(|error| store_error("read GraphQL cancel workspace", error))?;
+    let source_digest = format!("{:x}", Sha256::digest(&canonical));
+    if canonical.as_slice() != payload.as_bytes()
+        || witness_source_digest
+            .as_deref()
+            .is_some_and(|witness_digest| witness_digest != source_digest)
+        || source.identity.run_id != run_id
+        || source.identity.account_id != account_id
+        || source.identity.env_id != workspace_id
+        || source.identity.account_id != expected_account_id
+        || source.identity.env_id != expected_workspace_id
+        || source.identity.function_id.is_empty()
+    {
+        return Err(DirectCancelError::Invalid(
+            "cancel target does not match retained direct schedule identity",
+        ));
+    }
+
+    let run_row = sqlx::query(
+        "SELECT n.status, f.workspace_id,
+                EXISTS(SELECT 1 FROM function_finishes z WHERE z.run_id = n.run_id) AS finished
+         FROM native_run_status n
+         JOIN function_runs f ON f.run_id = n.run_id AND f.function_id = n.function_id
+         WHERE n.run_id = ? AND n.function_id = ?",
+    )
+    .bind(run.to_bytes().as_slice())
+    .bind(&source.identity.function_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| store_error("load GraphQL cancel run status", error))?;
+    let Some(run_row) = run_row else {
+        return Err(DirectCancelError::Invalid(
+            "cancel target has no matching direct run status",
+        ));
+    };
+    let status: String = run_row
+        .try_get("status")
+        .map_err(|error| store_error("read GraphQL cancel run status", error))?;
+    let run_workspace: String = run_row
+        .try_get("workspace_id")
+        .map_err(|error| store_error("read GraphQL cancel run workspace", error))?;
+    let finished: i64 = run_row
+        .try_get("finished")
+        .map_err(|error| store_error("read GraphQL cancel finished flag", error))?;
+    if run_workspace != source.identity.env_id {
+        return Err(DirectCancelError::Invalid(
+            "cancel target workspace does not match retained source",
+        ));
+    }
+    if status == "cancelled" {
+        transaction
+            .commit()
+            .await
+            .map_err(|error| store_error("commit already-cancelled GraphQL run", error))?;
+        return Ok(GraphqlCancelOutcome::AlreadyCancelled {
+            function_id: source.identity.function_id,
+        });
+    }
+    if finished != 0 || !matches!(status.as_str(), "queued" | "running") {
+        return Ok(GraphqlCancelOutcome::Ended {
+            function_id: source.identity.function_id,
+        });
+    }
+
+    const REASON: &str = "cancel:graphql";
+    let existing: Option<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT function_id, account_id, cancel, state FROM native_pauses
+         WHERE run_id = ? AND step_id = ?",
+    )
+    .bind(run_id)
+    .bind(REASON)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| store_error("check existing GraphQL cancel pause", error))?;
+    if let Some((existing_function, existing_account, cancel, state)) = existing {
+        if existing_function != source.identity.function_id
+            || existing_account != source.identity.account_id
+            || cancel != 1
+            || state != "consumed"
+        {
+            return Err(DirectCancelError::Invalid(
+                "existing GraphQL cancel pause does not match retained source",
+            ));
+        }
+    } else {
+        crate::timeouts::request_cancellation(
+            &mut transaction,
+            run_id,
+            &source.identity.function_id,
+            &source.identity.account_id,
+            REASON,
+            now_ms,
+        )
+        .await
+        .map_err(|error| store_error("record GraphQL cancellation", error))?;
+    }
+
+    transaction
+        .commit()
+        .await
+        .map_err(|error| store_error("commit GraphQL cancellation", error))?;
+    Ok(GraphqlCancelOutcome::Requested {
+        function_id: source.identity.function_id,
+        account_id: source.identity.account_id,
+    })
+}
 
 /// Decodes and validates the Go `cqrs.Cancellation` payload from one
 /// `queue.KindCancel` item. Tenant and target authority are checked against
@@ -486,9 +706,9 @@ where
 }
 
 fn valid_cancel_step(step_id: &str) -> bool {
-    step_id
-        .strip_prefix("cancel:")
-        .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+    step_id.strip_prefix("cancel:").is_some_and(|index| {
+        index == "graphql" || (!index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+    })
 }
 
 pub fn decode_item(item: &Item) -> Result<CancellationPayload, DirectCancelError> {

@@ -332,9 +332,11 @@ pub(crate) async fn invoke(
     function_id: &str,
     body: &[u8],
     allow_connect: bool,
+    debug_session_id: Option<&str>,
+    debug_run_id: Option<&str>,
 ) -> Result<String, IntakeError> {
     let now_ms = now_millis().ok_or_else(|| error(500, "could not read system clock"))?;
-    let event = inbound::invocation(body, function_id, now_ms)?;
+    let event = inbound::invocation(body, function_id, now_ms, debug_session_id, debug_run_id)?;
     let schedule_now_ms = schedule_clock_after_event(
         &SystemScheduleClock,
         event.timestamp_ms,
@@ -525,9 +527,9 @@ async fn record_event(
     event: &EventInput,
     now_ms: i64,
 ) -> Result<crate::pause::Matches, IntakeError> {
-    let data_json = serde_json::to_string(&event.data)
+    let data_json = native_step_state::go_json::go_json(&event.data)
         .map_err(|_| error(500, "could not encode normalized event data"))?;
-    let user_json = serde_json::to_string(&event.user)
+    let user_json = native_step_state::go_json::go_json(&event.user)
         .map_err(|_| error(500, "could not encode normalized event user"))?;
     let meta_json = session_meta(&event.sessions)
         .map(|meta| serde_json::to_string(&meta))
@@ -2725,11 +2727,11 @@ mod tests {
     use super::{
         EventInput, IntakeError, RunIdentity, RunOrigin, ScheduleClock, ScheduleEvent,
         ScheduleFunction, ScheduleSource, ScheduleSourceV1, error, match_function,
-        matching_patterns, publish_direct_step_invoke, schedule_clock_after_event,
-        schedule_payload, seeded_ulid, sqlite_timestamp, ulid_string,
+        matching_patterns, normalize_go_numbers, publish_direct_step_invoke,
+        schedule_clock_after_event, schedule_payload, seeded_ulid, sqlite_timestamp, ulid_string,
     };
     use crate::executor::invoke_direct::{InvokePublication, InvokePublishOutcome};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use sqlx::SqlitePool;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::{
@@ -2745,6 +2747,22 @@ mod tests {
     struct FakeScheduleClock {
         readings: Mutex<VecDeque<i64>>,
         waits: AtomicUsize,
+    }
+
+    #[test]
+    fn retained_event_large_integer_uses_go_float64_rounding() {
+        let source: Value = serde_json::from_str(r#"{"large":9007199254740993}"#).unwrap();
+        let stored_json = native_step_state::go_json::go_json(&source).unwrap();
+        assert_eq!(stored_json, r#"{"large":9007199254740992}"#);
+
+        // Go decodes event numbers into float64 before comparing the retained
+        // event row with its schedule source. Rust must make the same semantic
+        // comparison after the persisted JSON has rounded the integer.
+        let mut stored: Value = serde_json::from_str(&stored_json).unwrap();
+        let mut expected = source;
+        normalize_go_numbers(&mut stored);
+        normalize_go_numbers(&mut expected);
+        assert_eq!(stored, expected);
     }
 
     impl FakeScheduleClock {

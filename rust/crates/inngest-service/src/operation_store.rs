@@ -546,13 +546,10 @@ pub(crate) async fn retained_source_in(
     .fetch(&mut *connection);
     let mut matched = false;
     while let Some(candidate) = candidates.try_next().await? {
-        let data = serde_json::from_str::<serde_json::Value>(
-            &candidate.try_get::<String, _>("event_data")?,
-        );
-        let user = serde_json::from_str::<serde_json::Value>(
-            &candidate.try_get::<String, _>("event_user")?,
-        );
-        if matches!((data, user), (Ok(data), Ok(user)) if data == pinned.data && user == pinned.user)
+        let data: String = candidate.try_get("event_data")?;
+        let user: String = candidate.try_get("event_user")?;
+        if crate::internal_source::stored_event_json_matches(&data, &pinned.data)?
+            && crate::internal_source::stored_event_json_matches(&user, &pinned.user)?
         {
             matched = true;
         }

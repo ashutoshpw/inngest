@@ -18,12 +18,14 @@ use native_step_state::queue_store::QueueKeys;
 use redis::aio::MultiplexedConnection;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     sync::Arc,
+    time::Duration,
 };
 use ulid::Ulid;
 use uuid::Uuid;
@@ -77,6 +79,8 @@ pub(crate) async fn handle(
             graphql_request = graphql_request.data(GraphqlRuntimeContext::new(
                 state.valkey_config.clone(),
                 queue_keys,
+                state.direct_keyspace.is_some(),
+                state.direct_keyspace.is_some(),
             ));
             axum::Json(state.graphql.execute(graphql_request).await).into_response()
         }
@@ -116,6 +120,127 @@ pub(crate) struct MutationRoot;
 
 #[Object(name = "Mutation")]
 impl MutationRoot {
+    #[graphql(name = "invokeFunction")]
+    async fn invoke_function(
+        &self,
+        ctx: &Context<'_>,
+        data: Option<GraphqlMap>,
+        function_slug: String,
+        meta: Option<GraphqlMap>,
+        user: Option<GraphqlMap>,
+        #[graphql(name = "debugSessionID")] debug_session_id: Option<GraphqlUlid>,
+        #[graphql(name = "debugRunID")] debug_run_id: Option<GraphqlUlid>,
+    ) -> async_graphql::Result<Option<bool>> {
+        let runtime = ctx.data::<GraphqlRuntimeContext>()?;
+        if let Some(meta) = &meta {
+            for key in meta.0.keys() {
+                if key != "sessions" {
+                    return Err(Error::new(format!("event meta {key:?} is not supported")));
+                }
+            }
+            if let Some(sessions) = meta.0.get("sessions")
+                && !sessions.is_null()
+                && !sessions.is_object()
+            {
+                return Err(Error::new("event meta sessions must be an object"));
+            }
+        }
+        let body = json!({
+            "data": data.map_or_else(serde_json::Map::new, |data| data.0),
+            "meta": meta.map_or_else(serde_json::Map::new, |meta| meta.0),
+            "user": user.map_or_else(serde_json::Map::new, |user| user.0),
+        })
+        .to_string();
+        let debug_session_id = debug_session_id.map(|id| id.0.to_string());
+        let debug_run_id = debug_run_id.map(|id| id.0.to_string());
+        crate::intake::invoke(
+            ctx.data::<SqlitePool>()?,
+            None,
+            &function_slug,
+            body.as_bytes(),
+            runtime.allow_connect,
+            debug_session_id.as_deref(),
+            debug_run_id.as_deref(),
+        )
+        .await
+        .map_err(|error| Error::new(error.message.into_owned()))?;
+        Ok(Some(true))
+    }
+
+    #[graphql(name = "cancelRun")]
+    async fn cancel_run(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "runID")] run_id: GraphqlUlid,
+    ) -> async_graphql::Result<FunctionRun> {
+        let runtime = ctx.data::<GraphqlRuntimeContext>()?;
+        if !runtime.direct_mode {
+            return Err(Error::new(
+                "cancelRun is only supported for direct-worker runs",
+            ));
+        }
+        let run_id = Ulid::from_string(&run_id.0)
+            .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
+        let run_id_text = run_id.to_string();
+        let db = ctx.data::<SqlitePool>()?;
+        let requested = crate::executor::direct_cancel::request_graphql_cancellation(
+            db,
+            &run_id_text,
+            DEV_ACCOUNT_ID,
+            DEV_WORKSPACE_ID,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .map_err(|error| Error::new(error.to_string()))?;
+        let function_id = match &requested {
+            crate::executor::direct_cancel::GraphqlCancelOutcome::AlreadyCancelled {
+                function_id,
+            } => {
+                return load_direct_function_run(db, run_id, function_id)
+                    .await?
+                    .ok_or_else(|| Error::new("function run not found"));
+            }
+            crate::executor::direct_cancel::GraphqlCancelOutcome::Ended { .. } => {
+                return Err(Error::new("cannot cancel an ended run"));
+            }
+            crate::executor::direct_cancel::GraphqlCancelOutcome::Requested {
+                function_id, ..
+            } => function_id.clone(),
+        };
+        if let crate::executor::direct_cancel::GraphqlCancelOutcome::Requested {
+            function_id,
+            account_id,
+        } = requested
+        {
+            let mut connection = crate::valkey::data_connection(&runtime.valkey_config)
+                .await
+                .map_err(|error| Error::new(format!("cancel wake connection: {error}")))?;
+            crate::executor::direct_cancel::wake_native_cancel(
+                &mut connection,
+                &runtime.queue_keys,
+                &function_id,
+                &account_id,
+                &run_id_text,
+            )
+            .await
+            .map_err(|error| Error::new(error.to_string()))?;
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let latest = load_direct_function_run(db, run_id, &function_id)
+                .await?
+                .ok_or_else(|| Error::new("function run not found"))?;
+            if latest.status == Some(FunctionRunStatus::Cancelled)
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Ok(latest);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     #[graphql(name = "updateApp")]
     async fn update_app(
         &self,
@@ -490,14 +615,23 @@ fn local_workspace_id() -> ID {
 struct GraphqlRuntimeContext {
     valkey_config: crate::config::ValkeyConfig,
     queue_keys: QueueKeys,
+    allow_connect: bool,
+    direct_mode: bool,
     connection: Arc<tokio::sync::OnceCell<Option<MultiplexedConnection>>>,
 }
 
 impl GraphqlRuntimeContext {
-    fn new(valkey_config: crate::config::ValkeyConfig, queue_keys: QueueKeys) -> Self {
+    fn new(
+        valkey_config: crate::config::ValkeyConfig,
+        queue_keys: QueueKeys,
+        allow_connect: bool,
+        direct_mode: bool,
+    ) -> Self {
         Self {
             valkey_config,
             queue_keys,
+            allow_connect,
+            direct_mode,
             connection: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
@@ -1038,6 +1172,30 @@ impl StepError {
 
 #[derive(Clone)]
 struct GraphqlBytes(String);
+
+#[derive(Clone, Debug)]
+struct GraphqlMap(serde_json::Map<String, serde_json::Value>);
+
+#[Scalar(name = "Map")]
+impl ScalarType for GraphqlMap {
+    fn parse(value: async_graphql::Value) -> InputValueResult<Self> {
+        if !matches!(&value, async_graphql::Value::Object(_)) {
+            return Err(InputValueError::expected_type(value));
+        }
+        let value: serde_json::Value = value
+            .try_into()
+            .map_err(|error: serde_json::Error| InputValueError::custom(error.to_string()))?;
+        let serde_json::Value::Object(value) = value else {
+            return Err(InputValueError::custom("expected object"));
+        };
+        Ok(Self(value))
+    }
+
+    fn to_value(&self) -> async_graphql::Value {
+        async_graphql::Value::try_from(serde_json::Value::Object(self.0.clone()))
+            .unwrap_or(async_graphql::Value::Null)
+    }
+}
 
 #[Scalar(name = "Bytes")]
 impl ScalarType for GraphqlBytes {
@@ -3313,6 +3471,28 @@ async fn load_legacy_function_run(
          WHERE run.run_id = ? LIMIT 1",
     )
     .bind(run_id.to_bytes().as_slice())
+    .fetch_optional(db)
+    .await?;
+    row.map(function_run_from_row).transpose()
+}
+
+async fn load_direct_function_run(
+    db: &SqlitePool,
+    run_id: Ulid,
+    function_id: &str,
+) -> async_graphql::Result<Option<FunctionRun>> {
+    let row = sqlx::query(
+        "SELECT run.run_id, run.function_id, run.event_id, run.run_started_at, run.cron,
+                finish.status AS finish_status,
+                finish.output AS finish_output, finish.created_at AS finish_created_at,
+                run.batch_id
+         FROM function_runs run
+         LEFT JOIN function_finishes finish ON finish.run_id = run.run_id
+         WHERE run.run_id = ? AND run.function_id = ? AND run.workspace_id = ? LIMIT 1",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .bind(function_id)
+    .bind(DEV_WORKSPACE_ID)
     .fetch_optional(db)
     .await?;
     row.map(function_run_from_row).transpose()

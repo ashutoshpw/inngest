@@ -169,6 +169,8 @@ pub(crate) fn invocation(
     item: &[u8],
     function_id: &str,
     now_ms: i64,
+    debug_session_id: Option<&str>,
+    debug_run_id: Option<&str>,
 ) -> Result<EventInput, IntakeError> {
     let mut deserializer = serde_json::Deserializer::from_slice(item);
     let raw = Box::<RawValue>::deserialize(&mut deserializer)
@@ -190,18 +192,22 @@ pub(crate) fn invocation(
     }
 
     let mut data = event.data.unwrap_or_default();
-    data.insert(
-        "_inngest".into(),
-        json!({
-            "source_app_id": "",
-            "source_fn_id": "",
-            "source_fn_v": 0,
-            "fn_id": function_id,
-            "expire": 0,
-            "gid": "",
-            "name": "",
-        }),
-    );
+    let mut invocation_metadata = json!({
+        "source_app_id": "",
+        "source_fn_id": "",
+        "source_fn_v": 0,
+        "fn_id": function_id,
+        "expire": 0,
+        "gid": "",
+        "name": "",
+    });
+    if let Some(debug_session_id) = debug_session_id {
+        invocation_metadata["debug_session_id"] = json!(debug_session_id);
+    }
+    if let Some(debug_run_id) = debug_run_id {
+        invocation_metadata["debug_run_id"] = json!(debug_run_id);
+    }
+    data.insert("_inngest".into(), invocation_metadata);
     let mut data = Value::Object(data);
     let mut user = Value::Object(event.user.unwrap_or_default());
     crate::intake::normalize_go_numbers(&mut data);

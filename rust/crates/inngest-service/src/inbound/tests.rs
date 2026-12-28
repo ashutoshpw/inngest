@@ -92,6 +92,8 @@ fn invocation_replaces_the_name_and_metadata_and_reads_one_json_value() {
         br#"{"name":"inngest/reserved","data":{"n":1,"_inngest":{"fn_id":"untrusted"}},"meta":{"sessions":{"manual":"m"},"propagated_sessions":{"manual":"p","org":"42"}}}{"ignored":true}"#,
         "target-function",
         1_700_000_000_000,
+        None,
+        None,
     )
     .unwrap();
 

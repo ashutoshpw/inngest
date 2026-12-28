@@ -2559,6 +2559,127 @@ async fn app_update_mutation_matches_url_only_returning_contract() {
     state.close().await;
 }
 
+#[tokio::test]
+async fn invoke_function_mutation_uses_authenticated_invocation_intake() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-invoke-function.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let router = state.router();
+    let registration = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/fn/register",
+            Some(SIGNING_KEY),
+            json!({
+                "v":"1",
+                "url":"http://127.0.0.1:3000/api/inngest",
+                "deployType":"ping",
+                "sdk":"js:v3.0.0",
+                "framework":"test",
+                "appName":"graphql-invoke-app",
+                "functions":[{
+                    "id":"graphql-invoke-function",
+                    "name":"GraphQL Invoke Function",
+                    "triggers":[{"event":"invoke/ordinary"}],
+                    "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":"http://127.0.0.1:3000/api/inngest"}}}
+                }],
+                "headers":{},
+                "capabilities":{}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(registration.status(), 200);
+
+    let session_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let debug_run_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let invoked = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation Invoke($data: Map, $meta: Map, $user: Map, $session: ULID, $debugRun: ULID, $functionSlug: String!) { invokeFunction(data: $data, functionSlug: $functionSlug, meta: $meta, user: $user, debugSessionID: $session, debugRunID: $debugRun) }",
+                "variables":{
+                    "data":{"value":73},
+                    "meta":{"sessions":{"customer":17}},
+                    "user":{"name":"graph user"},
+                    "session":session_id,
+                    "debugRun":debug_run_id,
+                    "functionSlug":"graphql-invoke-function"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(invoked).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["invokeFunction"], true);
+
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    let (event_name, event_data, event_user): (String, String, String) = sqlx::query_as(
+        "SELECT event_name, event_data, event_user FROM events
+         WHERE event_name = 'inngest/function.invoked' ORDER BY received_at DESC LIMIT 1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(event_name, "inngest/function.invoked");
+    let event_data: Value = serde_json::from_str(&event_data).unwrap();
+    let event_user: Value = serde_json::from_str(&event_user).unwrap();
+    assert_eq!(event_data["value"], 73);
+    assert_eq!(event_data["_inngest"]["fn_id"], "graphql-invoke-function");
+    assert_eq!(event_data["_inngest"]["debug_session_id"], session_id);
+    assert_eq!(event_data["_inngest"]["debug_run_id"], debug_run_id);
+    assert_eq!(event_user["name"], "graph user");
+
+    let invalid_meta = router
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation Invoke($meta: Map, $functionSlug: String!) { invokeFunction(functionSlug: $functionSlug, meta: $meta) }",
+                "variables":{"meta":{"unsupported":true},"functionSlug":"graphql-invoke-function"}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(invalid_meta).await;
+    assert!(body.get("errors").is_some(), "{body}");
+    assert!(
+        body["errors"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("event meta")
+    );
+    state.close().await;
+}
+
 fn request(method: &str, uri: &str, auth: Option<&str>, body: Value) -> Request<Body> {
     let mut request = Request::builder()
         .method(method)

@@ -61,6 +61,8 @@ impl EventSnapshot {
         internal_id: &str,
         event: &ScheduleEvent,
     ) -> Result<bool, StoreError> {
+        let data_matches = stored_event_json_matches(&self.event_data, &event.data)?;
+        let user_matches = stored_event_json_matches(&self.event_user, &event.user)?;
         if Some(self.internal_id) != crate::run_status::ulid_bytes(internal_id)
             || self.event_id != event.id
             || self.event_name != event.name
@@ -72,10 +74,8 @@ impl EventSnapshot {
             || self.workspace_id.is_some()
             || self.source.is_some()
             || self.source_id.is_some()
-            || serde_json::from_str::<serde_json::Value>(&self.event_data)
-                .map_err(|_| StoreError::InvalidSource)? != event.data
-            || serde_json::from_str::<serde_json::Value>(&self.event_user)
-                .map_err(|_| StoreError::InvalidSource)? != event.user
+            || !data_matches
+            || !user_matches
         {
             return Ok(false);
         }
@@ -88,6 +88,110 @@ impl EventSnapshot {
         Ok(actual.is_some() && actual == expected)
     }
 }
+
+/// Accept exact event JSON bytes from either the Go encoder or the previous
+/// Rust serde encoder. Only the trusted source side is encoded; parsing and
+/// normalizing stored row values could alias adjacent integers above 2^53.
+pub(crate) fn stored_event_json_matches(
+    stored_json: &str,
+    expected: &serde_json::Value,
+) -> Result<bool, StoreError> {
+    let go_json =
+        native_step_state::go_json::go_json(expected).map_err(|_| StoreError::InvalidSource)?;
+    let legacy_json = serde_json::to_string(expected).map_err(|_| StoreError::InvalidSource)?;
+    Ok(stored_json == go_json || stored_json == legacy_json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EventSnapshot;
+    use native_step_state::schedule::ScheduleEvent;
+    use serde_json::json;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    fn snapshot(internal_id: [u8; 16], event: &ScheduleEvent, event_data: &str) -> EventSnapshot {
+        EventSnapshot {
+            rowid: 1,
+            internal_id,
+            account_id: None,
+            workspace_id: None,
+            source: None,
+            source_id: None,
+            received_at: "2027-01-15 08:00:00".into(),
+            event_id: event.id.clone(),
+            event_name: event.name.clone(),
+            event_data: event_data.into(),
+            event_user: "{}".into(),
+            event_v: None,
+            event_ts: "2027-01-15T08:00:00.000Z".into(),
+            original_row_json: "{}".into(),
+            generated_index: None,
+            publication_json: None,
+            delivery_event_json: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn event_identity_rejects_adjacent_large_integer_tampering() {
+        const NOW_MS: i64 = 1_800_000_000_000;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let internal_id = [0x42; 16];
+        let event = ScheduleEvent {
+            id: "large-number-event".into(),
+            name: "app/large-number".into(),
+            data: json!({"large": 9_007_199_254_740_992_u64}),
+            ts: NOW_MS,
+            v: None,
+            user: json!({}),
+            meta: None,
+        };
+        let mut connection = pool.acquire().await.unwrap();
+        let run_id = crate::intake::ulid_string(&internal_id);
+        assert!(
+            snapshot(internal_id, &event, r#"{"large":9007199254740992}"#)
+                .matches_event(&mut connection, &run_id, &event)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !snapshot(internal_id, &event, r#"{"large":9007199254740993}"#)
+                .matches_event(&mut connection, &run_id, &event)
+                .await
+                .unwrap(),
+            "adjacent integers must not alias through post-decode float rounding"
+        );
+        let legacy_float_event = ScheduleEvent {
+            id: "legacy-float-event".into(),
+            name: "app/legacy-float".into(),
+            data: json!({"value": 73.0}),
+            ts: NOW_MS,
+            v: None,
+            user: json!({}),
+            meta: None,
+        };
+        assert!(
+            snapshot(internal_id, &legacy_float_event, r#"{"value":73.0}"#)
+                .matches_event(&mut connection, &run_id, &legacy_float_event)
+                .await
+                .unwrap(),
+            "pre-Go-encoding serde bytes must remain valid"
+        );
+        assert!(
+            snapshot(internal_id, &legacy_float_event, r#"{"value":73}"#)
+                .matches_event(&mut connection, &run_id, &legacy_float_event)
+                .await
+                .unwrap(),
+            "current Go-compatible encoding must remain valid"
+        );
+        drop(connection);
+        pool.close().await;
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FinishSnapshot {
