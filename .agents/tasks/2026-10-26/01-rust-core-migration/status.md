@@ -1033,3 +1033,28 @@ Runtime held project builds/tests during the 10:11–10:12 UTC comparison. At
 comparison with container quotas and an 8-core cpuset, not a general
 performance claim; external host activity remains outside the runner's
 control.
+
+## 2026-12-28: R118 direct schedule wake A/B
+
+A same-source archive A/B compared the 200 ms fallback poll with an isolated
+post-commit wake hint. Both matrices used three 16-run/one-step trials, eight
+workers, four senders, two validated warmups, matching 2 CPU / 2 GiB limits,
+and the same 8-core cpuset. Rust baseline source was `ea42679c7afc`; wake was
+that archive plus an uncommitted patch with SHA
+`6ff6bfb966e9e438f093369bce1db5a47790679631d06e8a1951dfc1ee524931`.
+
+Median Rust wall time was 522.3 ms baseline vs 486.0 ms wake, and throughput
+was 30.6 vs 32.9 runs/s. The three Rust trial walls were 479.6/847.8/522.3 ms
+baseline and 443.5/486.0/1638.0 ms wake. Go control medians also moved from
+211.9 to 198.9 ms. All trials completed 16 runs/steps and 32 SDK calls with no
+errors or retries, but the high variance and unexplained wake outlier do not
+isolate a stable throughput effect.
+
+A separate 20-second idle sample measured 0.0080 vs 0.0085 mean service CPU
+cores and 31.85 vs 32.38 MiB RSS. The host had 32 logical CPUs; 1-minute load
+was 5.45–6.63 during the samples, and selected-core idle varied by window. The
+throughput trials themselves had no host load snapshot. Results are directional
+only and make no performance claim. Sanitized per-trial metrics and exact
+binary hashes are in
+`references/r118-direct-wake-ab-2026-12-28.json`, with the summary in the
+adjacent Markdown file.

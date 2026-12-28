@@ -1,0 +1,509 @@
+{
+  "captured_at_utc": "2026-12-28T11:31:31Z",
+  "environment": {
+    "ambient_load": "Throughput trial load was not recorded. Separate 20-second idle samples ran after the paired throughput matrix; the host 1-minute load was 5.45 before baseline and 6.63 before wake, on 32 logical CPUs.",
+    "docker_server": "28.3.2",
+    "host_arch": "x86_64",
+    "host_os": "Linux",
+    "host_release": "5.15.0-160-generic",
+    "images": {
+      "docker_server": "28.3.2",
+      "golang:1.26": "sha256:31634463dc82fd8b807be4307e4247c576118d7233c24a4e932756c52db4663f",
+      "valkey/valkey:8.0.3": "sha256:88251207ac13df6d4bd4d3a77e6953ca3b90e0e5cc6acb6b3ece0fc2f9091289"
+    },
+    "logical_cpu_count": 32,
+    "resource_limits": {
+      "cpus": 2.0,
+      "cpuset_cpus": "1,3,4,7,9,13,14,15",
+      "memory": "2g"
+    },
+    "resource_sampling": "Server process sampled every 100ms between Go fixture timing markers; sample counts are included per trial.",
+    "valkey_version": "valkey/valkey:8.0.3"
+  },
+  "idle_measurements": {
+    "baseline": {
+      "host_load_1m_after": "6.59",
+      "host_load_1m_before": "5.45",
+      "samples": 200,
+      "selected_cpu_idle_percent_mean": 81.81972448903493,
+      "service_mean_cpu_cores": 0.007964753579646485,
+      "service_peak_rss_bytes": 33398784
+    },
+    "cpus": 2,
+    "cpuset_cpus": "1,3,4,7,9,13,14,15",
+    "duration_seconds_per_variant": 20,
+    "memory": "2g",
+    "no_workload_events_sent": true,
+    "notes": [
+      "The selected-CPU idle mean varied by core and sample window; the host had substantial background load.",
+      "Idle process CPU and RSS are nearly unchanged, but two short sequential samples are directional only."
+    ],
+    "wake": {
+      "host_load_1m_after": "6.54",
+      "host_load_1m_before": "6.63",
+      "samples": 200,
+      "selected_cpu_idle_percent_mean": 86.07063368256449,
+      "service_mean_cpu_cores": 0.008472093620860696,
+      "service_peak_rss_bytes": 33951744
+    },
+    "workers": 8
+  },
+  "limitations": [
+    "One host, one 16-run one-step workload, three trial pairs; this is a bounded diagnostic, not a general performance claim.",
+    "The wake variant is an uncommitted patch applied to the same baseline archive; exact patch SHA is recorded above.",
+    "The wake Rust third trial was a large outlier (1638 ms) while its paired Go trial was 199 ms; cause was not isolated.",
+    "Go and Rust use different SQLite drivers and the resource sampler has limited sample counts.",
+    "The benchmark runner source HEAD advanced during the test; Rust source revision is explicitly the archived baseline ea42679c7."
+  ],
+  "performance_claim": false,
+  "results": {
+    "baseline": {
+      "go": {
+        "median": {
+          "run_latency_ms": {
+            "p50": 173.985,
+            "p95": 209.1695,
+            "p99": 210.4811
+          },
+          "runs_per_second": 75.49283325773355,
+          "sdk_latency_ms": {
+            "p50": 0.109,
+            "p95": 0.17009999999999997,
+            "p99": 0.1975800000000001
+          },
+          "service_cpu_seconds": 0.21000000000000002,
+          "service_mean_cpu_cores": 1.0694092843199843,
+          "service_peak_rss_bytes": 124788736,
+          "wall_ms": 211.94
+        },
+        "trials": [
+          {
+            "binary_sha256": "50ebb761fb0546a4bb4324a7c769386bce2a44ee4797f935c80928490b869b9b",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 3,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 165.2405,
+              "p95": 209.1695,
+              "p99": 210.4811
+            },
+            "runs_per_second": 75.49283325773355,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.116,
+              "p95": 0.17009999999999997,
+              "p99": 0.20407
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.23000000000000004,
+            "service_mean_cpu_cores": 1.0694092843199843,
+            "service_peak_rss_bytes": 123142144,
+            "step_body_calls": 16,
+            "trial": 1,
+            "wall_ms": 211.94
+          },
+          {
+            "binary_sha256": "50ebb761fb0546a4bb4324a7c769386bce2a44ee4797f935c80928490b869b9b",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 3,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 173.985,
+              "p95": 206.15275,
+              "p99": 211.08175
+            },
+            "runs_per_second": 75.05067761826167,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.103,
+              "p95": 0.13549999999999998,
+              "p99": 0.1975800000000001
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.21000000000000002,
+            "service_mean_cpu_cores": 1.0441616976563146,
+            "service_peak_rss_bytes": 132837376,
+            "step_body_calls": 16,
+            "trial": 2,
+            "wall_ms": 213.189
+          },
+          {
+            "binary_sha256": "50ebb761fb0546a4bb4324a7c769386bce2a44ee4797f935c80928490b869b9b",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 2,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 180.09300000000002,
+              "p95": 209.31349999999998,
+              "p99": 210.35629999999998
+            },
+            "runs_per_second": 75.90086271434777,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.109,
+              "p95": 0.17634999999999998,
+              "p99": 0.19383
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.14,
+            "service_mean_cpu_cores": 1.350252464866132,
+            "service_peak_rss_bytes": 124788736,
+            "step_body_calls": 16,
+            "trial": 3,
+            "wall_ms": 210.801
+          }
+        ]
+      },
+      "rust": {
+        "median": {
+          "run_latency_ms": {
+            "p50": 315.789,
+            "p95": 478.2955,
+            "p99": 502.5703
+          },
+          "runs_per_second": 30.634806416935042,
+          "sdk_latency_ms": {
+            "p50": 0.1275,
+            "p95": 0.18334999999999999,
+            "p99": 0.19259
+          },
+          "service_cpu_seconds": 0.52,
+          "service_mean_cpu_cores": 1.0340105569401976,
+          "service_peak_rss_bytes": 40038400,
+          "wall_ms": 522.281
+        },
+        "trials": [
+          {
+            "binary_sha256": "f410d8fcf442fab5f0ffd4c7fe0edca1d69f858d91f7eaf9cd9b6a88607aa92a",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 6,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 315.789,
+              "p95": 468.3275,
+              "p99": 468.7799
+            },
+            "runs_per_second": 33.36171518699651,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.137,
+              "p95": 0.1877,
+              "p99": 0.19376000000000002
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.52,
+            "service_mean_cpu_cores": 1.0358587638240657,
+            "service_peak_rss_bytes": 40722432,
+            "step_body_calls": 16,
+            "trial": 1,
+            "wall_ms": 479.591
+          },
+          {
+            "binary_sha256": "f410d8fcf442fab5f0ffd4c7fe0edca1d69f858d91f7eaf9cd9b6a88607aa92a",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 9,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 673.95,
+              "p95": 835.5002499999999,
+              "p99": 836.54725
+            },
+            "runs_per_second": 18.872749809707244,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.1275,
+              "p95": 0.1799,
+              "p99": 0.18583
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.46,
+            "service_mean_cpu_cores": 0.5723993249784195,
+            "service_peak_rss_bytes": 39985152,
+            "step_body_calls": 16,
+            "trial": 2,
+            "wall_ms": 847.783
+          },
+          {
+            "binary_sha256": "f410d8fcf442fab5f0ffd4c7fe0edca1d69f858d91f7eaf9cd9b6a88607aa92a",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 6,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 302.67999999999995,
+              "p95": 478.2955,
+              "p99": 502.5703
+            },
+            "runs_per_second": 30.634806416935042,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.1155,
+              "p95": 0.18334999999999999,
+              "p99": 0.19259
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.52,
+            "service_mean_cpu_cores": 1.0340105569401976,
+            "service_peak_rss_bytes": 40038400,
+            "step_body_calls": 16,
+            "trial": 3,
+            "wall_ms": 522.281
+          }
+        ]
+      }
+    },
+    "wake": {
+      "go": {
+        "median": {
+          "run_latency_ms": {
+            "p50": 163.176,
+            "p95": 197.59550000000002,
+            "p99": 197.7671
+          },
+          "runs_per_second": 80.45654786488008,
+          "sdk_latency_ms": {
+            "p50": 0.1135,
+            "p95": 0.2045,
+            "p99": 0.22997000000000004
+          },
+          "service_cpu_seconds": 0.2,
+          "service_mean_cpu_cores": 1.1462141754665705,
+          "service_peak_rss_bytes": 125145088,
+          "wall_ms": 198.865
+        },
+        "trials": [
+          {
+            "binary_sha256": "50ebb761fb0546a4bb4324a7c769386bce2a44ee4797f935c80928490b869b9b",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 3,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 163.176,
+              "p95": 199.092,
+              "p99": 208.85039999999998
+            },
+            "runs_per_second": 75.69769321924903,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.1125,
+              "p95": 0.2045,
+              "p99": 0.22997000000000004
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.2,
+            "service_mean_cpu_cores": 0.9949639973648057,
+            "service_peak_rss_bytes": 131084288,
+            "step_body_calls": 16,
+            "trial": 1,
+            "wall_ms": 211.367
+          },
+          {
+            "binary_sha256": "50ebb761fb0546a4bb4324a7c769386bce2a44ee4797f935c80928490b869b9b",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 2,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 108.9435,
+              "p95": 157.487,
+              "p99": 157.5686
+            },
+            "runs_per_second": 100.83021456026866,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.16,
+              "p95": 0.26990000000000003,
+              "p99": 0.34690000000000015
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.17000000000000004,
+            "service_mean_cpu_cores": 1.6935454159292933,
+            "service_peak_rss_bytes": 125145088,
+            "step_body_calls": 16,
+            "trial": 2,
+            "wall_ms": 158.682
+          },
+          {
+            "binary_sha256": "50ebb761fb0546a4bb4324a7c769386bce2a44ee4797f935c80928490b869b9b",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 3,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 170.40449999999998,
+              "p95": 197.59550000000002,
+              "p99": 197.7671
+            },
+            "runs_per_second": 80.45654786488008,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.1135,
+              "p95": 0.16165,
+              "p99": 0.18687000000000004
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.22999999999999998,
+            "service_mean_cpu_cores": 1.1462141754665705,
+            "service_peak_rss_bytes": 120516608,
+            "step_body_calls": 16,
+            "trial": 3,
+            "wall_ms": 198.865
+          }
+        ]
+      },
+      "rust": {
+        "median": {
+          "run_latency_ms": {
+            "p50": 262.94399999999996,
+            "p95": 446.587,
+            "p99": 466.52139999999997
+          },
+          "runs_per_second": 32.9206124841271,
+          "sdk_latency_ms": {
+            "p50": 0.147,
+            "p95": 0.214,
+            "p99": 0.2547100000000001
+          },
+          "service_cpu_seconds": 0.51,
+          "service_mean_cpu_cores": 1.1953402626673775,
+          "service_peak_rss_bytes": 40615936,
+          "wall_ms": 486.017
+        },
+        "trials": [
+          {
+            "binary_sha256": "05d99c89d0dcf95b6f197a16b2b55289967d72a6e76e1fc03b69a6e2c4e7f805",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 5,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 243.9325,
+              "p95": 400.04875000000004,
+              "p99": 424.26655
+            },
+            "runs_per_second": 36.077222898765356,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.1285,
+              "p95": 0.17925,
+              "p99": 0.18407
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.51,
+            "service_mean_cpu_cores": 1.2674366407044537,
+            "service_peak_rss_bytes": 40615936,
+            "step_body_calls": 16,
+            "trial": 1,
+            "wall_ms": 443.493
+          },
+          {
+            "binary_sha256": "05d99c89d0dcf95b6f197a16b2b55289967d72a6e76e1fc03b69a6e2c4e7f805",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 5,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 262.94399999999996,
+              "p95": 446.587,
+              "p99": 466.52139999999997
+            },
+            "runs_per_second": 32.9206124841271,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.147,
+              "p95": 0.214,
+              "p99": 0.2547100000000001
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 0.48,
+            "service_mean_cpu_cores": 1.1953402626673775,
+            "service_peak_rss_bytes": 39014400,
+            "step_body_calls": 16,
+            "trial": 2,
+            "wall_ms": 486.017
+          },
+          {
+            "binary_sha256": "05d99c89d0dcf95b6f197a16b2b55289967d72a6e76e1fc03b69a6e2c4e7f805",
+            "completed_runs": 16,
+            "completed_steps": 16,
+            "errors": 0,
+            "resource_sample_count": 17,
+            "retry_requests": 0,
+            "run_latency_ms": {
+              "p50": 859.585,
+              "p95": 1515.40575,
+              "p99": 1566.7075499999999
+            },
+            "runs_per_second": 9.768197379419753,
+            "sdk_errors": 0,
+            "sdk_latency_ms": {
+              "p50": 0.2645,
+              "p95": 0.37799999999999995,
+              "p99": 1.1954500000000015
+            },
+            "sdk_requests": 32,
+            "service_cpu_seconds": 1.01,
+            "service_mean_cpu_cores": 0.6282108894492742,
+            "service_peak_rss_bytes": 43675648,
+            "step_body_calls": 16,
+            "trial": 3,
+            "wall_ms": 1637.968
+          }
+        ]
+      }
+    }
+  },
+  "schema_version": 1,
+  "source_snapshot": {
+    "baseline_rust_binary_sha256": "f410d8fcf442fab5f0ffd4c7fe0edca1d69f858d91f7eaf9cd9b6a88607aa92a",
+    "baseline_rust_source_revision": "ea42679c7afcb8f896745a44d5dff40f9ae32ad6",
+    "benchmark_runner_source_revision": "61124df7bd11b28692646a3b364c4178fc582ab6",
+    "go_binary_sha256": "50ebb761fb0546a4bb4324a7c769386bce2a44ee4797f935c80928490b869b9b",
+    "rust_build_profile": "cargo +1.94.0 build --release --locked",
+    "rust_toolchain": "Rust/Cargo 1.94.0",
+    "wake_patch_files": [
+      "rust/crates/inngest-service/src/cron.rs",
+      "rust/crates/inngest-service/src/debounce.rs",
+      "rust/crates/inngest-service/src/direct_terminal.rs",
+      "rust/crates/inngest-service/src/direct_worker.rs",
+      "rust/crates/inngest-service/src/executor/invoke_direct.rs",
+      "rust/crates/inngest-service/src/intake.rs",
+      "rust/crates/inngest-service/src/invoke_api.rs",
+      "rust/crates/inngest-service/src/lib.rs",
+      "rust/crates/inngest-service/src/lifecycle.rs",
+      "rust/crates/inngest-service/src/schedule_wakeup.rs",
+      "rust/crates/inngest-service/src/terminal_store.rs"
+    ],
+    "wake_patch_sha256": "6ff6bfb966e9e438f093369bce1db5a47790679631d06e8a1951dfc1ee524931",
+    "wake_rust_binary_sha256": "05d99c89d0dcf95b6f197a16b2b55289967d72a6e76e1fc03b69a6e2c4e7f805",
+    "wake_source": "baseline archive plus isolated wake-only patch; not committed"
+  },
+  "title": "R118 direct schedule wake A/B experiment",
+  "workload": {
+    "input_sha256": "de2748df7a5c0cb38ee0dcae46ea1a4d854e38b1bd0d191c23c6f0749010a416",
+    "repeats_per_backend": 3,
+    "runs_per_trial": 16,
+    "seed": "inngest-r118-v1",
+    "send_concurrency": 4,
+    "steps_per_run": 1,
+    "warmup_runs_per_trial": 2,
+    "workers": 8
+  }
+}
