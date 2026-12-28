@@ -1726,7 +1726,11 @@ async fn direct_worker_item(
             crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Cancelled,
         )
         .await,
-        crate::direct_worker::DirectRunOutcome::Completed { output, .. } => {
+        crate::direct_worker::DirectRunOutcome::Completed {
+            output,
+            history_result,
+            ..
+        } => {
             let output = match terminal_output(output) {
                 Ok(output) => output,
                 Err(error) => {
@@ -1745,7 +1749,13 @@ async fn direct_worker_item(
                 admission,
                 &info,
                 &item,
-                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Completed(output),
+                match history_result {
+                    Some(history_result) => crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::CompletedWithHistory {
+                        output,
+                        history_result,
+                    },
+                    None => crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Completed(output),
+                },
             )
             .await
         }

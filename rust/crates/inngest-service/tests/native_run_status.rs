@@ -632,6 +632,7 @@ async fn terminal_fixture(
             pinned_ids: pins,
             attempt: 0,
             group_id: None,
+            history_result: None,
         },
     )
     .unwrap();

@@ -18,6 +18,7 @@ pub use projection::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 pub const MAX_FINISH_BYTES: usize = crate::MAX_STEP_OUTPUT;
 /// A 4 MiB Go step output can expand to six bytes per byte when Go's JSON
@@ -29,6 +30,9 @@ pub const MAX_SCHEDULE_EVENT_BYTES: usize = 256 * 1024;
 /// Terminal records can contain both finished and failed events, each with a
 /// worst-case HTML-escaped 4 MiB output, plus the raw output and envelope.
 pub const MAX_TERMINAL_BYTES: usize = 80 * 1024 * 1024;
+// Go accepts SDK bodies up to 8 MiB. A valid JSON response can at most double
+// when copied into raw_output as a JSON string (quotes and backslashes escape).
+pub const MAX_TERMINAL_HISTORY_RESULT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INTERNAL_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_INTERNAL_WITNESS_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SDK_REQUEST_BYTES: usize = 1024 * 1024;
@@ -104,6 +108,19 @@ pub struct TerminalInputV1 {
     pub output: TerminalOutputV1,
     pub error_json: Option<String>,
     pub pinned_ids: Vec<PinnedEventIdentityV1>,
+    pub attempt: i64,
+    pub group_id: Option<String>,
+    pub history_result: Option<TerminalHistoryResultV1>,
+}
+
+/// The externally visible history output and the exact raw SDK output value.
+/// This optional terminal fact is omitted from legacy payloads to preserve
+/// their bytes and digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalHistoryResultV1 {
+    pub output: String,
+    pub raw_output: serde_json::Value,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,8 +136,18 @@ pub struct TerminalPayloadV1 {
     pub error_json: Option<String>,
     pub finish_output: String,
     pub generated_events: Vec<GeneratedEventV1>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub attempt: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_result: Option<TerminalHistoryResultV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_encoding: Option<TerminalErrorEncodingV1>,
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 /// A fixed, validated data binding. It proves neither retained witness nor ownership.
 #[derive(Clone)]
@@ -168,7 +195,7 @@ impl TerminalBinding {
         }
         let v: Value = serde_json::from_str(&facts.source_payload)
             .map_err(|_| TerminalError::InvalidSource)?;
-        let (identity, internal, function, event, scheduled_at_ms, batch_id) =
+        let (identity, internal, function, event, scheduled_at_ms, batch_id, expected_event_ids) =
             match v.get("v").and_then(Value::as_u64) {
                 Some(1) => {
                     let s = ScheduleSourceV1::from_bytes(facts.source_payload.as_bytes())
@@ -184,11 +211,15 @@ impl TerminalBinding {
                     )?;
                     (
                         s.identity,
-                        s.internal_event_id,
+                        s.internal_event_id.clone(),
                         s.function,
                         e,
                         s.scheduled_at_ms,
-                        s.batch.map(|batch| batch.id),
+                        s.batch.as_ref().map(|batch| batch.id.clone()),
+                        crate::schedule::source_internal_event_ids(
+                            &s.internal_event_id,
+                            s.batch.as_ref(),
+                        ),
                     )
                 }
                 Some(2) => {
@@ -199,11 +230,12 @@ impl TerminalBinding {
                     let e = ProjectionEventV1::from_json(&s.event_json)?;
                     (
                         s.identity,
-                        s.internal_event_id,
+                        s.internal_event_id.clone(),
                         s.function,
                         e,
                         s.scheduled_at_ms,
                         None,
+                        vec![s.internal_event_id.clone()],
                     )
                 }
                 _ => return Err(TerminalError::InvalidSource),
@@ -213,11 +245,15 @@ impl TerminalBinding {
         }
         let id: Identifier = serde_json::from_str(&metadata_identifier)
             .map_err(|_| TerminalError::InvalidIdentity)?;
+        let legacy_single_event_ids = vec![internal.clone()];
         if id.run_id != identity.run_id
             || id.function_id != identity.function_id
             || id.wv != function.version
             || id.event_id != internal
-            || id.event_ids != [internal]
+            // Older V1 batch witnesses omit `queue_event_ids` and retain only
+            // the first trigger ID. New witnesses bind the complete source
+            // vector. Both forms are exact; partial/reordered vectors fail.
+            || (id.event_ids != expected_event_ids && id.event_ids != legacy_single_event_ids)
             || id.account_id != identity.account_id
             || id.env_id != identity.env_id
             || id.app_id != identity.app_id
@@ -270,7 +306,19 @@ impl TerminalPayload {
     ) -> Result<Self, TerminalError> {
         if input.finished_at_ms < binding.scheduled_at_ms
             || !utc_matches(&input.finished_at, input.finished_at_ms)
+            || input.attempt < 0
+            || input.group_id.as_deref().is_some_and(|group_id| {
+                Uuid::parse_str(group_id).map_or(true, |parsed| parsed.to_string() != group_id)
+            })
         {
+            return Err(TerminalError::InvalidData);
+        }
+        if input.history_result.as_ref().is_some_and(|result| {
+            input.status != TerminalStatus::Completed
+                || serde_json::to_vec(result).map_or(true, |bytes| {
+                    bytes.len() > MAX_TERMINAL_HISTORY_RESULT_BYTES
+                })
+        }) {
             return Err(TerminalError::InvalidData);
         }
         let projection_input = ProjectionInputV1 {
@@ -302,6 +350,9 @@ impl TerminalPayload {
             error_encoding: error.map(TerminalErrorDataV1::encoding),
             finish_output: projected.finish_output,
             generated_events: projected.generated_events,
+            attempt: input.attempt,
+            group_id: input.group_id,
+            history_result: input.history_result,
         };
         if error.is_some() {
             error_data::payload_budget(&payload)?;
@@ -357,6 +408,9 @@ impl TerminalPayload {
             finished_at: p.finished_at,
             output: p.output,
             error_json: if typed.is_some() { None } else { p.error_json },
+            attempt: p.attempt,
+            group_id: p.group_id,
+            history_result: p.history_result,
             pinned_ids: p
                 .generated_events
                 .iter()

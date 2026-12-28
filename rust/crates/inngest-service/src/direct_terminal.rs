@@ -115,6 +115,10 @@ impl DirectTerminalFaults {
 #[derive(Clone, Debug)]
 pub enum DirectTerminalEnd {
     Completed(TerminalOutputV1),
+    CompletedWithHistory {
+        output: TerminalOutputV1,
+        history_result: native_step_state::terminal::TerminalHistoryResultV1,
+    },
     Failed {
         output: TerminalOutputV1,
         error_json: String,
@@ -240,7 +244,13 @@ where
         self.project_trace_receipts_best_effort(&item.identifier.run_id)
             .await;
 
-        let proposed = build_terminal(&binding, &retained.source, end, self.identity.as_ref())?;
+        let proposed = build_terminal(
+            &binding,
+            &retained.source,
+            end,
+            self.identity.as_ref(),
+            Some(item),
+        )?;
         let (terminal, replayed) = self
             .persist_receipt(info, item, &proposed, &binding)
             .await?;
@@ -370,6 +380,7 @@ where
             &retained.source,
             DirectTerminalEnd::Cancelled,
             self.identity.as_ref(),
+            None,
         )?;
         let keys = DirectTerminalKeys::new(&self.queue_keys);
         let mut connection = self.connection.clone();
@@ -1141,6 +1152,7 @@ fn build_terminal(
     source: &native_step_state::schedule::ScheduleSource,
     end: DirectTerminalEnd,
     identity: &dyn DirectTerminalIdentitySource,
+    item: Option<&Item>,
 ) -> Result<TerminalPayload, DirectTerminalError> {
     let now = identity.now_ms().ok_or(DirectTerminalError::Invalid(
         "terminal clock is unavailable",
@@ -1150,7 +1162,9 @@ fn build_terminal(
         crate::intake::sqlite_timestamp(now).replace(' ', "T")
     );
     let status = match &end {
-        DirectTerminalEnd::Completed(_) => TerminalStatus::Completed,
+        DirectTerminalEnd::Completed(_) | DirectTerminalEnd::CompletedWithHistory { .. } => {
+            TerminalStatus::Completed
+        }
         DirectTerminalEnd::Failed { .. } => TerminalStatus::Failed,
         DirectTerminalEnd::Cancelled => TerminalStatus::Cancelled,
     };
@@ -1183,10 +1197,32 @@ fn build_terminal(
         }
         ids
     };
-    let (output, error_json) = match end {
-        DirectTerminalEnd::Completed(output) => (output, None),
-        DirectTerminalEnd::Failed { output, error_json } => (output, Some(error_json)),
-        DirectTerminalEnd::Cancelled => (TerminalOutputV1::Absent, None),
+    let (output, error_json, history_result) = match end {
+        DirectTerminalEnd::Completed(output) => (output, None, None),
+        DirectTerminalEnd::CompletedWithHistory {
+            output,
+            history_result,
+        } => (output, None, Some(history_result)),
+        DirectTerminalEnd::Failed { output, error_json } => (output, Some(error_json), None),
+        DirectTerminalEnd::Cancelled => (TerminalOutputV1::Absent, None, None),
+    };
+    let (attempt, group_id) = if status == TerminalStatus::Cancelled {
+        let bytes = identity
+            .random_ulid(now)
+            .ok_or(DirectTerminalError::Invalid(
+                "terminal group ID generation failed",
+            ))?;
+        (0, Some(uuid::Uuid::from_bytes(bytes).to_string()))
+    } else {
+        let item = item.ok_or(DirectTerminalError::Invalid(
+            "non-cancelled terminal has no leased queue item",
+        ))?;
+        (
+            item.attempt,
+            uuid::Uuid::parse_str(&item.group_id)
+                .ok()
+                .map(|group| group.to_string()),
+        )
     };
     // Keep ownership explicit: the IDs are copied into the terminal value once,
     // before the queue-slot receipt makes them durable.
@@ -1197,6 +1233,9 @@ fn build_terminal(
         output,
         error_json,
         pinned_ids,
+        attempt,
+        group_id,
+        history_result,
     };
     TerminalPayload::new(binding, input)
         .map_err(|_| DirectTerminalError::Invalid("terminal payload failed validation"))

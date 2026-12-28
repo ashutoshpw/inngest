@@ -247,6 +247,9 @@ async fn sealed_children_unreconciled(f: &Fixture, change: &str) -> Children {
                     internal_id: id(now, 103),
                 },
             ],
+            attempt: 0,
+            group_id: None,
+            history_result: None,
         },
     )
     .unwrap();
@@ -1059,6 +1062,9 @@ async fn parent_history_after_cleanup_and_internal_child_finalizing_readers_use_
             output: TerminalOutputV1::Text("conditional recursive-source DATA".into()),
             error_json: None,
             pinned_ids: vec![],
+            attempt: 0,
+            group_id: None,
+            history_result: None,
         },
     )
     .unwrap();

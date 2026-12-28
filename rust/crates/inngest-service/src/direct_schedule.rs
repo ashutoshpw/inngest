@@ -33,6 +33,7 @@ pub enum DirectScheduleError {
     RunState(RunStateError),
     Queue(QueueError),
     Terminal(crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalError),
+    History(String),
     SqlDeadline,
     InvalidSource,
     InvalidWitness,
@@ -50,6 +51,9 @@ impl std::fmt::Display for DirectScheduleError {
                 "direct schedule cancellation terminalization failed: {}",
                 terminal_error_summary(error)
             ),
+            Self::History(error) => {
+                write!(formatter, "direct schedule history write failed: {error}")
+            }
             Self::SqlDeadline => formatter.write_str("direct schedule SQL deadline exceeded"),
             Self::InvalidSource => formatter.write_str("direct schedule source is invalid"),
             Self::InvalidWitness => formatter.write_str("direct schedule witness is invalid"),
@@ -395,16 +399,54 @@ where
         skipped: bool,
     ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
         let now = self.server_time_ms().await?;
-        match sql(schedule_store::reconcile_receipt(
-            &self.pool,
-            claim,
-            now,
-            witness.digest(),
-            source,
-            skipped,
-        ))
-        .await?
-        {
+        let result = tokio::time::timeout(SQL_DEADLINE, async {
+            let mut connection = self
+                .pool
+                .acquire()
+                .await
+                .map_err(schedule_store::StoreError::Sqlite)
+                .map_err(DirectScheduleError::Sql)?;
+            let mut tx = connection
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(schedule_store::StoreError::Sqlite)
+                .map_err(DirectScheduleError::Sql)?;
+            let result = schedule_store::reconcile_receipt_in(
+                &mut tx,
+                claim,
+                now,
+                witness.digest(),
+                source,
+                skipped,
+            )
+            .await
+            .map_err(DirectScheduleError::Sql)?;
+            if result == schedule_store::CasResult::Written && !skipped {
+                let fact = scheduled_history_fact(source, witness)?;
+                crate::history_store::write_history_in(
+                    &mut tx,
+                    &format!("function-scheduled:{}", source.identity().run_id),
+                    &fact,
+                )
+                .await
+                .map_err(DirectScheduleError::History)?;
+            }
+            if result == schedule_store::CasResult::Written {
+                tx.commit()
+                    .await
+                    .map_err(schedule_store::StoreError::Sqlite)
+                    .map_err(DirectScheduleError::Sql)?;
+            } else {
+                tx.rollback()
+                    .await
+                    .map_err(schedule_store::StoreError::Sqlite)
+                    .map_err(DirectScheduleError::Sql)?;
+            }
+            Ok::<_, DirectScheduleError>(result)
+        })
+        .await
+        .map_err(|_| DirectScheduleError::SqlDeadline)??;
+        match result {
             schedule_store::CasResult::Written if skipped => Ok(DirectScheduleOutcome::Skipped {
                 outbox_id: claim.id,
             }),
@@ -582,6 +624,32 @@ async fn sql<T>(
         .await
         .map_err(|_| DirectScheduleError::SqlDeadline)?
         .map_err(DirectScheduleError::Sql)
+}
+
+fn scheduled_history_fact(
+    source: &ScheduleSource,
+    witness: &PreparedScheduleV1,
+) -> Result<crate::history_store::HistoryFact, DirectScheduleError> {
+    let queue_item: QueueItem = serde_json::from_str(witness.queue_item())
+        .map_err(|_| DirectScheduleError::InvalidWitness)?;
+    if queue_item.data.kind != native_step_state::queue_item::KIND_START {
+        return Err(DirectScheduleError::InvalidWitness);
+    }
+    let metadata_identifier: native_step_state::run_state::Identifier = serde_json::from_str(
+        witness
+            .metadata()
+            .get("id")
+            .ok_or(DirectScheduleError::InvalidWitness)?,
+    )
+    .map_err(|_| DirectScheduleError::InvalidWitness)?;
+    crate::history_store::fact_from_source_item(
+        source,
+        &metadata_identifier,
+        queue_item.data.attempt,
+        Some(&queue_item.data.group_id),
+        crate::history_store::HistoryType::FunctionScheduled,
+    )
+    .map_err(|_| DirectScheduleError::InvalidWitness)
 }
 
 fn build_direct_inputs(

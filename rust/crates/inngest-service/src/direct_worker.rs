@@ -74,8 +74,15 @@ pub enum DirectRunOutcome {
     NoRequest,
     Continued,
     Cancelled,
-    Completed { run: Run, output: ParsedOutput },
-    Failed { run: Run, failure: DirectRunFailure },
+    Completed {
+        run: Run,
+        output: ParsedOutput,
+        history_result: Option<native_step_state::terminal::TerminalHistoryResultV1>,
+    },
+    Failed {
+        run: Run,
+        failure: DirectRunFailure,
+    },
 }
 
 struct LoadedScheduleSource {
@@ -253,6 +260,29 @@ where
         )
         .await
         .map_err(|error| retry_always(format!("could not start run trace: {error}")))?;
+        if run.item.kind == KIND_START && run.item.attempt == 0 {
+            let fact = crate::history_store::fact_from_source_item(
+                &source,
+                &run.metadata.identifier,
+                run.item.attempt,
+                Some(&run.item.group_id),
+                crate::history_store::HistoryType::FunctionStarted,
+            )
+            .map_err(|error| {
+                retry_always(format!("invalid FunctionStarted history facts: {error}"))
+            })?;
+            crate::history_store::write_history(
+                &self.pool,
+                &format!("function-started:{}", run_identity.run_id),
+                &fact,
+            )
+            .await
+            .map_err(|error| {
+                retry_always(format!(
+                    "could not persist FunctionStarted history: {error}"
+                ))
+            })?;
+        }
         if let Err(error) =
             crate::run_trace::project_pending_trace_receipts(&self.pool, &trace_identity.run_id)
                 .await
@@ -366,6 +396,28 @@ where
         if !registered {
             return Ok(DirectRunOutcome::NoRequest);
         }
+        let mut step_started = crate::history_store::fact_from_source_item(
+            &source,
+            &run.metadata.identifier,
+            run.item.attempt,
+            Some(&run.item.group_id),
+            crate::history_store::HistoryType::StepStarted,
+        )
+        .map_err(|error| retry_always(format!("invalid StepStarted history facts: {error}")))?;
+        let step_id = run.edge.incoming.clone();
+        // Go OnStepStarted uses edge.Incoming for both fields. The display
+        // name becomes available from a completed Step opcode, not the queue
+        // edge itself.
+        step_started.step_name = Some(step_id.clone());
+        step_started.step_id = Some(step_id);
+        step_started.url = Some(source.function().step_uri.clone());
+        crate::history_store::write_history(
+            &self.pool,
+            &format!("step-started:{}:{}", run_identity.run_id, request_id),
+            &step_started,
+        )
+        .await
+        .map_err(|error| retry_always(format!("could not persist StepStarted history: {error}")))?;
         if run.metadata.request_version == -1 && events.is_empty() {
             return Err(invariant("scheduled run has no trigger event"));
         }
@@ -681,6 +733,22 @@ where
             source: response,
             disposition,
         } = decoded;
+        // Go projects OnStepFinished before it validates generator limits or
+        // applies generator side effects. Keep this projection ahead of both
+        // response limit gates so the accepted SDK response has one history
+        // fact even when it fails the next phase.
+        record_step_finished_history(
+            &self.pool,
+            &source,
+            &run,
+            &response,
+            &disposition,
+            &request_id,
+            response_received_at_ms
+                .saturating_sub(execution_started_at_ms)
+                .max(0),
+        )
+        .await;
         if let Some(failure) = response_step_limit_failure(&disposition) {
             let output =
                 function_error_trace_output(failure.name, &failure.message, Some(&failure.error));
@@ -751,7 +819,22 @@ where
                 response.body.len(),
             )
             .await;
-            return Ok(DirectRunOutcome::Completed { run, output });
+            let history_result = (response.status == 206).then(|| {
+                native_step_state::terminal::TerminalHistoryResultV1 {
+                    // Go persists no public result output for a RunComplete
+                    // opcode in a generator response, while retaining the
+                    // exact response body as raw_output.
+                    output: String::new(),
+                    raw_output: serde_json::Value::String(
+                        String::from_utf8_lossy(&response.body).into_owned(),
+                    ),
+                }
+            });
+            return Ok(DirectRunOutcome::Completed {
+                run,
+                output,
+                history_result,
+            });
         }
         let handled_at_ms = now_ms();
         let gateway_started_at_ms = handled_at_ms;
@@ -772,6 +855,19 @@ where
             )
             .await;
         let gateway_finished_at_ms = now_ms();
+        for (operation_key, fact) in response_handling.scheduled_history_facts {
+            if let Err(error) =
+                crate::history_store::write_history(&self.pool, &operation_key, &fact).await
+            {
+                // Queue enqueue is already durable. Match Go's auxiliary
+                // history callback: log the projection failure, but never
+                // replay the accepted SDK response to retry this row.
+                eprintln!(
+                    "inngest-service: run {}: could not persist StepScheduled history: {error}",
+                    trace_identity.run_id
+                );
+            }
+        }
         let accepted_op_indices = response_handling.accepted_op_indices;
         let accepted_ops = accepted_op_indices
             .iter()
@@ -1950,6 +2046,150 @@ where
 #[derive(Debug)]
 enum TraceAfter {
     Waiting(String),
+}
+
+async fn record_step_finished_history(
+    pool: &SqlitePool,
+    source: &ScheduleSource,
+    run: &Run,
+    response: &sdk_transport::sdk_http::SdkHttpResponse,
+    disposition: &SdkDisposition,
+    request_id: &str,
+    response_duration_ms: i64,
+) {
+    let visible_step = history_visible_step(disposition);
+    let (kind, output, raw_output) = match disposition {
+        SdkDisposition::RunComplete(parsed) => {
+            let (output, raw_output) = if response.status == 206 {
+                // Go retains the raw 206 body but does not extract a history
+                // output for RunComplete because it is a generator response
+                // and not a HistoryVisibleStep.
+                (
+                    String::new(),
+                    serde_json::Value::String(String::from_utf8_lossy(&response.body).into_owned()),
+                )
+            } else {
+                parsed_output_for_history(parsed)
+            };
+            (
+                crate::history_store::HistoryType::StepCompleted,
+                output,
+                raw_output,
+            )
+        }
+        _ => {
+            let kind = match visible_step {
+                Some(op) if op.op == "StepError" && response.no_retry => {
+                    crate::history_store::HistoryType::StepFailed
+                }
+                Some(op) if op.op == "StepError" => crate::history_store::HistoryType::StepErrored,
+                _ => crate::history_store::HistoryType::StepCompleted,
+            };
+            let output = visible_step
+                .map(|op| String::from_utf8_lossy(&op.output()).into_owned())
+                .unwrap_or_default();
+            let raw_output =
+                serde_json::Value::String(String::from_utf8_lossy(&response.body).into_owned());
+            (kind, output, raw_output)
+        }
+    };
+
+    let mut fact = match crate::history_store::fact_from_source_item(
+        source,
+        &run.metadata.identifier,
+        run.item.attempt,
+        Some(&run.item.group_id),
+        kind,
+    ) {
+        Ok(fact) => fact,
+        Err(error) => {
+            eprintln!(
+                "inngest-service: run {}: could not build StepFinished history: {error}",
+                source.identity().run_id
+            );
+            return;
+        }
+    };
+    fact.step_name = Some(run.edge.generator_step_name.clone());
+    fact.step_id = Some(run.edge.incoming.clone());
+    fact.url = Some(source.function().step_uri.clone());
+    if let Some(op) = visible_step {
+        fact.step_name = Some(op.display_name.as_deref().unwrap_or(&op.name).to_owned());
+        fact.step_id = Some(op.id.clone());
+        if matches!(op.op.as_str(), "Step" | "StepRun" | "StepError")
+            && (op.data.is_some() || op.error.is_some())
+        {
+            fact.step_type = Some(if op.name == "sendEvent" {
+                "Send".to_owned()
+            } else {
+                "Run".to_owned()
+            });
+        }
+    }
+
+    let mut sdk_language = String::new();
+    let mut sdk_version = String::new();
+    if let Some(sdk) = response.sdk_version.as_deref() {
+        let mut parts = sdk.split(':');
+        if let (Some(language), Some(version), None) = (parts.next(), parts.next(), parts.next()) {
+            sdk_language = language
+                .strip_prefix("inngest-")
+                .unwrap_or(language)
+                .to_owned();
+            sdk_version = version.to_owned();
+        }
+    }
+    fact.result = Some(crate::history_store::HistoryResult {
+        duration_ms: response_duration_ms,
+        error_code: None,
+        framework: None,
+        // SdkHttpResponse currently retains only content-type and retry headers,
+        // not the full response header map that the Go history callback stores.
+        response_headers: None,
+        output,
+        raw_output,
+        platform: None,
+        sdk_language,
+        sdk_version,
+        size_bytes: i64::try_from(response.body.len()).unwrap_or(i64::MAX),
+        stack: None,
+    });
+
+    let operation_key = format!(
+        "step-finished:{}:{}",
+        run.item.identifier.run_id, request_id
+    );
+    if let Err(error) = crate::history_store::write_history(pool, &operation_key, &fact).await {
+        // Go lifecycle history errors are auxiliary and do not replay an SDK
+        // call whose response has already been accepted.
+        eprintln!(
+            "inngest-service: run {}: could not persist StepFinished history: {error}",
+            source.identity().run_id
+        );
+    }
+}
+
+fn history_visible_step(disposition: &SdkDisposition) -> Option<&GeneratorOpcode> {
+    match disposition {
+        SdkDisposition::StepRun(op) | SdkDisposition::StepError(op) => Some(op),
+        SdkDisposition::Parallel(ops) if ops.len() == 1 => ops
+            .first()
+            .filter(|op| matches!(op.op.as_str(), "Step" | "StepRun" | "StepError")),
+        _ => None,
+    }
+}
+
+fn parsed_output_for_history(output: &ParsedOutput) -> (String, serde_json::Value) {
+    match output {
+        ParsedOutput::Empty => (String::new(), serde_json::Value::Null),
+        ParsedOutput::Text(text) => (text.clone(), serde_json::Value::String(text.clone())),
+        ParsedOutput::Object(_) | ParsedOutput::RawJson(_) => {
+            let json = output.json();
+            let text = String::from_utf8_lossy(&json).into_owned();
+            let value = serde_json::from_slice(&json).unwrap_or(serde_json::Value::Null);
+            (text, value)
+        }
+    }
 }
 
 fn function_trace_output(key: &str, raw_json: &[u8]) -> Option<String> {

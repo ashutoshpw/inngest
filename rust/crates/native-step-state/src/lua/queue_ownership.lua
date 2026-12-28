@@ -73,6 +73,38 @@ if not item or type(item.data)~='table' or type(item.data.identifier)~='table' t
 if last and item.genID~=last.result.generation then return reply('INVARIANT') end
 local data=item.data
 local ident=data.identifier
+local function same_event_ids(value,expected)
+  if type(value)~='table' or type(expected)~='table' or #value~=#expected or #value<1 or #value>1000 then return false end
+  local count,seen=0,{}
+  for key,event_id in pairs(value) do
+    if not integer(key,1,#expected) or not ulid(event_id) or seen[event_id] then return false end
+    seen[event_id]=true; count=count+1
+  end
+  if count~=#expected then return false end
+  for i=1,#expected do if value[i]~=expected[i] then return false end end
+  return true
+end
+local function schedule_event_ids(witness)
+  if type(witness.source)~='table' or not ulid(witness.source.internal_event_id) then return nil end
+  local source_ids={witness.source.internal_event_id}
+  local source_seen={[witness.source.internal_event_id]=true}
+  local batch=witness.source.v==1 and witness.source.batch or nil
+  if batch~=nil then
+    if type(batch)~='table' or type(batch.events)~='table' or #batch.events>999 then return nil end
+    for _,entry in ipairs(batch.events) do
+      if type(entry)~='table' or not ulid(entry.internal_event_id) or type(entry.event)~='table' then return nil end
+      if not source_seen[entry.internal_event_id] then
+        source_ids[#source_ids+1]=entry.internal_event_id
+        source_seen[entry.internal_event_id]=true
+      end
+    end
+  end
+  if witness.queue_event_ids==nil then return {source_ids[1]} end
+  if not same_event_ids(witness.queue_event_ids,source_ids) then return nil end
+  return witness.queue_event_ids
+end
+local expected_event_ids=schedule_event_ids(sw)
+if not expected_event_ids then return reply('INVARIANT') end
 if item.id~=itemid or item.wfID~=fn or item.wsID~=id.envId or ident.runID~=run or ident.wID~=fn or ident.aID~=account or ident.wsID~=id.envId or ident.appID~=id.appId or data.wsID~=id.envId then return reply('FOREIGN') end
 if data.kind~=w.item_kind then return reply('FOREIGN') end
 local function allowed(t,names)
@@ -81,7 +113,7 @@ local function allowed(t,names)
   return true
 end
 if not allowed(item,{id=true,at=true,wt=true,wfID=true,wsID=true,genID=true,data=true,eat=true,leaseID=true,pt=true,sc=true,jobID=true,rf=true,rat=true}) or not allowed(data,{groupID=true,wsID=true,kind=true,identifier=true,atts=true,maxAtts=true,payload=true,metadata=true,pf=true}) or not allowed(ident,{runID=true,wID=true,wv=true,evtID=true,eventIDs=true,key=true,aID=true,wsID=true,appID=true,pf=true}) then return reply('PREFLIGHT') end
-if not integer(item.genID,1,COUNTER) or not integer(item.at,1,TIME_MAX) or not integer(item.wt,1,TIME_MAX) or not integer(item.eat,1,TIME_MAX) or not integer(data.atts,0,COUNTER) or not integer(data.maxAtts,1,COUNTER) or not integer(ident.wv,1,COUNTER) or not integer(item.sc or 0,0,COUNTER) or not integer(item.pt or 0,0,TIME_MAX) or not ulid(ident.evtID) or type(ident.eventIDs)~='table' or #ident.eventIDs~=1 or ident.eventIDs[1]~=ident.evtID or (data.pf and not integer(data.pf,-43200,43200)) or (ident.pf and not integer(ident.pf,-43200,43200)) or not uuid(data.groupID) then return reply('PREFLIGHT') end
+if not integer(item.genID,1,COUNTER) or not integer(item.at,1,TIME_MAX) or not integer(item.wt,1,TIME_MAX) or not integer(item.eat,1,TIME_MAX) or not integer(data.atts,0,COUNTER) or not integer(data.maxAtts,1,COUNTER) or not integer(ident.wv,1,COUNTER) or not integer(item.sc or 0,0,COUNTER) or not integer(item.pt or 0,0,TIME_MAX) or not ulid(ident.evtID) or not same_event_ids(ident.eventIDs,expected_event_ids) or ident.evtID~=expected_event_ids[1] or (data.pf and not integer(data.pf,-43200,43200)) or (ident.pf and not integer(ident.pf,-43200,43200)) or not uuid(data.groupID) then return reply('PREFLIGHT') end
 if item.jobID~=nil and not str(item.jobID,256) then return reply('PREFLIGHT') end
 if item.rf~=nil and not str(item.rf,256) then return reply('PREFLIGHT') end
 if not integer(item.rat or 0,0,TIME_MAX) then return reply('PREFLIGHT') end
@@ -102,7 +134,8 @@ if lease and not ulid(lease) then return reply('INVARIANT') end
 if state.exp>0 and lease~=state.lease then return reply('INVARIANT') end
 -- state.Identifier uses Go int/int64 tokens, while cjson erases their spelling
 -- and duplicate-field errors. Parse only this bounded profile from original
--- bytes: ten canonical fields, one event ID, no nested/unknown/alias fields.
+-- bytes: ten canonical fields, at most 1000 event IDs, and no nested/unknown
+-- or alias fields.
 -- Like partition_lexical below, decode quoted keys before duplicate detection.
 -- Keep raw metadata untouched; this is validation, never normalization.
 local function metadata_identifier(raw)
@@ -135,6 +168,24 @@ local function metadata_identifier(raw)
     return nil
   end
   local strings={runID=true,wID=true,evtID=true,key=true,aID=true,wsID=true,appID=true}
+  local function event_ids()
+    if raw:sub(pos,pos)~='[' then return nil end
+    pos=pos+1; ws()
+    local events,seen={},{}
+    while true do
+      local event=quoted()
+      if not ulid(event) or seen[event] then return nil end
+      events[#events+1]=event
+      if #events>1000 then return nil end
+      seen[event]=true
+      ws()
+      local delimiter=raw:sub(pos,pos)
+      if delimiter==']' then pos=pos+1; break end
+      if delimiter~=',' then return nil end
+      pos=pos+1; ws()
+    end
+    return #events>0 and events or nil
+  end
   ws(); if raw:sub(pos,pos)~='{' then return nil end; pos=pos+1
   local result,seen,count={},{},0
   while true do
@@ -147,11 +198,7 @@ local function metadata_identifier(raw)
       value=quoted()
       if not value or not str(value,key=='key' and 65536 or 36) then return nil end
     elseif key=='eventIDs' then
-      if raw:sub(pos,pos)~='[' then return nil end; pos=pos+1; ws()
-      local event=quoted()
-      if not ulid(event) then return nil end
-      ws(); if raw:sub(pos,pos)~=']' then return nil end; pos=pos+1
-      value={event}
+      value=event_ids()
     elseif key=='pf' and raw:sub(pos,pos+3)=='null' then
       -- A nil Go *int64 carries no priority, equivalent to absent/zero here.
       value=cjson.null; pos=pos+4
@@ -182,7 +229,7 @@ local mdid=metadata_identifier(metadata[1])
 local mdpf=mdid and mdid.pf
 if mdpf==nil or mdpf==cjson.null then mdpf=0 end
 local pinned=metadata_identifier(sw.metadata.id)
-if not pinned or type(pinned.key)~='string' or not mdid or mdid.key~=pinned.key or mdid.wv~=pinned.wv or mdid.evtID~=pinned.evtID or mdid.eventIDs[1]~=pinned.eventIDs[1] or mdid.runID~=run or mdid.wID~=fn or mdid.aID~=account or mdid.wsID~=id.envId or mdid.appID~=id.appId or mdid.wv~=ident.wv or mdid.evtID~=ident.evtID or type(mdid.eventIDs)~='table' or #mdid.eventIDs~=1 or mdid.eventIDs[1]~=ident.eventIDs[1] or mdpf~=(ident.pf or 0) or (ident.key~=nil and mdid.key~=ident.key) then return reply('INVARIANT') end
+if not pinned or type(pinned.key)~='string' or not same_event_ids(pinned.eventIDs,expected_event_ids) or not mdid or mdid.key~=pinned.key or mdid.wv~=pinned.wv or mdid.evtID~=pinned.evtID or not same_event_ids(mdid.eventIDs,pinned.eventIDs) or mdid.runID~=run or mdid.wID~=fn or mdid.aID~=account or mdid.wsID~=id.envId or mdid.appID~=id.appId or mdid.wv~=ident.wv or mdid.evtID~=ident.evtID or not same_event_ids(mdid.eventIDs,ident.eventIDs) or mdpf~=(ident.pf or 0) or (ident.key~=nil and mdid.key~=ident.key) then return reply('INVARIANT') end
 if (kind=='terminal_intent' or w.finalizing) and metadata[1]~=sw.metadata.id then return reply('INVARIANT') end
 local started=started_ms(metadata[2])
 if last and started~=last.result.started_at_ms then return reply('INVARIANT') end

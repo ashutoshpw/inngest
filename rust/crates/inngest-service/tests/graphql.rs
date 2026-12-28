@@ -1,10 +1,36 @@
-use axum::{body::Body, http::Request};
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::State,
+    http::{Request, Response, StatusCode, header},
+    routing::post,
+};
 use base64::Engine as _;
-use inngest_service::{AppState, Config, ServerKind, ValkeyConfig};
-use native_step_state::queue_store::QueueKeys;
+use inngest_service::{
+    AppState, Config, ServerKind, ValkeyConfig,
+    direct_worker::{DirectRequestAdapter, DirectRunOutcome},
+    executor::Executor,
+    schedule_dispatch::effect_dispatch::direct_terminal::{
+        DirectTerminalEnd, DirectTerminalFinalizer,
+    },
+};
+use native_step_state::{
+    pause_store::{PauseKeys, PauseStore},
+    queue_consumer::{ConsumerOptions, Retry, RunError, consume},
+    queue_item::Item,
+    queue_store::{QueueKeys, QueueStore},
+    run_state::{RunStateKeys, RunStateStore},
+    terminal::TerminalOutputV1,
+};
+use sdk_transport::sdk_http::AddressPolicy;
 use serde_json::{Value, json};
 use sqlx::sqlite::SqlitePoolOptions;
-use std::time::Duration;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 use ulid::Ulid;
 mod support;
@@ -493,6 +519,382 @@ async fn legacy_function_run_reads_batch_events_and_seeded_history() {
     let errors = body["errors"].as_array().expect("missing-item errors");
     assert_eq!(errors.len(), 2);
     assert!(errors.iter().all(|error| error["message"] == "not found"));
+    state.close().await;
+}
+
+#[derive(Clone)]
+struct LiveHistorySdkState {
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+const LIVE_STEP_RUN_RESPONSE: &str =
+    r#"[{"op":"StepRun","id":"child-step","name":"child step","data":{"ok":true}}]"#;
+const LIVE_FUNCTION_RESULT_RESPONSE: &str = r#"{"done":true}"#;
+
+async fn live_history_sdk(State(state): State<LiveHistorySdkState>, body: Bytes) -> Response<Body> {
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    let index = {
+        let mut requests = state.requests.lock().unwrap();
+        let index = requests.len();
+        requests.push(request);
+        index
+    };
+    let (status, response) = match index {
+        0 => (
+            StatusCode::PARTIAL_CONTENT,
+            r#"[{"op":"StepPlanned","id":"child-step","name":"child step"}]"#,
+        ),
+        1 => (StatusCode::PARTIAL_CONTENT, LIVE_STEP_RUN_RESPONSE),
+        _ => (StatusCode::OK, LIVE_FUNCTION_RESULT_RESPONSE),
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(Body::from(response))
+        .unwrap()
+}
+
+async fn serve_live_history_sdk(app: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (address, server)
+}
+
+#[tokio::test]
+async fn signed_live_workflow_history_reads_ordered_step_and_terminal_outputs() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (sdk_address, sdk_server) = serve_live_history_sdk(
+        Router::new()
+            .route("/api/inngest", post(live_history_sdk))
+            .with_state(LiveHistorySdkState {
+                requests: requests.clone(),
+            }),
+    )
+    .await;
+    let sdk_url = format!("http://{sdk_address}/api/inngest");
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-live-history.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let router = state.router();
+    let registration = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/fn/register",
+            Some(SIGNING_KEY),
+            json!({
+                "v":"1",
+                "url":sdk_url.clone(),
+                "deployType":"ping",
+                "sdk":"js:v3.0.0",
+                "framework":"test",
+                "appName":"live-history-app",
+                "functions":[{
+                    "id":"live-history-function",
+                    "name":"Live History Function",
+                    "triggers":[{"event":"history/live"}],
+                    "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":sdk_url}}}
+                }],
+                "headers":{},
+                "capabilities":{}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(registration.status(), 200);
+
+    let accepted = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/e/event-key",
+            None,
+            json!({
+                "id":"history-live-event",
+                "name":"history/live",
+                "data":{"order":73}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), 200);
+
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    let run_bytes: Vec<u8> = sqlx::query_scalar("SELECT run_id FROM function_runs LIMIT 1")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let run_id = Ulid::from_bytes(run_bytes.try_into().unwrap());
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.clone(),
+        store.connection().await,
+    );
+    let scheduled = consumer.dispatch_next().await.unwrap();
+    assert!(matches!(
+        scheduled,
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { .. }
+    ));
+    assert!(matches!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Idle
+    ));
+    tokio::time::sleep(Duration::from_millis(3)).await;
+
+    let connection = store.connection().await;
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let executor = Executor {
+        state: RunStateStore::new(connection.clone(), RunStateKeys::default()),
+        queue: queue.clone(),
+        pauses: PauseStore::new(connection, PauseKeys::default()),
+    };
+    let adapter = DirectRequestAdapter::new(
+        db.clone(),
+        executor,
+        AddressPolicy::AllowLoopback,
+        SIGNING_KEY.as_bytes(),
+    );
+    let finalizer = Arc::new(DirectTerminalFinalizer::new(
+        db.clone(),
+        store.connection().await,
+    ));
+    let (finished_tx, finished_rx) = oneshot::channel::<Result<(), String>>();
+    let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+    let run = move |info: native_step_state::queue_consumer::RunInfo, item: Item| {
+        let adapter = adapter.clone();
+        let finalizer = finalizer.clone();
+        let finished_tx = finished_tx.clone();
+        async move {
+            let outcome = match adapter.handle(info.clone(), item.clone()).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if let Some(sender) = finished_tx.lock().unwrap().take() {
+                        let _ = sender.send(Err(format!("{error:?}")));
+                    }
+                    return Err(error);
+                }
+            };
+            match outcome {
+                DirectRunOutcome::Continued | DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::Completed { output, .. } => {
+                    // Keep the terminal callback timestamp strictly later
+                    // than the final accepted SDK response in this fixture.
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                    let output = match output {
+                        sdk_transport::sdk_response::ParsedOutput::Empty => TerminalOutputV1::Empty,
+                        sdk_transport::sdk_response::ParsedOutput::Object(json) => {
+                            TerminalOutputV1::Object(String::from_utf8_lossy(&json).into_owned())
+                        }
+                        sdk_transport::sdk_response::ParsedOutput::RawJson(json) => {
+                            TerminalOutputV1::RawJson(String::from_utf8_lossy(&json).into_owned())
+                        }
+                        sdk_transport::sdk_response::ParsedOutput::Text(text) => {
+                            TerminalOutputV1::Text(text)
+                        }
+                    };
+                    let result = finalizer
+                        .finish_claimed(&info, &item, DirectTerminalEnd::Completed(output))
+                        .await;
+                    if let Some(sender) = finished_tx.lock().unwrap().take() {
+                        let _ =
+                            sender.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+                    }
+                    result
+                        .map(|_| ())
+                        .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+                }
+                DirectRunOutcome::Cancelled | DirectRunOutcome::Failed { .. } => {
+                    let message = "live history SDK flow ended before completion".to_owned();
+                    if let Some(sender) = finished_tx.lock().unwrap().take() {
+                        let _ = sender.send(Err(message.clone()));
+                    }
+                    Err(RunError::new(Retry::Never, message))
+                }
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let mut consumer = tokio::spawn(consume(
+        queue,
+        ConsumerOptions {
+            workers: 5,
+            partition_workers: 1,
+            poll_tick: Duration::from_millis(10),
+            sequential: true,
+            scavenger: false,
+            retry_interval: Some(Duration::from_millis(20)),
+            ..ConsumerOptions::default()
+        },
+        run,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+    let finished = tokio::time::timeout(Duration::from_secs(8), finished_rx)
+        .await
+        .expect("live SDK workflow did not finish");
+    let finished = match finished {
+        Ok(finished) => finished,
+        Err(error) => {
+            let consumer_result = tokio::time::timeout(Duration::from_secs(1), &mut consumer).await;
+            panic!(
+                "live SDK completion channel closed ({error}); consumer result: {consumer_result:?}"
+            );
+        }
+    };
+    finished.unwrap_or_else(|error| panic!("live SDK workflow failed: {error}"));
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("live history consumer did not stop")
+        .unwrap()
+        .unwrap();
+    sdk_server.abort();
+    assert_eq!(requests.lock().unwrap().len(), 3);
+
+    let (scheduled_key, scheduled_function_id): (String, String) = sqlx::query_as(
+        "SELECT idempotency_key, function_id FROM history WHERE run_id = ? AND type = 'FunctionScheduled'",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(scheduled_key.starts_with(&format!("{scheduled_function_id}:")));
+    assert!(
+        !scheduled_key.ends_with(':'),
+        "V1 queue projection lost metadata idempotency"
+    );
+    let step_history_bytes: Vec<u8> = sqlx::query_scalar(
+        "SELECT id FROM history WHERE run_id = ? AND type = 'StepCompleted' AND step_id = 'child-step' ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let step_history_id = Ulid::from_bytes(step_history_bytes.try_into().unwrap());
+    let terminal_history_bytes: Vec<u8> = sqlx::query_scalar(
+        "SELECT id FROM history WHERE run_id = ? AND type = 'FunctionCompleted' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let terminal_history_id = Ulid::from_bytes(terminal_history_bytes.try_into().unwrap());
+    let step_history_result: String = sqlx::query_scalar("SELECT result FROM history WHERE id = ?")
+        .bind(step_history_id.to_bytes().as_slice())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let step_history_result: Value = serde_json::from_str(&step_history_result).unwrap();
+    assert_eq!(
+        step_history_result["raw_output"],
+        Value::String(LIVE_STEP_RUN_RESPONSE.to_owned())
+    );
+    let terminal_history_result: String =
+        sqlx::query_scalar("SELECT result FROM history WHERE id = ?")
+            .bind(terminal_history_id.to_bytes().as_slice())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let terminal_history_result: Value = serde_json::from_str(&terminal_history_result).unwrap();
+    assert_eq!(terminal_history_result["output"], r#"{"done":true}"#);
+    assert_eq!(terminal_history_result["raw_output"], json!({"done":true}));
+    let finish_output: String =
+        sqlx::query_scalar("SELECT output FROM function_finishes WHERE run_id = ?")
+            .bind(run_id.to_bytes().as_slice())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+
+    let response = router
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query LiveHistory($runID: ID!, $stepHistoryID: ULID!, $terminalHistoryID: ULID!) { functionRun(query: {functionRunId: $runID}) { id status output history { id type groupID attempt functionVersion stepName createdAt } stepHistoryOutput: historyItemOutput(id: $stepHistoryID) terminalHistoryOutput: historyItemOutput(id: $terminalHistoryID) } }",
+                "variables":{"runID":run_id.to_string(), "stepHistoryID":step_history_id.to_string(), "terminalHistoryID":terminal_history_id.to_string()}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response_json(response).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    let run = &body["data"]["functionRun"];
+    assert_eq!(run["id"], run_id.to_string());
+    assert_eq!(run["status"], "COMPLETED");
+    assert_eq!(run["output"], finish_output);
+    assert_eq!(run["terminalHistoryOutput"], finish_output);
+    assert_eq!(run["stepHistoryOutput"], r#"{"data":{"ok":true}}"#);
+    let history = run["history"].as_array().expect("history list");
+    let kinds = history
+        .iter()
+        .map(|item| item["type"].as_str().expect("history type"))
+        .collect::<Vec<_>>();
+    let timestamps = history
+        .iter()
+        .map(|item| {
+            chrono::DateTime::parse_from_rfc3339(
+                item["createdAt"].as_str().expect("history timestamp"),
+            )
+            .expect("valid history timestamp")
+        })
+        .collect::<Vec<_>>();
+    assert!(timestamps.windows(2).all(|pair| pair[0] <= pair[1]));
+    let position = |kind: &str| {
+        kinds
+            .iter()
+            .position(|actual| *actual == kind)
+            .unwrap_or_else(|| panic!("missing {kind} in history: {kinds:?}"))
+    };
+    let scheduled_at = position("FunctionScheduled");
+    let started_at = position("FunctionStarted");
+    let step_scheduled_at = position("StepScheduled");
+    let step_completed_at = history
+        .iter()
+        .position(|item| item["type"] == "StepCompleted" && item["stepName"] == "child step")
+        .expect("completed child step history");
+    let completed_at = position("FunctionCompleted");
+    assert!(scheduled_at < started_at);
+    assert!(started_at < step_scheduled_at);
+    assert!(step_scheduled_at < step_completed_at);
+    assert!(step_completed_at < completed_at);
+    assert_eq!(history[scheduled_at]["attempt"], 0);
+    assert!(!history[scheduled_at]["groupID"].is_null());
+    assert_eq!(history[step_scheduled_at]["stepName"], "child step");
+    assert_eq!(history[step_completed_at]["attempt"], 0);
+    assert_eq!(history[step_completed_at]["stepName"], "child step");
+    assert!(!history[step_completed_at]["groupID"].is_null());
+    assert_eq!(history[completed_at]["attempt"], 0);
+    assert!(!history[completed_at]["groupID"].is_null());
     state.close().await;
 }
 

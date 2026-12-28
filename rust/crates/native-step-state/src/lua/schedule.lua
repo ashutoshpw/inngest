@@ -176,9 +176,27 @@ if batch~=nil then
   extra=#batch.events
 end
 if not events or #events~=1+extra or type(events[1])~='table' or events[1].id~=event.id or events[1].name~=event.name then return preflight() end
+local source_event_ids={s.internal_event_id}
+local source_event_id_seen={[s.internal_event_id]=true}
 for i=1,extra do
-  local other=batch.events[i].event
+  local entry=batch.events[i]
+  if type(entry)~='table' or not ulid(entry.internal_event_id) or type(entry.event)~='table' then return preflight() end
+  local other=entry.event
   if type(other)~='table' or type(events[i+1])~='table' or events[i+1].id~=other.id or events[i+1].name~=other.name then return preflight() end
+  if not source_event_id_seen[entry.internal_event_id] then
+    source_event_ids[#source_event_ids+1]=entry.internal_event_id
+    source_event_id_seen[entry.internal_event_id]=true
+  end
+end
+-- New witnesses carry every batch event ID. Older witnesses omit this marker
+-- and must preserve their historical first-event-only queue identity.
+local queue_event_ids={source_event_ids[1]}
+if w.queue_event_ids~=nil then
+  if type(w.queue_event_ids)~='table' or #w.queue_event_ids~=#source_event_ids then return preflight() end
+  for i=1,#source_event_ids do
+    if w.queue_event_ids[i]~=source_event_ids[i] then return preflight() end
+  end
+  queue_event_ids=w.queue_event_ids
 end
 local m=w.metadata
 local names={'id','status','debugger','runType','version','rv','ctx','die','sid','sat','schat','hasAI','state_size','event_size','step_count','metadata_size'}
@@ -190,8 +208,19 @@ for _,n in ipairs(names) do if type(m[n])~='string' then return preflight() end 
 if m.status~='5' or m.debugger~='false' or m.runType~='' or m.version~='1' or m.rv~='-1' or m.die~='false' or m.sid~=g.run_span or m.sat~='0' or m.schat~=tostring(s.scheduled_at_ms) or m.hasAI~='false' or m.state_size~=tostring(#w.events) or m.event_size~=tostring(#w.events) or m.step_count~='0' or m.metadata_size~='0' then return preflight() end
 local identifier=decode(m.id)
 local ctx=decode(m.ctx)
+local function same_event_ids(value)
+  if type(value)~='table' or #value~=#queue_event_ids then return false end
+  local count=0
+  for key,_ in pairs(value) do
+    if not integer(key,1,#queue_event_ids) then return false end
+    count=count+1
+  end
+  if count~=#queue_event_ids then return false end
+  for i=1,#queue_event_ids do if value[i]~=queue_event_ids[i] then return false end end
+  return true
+end
 local function identity(v)
-  return type(v)=='table' and v.runID==run and v.wID==fn and v.wv==s['function'].version and v.evtID==s.internal_event_id and type(v.eventIDs)=='table' and #v.eventIDs==1 and v.eventIDs[1]==s.internal_event_id and v.aID==account and v.wsID==env and v.appID==app and v.pf==pf
+  return type(v)=='table' and v.runID==run and v.wID==fn and v.wv==s['function'].version and v.evtID==s.internal_event_id and same_event_ids(v.eventIDs) and v.aID==account and v.wsID==env and v.appID==app and v.pf==pf
 end
 if not identity(identifier) or identifier.key~=w.idempotency_key or not ctx then return preflight() end
 local a=w.queue_args

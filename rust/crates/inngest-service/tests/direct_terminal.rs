@@ -3,8 +3,15 @@
 //! lease-fenced receipt and SQL projection boundary.
 mod support;
 
-use axum::{Router, body::Bytes, extract::State, http::header, routing::post};
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    extract::State,
+    http::{Request, header},
+    routing::post,
+};
 use inngest_service::{
+    AppState, Config, ServerKind, ValkeyConfig,
     direct_worker::{DirectRequestAdapter, DirectRunFailure, DirectRunOutcome},
     executor::Executor,
     schedule_dispatch::{
@@ -21,10 +28,10 @@ use native_step_state::{
     queue_store::{QueueKeys, QueueStore},
     run_state::{RunStateKeys, RunStateStore},
     schedule::ScheduleClient,
-    terminal::TerminalOutputV1,
+    terminal::{TerminalHistoryResultV1, TerminalOutputV1},
 };
 use redis::aio::MultiplexedConnection;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
     sync::{
@@ -35,6 +42,7 @@ use std::{
 };
 use support::{Database, Store, source, ulid};
 use tokio::sync::{Notify, oneshot};
+use tower::ServiceExt;
 
 async fn schedule_one(
     store: &Store,
@@ -1715,6 +1723,101 @@ async fn consumed_cancel_before_start_projects_terminal_without_creating_queue_s
         serde_json::from_str::<Value>(payload.as_deref().unwrap()).unwrap()["status"],
         "Cancelled"
     );
+
+    let (trace_status, trace_started_at, trigger_ids): (i64, i64, Vec<u8>) =
+        sqlx::query_as("SELECT status, started_at, trigger_ids FROM trace_runs WHERE run_id = ?")
+            .bind(&source.identity.run_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("pre-start cancellation should persist a canonical trace root");
+    assert_eq!(trace_status, 500);
+    assert_eq!(
+        trace_started_at, 0,
+        "pre-start cancellation has no SDK start"
+    );
+    assert_eq!(
+        String::from_utf8(trigger_ids).unwrap(),
+        source.internal_event_id
+    );
+    let (root_spans, step_spans, root_status): (i64, i64, String) = sqlx::query_as(
+        "SELECT count(*),
+                sum(CASE WHEN name <> 'executor.run' THEN 1 ELSE 0 END),
+                max(CASE WHEN name = 'executor.run' THEN status END)
+         FROM spans WHERE run_id = ?",
+    )
+    .bind(&source.identity.run_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (root_spans, step_spans, root_status.as_str()),
+        (1, 0, "Cancelled")
+    );
+
+    let finalizer = DirectTerminalFinalizer::new_with_keyspaces(
+        db.pool.clone(),
+        store.connection().await,
+        QueueKeys::default(),
+        RunStateKeys::default(),
+        PauseKeys::default(),
+    );
+    let replay = finalizer
+        .recover_run(&source.identity.run_id)
+        .await
+        .unwrap()
+        .expect("terminal receipt should replay after unstarted projection");
+    assert!(replay.replayed);
+    let trace_count: i64 = sqlx::query_scalar("SELECT count(*) FROM trace_runs WHERE run_id = ?")
+        .bind(&source.identity.run_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(trace_count, 1);
+
+    let gql_state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: db.path.clone(),
+        signing_key: "signkey-test-dispatch".into(),
+        event_keys: vec!["events".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let response = gql_state
+        .router()
+        .oneshot(
+            Request::post("/v0/gql")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer signkey-test-dispatch")
+                .body(Body::from(
+                    json!({
+                        "query": "query EventRuns($name: String!) { eventsV2(first: 40, filter: {from: \"1970-01-01T00:00:00Z\", eventNames: [$name]}) { totalCount edges { node { id runs { id status } } } } }",
+                        "variables": {"name": source.event.name},
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let response: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+    assert!(response.get("errors").is_none(), "{response}");
+    let event = &response["data"]["eventsV2"]["edges"][0]["node"];
+    assert_eq!(event["id"], source.internal_event_id);
+    assert_eq!(event["runs"][0]["id"], source.identity.run_id);
+    assert_eq!(event["runs"][0]["status"], "CANCELLED");
+    gql_state.close().await;
 }
 
 #[tokio::test]
@@ -1864,6 +1967,15 @@ async fn leased_run_item_projects_one_immutable_terminal_and_recovers_exact_repl
     assert_eq!((status, finishes), (1, 1));
     let terminal: Value = serde_json::from_str(payload.as_deref().unwrap()).unwrap();
     assert_eq!(terminal["status"], "Cancelled");
+    assert_eq!(terminal["attempt"].as_i64().unwrap_or(0), 0);
+    assert!(
+        uuid::Uuid::parse_str(
+            terminal["group_id"]
+                .as_str()
+                .expect("terminal history group ID was not retained")
+        )
+        .is_ok()
+    );
     let replay = finalizer
         .recover_run(&source.identity.run_id)
         .await
@@ -1916,13 +2028,7 @@ async fn receipt_recovers_after_sql_projection_failure_without_recreating_termin
         let done_tx = done_tx.clone();
         async move {
             let result = finalizer
-                .finish_claimed(
-                    &info,
-                    &item,
-                    DirectTerminalEnd::Completed(TerminalOutputV1::Object(
-                        r#"{"answer":42}"#.into(),
-                    )),
-                )
+                .finish_claimed(&info, &item, terminal_end_with_history())
                 .await;
             if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 let failed = result.is_err();
@@ -1931,13 +2037,7 @@ async fn receipt_recovers_after_sql_projection_failure_without_recreating_termin
                 }
                 release.notified().await;
                 let recovered = finalizer
-                    .finish_claimed(
-                        &info,
-                        &item,
-                        DirectTerminalEnd::Completed(TerminalOutputV1::Object(
-                            r#"{"answer":42}"#.into(),
-                        )),
-                    )
+                    .finish_claimed(&info, &item, terminal_end_with_history())
                     .await;
                 if let Some(sender) = done_tx.lock().unwrap().take() {
                     let observed = recovered
@@ -2023,4 +2123,27 @@ async fn receipt_recovers_after_sql_projection_failure_without_recreating_termin
     let terminal: Value = serde_json::from_str(payload.as_deref().unwrap()).unwrap();
     assert_eq!(terminal["status"], "Completed");
     assert_eq!(terminal["finish_output"], r#"{"answer":42}"#);
+    let response_body = r#"[{"op":"RunComplete","data":{"done":true}}]"#;
+    assert_eq!(terminal["history_result"]["output"], "");
+    assert_eq!(terminal["history_result"]["raw_output"], response_body);
+    let history_result: String = sqlx::query_scalar(
+        "SELECT result FROM history WHERE run_id = ? AND type = 'FunctionCompleted'",
+    )
+    .bind(ulid(&source.identity.run_id).as_slice())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let history_result: Value = serde_json::from_str(&history_result).unwrap();
+    assert_eq!(history_result["output"], "");
+    assert_eq!(history_result["raw_output"], response_body);
+}
+
+fn terminal_end_with_history() -> DirectTerminalEnd {
+    DirectTerminalEnd::CompletedWithHistory {
+        output: TerminalOutputV1::Object(r#"{"answer":42}"#.into()),
+        history_result: TerminalHistoryResultV1 {
+            output: String::new(),
+            raw_output: Value::String(r#"[{"op":"RunComplete","data":{"done":true}}]"#.into()),
+        },
+    }
 }

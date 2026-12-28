@@ -4,9 +4,10 @@
 //! can therefore persist its history row together with the state change it records.
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use native_step_state::{run_state::Identifier, schedule::ScheduleSource};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{Row, Sqlite, Transaction};
+use sqlx::{Connection, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use ulid::Ulid;
 use uuid::Uuid;
 
@@ -129,6 +130,106 @@ pub struct HistoryResult {
     pub stack: Option<Vec<std::collections::BTreeMap<String, Value>>>,
 }
 
+/// Builds the shared identity fields from the immutable schedule source and
+/// exact queue item metadata. Callers fill in operation-specific step/result
+/// facts after this has verified the tenant and run binding.
+pub(crate) fn fact_from_source_item(
+    source: &ScheduleSource,
+    identifier: &Identifier,
+    attempt: i64,
+    group_id: Option<&str>,
+    kind: HistoryType,
+) -> Result<HistoryFact, String> {
+    let identity = source.identity();
+    if identifier.run_id != identity.run_id
+        || identifier.function_id != identity.function_id
+        || identifier.function_version != i64::from(source.function().version)
+        || identifier.event_id != *source.internal_event_id()
+        || identifier.account_id != identity.account_id
+        || identifier.env_id != identity.env_id
+        || identifier.app_id != identity.app_id
+        || attempt < 0
+    {
+        return Err("history item does not match retained schedule identity".to_owned());
+    }
+    let mut fact = fact_from_identifier(identifier, attempt, group_id, kind)?;
+    let source_batch = match source {
+        ScheduleSource::PublicV1(public) => public.batch.as_ref().map(|batch| batch.id.as_str()),
+        ScheduleSource::InternalV2(_) => None,
+    }
+    .map(|value| Ulid::from_string(value).map_err(|error| format!("invalid batch ID: {error}")))
+    .transpose()?;
+    match (source_batch, fact.batch_id) {
+        (Some(source), Some(item)) if source != item => {
+            return Err("history batch ID does not match retained schedule".to_owned());
+        }
+        // V1 queue identifiers omit batch_id too. The retained schedule is
+        // authoritative when it has a batch; a queue-only batch is invalid.
+        (Some(source), _) => fact.batch_id = Some(source),
+        (None, Some(_)) => {
+            return Err("history item has a batch ID absent from retained schedule".to_owned());
+        }
+        (None, None) => {}
+    }
+    Ok(fact)
+}
+
+pub(crate) fn fact_from_identifier(
+    identifier: &Identifier,
+    attempt: i64,
+    group_id: Option<&str>,
+    kind: HistoryType,
+) -> Result<HistoryFact, String> {
+    if attempt < 0 {
+        return Err("history attempt must be non-negative".to_owned());
+    }
+    let parse_ulid = |value: &str, field: &str| {
+        Ulid::from_string(value).map_err(|error| format!("invalid {field}: {error}"))
+    };
+    let group_id = group_id.and_then(|group| Uuid::parse_str(group).ok());
+    let batch_id = identifier
+        .batch_id
+        .as_deref()
+        .map(|value| parse_ulid(value, "history batch ID"))
+        .transpose()?;
+    Ok(HistoryFact {
+        account_id: Uuid::parse_str(&identifier.account_id)
+            .map_err(|error| format!("invalid account ID: {error}"))?,
+        workspace_id: Uuid::parse_str(&identifier.env_id)
+            .map_err(|error| format!("invalid workspace ID: {error}"))?,
+        function_id: Uuid::parse_str(&identifier.function_id)
+            .map_err(|error| format!("invalid function ID: {error}"))?,
+        function_version: identifier.function_version,
+        run_id: parse_ulid(&identifier.run_id, "history run ID")?,
+        event_id: parse_ulid(&identifier.event_id, "history event ID")?,
+        batch_id,
+        group_id,
+        idempotency_key: format!(
+            "{}:{}",
+            identifier.function_id,
+            if identifier.key.is_empty() {
+                identifier.run_id.as_str()
+            } else {
+                identifier.key.as_str()
+            }
+        ),
+        kind,
+        attempt,
+        latency_ms: None,
+        step_name: None,
+        step_id: None,
+        step_type: None,
+        url: None,
+        cancel_request: None,
+        sleep: None,
+        wait_for_event: None,
+        wait_result: None,
+        invoke_function: None,
+        invoke_function_result: None,
+        result: None,
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PersistedFact {
     account_id: String,
@@ -205,11 +306,47 @@ pub async fn write_history_in(
     operation_key: &str,
     fact: &HistoryFact,
 ) -> Result<Ulid, String> {
-    write_history_with_id(transaction, operation_key, fact, Ulid::new()).await
+    write_history_on_connection(transaction, operation_key, fact).await
+}
+
+/// Writes through an existing SQL connection. The caller must own an active
+/// transaction; terminal projection uses this to keep history and finish rows
+/// in the same commit.
+pub(crate) async fn write_history_on_connection(
+    connection: &mut SqliteConnection,
+    operation_key: &str,
+    fact: &HistoryFact,
+) -> Result<Ulid, String> {
+    write_history_with_id(connection, operation_key, fact, Ulid::new()).await
+}
+
+/// Writes one lifecycle fact in its own short SQLite transaction. Use
+/// `write_history_in` when the associated state transition already owns a
+/// transaction; this wrapper is for idempotent projections after an external
+/// Valkey effect has been accepted.
+pub async fn write_history(
+    pool: &SqlitePool,
+    operation_key: &str,
+    fact: &HistoryFact,
+) -> Result<Ulid, String> {
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|error| format!("could not acquire history connection: {error}"))?;
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| format!("could not begin history transaction: {error}"))?;
+    let id = write_history_in(&mut transaction, operation_key, fact).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| format!("could not commit history transaction: {error}"))?;
+    Ok(id)
 }
 
 async fn write_history_with_id(
-    transaction: &mut Transaction<'_, Sqlite>,
+    connection: &mut SqliteConnection,
     operation_key: &str,
     fact: &HistoryFact,
     id: Ulid,
@@ -258,7 +395,7 @@ async fn write_history_with_id(
     .bind(operation_key)
     .bind(&expected.account_id)
     .bind(&expected.workspace_id)
-    .execute(&mut **transaction)
+    .execute(&mut *connection)
     .await
     .map_err(|error| format!("could not insert history row: {error}"))?;
 
@@ -266,7 +403,7 @@ async fn write_history_with_id(
         return Ok(id);
     }
 
-    load_replayed_history(transaction, operation_key, &expected, &run_started_at).await
+    load_replayed_history(connection, operation_key, &expected, &run_started_at).await
 }
 
 fn sqlite_time(timestamp_ms: u64) -> Result<String, String> {
@@ -295,7 +432,7 @@ fn parse_sqlite_time_ms(value: &str) -> Option<u64> {
 }
 
 async fn load_replayed_history(
-    transaction: &mut Transaction<'_, Sqlite>,
+    connection: &mut SqliteConnection,
     operation_key: &str,
     expected: &PersistedFact,
     run_started_at: &str,
@@ -309,7 +446,7 @@ async fn load_replayed_history(
          FROM history WHERE operation_key = ?",
     )
     .bind(operation_key)
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(|error| format!("could not read replayed history row: {error}"))?
     .ok_or_else(|| "history insert conflicted without a matching operation key".to_owned())?;
@@ -382,6 +519,7 @@ mod tests {
         HistoryFact, HistoryResult, HistoryType, json_text, parse_sqlite_time_ms, write_history_in,
         write_history_with_id,
     };
+    use native_step_state::run_state::Identifier;
     use sqlx::sqlite::SqlitePoolOptions;
     use uuid::Uuid;
 
@@ -393,6 +531,26 @@ mod tests {
             .unwrap();
         crate::migrations::migrate(&pool).await.unwrap();
         pool
+    }
+
+    #[test]
+    fn metadata_idempotency_falls_back_to_run_id_when_config_key_is_empty() {
+        let identifier = Identifier {
+            run_id: "01J7Y9W6GQ0000000000000000".to_owned(),
+            function_id: "018f76f2-4c61-7b11-8c75-f4305d1cd103".to_owned(),
+            function_version: 7,
+            event_id: "01J7Y9W6GQ0000000000000001".to_owned(),
+            account_id: "018f76f2-4c61-7b11-8c75-f4305d1cd101".to_owned(),
+            env_id: "018f76f2-4c61-7b11-8c75-f4305d1cd102".to_owned(),
+            app_id: "018f76f2-4c61-7b11-8c75-f4305d1cd105".to_owned(),
+            ..Identifier::default()
+        };
+        let fact = super::fact_from_identifier(&identifier, 0, None, HistoryType::FunctionStarted)
+            .unwrap();
+        assert_eq!(
+            fact.idempotency_key,
+            format!("{}:{}", identifier.function_id, identifier.run_id)
+        );
     }
 
     fn fact() -> HistoryFact {

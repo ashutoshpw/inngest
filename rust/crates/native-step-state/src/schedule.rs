@@ -560,14 +560,7 @@ impl ScheduleSourceV1 {
 }
 impl SourceView<'_> {
     fn internal_event_ids(&self) -> Vec<String> {
-        std::iter::once(self.internal_event_id.to_owned())
-            .chain(
-                self.batch
-                    .iter()
-                    .flat_map(|batch| &batch.events)
-                    .map(|event| event.internal_event_id.clone()),
-            )
-            .collect()
+        source_internal_event_ids(self.internal_event_id, self.batch)
     }
 
     fn idempotency_key(&self) -> String {
@@ -647,6 +640,27 @@ impl SourceView<'_> {
                 .join(",")
         ))
     }
+}
+
+/// Internal IDs carried by a scheduled run, with the primary trigger first.
+/// A batch may repeat the primary event ID in its event slice; queue metadata
+/// records that ID once, matching Go's event-ID set for the run.
+pub(crate) fn source_internal_event_ids(
+    primary: &str,
+    batch: Option<&ScheduleBatch>,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for id in std::iter::once(primary).chain(batch.into_iter().flat_map(|batch| {
+        batch
+            .events
+            .iter()
+            .map(|event| event.internal_event_id.as_str())
+    })) {
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
 }
 
 #[derive(Clone, Serialize, Deserialize)]

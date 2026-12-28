@@ -494,6 +494,102 @@ async fn project_terminal_in(
     )?;
     let finishrow=sqlx::query("INSERT INTO function_finishes(run_id,status,completed_step_count,created_at,output) VALUES(?,?,0,?,?)").bind(run.as_slice()).bind(t.status.as_str()).bind(&t.finished_at).bind(&t.finish_output).execute(&mut *tx).await?;
     one(finishrow.rows_affected())?;
+    let history_identifier: native_step_state::run_state::Identifier = serde_json::from_str(
+        retained
+            .witness
+            .metadata()
+            .get("id")
+            .ok_or(StoreError::InvalidSource)?,
+    )
+    .map_err(|_| StoreError::InvalidSource)?;
+    let history_type = match t.status {
+        native_step_state::terminal::TerminalStatus::Completed => {
+            crate::history_store::HistoryType::FunctionCompleted
+        }
+        native_step_state::terminal::TerminalStatus::Failed => {
+            crate::history_store::HistoryType::FunctionFailed
+        }
+        native_step_state::terminal::TerminalStatus::Cancelled => {
+            crate::history_store::HistoryType::FunctionCancelled
+        }
+    };
+    let fact = crate::history_store::fact_from_source_item(
+        &retained.source,
+        &history_identifier,
+        t.attempt,
+        t.group_id.as_deref(),
+        history_type,
+    )
+    .map_err(|_| StoreError::InvalidSource)?;
+    let history_result = match t.status {
+        native_step_state::terminal::TerminalStatus::Cancelled => None,
+        native_step_state::terminal::TerminalStatus::Completed
+        | native_step_state::terminal::TerminalStatus::Failed => {
+            let (output, raw_output, size_bytes) = if let Some(history_result) = &t.history_result {
+                let size_bytes = history_result.raw_output.as_str().map_or_else(
+                    || {
+                        serde_json::to_vec(&history_result.raw_output)
+                            .map_or(0, |value| value.len())
+                    },
+                    |value| value.len(),
+                );
+                (
+                    history_result.output.clone(),
+                    history_result.raw_output.clone(),
+                    size_bytes,
+                )
+            } else {
+                let raw_output = match &t.output {
+                    native_step_state::terminal::TerminalOutputV1::Object(raw)
+                    | native_step_state::terminal::TerminalOutputV1::RawJson(raw) => {
+                        serde_json::from_str(raw)
+                            .unwrap_or_else(|_| serde_json::Value::String(raw.clone()))
+                    }
+                    native_step_state::terminal::TerminalOutputV1::Text(text) => {
+                        serde_json::Value::String(text.clone())
+                    }
+                    native_step_state::terminal::TerminalOutputV1::Absent
+                    | native_step_state::terminal::TerminalOutputV1::Empty => {
+                        serde_json::Value::Null
+                    }
+                };
+                let size_bytes = match &t.output {
+                    native_step_state::terminal::TerminalOutputV1::Object(raw)
+                    | native_step_state::terminal::TerminalOutputV1::RawJson(raw) => raw.len(),
+                    native_step_state::terminal::TerminalOutputV1::Text(text) => text.len(),
+                    native_step_state::terminal::TerminalOutputV1::Absent
+                    | native_step_state::terminal::TerminalOutputV1::Empty => 0,
+                };
+                (t.finish_output.clone(), raw_output, size_bytes)
+            };
+            Some(crate::history_store::HistoryResult {
+                duration_ms: 0,
+                error_code: None,
+                framework: None,
+                response_headers: None,
+                output,
+                raw_output,
+                platform: None,
+                sdk_language: String::new(),
+                sdk_version: String::new(),
+                size_bytes: i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                stack: None,
+            })
+        }
+    };
+    let mut fact = fact;
+    fact.result = history_result;
+    crate::history_store::write_history_on_connection(
+        tx,
+        &format!(
+            "function-terminal:{}:{}",
+            crate::intake::ulid_string(&run),
+            t.status.as_str()
+        ),
+        &fact,
+    )
+    .await
+    .map_err(|_| StoreError::InvalidSource)?;
     one(sqlx::query(
         "UPDATE native_run_status
              SET status = ?, blocked_reason = CASE WHEN ? THEN NULL ELSE blocked_reason END

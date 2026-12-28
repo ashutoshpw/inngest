@@ -16,7 +16,7 @@ use native_step_state::pause_store::{Pause, PauseIdentifier, PauseStore, PauseSt
 use native_step_state::queue_consumer::{Retry, RunError};
 use native_step_state::queue_item::{
     Edge, Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_PAUSE, KIND_SLEEP, ParallelMode, PayloadEdge,
-    PayloadPauseTimeout,
+    PayloadPauseTimeout, hash_id,
 };
 use native_step_state::queue_store::{QueueError, QueueStore};
 use native_step_state::run_state::{
@@ -103,6 +103,7 @@ pub struct ResponseHandling {
     pub result: Result<Handled, RunError>,
     pub accepted_op_indices: Vec<usize>,
     pub gateway_failures: Vec<GatewayOperationFailure>,
+    pub(crate) scheduled_history_facts: Vec<(String, crate::history_store::HistoryFact)>,
 }
 
 #[doc(hidden)]
@@ -111,6 +112,13 @@ pub struct GatewayOperationFailure {
     pub message: String,
     pub started_at_ms: i64,
     pub finished_at_ms: i64,
+}
+
+#[derive(Default)]
+struct OperationCompletionReport {
+    accepted_op_indices: Vec<usize>,
+    gateway_failures: Vec<GatewayOperationFailure>,
+    scheduled_history_facts: Vec<(String, crate::history_store::HistoryFact)>,
 }
 
 /// Why a response was not fully handled.
@@ -445,8 +453,7 @@ where
     ) -> ResponseHandling {
         let mut cancellation: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
             Box::pin(cancellation);
-        let mut accepted_op_indices = Vec::new();
-        let mut gateway_failures = Vec::new();
+        let mut operation_report = OperationCompletionReport::default();
         let handled = match self
             .handle_ops(
                 run,
@@ -454,8 +461,7 @@ where
                 publisher,
                 gateway_client,
                 &mut cancellation,
-                &mut accepted_op_indices,
-                &mut gateway_failures,
+                &mut operation_report,
             )
             .await
         {
@@ -476,8 +482,9 @@ where
         };
         ResponseHandling {
             result: handled,
-            accepted_op_indices,
-            gateway_failures,
+            accepted_op_indices: operation_report.accepted_op_indices,
+            gateway_failures: operation_report.gateway_failures,
+            scheduled_history_facts: operation_report.scheduled_history_facts,
         }
     }
 
@@ -488,8 +495,7 @@ where
         publisher: &P,
         gateway_client: &G,
         cancellation: &mut std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>,
-        accepted_op_indices: &mut Vec<usize>,
-        gateway_failures: &mut Vec<GatewayOperationFailure>,
+        operation_report: &mut OperationCompletionReport,
     ) -> Result<(), Abort> {
         let ops = reply.ops;
         // Checked before any write, so an unsupported batch changes nothing.
@@ -610,18 +616,27 @@ where
                 break;
             };
             match result {
-                Ok(()) => accepted_op_indices.push(op_index),
+                Ok(scheduled_history) => {
+                    operation_report.accepted_op_indices.push(op_index);
+                    if let Some(scheduled_history) = scheduled_history {
+                        operation_report
+                            .scheduled_history_facts
+                            .push(scheduled_history);
+                    }
+                }
                 Err(Abort::GatewayRetry {
                     error,
                     started_at_ms,
                     finished_at_ms,
                 }) => {
-                    gateway_failures.push(GatewayOperationFailure {
-                        op_index,
-                        message: error.message.clone(),
-                        started_at_ms,
-                        finished_at_ms,
-                    });
+                    operation_report
+                        .gateway_failures
+                        .push(GatewayOperationFailure {
+                            op_index,
+                            message: error.message.clone(),
+                            started_at_ms,
+                            finished_at_ms,
+                        });
                     first.get_or_insert(Abort::Error(error));
                 }
                 Err(error) => {
@@ -653,16 +668,22 @@ where
         publisher: &impl invoke_direct::InvokePublisher,
         gateway_client: &G,
         no_retry: bool,
-    ) -> Result<(), Abort> {
+    ) -> Result<Option<(String, crate::history_store::HistoryFact)>, Abort> {
         match op.op.as_str() {
-            "Step" | "StepRun" => self.step(run, op).await,
-            "StepError" => self.step_error(run, op).await,
-            "StepFailed" => self.step_failed(run, op).await,
-            "StepPlanned" => Ok(self.step_planned(run, op, coalesce).await?),
-            "Sleep" => self.sleep(run, op).await,
-            "WaitForEvent" => self.wait_for_event(run, op, coalesce).await,
-            "WaitForSignal" => self.wait_for_signal(run, op, coalesce).await,
-            "InvokeFunction" => self.invoke_function(run, op, coalesce, publisher).await,
+            "Step" | "StepRun" => self.step(run, op).await.map(|()| None),
+            "StepError" => self.step_error(run, op).await.map(|()| None),
+            "StepFailed" => self.step_failed(run, op).await.map(|()| None),
+            "StepPlanned" => self
+                .step_planned(run, op, coalesce)
+                .await
+                .map_err(Into::into),
+            "Sleep" => self.sleep(run, op).await.map(|()| None),
+            "WaitForEvent" => self.wait_for_event(run, op, coalesce).await.map(|()| None),
+            "WaitForSignal" => self.wait_for_signal(run, op, coalesce).await.map(|()| None),
+            "InvokeFunction" => self
+                .invoke_function(run, op, coalesce, publisher)
+                .await
+                .map(|()| None),
             // Go handleGeneratorDiscoveryRequest: schedule a fresh discovery
             // edge after an asynchronous checkpoint has persisted prior steps.
             "DiscoveryRequest" => {
@@ -674,10 +695,10 @@ where
                     run.item.parallel_coalesce_key.as_deref(),
                 )
                 .await?;
-                Ok(())
+                Ok(None)
             }
-            "Gateway" => {
-                self.gateway_step(
+            "Gateway" => self
+                .gateway_step(
                     run,
                     op,
                     gateway::GatewayKind::Gateway,
@@ -686,9 +707,9 @@ where
                     no_retry,
                 )
                 .await
-            }
-            "AIGateway" => {
-                self.gateway_step(
+                .map(|()| None),
+            "AIGateway" => self
+                .gateway_step(
                     run,
                     op,
                     gateway::GatewayKind::AiGateway,
@@ -697,9 +718,9 @@ where
                     no_retry,
                 )
                 .await
-            }
+                .map(|()| None),
             // OpcodeNone ends this branch of a parallel run.
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 
@@ -972,24 +993,49 @@ where
         run: &Run,
         op: &GeneratorOpcode,
         coalesce: Option<&str>,
-    ) -> Result<(), RunError> {
+    ) -> Result<Option<(String, crate::history_store::HistoryFact)>, RunError> {
         let edge = Edge {
             generator_step: op.id.clone(),
             generator_step_name: op.display_name.clone().unwrap_or_else(|| op.name.clone()),
             ..run.edge.clone()
         };
+        let job_id = format!("{}-{}-plan", job_prefix(&run.metadata.identifier), op.id);
         let item = Item {
-            job_id: Some(format!(
-                "{}-{}-plan",
-                job_prefix(&run.metadata.identifier),
-                op.id
-            )),
+            job_id: Some(job_id.clone()),
             parallel_mode: parallel_mode(op),
             parallel_coalesce_key: coalesce.map(Into::into),
             ..next_item(run, edge)?
         };
         // Slightly in the past, so a fast step does not share its timestamp.
-        self.enqueue_step(item, now_ms() - 1).await
+        let queued = match self.queue.enqueue(item, now_ms() - 1, now_ms(), None).await {
+            Ok(queued) => queued,
+            Err(QueueError::ItemExists { run_id, .. })
+                if run_id.as_deref() == Some(run.metadata.identifier.run_id.as_str()) =>
+            {
+                self.queue
+                    .load(&hash_id(&job_id))
+                    .await
+                    .map_err(retry_always)?
+            }
+            Err(error) => return Err(retry_always(error)),
+        };
+        let fact = match step_scheduled_history_fact(run, &queued, op) {
+            Ok(fact) => fact,
+            Err(error) => {
+                eprintln!(
+                    "inngest-service: run {} step {}: invalid StepScheduled history facts: {error}",
+                    run.metadata.identifier.run_id, op.id
+                );
+                return Ok(None);
+            }
+        };
+        Ok(Some((
+            format!(
+                "step-scheduled:{}:{}:{}:{}",
+                run.metadata.identifier.run_id, queued.data.group_id, op.id, queued.data.attempt
+            ),
+            fact,
+        )))
     }
 
     /// Go `handleGeneratorSleep`: the item that ends the sleep.
@@ -2195,6 +2241,53 @@ fn next_item(run: &Run, edge: Edge) -> Result<Item, RunError> {
         payload: Some(serde_json::value::to_raw_value(&PayloadEdge { edge }).map_err(failed)?),
         ..Item::default()
     })
+}
+
+fn step_scheduled_history_fact(
+    run: &Run,
+    queued: &native_step_state::queue_item::QueueItem,
+    op: &GeneratorOpcode,
+) -> Result<crate::history_store::HistoryFact, String> {
+    if queued.data.kind != KIND_EDGE {
+        return Err("enqueued step does not match the current run".to_owned());
+    }
+    if queued.data.identifier.run_id != run.metadata.identifier.run_id
+        || queued.data.identifier.function_id != run.metadata.identifier.function_id
+        || queued.data.identifier.function_version != run.metadata.identifier.function_version
+        || queued.data.identifier.event_id != run.metadata.identifier.event_id
+        || queued.data.identifier.account_id != run.metadata.identifier.account_id
+        || queued.data.identifier.env_id != run.metadata.identifier.env_id
+        || queued.data.identifier.app_id != run.metadata.identifier.app_id
+        || queued
+            .data
+            .identifier
+            .batch_id
+            .as_ref()
+            .is_some_and(|batch| run.metadata.identifier.batch_id.as_ref() != Some(batch))
+    {
+        return Err("enqueued step is bound to another run".to_owned());
+    }
+    let payload = queued
+        .data
+        .payload
+        .as_ref()
+        .ok_or_else(|| "enqueued step has no edge payload".to_owned())?;
+    let payload: native_step_state::queue_item::PayloadEdge =
+        serde_json::from_str(payload.get()).map_err(|error| error.to_string())?;
+    if payload.edge.generator_step != op.id {
+        return Err("enqueued step ID differs from StepPlanned".to_owned());
+    }
+    let mut fact = crate::history_store::fact_from_identifier(
+        &run.metadata.identifier,
+        queued.data.attempt,
+        Some(&queued.data.group_id),
+        crate::history_store::HistoryType::StepScheduled,
+    )?;
+    fact.step_name = Some(op.display_name.as_deref().unwrap_or(&op.name).to_owned());
+    // Go's OnStepScheduled writes the queue edge's incoming ID; `gen` is a
+    // separate field used to validate the StepPlanned opcode identity.
+    fact.step_id = Some(payload.edge.incoming);
+    Ok(fact)
 }
 
 #[cfg(test)]

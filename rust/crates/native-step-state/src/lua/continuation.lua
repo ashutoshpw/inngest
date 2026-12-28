@@ -154,13 +154,43 @@ local function only(t,fields)
   for k,_ in pairs(t) do count=count+1; if count>32 or not fields[k] then return false end end
   return true
 end
-local function ordinary_item(raw,resolved_start)
+local function same_event_ids(value,expected)
+  if type(value)~='table' or type(expected)~='table' or #value~=#expected or #value<1 or #value>1000 then return false end
+  local count,seen=0,{}
+  for key,event_id in pairs(value) do
+    if not integer(key,1,#expected) or not ulid(event_id) or seen[event_id] then return false end
+    seen[event_id]=true; count=count+1
+  end
+  if count~=#expected then return false end
+  for i=1,#expected do if value[i]~=expected[i] then return false end end
+  return true
+end
+local function schedule_event_ids(witness)
+  if type(witness)~='table' or type(witness.source)~='table' or not ulid(witness.source.internal_event_id) then return nil end
+  local source_ids={witness.source.internal_event_id}
+  local source_seen={[witness.source.internal_event_id]=true}
+  local batch=witness.source.v==1 and witness.source.batch or nil
+  if batch~=nil then
+    if type(batch)~='table' or type(batch.events)~='table' or #batch.events>999 then return nil end
+    for _,entry in ipairs(batch.events) do
+      if type(entry)~='table' or not ulid(entry.internal_event_id) or type(entry.event)~='table' then return nil end
+      if not source_seen[entry.internal_event_id] then
+        source_ids[#source_ids+1]=entry.internal_event_id
+        source_seen[entry.internal_event_id]=true
+      end
+    end
+  end
+  if witness.queue_event_ids==nil then return {source_ids[1]} end
+  if not same_event_ids(witness.queue_event_ids,source_ids) then return nil end
+  return witness.queue_event_ids
+end
+local function ordinary_item(raw,resolved_start,expected_event_ids)
   local item=decode(raw)
   if not item or not queue_lexical(raw) or not only(item,{id=true,at=true,wt=true,wfID=true,wsID=true,genID=true,data=true,eat=true,leaseID=true,pt=true,sc=true,jobID=true,rf=true,rat=true}) then return nil end
   local d=item.data
   if not only(d,{groupID=true,wsID=true,kind=true,identifier=true,atts=true,maxAtts=true,payload=true,metadata=true,pf=true}) then return nil end
   local i=d.identifier
-  if not only(i,{runID=true,wID=true,wv=true,evtID=true,eventIDs=true,key=true,aID=true,wsID=true,appID=true,pf=true}) or not ulid(i.runID) or not positive_uuid(i.wID) or not uuid(i.aID) or not uuid(i.wsID) or not uuid(i.appID) or not integer(i.wv,1,COUNTER) or not ulid(i.evtID) or type(i.eventIDs)~='table' or #i.eventIDs~=1 or i.eventIDs[1]~=i.evtID or (i.key~=nil and not str(i.key,65536)) or (i.pf~=nil and i.pf~=cjson.null and not integer(i.pf,-43200,43200)) then return nil end
+  if not only(i,{runID=true,wID=true,wv=true,evtID=true,eventIDs=true,key=true,aID=true,wsID=true,appID=true,pf=true}) or not ulid(i.runID) or not positive_uuid(i.wID) or not uuid(i.aID) or not uuid(i.wsID) or not uuid(i.appID) or not integer(i.wv,1,COUNTER) or not ulid(i.evtID) or not same_event_ids(i.eventIDs,expected_event_ids) or i.evtID~=expected_event_ids[1] or (i.key~=nil and not str(i.key,65536)) or (i.pf~=nil and i.pf~=cjson.null and not integer(i.pf,-43200,43200)) then return nil end
   if not ol_itemid(item.id) or item.wfID~=i.wID or item.wsID~=i.wsID or d.wsID~=i.wsID or not positive_uuid(d.groupID) or not integer(item.genID,1,COUNTER) or not integer(item.at,1,TIME_MAX) or not integer(item.wt,1,TIME_MAX) or not integer(item.eat,1,TIME_MAX) or not integer(d.atts,0,COUNTER) or not integer(d.maxAtts,1,COUNTER) or (d.kind~='start' and d.kind~='edge' and d.kind~='edge-error') or (d.pf~=nil and not integer(d.pf,-43200,43200)) then return nil end
   for _,f in ipairs({'pt','rat'}) do if item[f]~=nil and not integer(item[f],0,TIME_MAX) then return nil end end
   if item.sc~=nil and not integer(item.sc,0,COUNTER) then return nil end
@@ -188,9 +218,9 @@ local function pointer_second(timed,score_at,score,prepared)
 end
 -- One item of a batch: Go handleGeneratorStepPlanned targets the step through
 -- edge.gen; sleep and waitForEvent members are parked on edge.outgoing.
-local function planned_item(p,c,w,sw,parent_outgoing,mdid)
+local function planned_item(p,c,w,sw,parent_outgoing,mdid,expected_event_ids)
   local a=p.successor_args
-  local fresh=ordinary_item(a[1])
+  local fresh=ordinary_item(a[1],nil,expected_event_ids)
   if not fresh then return nil end
   local fid,edge=fresh.data.identifier,fresh.data.payload.edge
   local run_at=p.kind=='sleep' and p.at_ms or c.generated.prepared_at_ms
@@ -220,6 +250,8 @@ owned_dequeue_plan=function(p,w,partition,global,accountpart,account,ready,scave
   return {partitionraw=partitionraw,global=global,accountpart=accountpart,account=account,scavenger=scavenger}
 end
 continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last)
+  local expected_event_ids=schedule_event_ids(sw)
+  if not expected_event_ids then return nil end
   local p=decode(captured,10485760)
   local capture=w.continuation.v==3 and 7 or 2
   if not p or p[1]~=capture or #p~=12 or type(p[12])~='table' or p[12].v~=capture then return nil end
@@ -281,14 +313,14 @@ continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last
     local rv=x.md[6]=='-1' and c.negotiated_rv or tonumber(x.md[6])
     if #c.plan>1 and (not rv or rv<2) then reason=reason or 'unsupported_parallel_request_version' end
     for _,member in ipairs(c.plan) do
-      local built=planned_item(member,c,w,sw,parent,mdid)
+      local built=planned_item(member,c,w,sw,parent,mdid,expected_event_ids)
       if not built then return nil end
       planned[#planned+1]=built
       successor_score=successor_score and math.min(successor_score,built.score) or built.score
       pointer=pointer and math.min(pointer,built.pointer) or built.pointer
     end
   else
-    fresh=ordinary_item(e.semantic.prepared_successor)
+    fresh=ordinary_item(e.semantic.prepared_successor,nil,expected_event_ids)
     if not fresh then return nil end
     fid=fresh.data.identifier
     local a=c.successor_args
@@ -310,7 +342,7 @@ continue_plan=function(e,w,sw,state,item,raw,started,now,partition,captured,last
     successor=fresh
     if c.successor_id==w.item_id then handoff='none'
     elseif x.successor then
-      successor=ordinary_item(x.successor)
+      successor=ordinary_item(x.successor,nil,expected_event_ids)
       if not successor then reason=reason or 'malformed_successor'
       else
         local i=successor.data.identifier
@@ -464,6 +496,8 @@ continue_matches=function(e,w,result)
   local lineage=decode(e.semantic.predecessor_lineage,4194304)
   local sw=lineage and decode(lineage.schedule_witness,2097152)
   if not sw or (sw.v~=1 and sw.v~=2) or (sw.v==1 and (#lineage.schedule_witness>524288 or #e.semantic.predecessor_lineage>2097152)) then return false end
+  local expected_event_ids=schedule_event_ids(sw)
+  if not expected_event_ids then return false end
   -- A resolved start is admitted only from its retained real Retry origin.
   -- Claim/renew may change its hash and generation but not its origin identity.
   local resolved=nil
@@ -483,7 +517,7 @@ continue_matches=function(e,w,result)
       if same_origin then resolved=current.incoming end
     end
   end
-  local original=ordinary_item(p[5],resolved)
+  local original=ordinary_item(p[5],resolved,expected_event_ids)
   if not original then return false end
   local plan=continue_plan(e,w,sw,w.expected,original,p[5],started,w.continuation.generated.prepared_at_ms,partition,e.prestate,last)
   if not plan then return false end

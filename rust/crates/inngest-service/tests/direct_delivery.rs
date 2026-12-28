@@ -75,6 +75,26 @@ async fn timeout_sdk(State(state): State<SdkState>, method: Method, _body: Bytes
         .unwrap()
 }
 
+async fn invalid_wait_sdk(State(state): State<SdkState>, method: Method, _body: Bytes) -> Response {
+    let response = if method == Method::GET {
+        r#"{"ok":true}"#
+    } else {
+        state.event_calls.fetch_add(1, Ordering::SeqCst);
+        r#"[{"id":"wait","op":"WaitForEvent","name":"test/continue","opts":{"timeout":"30s","if":"event.data.userId === async.data.userId"}}]"#
+    };
+    Response::builder()
+        .status(if method == Method::GET {
+            StatusCode::OK
+        } else {
+            StatusCode::PARTIAL_CONTENT
+        })
+        .header("content-type", "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(axum::body::Body::from(response))
+        .unwrap()
+}
+
 async fn invoke_parent_sdk(
     State(state): State<SdkState>,
     method: Method,
@@ -222,6 +242,7 @@ impl Harness {
                     .route("/event", any(event_sdk))
                     .route("/signal", any(signal_sdk))
                     .route("/timeout", any(timeout_sdk))
+                    .route("/invalid-wait", any(invalid_wait_sdk))
                     .route("/invoke-parent", any(invoke_parent_sdk))
                     .route("/invoke-child", any(invoke_child_sdk))
                     .with_state(sdk_state),
@@ -661,6 +682,64 @@ async fn signal_receipt_resumes_its_saved_direct_signal_pause() {
         serde_json::from_str::<Value>(&wait_trace.2).unwrap()["data"]["signal"],
         SIGNAL_ID
     );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn invalid_wait_expression_persists_go_error_bytes() {
+    let harness = Harness::start().await;
+    const FUNCTION: &str = "10000000-0000-4000-8000-000000000106";
+    let function_id = harness
+        .register(FUNCTION, EVENT_START, "invalid-wait")
+        .await;
+    let started = post(
+        harness.addr,
+        &format!("/e/{EVENT_KEY}"),
+        json!({"id":"direct-invalid-wait-start","name":EVENT_START,"data":{}}),
+    )
+    .await;
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let run_bytes = loop {
+        let run_bytes: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT run_id FROM native_run_status
+             WHERE function_id = ? AND status = 'failed'
+             ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(&function_id)
+        .fetch_optional(&harness.pool)
+        .await
+        .unwrap();
+        if let Some(run_bytes) = run_bytes {
+            break run_bytes;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "invalid wait expression did not fail the direct run"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let run_bytes: [u8; 16] = run_bytes.try_into().unwrap();
+    let output: String = sqlx::query_scalar(
+        "SELECT output FROM function_finishes WHERE run_id = ? AND status = 'Failed'",
+    )
+    .bind(run_bytes.as_slice())
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        r#"{"error":{"error":"InvalidExpression: Wait for event If expression failed to compile","name":"InvalidExpression","message":"Wait for event If expression failed to compile","stack":"error compiling expression: ERROR: \u003cinput\u003e:1:21: Syntax error: token recognition error at: '= '\n | event.data.userId === async.data.userId\n | ....................^"}}"#
+    );
+    assert_eq!(harness.event_calls.load(Ordering::SeqCst), 1);
+    let run_id = ulid::Ulid::from_bytes(run_bytes).to_string();
+    let pauses: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_pauses WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(pauses, 0);
     harness.close().await;
 }
 

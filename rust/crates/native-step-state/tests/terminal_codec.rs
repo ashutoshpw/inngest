@@ -1,7 +1,7 @@
 //! Primary owner of pure terminal byte/data contracts; no native/SQL effects.
 use native_step_state::{
     operation::{OperationKind, SourceFacts, StorageEnvelopeV1},
-    schedule::ScheduleSourceV1,
+    schedule::{ScheduleBatch, ScheduleBatchEvent, ScheduleSourceV1, prepare},
     terminal::*,
 };
 use serde_json::{Value, json};
@@ -72,8 +72,75 @@ fn terminal_input(i: ProjectionInputV1) -> TerminalInputV1 {
         output: i.output,
         error_json: i.error_json,
         pinned_ids: i.pinned_ids,
+        attempt: 0,
+        group_id: None,
+        history_result: None,
     }
 }
+
+#[test]
+fn terminal_history_result_round_trips_canonically_and_rejects_tampering() {
+    let b = binding();
+    let mut terminal_input_value = terminal_input(input(&literals()[0]));
+    terminal_input_value.status = TerminalStatus::Completed;
+    terminal_input_value.history_result = Some(TerminalHistoryResultV1 {
+        output: String::new(),
+        raw_output: Value::String(r#"[{"op":"RunComplete","data":{"done":true}}]"#.into()),
+    });
+    let terminal = TerminalPayload::new(&b, terminal_input_value).unwrap();
+    let bytes = terminal.as_bytes();
+    let decoded = TerminalPayload::from_bytes(bytes, terminal.digest(), &b).unwrap();
+    assert_eq!(decoded.as_bytes(), bytes);
+    assert_eq!(
+        decoded.payload().history_result,
+        terminal.payload().history_result
+    );
+
+    let mut tampered = bytes.to_vec();
+    let tampered_offset = tampered.len() / 2;
+    tampered[tampered_offset] ^= 1;
+    assert_eq!(
+        TerminalPayload::from_bytes(&tampered, terminal.digest(), &b)
+            .err()
+            .unwrap(),
+        TerminalError::DigestMismatch
+    );
+
+    let mut unknown: Value = serde_json::from_slice(bytes).unwrap();
+    unknown["history_result"]["extra"] = json!(true);
+    let unknown = serde_json::to_vec(&unknown).unwrap();
+    assert_eq!(
+        TerminalPayload::from_bytes(&unknown, &sha(&unknown), &b)
+            .err()
+            .unwrap(),
+        TerminalError::InvalidData
+    );
+
+    let mut missing: Value = serde_json::from_slice(bytes).unwrap();
+    missing["history_result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("raw_output");
+    let missing = serde_json::to_vec(&missing).unwrap();
+    assert_eq!(
+        TerminalPayload::from_bytes(&missing, &sha(&missing), &b)
+            .err()
+            .unwrap(),
+        TerminalError::InvalidData
+    );
+
+    let mut oversized = terminal_input(input(&literals()[0]));
+    oversized.status = TerminalStatus::Completed;
+    oversized.history_result = Some(TerminalHistoryResultV1 {
+        output: "x".repeat(MAX_TERMINAL_HISTORY_RESULT_BYTES + 1),
+        raw_output: Value::Null,
+    });
+    assert_eq!(
+        TerminalPayload::new(&b, oversized).err().unwrap(),
+        TerminalError::InvalidData
+    );
+}
+
 #[test]
 fn actual_go_finalize_reflection_publication_receiver_and_sql_literals() {
     let cases = literals();
@@ -152,6 +219,99 @@ fn independent_canonical_payload_vectors_reload_and_bind_data() {
         assert_eq!(loaded.as_bytes(), expected);
     }
 }
+
+#[test]
+fn optional_attempt_and_group_history_fields_are_canonical_and_replay_stable() {
+    let b = binding();
+    let mut input = terminal_input(input(&literals()[0]));
+    input.attempt = 2;
+    input.group_id = Some("018f76f2-4c61-7b11-8c75-f4305d1cd101".into());
+    let payload = TerminalPayload::new(&b, input.clone()).unwrap();
+    let decoded: Value = serde_json::from_slice(payload.as_bytes()).unwrap();
+    assert_eq!(decoded["attempt"], json!(2));
+    assert_eq!(decoded["group_id"].as_str(), input.group_id.as_deref());
+    let replay = TerminalPayload::from_bytes(payload.as_bytes(), payload.digest(), &b).unwrap();
+    assert_eq!(replay.as_bytes(), payload.as_bytes());
+
+    input.group_id = Some("018F76F2-4C61-7B11-8C75-F4305D1CD101".into());
+    assert_eq!(
+        TerminalPayload::new(&b, input).unwrap_err(),
+        TerminalError::InvalidData,
+        "new history bindings must use canonical lower-case UUID bytes"
+    );
+}
+
+#[test]
+fn batch_terminal_binding_accepts_complete_and_legacy_event_id_vectors() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/terminal-v1/binding.json")).unwrap();
+    let mut source: ScheduleSourceV1 =
+        serde_json::from_str(fixture["source"]["source_payload"].as_str().unwrap()).unwrap();
+    let primary = source.internal_event_id.clone();
+    let extra_one = "01HF7YAT000000000000000004".to_owned();
+    let extra_two = "01HF7YAT000000000000000005".to_owned();
+    let mut duplicate_primary_event = source.event.clone();
+    duplicate_primary_event.id = "external-duplicate-primary".into();
+    let mut extra_one_event = source.event.clone();
+    extra_one_event.id = "external-second".into();
+    let mut extra_two_event = source.event.clone();
+    extra_two_event.id = "external-third".into();
+    source.batch = Some(ScheduleBatch {
+        id: "01HF7YAT000000000000000003".into(),
+        events: vec![
+            ScheduleBatchEvent {
+                internal_event_id: primary.clone(),
+                event: duplicate_primary_event,
+            },
+            ScheduleBatchEvent {
+                internal_event_id: extra_one.clone(),
+                event: extra_one_event,
+            },
+            ScheduleBatchEvent {
+                internal_event_id: extra_two.clone(),
+                event: extra_two_event,
+            },
+        ],
+    });
+    let prepared = prepare(&source, source.scheduled_at_ms).unwrap();
+    let metadata_identifier = prepared.metadata()["id"].clone();
+    let metadata: Value = serde_json::from_str(&metadata_identifier).unwrap();
+    assert_eq!(
+        metadata["eventIDs"],
+        json!([primary.clone(), extra_one.clone(), extra_two.clone()]),
+        "a source event repeated inside a batch should be bound once"
+    );
+
+    let mut facts: SourceFacts = serde_json::from_value(fixture["source"].clone()).unwrap();
+    facts.source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+    facts.source_sha256 = sha(facts.source_payload.as_bytes());
+    TerminalBinding::from_data(facts.clone(), metadata_identifier)
+        .expect("new batch witnesses bind the full ordered source event vector");
+
+    // Older prepared witnesses omit the queue_event_ids marker and carry only
+    // the primary ID. Preserve that exact historical form.
+    let mut legacy_identifier = metadata.clone();
+    legacy_identifier["eventIDs"] = json!([source.internal_event_id.clone()]);
+    TerminalBinding::from_data(
+        facts.clone(),
+        serde_json::to_string(&legacy_identifier).unwrap(),
+    )
+    .expect("marker-absent historical batch witnesses bind their primary ID");
+
+    for event_ids in [
+        json!([extra_one.clone(), primary.clone(), extra_two.clone()]),
+        json!([source.internal_event_id.clone(), extra_one.clone()]),
+    ] {
+        let mut tampered = metadata.clone();
+        tampered["eventIDs"] = event_ids;
+        assert!(
+            TerminalBinding::from_data(facts.clone(), serde_json::to_string(&tampered).unwrap(),)
+                .is_err(),
+            "reordered or partially missing batch IDs must fail closed"
+        );
+    }
+}
+
 #[test]
 fn canonical_unknown_fields_tampering_and_fixed_source_identifier_refuse() {
     let b = binding();

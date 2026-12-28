@@ -190,6 +190,8 @@ impl EffectDispatcher {
                     return Err(DispatchError::Closed);
                 }
                 let authority = state.http_authority(authority.owner).await?;
+                let history_fields = authority.owner.native.history_item_fields();
+                let (attempt, group_id) = history_fields.ok_or(DispatchError::Invariant)?;
                 let now = state.time().await?;
                 let text = format!(
                     "{}Z",
@@ -243,10 +245,15 @@ impl EffectDispatcher {
                             output: terminal_output(output)?,
                             error_json: None,
                             pinned_ids: pins,
+                            attempt,
+                            group_id: group_id.clone(),
+                            history_result: None,
                         },
                     )
                     .map_err(|_| DispatchError::Invariant)?,
-                    RunEnd::Failed(message) => generic_failure(&binding, now, text, pins, message)?,
+                    RunEnd::Failed(message) => {
+                        generic_failure(&binding, now, text, pins, message, attempt, group_id.clone())?
+                    }
                     RunEnd::Cancelled => TerminalPayload::new(
                         &binding,
                         TerminalInputV1 {
@@ -256,6 +263,9 @@ impl EffectDispatcher {
                             output: TerminalOutputV1::Absent,
                             error_json: None,
                             pinned_ids: pins,
+                            attempt: 0,
+                            group_id: Some(uuid::Uuid::new_v4().to_string()),
+                            history_result: None,
                         },
                     )
                     .map_err(|_| DispatchError::Invariant)?,
@@ -274,6 +284,9 @@ impl EffectDispatcher {
                             output,
                             error_json: Some(error_json),
                             pinned_ids: pins.clone(),
+                            attempt,
+                            group_id: group_id.clone(),
+                            history_result: None,
                         },
                     ) {
                         Ok(terminal) => terminal,
@@ -281,7 +294,15 @@ impl EffectDispatcher {
                             eprintln!(
                                 "inngest-service: SDK error not representable ({e:?}); storing {fallback:?}"
                             );
-                            generic_failure(&binding, now, text, pins, fallback)?
+                            generic_failure(
+                                &binding,
+                                now,
+                                text,
+                                pins,
+                                fallback,
+                                attempt,
+                                group_id.clone(),
+                            )?
                         }
                     },
                 };
@@ -676,6 +697,8 @@ fn generic_failure(
     finished_at: String,
     pins: Vec<PinnedEventIdentityV1>,
     message: String,
+    attempt: i64,
+    group_id: Option<String>,
 ) -> Result<TerminalPayload, DispatchError> {
     // Plain object-of-strings error_json: the untyped projection admits only
     // string fields.
@@ -703,6 +726,9 @@ fn generic_failure(
             output: TerminalOutputV1::Text(message),
             error_json: Some(error_json),
             pinned_ids: pins,
+            attempt,
+            group_id,
+            history_result: None,
         },
     )
     .map_err(|_| DispatchError::Invariant)

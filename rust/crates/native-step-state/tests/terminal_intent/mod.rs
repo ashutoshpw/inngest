@@ -24,6 +24,9 @@ fn payload(
                 external_id: "01HF7YATZ8000000000000001A".into(),
                 internal_id: "01HF7YATZ8000000000000001B".into(),
             }],
+            attempt: 0,
+            group_id: None,
+            history_result: None,
         },
     )
     .unwrap()
@@ -469,6 +472,9 @@ fn t1_reload_and_factory_refuse_changed_source_digest_finish_and_capture() {
                         internal_id: e.internal_id.clone(),
                     })
                     .collect(),
+                attempt: data.payload().attempt,
+                group_id: data.payload().group_id.clone(),
+                history_result: None,
             },
         )
         .unwrap();
@@ -804,6 +810,9 @@ fn typed_error_payload_survives_native_catalog_finalizing_cleanup_and_nested_bud
                             internal_id: e.internal_id.clone(),
                         })
                         .collect(),
+                    attempt: old.payload().attempt,
+                    group_id: old.payload().group_id.clone(),
+                    history_result: None,
                 },
                 &error,
             )

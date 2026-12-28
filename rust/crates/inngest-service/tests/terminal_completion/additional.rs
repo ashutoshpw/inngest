@@ -274,6 +274,13 @@ async fn legacy_and_fresh_unsealed_receipts_block_unrelated_mutations_at_admissi
                 .await
                 .unwrap();
         }
+        sqlx::raw_sql(
+            "CREATE TABLE goose_db_version (id INTEGER PRIMARY KEY AUTOINCREMENT, version_id INTEGER NOT NULL, is_applied INTEGER NOT NULL, tstamp TIMESTAMP DEFAULT (datetime('now')));\
+             INSERT INTO goose_db_version(version_id,is_applied) VALUES(0,1),(1,1),(2,1),(3,1),(4,1),(5,1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         for source in [
             include_str!("../../native_migrations/000001_event_outbox.sql"),
             include_str!("../../native_migrations/000002_function_event_dedupe.sql"),
@@ -282,6 +289,13 @@ async fn legacy_and_fresh_unsealed_receipts_block_unrelated_mutations_at_admissi
         ] {
             sqlx::raw_sql(source).execute(&pool).await.unwrap();
         }
+        sqlx::raw_sql(
+            "CREATE TABLE native_schema_version (version INTEGER PRIMARY KEY NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);\
+             INSERT INTO native_schema_version(version) VALUES(1),(2),(3),(4)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         if mode == "legacy" {
             sqlx::query("INSERT INTO native_finalizations(run_id,payload,reconciled_at) VALUES(?, '{}', '2026-10-28 00:00:00')")
                 .bind([1u8; 16].as_slice())
@@ -289,18 +303,46 @@ async fn legacy_and_fresh_unsealed_receipts_block_unrelated_mutations_at_admissi
                 .await
                 .unwrap();
         }
-        sqlx::raw_sql(include_str!(
-            "../../native_migrations/000005_terminal_retention.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        if mode == "unsealed" {
-            sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?, '{}')")
-                .bind([1u8; 16].as_slice())
+        for (version, source) in [
+            include_str!("../../native_migrations/000005_terminal_retention.sql"),
+            include_str!("../../native_migrations/000006_runtime_accounting.sql"),
+            include_str!("../../native_migrations/000007_pauses.sql"),
+            include_str!("../../native_migrations/000008_invoke_pauses.sql"),
+            include_str!("../../native_migrations/000009_cancellations.sql"),
+            include_str!("../../native_migrations/000010_gcra.sql"),
+            include_str!("../../native_migrations/000011_cron.sql"),
+            include_str!("../../native_migrations/000012_signal_pauses.sql"),
+            include_str!("../../native_migrations/000013_run_timeouts.sql"),
+            include_str!("../../native_migrations/000014_singletons.sql"),
+            include_str!("../../native_migrations/000015_debounces.sql"),
+            include_str!("../../native_migrations/000016_batches.sql"),
+            include_str!("../../native_migrations/000017_large_state_operations.sql"),
+            include_str!("../../native_migrations/000018_direct_run_owners.sql"),
+            include_str!("../../native_migrations/000019_direct_resume_receipts.sql"),
+            include_str!("../../native_migrations/000020_service_session_ownership.sql"),
+            include_str!("../../native_migrations/000021_pristine_legacy_owner_cleanup.sql"),
+            include_str!("../../native_migrations/000022_direct_trace_receipts.sql"),
+            include_str!("../../native_migrations/000023_native_outbox_lookup_indexes.sql"),
+            include_str!("../../native_migrations/000024_history_store_idempotency.sql"),
+            include_str!("../../native_migrations/000025_terminal_payload_history_binding.sql"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let version = i64::try_from(version + 5).unwrap();
+            sqlx::raw_sql(source).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO native_schema_version(version) VALUES(?)")
+                .bind(version)
                 .execute(&pool)
                 .await
                 .unwrap();
+            if version == 5 && mode == "unsealed" {
+                sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?, '{}')")
+                    .bind([1u8; 16].as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
         }
         let d = EffectDispatcher::connect(pool.clone(), &store.config)
             .await

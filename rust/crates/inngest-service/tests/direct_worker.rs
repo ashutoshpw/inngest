@@ -14,7 +14,8 @@ use inngest_service::{
     direct_worker::{DirectRequestAdapter, DirectRunOutcome},
     executor::{Executor, direct_cancel},
     schedule_dispatch::{
-        direct::DirectScheduleConsumer, effect_dispatch::direct_terminal::DirectTerminalFinalizer,
+        direct::DirectScheduleConsumer,
+        effect_dispatch::direct_terminal::{DirectTerminalEnd, DirectTerminalFinalizer},
     },
 };
 use native_step_state::{
@@ -24,6 +25,7 @@ use native_step_state::{
     queue_store::{QueueKeys, QueueStore},
     run_state::{RunStateKeys, RunStateStore},
     schedule::{ScheduleClient, ScheduleSourceV1},
+    terminal::{TerminalHistoryResultV1, TerminalOutputV1},
 };
 use redis::{
     Cmd, Pipeline, RedisFuture, Value as RedisValue,
@@ -248,6 +250,36 @@ async fn discovery_sdk(
         r#"[{"op":"DiscoveryRequest"}]"#
     } else {
         r#"[{"op":"RunComplete","data":{"done":true}}]"#
+    };
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
+#[derive(Clone)]
+struct PlannedStepState {
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn planned_step_sdk(
+    State(state): State<PlannedStepState>,
+    body: Bytes,
+) -> Response<axum::body::Body> {
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    let index = {
+        let mut requests = state.requests.lock().unwrap();
+        let index = requests.len();
+        requests.push(request);
+        index
+    };
+    let body = match index {
+        0 => r#"[{"op":"StepPlanned","id":"child-step","name":"child step"}]"#,
+        1 => r#"[{"op":"StepRun","id":"child-step","name":"child step","data":{"ok":true}}]"#,
+        _ => r#"[{"op":"RunComplete","data":{"done":true}}]"#,
     };
     Response::builder()
         .status(StatusCode::PARTIAL_CONTENT)
@@ -532,7 +564,7 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
     .await;
     let (_store, db, source, executor, queue) = scheduled_run(address, 1).await;
     let adapter = adapter(&db, executor.clone());
-    let (finished_tx, finished_rx) = oneshot::channel();
+    let (finished_tx, finished_rx) = oneshot::channel::<Option<TerminalHistoryResultV1>>();
     let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
     let run = move |info, item| {
         let adapter = adapter.clone();
@@ -540,9 +572,9 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
         async move {
             match adapter.handle(info, item).await? {
                 DirectRunOutcome::Continued => Ok(()),
-                DirectRunOutcome::Completed { .. } => {
+                DirectRunOutcome::Completed { history_result, .. } => {
                     if let Some(sender) = finished_tx.lock().unwrap().take() {
-                        let _ = sender.send(());
+                        let _ = sender.send(history_result);
                     }
                     Ok(())
                 }
@@ -558,10 +590,16 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
     let consumer = tokio::spawn(consume(queue, options(), run, async move {
         let _ = shutdown_rx.await;
     }));
-    tokio::time::timeout(Duration::from_secs(8), finished_rx)
+    let history_result = tokio::time::timeout(Duration::from_secs(8), finished_rx)
         .await
         .expect("SDK request did not complete after retry")
         .unwrap();
+    let history_result = history_result.expect("206 RunComplete lost its Go history output");
+    assert_eq!(history_result.output, "");
+    assert_eq!(
+        history_result.raw_output,
+        serde_json::Value::String(r#"[{"op":"RunComplete","data":{"done":true}}]"#.into())
+    );
     shutdown_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(4), consumer)
         .await
@@ -603,7 +641,7 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
 }
 
 #[tokio::test]
-async fn direct_discovery_request_schedules_a_second_sdk_dispatch() {
+async fn direct_discovery_history_write_failure_does_not_repeat_accepted_sdk_calls() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let (address, server) = serve(
         Router::new()
@@ -613,17 +651,45 @@ async fn direct_discovery_request_schedules_a_second_sdk_dispatch() {
             }),
     )
     .await;
-    let (_store, db, source, executor, queue) = scheduled_run(address, 0).await;
+    let (store, db, source, executor, queue) = scheduled_run(address, 0).await;
     let adapter = adapter(&db, executor);
+    let finalizer = Arc::new(DirectTerminalFinalizer::new(
+        db.pool.clone(),
+        store.connection().await,
+    ));
+    sqlx::query(
+        "CREATE TRIGGER reject_step_completed_history BEFORE INSERT ON history\n         WHEN NEW.type = 'StepCompleted' BEGIN SELECT RAISE(ABORT, 'injected history failure'); END",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let (completed_tx, completed_rx) = oneshot::channel();
     let completed_tx = Arc::new(Mutex::new(Some(completed_tx)));
-    let run = move |info, item| {
+    let run = move |info: native_step_state::queue_consumer::RunInfo,
+                    item: native_step_state::queue_item::Item| {
         let adapter = adapter.clone();
+        let finalizer = finalizer.clone();
         let completed_tx = completed_tx.clone();
         async move {
-            match adapter.handle(info, item).await? {
+            match adapter.handle(info.clone(), item.clone()).await? {
                 DirectRunOutcome::Continued | DirectRunOutcome::NoRequest => Ok(()),
-                DirectRunOutcome::Completed { .. } => {
+                DirectRunOutcome::Completed { output, .. } => {
+                    let output = match output {
+                        sdk_transport::sdk_response::ParsedOutput::Empty => TerminalOutputV1::Empty,
+                        sdk_transport::sdk_response::ParsedOutput::Object(json) => {
+                            TerminalOutputV1::Object(String::from_utf8_lossy(&json).into_owned())
+                        }
+                        sdk_transport::sdk_response::ParsedOutput::RawJson(json) => {
+                            TerminalOutputV1::RawJson(String::from_utf8_lossy(&json).into_owned())
+                        }
+                        sdk_transport::sdk_response::ParsedOutput::Text(text) => {
+                            TerminalOutputV1::Text(text)
+                        }
+                    };
+                    finalizer
+                        .finish_claimed(&info, &item, DirectTerminalEnd::Completed(output))
+                        .await
+                        .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
                     if let Some(sender) = completed_tx.lock().unwrap().take() {
                         let _ = sender.send(());
                     }
@@ -658,6 +724,34 @@ async fn direct_discovery_request_schedules_a_second_sdk_dispatch() {
         assert_eq!(requests[1]["ctx"]["run_id"], source.identity.run_id);
     }
 
+    let run_bytes = ulid(&source.identity.run_id);
+    let lifecycle_counts: Vec<(String, i64)> =
+        sqlx::query_as("SELECT type, count(*) FROM history WHERE run_id = ? GROUP BY type")
+            .bind(run_bytes.as_slice())
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let count = |kind: &str| {
+        lifecycle_counts
+            .iter()
+            .find(|(actual, _)| actual == kind)
+            .map_or(0, |(_, count)| *count)
+    };
+    assert_eq!(count("FunctionStarted"), 1);
+    assert_eq!(count("StepStarted"), 2);
+    assert_eq!(count("StepCompleted"), 0);
+    assert_eq!(count("FunctionCompleted"), 1);
+    let idempotency_keys: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT idempotency_key FROM history WHERE run_id = ?")
+            .bind(run_bytes.as_slice())
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(idempotency_keys.len(), 1);
+    assert!(
+        !idempotency_keys[0].ends_with(':'),
+        "V1 queue fields lost the run idempotency key"
+    );
     let parents: Vec<(String, Option<String>)> = sqlx::query_as(
         r#"SELECT span_id, json_extract(attributes, '$."group.id"')
            FROM spans WHERE run_id = ? AND name = 'executor.step.discovery'
@@ -701,6 +795,125 @@ async fn direct_discovery_request_schedules_a_second_sdk_dispatch() {
         executions
             .iter()
             .any(|execution| execution.2.as_deref() == Some(r#"{"data":{"done":true}}"#))
+    );
+}
+
+#[tokio::test]
+async fn direct_step_planned_writes_scheduled_history_and_finishes() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (address, server) = serve(
+        Router::new()
+            .route("/serve", post(planned_step_sdk))
+            .with_state(PlannedStepState {
+                requests: requests.clone(),
+            }),
+    )
+    .await;
+    let (store, db, source, executor, queue) = scheduled_run(address, 0).await;
+    let adapter = adapter(&db, executor);
+    let finalizer = Arc::new(DirectTerminalFinalizer::new(
+        db.pool.clone(),
+        store.connection().await,
+    ));
+    let (completed_tx, completed_rx) = oneshot::channel();
+    let completed_tx = Arc::new(Mutex::new(Some(completed_tx)));
+    let run = move |info: native_step_state::queue_consumer::RunInfo,
+                    item: native_step_state::queue_item::Item| {
+        let adapter = adapter.clone();
+        let finalizer = finalizer.clone();
+        let completed_tx = completed_tx.clone();
+        async move {
+            match adapter.handle(info.clone(), item.clone()).await? {
+                DirectRunOutcome::Continued | DirectRunOutcome::NoRequest => Ok(()),
+                DirectRunOutcome::Completed { output, .. } => {
+                    let output = match output {
+                        sdk_transport::sdk_response::ParsedOutput::Empty => TerminalOutputV1::Empty,
+                        sdk_transport::sdk_response::ParsedOutput::Object(json) => {
+                            TerminalOutputV1::Object(String::from_utf8_lossy(&json).into_owned())
+                        }
+                        sdk_transport::sdk_response::ParsedOutput::RawJson(json) => {
+                            TerminalOutputV1::RawJson(String::from_utf8_lossy(&json).into_owned())
+                        }
+                        sdk_transport::sdk_response::ParsedOutput::Text(text) => {
+                            TerminalOutputV1::Text(text)
+                        }
+                    };
+                    finalizer
+                        .finish_claimed(&info, &item, DirectTerminalEnd::Completed(output))
+                        .await
+                        .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+                    if let Some(sender) = completed_tx.lock().unwrap().take() {
+                        let _ = sender.send(());
+                    }
+                    Ok(())
+                }
+                DirectRunOutcome::Cancelled | DirectRunOutcome::Failed { .. } => Err(
+                    RunError::new(Retry::Never, "StepPlanned flow ended unexpectedly"),
+                ),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue, options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(8), completed_rx)
+        .await
+        .expect("StepPlanned flow did not finish")
+        .unwrap();
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    let run_bytes = ulid(&source.identity.run_id);
+    let scheduled: (String, String, i64, String) = sqlx::query_as(
+        "SELECT step_id, step_name, attempt, group_id FROM history WHERE run_id = ? AND type = 'StepScheduled'",
+    )
+    .bind(run_bytes.as_slice())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(scheduled.0, source.function.step_id);
+    assert_eq!(scheduled.1, "child step");
+    assert_eq!(scheduled.2, 0);
+    assert!(!scheduled.3.is_empty());
+
+    let lifecycle_counts: Vec<(String, i64)> =
+        sqlx::query_as("SELECT type, count(*) FROM history WHERE run_id = ? GROUP BY type")
+            .bind(run_bytes.as_slice())
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let count = |kind: &str| {
+        lifecycle_counts
+            .iter()
+            .find(|(actual, _)| actual == kind)
+            .map_or(0, |(_, count)| *count)
+    };
+    assert_eq!(count("FunctionStarted"), 1);
+    assert_eq!(count("StepStarted"), 3);
+    assert_eq!(count("StepCompleted"), 3);
+    assert_eq!(count("FunctionCompleted"), 1);
+    let terminal_payload: String =
+        sqlx::query_scalar("SELECT payload FROM native_finalizations WHERE run_id = ?")
+            .bind(run_bytes.as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let terminal_payload: Value = serde_json::from_str(&terminal_payload).unwrap();
+    assert_eq!(terminal_payload["attempt"].as_i64().unwrap_or(0), 0);
+    assert!(
+        uuid::Uuid::parse_str(
+            terminal_payload["group_id"]
+                .as_str()
+                .expect("terminal history group ID was not retained")
+        )
+        .is_ok()
     );
 }
 

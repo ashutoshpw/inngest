@@ -1577,6 +1577,27 @@ fn a_batch_run_stores_every_event_and_is_keyed_by_its_batch() {
         queued["data"]["identifier"]["eventIDs"]
     );
 
+    // Exercise the real Valkey preflight as well as preparation. The Lua
+    // validator must bind every event ID in a current batch witness to the
+    // retained source before writing the queue item.
+    let store = Store::new();
+    let mut connection = store.connection();
+    let mut client = store.client();
+    let mut policy = store.policy();
+    let claim = envelope(&mut client);
+    assert_eq!(
+        client.apply(&batched, &claim, &mut policy),
+        ScheduleOutcome::Applied
+    );
+    let stored_item: String = connection
+        .hget(batched.queue_keys()[0].as_str(), batched.item_id())
+        .unwrap();
+    let stored_item: Value = serde_json::from_str(&stored_item).unwrap();
+    assert_eq!(
+        stored_item["data"]["identifier"]["eventIDs"],
+        json!([value["internal_event_id"], "01HF7YAT000000000000000004"])
+    );
+
     let events: Vec<Value> = serde_json::from_str(batched.events()).unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["name"], "test/schedule");

@@ -117,6 +117,11 @@ pub struct QueueCandidate {
     pub(crate) item_id: String,
     pub(crate) kind: String,
     pub(crate) scan_time_ms: i64,
+    /// Attempt/group data copied from the exact item snapshot when a lease is
+    /// confirmed. Kept separately because owner operations intentionally drop
+    /// `raw`, which is only a pre-lease CAS witness and must never be reused.
+    pub(crate) history_attempt: Option<i64>,
+    pub(crate) history_group_id: Option<String>,
 }
 impl QueueCandidate {
     pub fn function_id(&self) -> &str {
@@ -151,6 +156,14 @@ impl OwnerLease {
     }
     pub fn item_id(&self) -> &str {
         &self.candidate.item_id
+    }
+    /// Validated attempt/group facts from the exact leased queue snapshot.
+    /// The raw item can include user event data, so it is not exposed here.
+    pub fn history_item_fields(&self) -> Option<(i64, Option<String>)> {
+        Some((
+            self.candidate.history_attempt?,
+            self.candidate.history_group_id.clone(),
+        ))
     }
     pub fn run_id(&self) -> &str {
         &self.candidate.identity.run_id
@@ -652,6 +665,8 @@ impl PreparedQueueOperation {
             item_id: operation.item_id.clone(),
             kind: operation.item_kind.clone(),
             scan_time_ms: 0,
+            history_attempt: None,
+            history_group_id: None,
         };
         let mut expected_keys = keys(&candidate);
         if let Some(c) = &operation.continuation {
@@ -776,6 +791,17 @@ impl PreparedQueueOperation {
             return None;
         }
         let mut candidate = self.candidate.clone();
+        if candidate.history_attempt.is_none() {
+            let item: crate::queue_item::QueueItem =
+                serde_json::from_str(candidate.raw_item()).ok()?;
+            if item.id != candidate.item_id || item.data.attempt < 0 {
+                return None;
+            }
+            candidate.history_attempt = Some(item.data.attempt);
+            candidate.history_group_id = uuid::Uuid::parse_str(&item.data.group_id)
+                .ok()
+                .map(|group| group.to_string());
+        }
         candidate.state = result.state.clone();
         // Future owner operations verify the actual current item's tuple in Lua;
         // they do not reuse a pre-lease raw-item CAS from discovery.
@@ -1987,6 +2013,8 @@ fn decode_candidate(
         item_id: item_id.into(),
         kind,
         scan_time_ms,
+        history_attempt: None,
+        history_group_id: None,
     }))
 }
 

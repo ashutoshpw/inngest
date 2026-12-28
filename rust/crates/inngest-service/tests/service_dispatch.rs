@@ -3,22 +3,10 @@
 use axum::{Router, http::HeaderMap, routing::post};
 use inngest_service::{
     Config, ServiceSession, ShutdownContext, ValkeyConfig,
-    executor::{
-        Executor,
-        invoke_direct::{
-            InvokeCompletionBridge, SqliteInvokeCompletionBridge, SqliteInvokePublisher,
-        },
-    },
+    executor::invoke_direct::{InvokeCompletionBridge, SqliteInvokeCompletionBridge},
 };
-use native_step_state::{
-    pause_store::{PauseKeys, PauseStore},
-    queue_item::Item,
-    queue_store::{QueueKeys, QueueStore},
-    run_state::{CreateState, Identifier, RunStateKeys, RunStateStore},
-    schedule::ScheduleSourceV1,
-};
-use sdk_transport::sdk_http::{AddressPolicy, SdkHttpResponse};
-use sdk_transport::sdk_response::{self, SdkDisposition};
+use native_step_state::schedule::ScheduleSourceV1;
+use sdk_transport::sdk_http::AddressPolicy;
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::{
@@ -31,6 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Notify,
 };
 mod support;
 use support::Store;
@@ -439,6 +428,34 @@ impl Harness {
         retry_interval_seconds: Option<u64>,
         extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
     ) -> Self {
+        Self::start_custom_kind_with_retry_interval_mode(
+            stub,
+            retries,
+            backoff_divisor,
+            workers,
+            options,
+            trigger_data,
+            server_kind,
+            retry_interval_seconds,
+            false,
+            extra,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_custom_kind_with_retry_interval_mode(
+        stub: Router,
+        retries: Option<i64>,
+        backoff_divisor: u32,
+        workers: usize,
+        options: serde_json::Value,
+        trigger_data: serde_json::Value,
+        server_kind: inngest_service::ServerKind,
+        retry_interval_seconds: Option<u64>,
+        direct: bool,
+        extra: impl FnOnce(std::net::SocketAddr) -> Vec<serde_json::Value>,
+    ) -> Self {
         let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sdk_addr = sdk_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(sdk_listener, stub).await.unwrap() });
@@ -463,7 +480,12 @@ impl Harness {
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut session = ServiceSession::new(ShutdownContext::new());
+        let context = ShutdownContext::new();
+        let mut session = if direct {
+            ServiceSession::new_direct(context)
+        } else {
+            ServiceSession::new(context)
+        };
         assert!(
             session
                 .initialize(&config, std::future::pending())
@@ -1571,7 +1593,27 @@ async fn assert_step_trace_outputs(harness: &Harness, expected: &[(&str, &str)])
     let children = trace["childrenSpans"]
         .as_array()
         .expect("run trace contains child spans");
-    assert_eq!(children.len(), expected.len());
+    let finalization = children
+        .iter()
+        .find(|child| child["name"] == "Finalization")
+        .unwrap_or_else(|| panic!("run trace has no finalization span: {children:?}"));
+    assert_eq!(finalization["status"], "COMPLETED");
+    assert_eq!(children.len(), expected.len() + 1, "{children:?}");
+    let finalization_output_id = finalization["outputID"]
+        .as_str()
+        .expect("completed finalization has an output ID");
+    let finalization_output = graphql_data(
+        harness.addr,
+        format!("{{ runTraceSpanOutputByID(outputID: \"{finalization_output_id}\") {{ data }} }}"),
+    )
+    .await;
+    let encoded = finalization_output["runTraceSpanOutputByID"]["data"]
+        .as_str()
+        .expect("finalization output data is the stored JSON string");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(encoded).unwrap(),
+        json!({"done":true})
+    );
     for (step_id, step_output) in expected {
         let child = children
             .iter()
@@ -2138,52 +2180,88 @@ async fn failing_sibling_fails_the_run_once_and_late_siblings_do_nothing() {
 type InvokeCalls = Arc<std::sync::Mutex<Vec<(String, u128, serde_json::Value)>>>;
 type Reply = Arc<dyn Fn(&str, usize) -> StubReply + Send + Sync>;
 
+#[derive(Clone)]
+struct InvokeCallGate {
+    call_index: usize,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl InvokeCallGate {
+    fn new(call_index: usize) -> Self {
+        Self {
+            call_index,
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }
+    }
+}
+
 /// "/serve" is the invoking function, "/child" the invoked one. Each is
 /// answered by its closure with (stepId, index of the call to that path).
 fn invoke_stub(calls: InvokeCalls, parent: Reply, child: Reply) -> Router {
+    invoke_stub_with_call_gates(calls, parent, child, None, None)
+}
+
+fn invoke_stub_with_call_gates(
+    calls: InvokeCalls,
+    parent: Reply,
+    child: Reply,
+    parent_gate: Option<InvokeCallGate>,
+    child_gate: Option<InvokeCallGate>,
+) -> Router {
     use axum::response::IntoResponse;
-    let route = |path: &'static str, reply: Reply, calls: InvokeCalls| {
-        post(
-            move |axum::extract::RawQuery(query): axum::extract::RawQuery,
-                  body: axum::body::Bytes| {
-                let (calls, reply) = (calls.clone(), reply.clone());
-                async move {
-                    let step_id = query
-                        .unwrap_or_default()
-                        .split('&')
-                        .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
-                        .unwrap_or_default();
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis();
-                    let index = {
-                        let mut calls = calls.lock().unwrap();
-                        let index = calls.iter().filter(|c| c.0.starts_with(path)).count();
-                        calls.push((
-                            format!("{path}:{step_id}"),
-                            now,
-                            serde_json::from_slice(&body).unwrap(),
-                        ));
-                        index
-                    };
-                    let (status, no_retry, text) = reply(&step_id, index);
-                    let mut response =
-                        (axum::http::StatusCode::from_u16(status).unwrap(), text).into_response();
-                    let headers = response.headers_mut();
-                    headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
-                    headers.insert("x-inngest-req-version", "2".parse().unwrap());
-                    if no_retry {
-                        headers.insert("x-inngest-no-retry", "true".parse().unwrap());
+    let route =
+        |path: &'static str, reply: Reply, calls: InvokeCalls, gate: Option<InvokeCallGate>| {
+            post(
+                move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                      body: axum::body::Bytes| {
+                    let (calls, reply, gate) = (calls.clone(), reply.clone(), gate.clone());
+                    async move {
+                        let step_id = query
+                            .unwrap_or_default()
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
+                            .unwrap_or_default();
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis();
+                        let index = {
+                            let mut calls = calls.lock().unwrap();
+                            let index = calls.iter().filter(|c| c.0.starts_with(path)).count();
+                            calls.push((
+                                format!("{path}:{step_id}"),
+                                now,
+                                serde_json::from_slice(&body).unwrap(),
+                            ));
+                            index
+                        };
+                        if let Some(gate) = gate.filter(|gate| index == gate.call_index) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        let (status, no_retry, text) = reply(&step_id, index);
+                        let mut response =
+                            (axum::http::StatusCode::from_u16(status).unwrap(), text)
+                                .into_response();
+                        let headers = response.headers_mut();
+                        headers.insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                        headers.insert("x-inngest-req-version", "2".parse().unwrap());
+                        if no_retry {
+                            headers.insert("x-inngest-no-retry", "true".parse().unwrap());
+                        }
+                        response
                     }
-                    response
-                }
-            },
-        )
-    };
+                },
+            )
+        };
     Router::new()
-        .route("/serve", route("/serve", parent, calls.clone()))
-        .route("/child", route("/child", child, calls))
+        .route(
+            "/serve",
+            route("/serve", parent, calls.clone(), parent_gate),
+        )
+        .route("/child", route("/child", child, calls, child_gate))
 }
 
 /// The opcode the TS SDK sends for `step.invoke("inv", {function, data, timeout})`.
@@ -2214,6 +2292,26 @@ impl Harness {
                 "triggers":[{"event":"svc/child"}],
                 "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk}/child")}}}})]
         })
+        .await
+    }
+
+    async fn start_direct_invoke(stub: Router, child_retries: i64) -> Self {
+        Self::start_custom_kind_with_retry_interval_mode(
+            stub,
+            None,
+            1,
+            5,
+            json!({}),
+            json!({}),
+            inngest_service::ServerKind::Cloud,
+            None,
+            true,
+            move |sdk| {
+                vec![json!({"id":"svc-child", "name":"Svc Child", "retries": child_retries,
+                    "triggers":[{"event":"svc/child"}],
+                    "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk}/child")}}}})]
+            },
+        )
         .await
     }
 
@@ -2303,46 +2401,28 @@ async fn invoke_resumes_the_step_with_the_invoked_run_result() {
 #[tokio::test]
 async fn direct_invoke_bridge_resumes_from_a_real_child_finish_event() {
     let calls: InvokeCalls = Default::default();
-    let parent: Reply = Arc::new(|_, _| (200, false, r#"{"done":true}"#.to_owned()));
     let child: Reply = Arc::new(|_, _| (200, false, r#"{"child":4}"#.to_owned()));
-    let stub = invoke_stub(calls, parent, child);
-    let harness = Harness::start_custom(
-        stub,
-        None,
-        1,
-        1,
-        json!({}),
-        serde_json::Value::Null,
-        move |sdk| {
-            vec![json!({"id":"svc-child", "name":"Svc Child",
-                "triggers":[{"event":"svc/child"}],
-                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk}/child")}}}})]
-        },
-    )
-    .await;
+    let parent_gate = InvokeCallGate::new(1);
+    let child_gate = InvokeCallGate::new(0);
+    let stub = invoke_stub_with_call_gates(
+        calls.clone(),
+        invoker(invoke_opcode("svc-child", "30s")),
+        child,
+        Some(parent_gate.clone()),
+        Some(child_gate.clone()),
+    );
+    let harness = Harness::start_direct_invoke(stub, 0).await;
+    let run_id = harness.run_id.clone();
+    let child_run = harness.child_run().await;
+    if tokio::time::timeout(Duration::from_secs(5), child_gate.entered.notified())
+        .await
+        .is_err()
+    {
+        child_gate.release.notify_one();
+        parent_gate.release.notify_one();
+        panic!("invoked child did not reach its SDK barrier");
+    }
 
-    let connection = harness._store.connection().await;
-    let executor = Executor {
-        state: RunStateStore::new(
-            connection.clone(),
-            RunStateKeys {
-                prefix: "direct-invoke-parent".into(),
-                sharded: true,
-            },
-        ),
-        queue: QueueStore::new(
-            connection.clone(),
-            QueueKeys {
-                prefix: "direct-invoke-parent-queue".into(),
-            },
-        ),
-        pauses: PauseStore::new(
-            connection.clone(),
-            PauseKeys::new("direct-invoke-parent-pause"),
-        ),
-    };
-    let run_id = harness.trigger("direct-parent").await;
-    harness.wait_run_status(&run_id, "completed").await;
     let (account_id, env_id): (String, String) = sqlx::query_as(
         "SELECT account_id, workspace_id FROM native_outbox
          WHERE kind = 'schedule_run'
@@ -2352,114 +2432,63 @@ async fn direct_invoke_bridge_resumes_from_a_real_child_finish_event() {
     .fetch_one(&harness.pool)
     .await
     .unwrap();
-    let (function_id, app_id): (String, String) = sqlx::query_as(
-        "SELECT functions.id, functions.app_id
-         FROM functions JOIN apps ON apps.id = functions.app_id
-         WHERE functions.slug = 'svc-function'",
+    let correlation_id = format!("{run_id}.inv");
+    let waiting_trace: Option<(String, String)> = sqlx::query_as(
+        "SELECT status, attributes FROM spans
+         WHERE run_id = ? AND json_extract(attributes, '$.\"step.op\"') = 'InvokeFunction'",
     )
-    .fetch_one(&harness.pool)
+    .bind(&run_id)
+    .fetch_optional(&harness.pool)
     .await
     .unwrap();
-    let event_id = ulid::Ulid::new().to_string();
-    let identifier = Identifier {
-        run_id: run_id.clone(),
-        function_id: function_id.clone(),
-        function_version: 1,
-        account_id: account_id.clone(),
-        env_id: env_id.clone(),
-        app_id,
-        event_ids: vec![event_id],
-        ..Identifier::default()
-    };
-    executor
-        .state
-        .create(CreateState {
-            identifier: identifier.clone(),
-            events: vec![br#"{"name":"svc/direct"}"#.to_vec()],
-            ..CreateState::default()
-        })
-        .await
-        .unwrap();
-    let item = Item {
-        job_id: Some(format!("start-{run_id}")),
-        kind: "start".into(),
-        identifier,
-        payload: Some(
-            serde_json::value::to_raw_value(
-                &json!({"edge": {"incoming": "$trigger", "outgoing": "$trigger"}}),
-            )
-            .unwrap(),
-        ),
-        ..Item::default()
-    };
-    let run = executor.prepare(item, "step", 4).await.unwrap().unwrap();
-    let response = sdk_response::decode(SdkHttpResponse {
-        status: 206,
-        body: invoke_opcode("svc-child", "30s").into_bytes(),
-        sdk_version: None,
-        request_version: 2,
-        is_sdk: true,
-        no_retry: false,
-        retry_after: None,
-        retry_at_ms: None,
-        content_type: None,
-    })
-    .unwrap();
-    let opcode = match response.disposition {
-        SdkDisposition::InvokeFunction(opcode) => opcode,
-        other => panic!("expected direct invoke opcode, got {other:?}"),
-    };
-    let publisher = SqliteInvokePublisher::new(harness.pool.clone());
-    assert_eq!(
-        executor
-            .handle_response_with_invoke_publisher(
-                &run,
-                inngest_service::executor::Reply {
-                    ops: std::slice::from_ref(&opcode),
-                    request_version: 2,
-                    no_retry: false,
-                    retry_at_ms: None,
-                },
-                &publisher,
-            )
-            .await
-            .unwrap(),
-        inngest_service::executor::Handled::Continued
-    );
+    child_gate.release.notify_one();
+    let (waiting_status, waiting_attributes) =
+        waiting_trace.expect("direct invoke trace exists while child response is held");
+    assert_eq!(waiting_status, "Invoking");
+    let waiting_attributes: serde_json::Value = serde_json::from_str(&waiting_attributes).unwrap();
+    assert_eq!(waiting_attributes["step.wait.expired"], false);
 
-    let child_run = harness.child_run().await;
     harness.wait_run_status(&child_run, "completed").await;
-    let correlation_id = format!("{run_id}.inv");
-    let bridge = SqliteInvokeCompletionBridge::new(harness.pool.clone());
-    let persisted = bridge
-        .find_completion(&account_id, &env_id, &correlation_id)
+    if tokio::time::timeout(Duration::from_secs(5), parent_gate.entered.notified())
         .await
+        .is_err()
+    {
+        parent_gate.release.notify_one();
+        panic!("parent replay did not reach its SDK barrier after child completion");
+    }
+
+    let bridge = SqliteInvokeCompletionBridge::new(harness.pool.clone());
+    let completion = bridge
+        .find_completion(&account_id, &env_id, &correlation_id)
+        .await;
+    parent_gate.release.notify_one();
+    let persisted = completion
         .unwrap()
         .expect("the real child must persist its finish event");
     assert_eq!(persisted.event["data"]["result"], json!({"child":4}));
+    let body = harness.wait_status("completed").await;
+    assert_eq!(body["output"], json!({"done":true}), "{body}");
+    let (finished_status, finished_attributes): (String, String) = sqlx::query_as(
+        "SELECT status, attributes FROM spans
+         WHERE run_id = ? AND json_extract(attributes, '$.\"step.op\"') = 'InvokeFunction'",
+    )
+    .bind(&run_id)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    assert_eq!(finished_status, "Completed");
+    let finished_attributes: serde_json::Value =
+        serde_json::from_str(&finished_attributes).unwrap();
+    assert_eq!(finished_attributes["step.wait.expired"], false);
+    assert_eq!(finished_attributes["step.invoke.run.id"], json!(child_run));
+    assert!(finished_attributes["step.invoke.finish.event.id"].is_string());
+    let parent_calls = path_calls(&calls, "/serve");
+    assert_eq!(parent_calls.len(), 2);
     assert_eq!(
-        executor
-            .handle_persisted_invoke_completion(
-                &account_id,
-                &env_id,
-                &correlation_id,
-                &bridge,
-                chrono::Utc::now().timestamp_millis(),
-            )
-            .await
-            .unwrap(),
-        Some(run_id.clone())
-    );
-    let output = executor
-        .state
-        .load_steps(&function_id, &run_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&output["inv"]).unwrap(),
+        parent_calls[1].1["steps"]["inv"],
         json!({"data":{"child":4}})
     );
-    drop(connection);
+    assert_eq!(path_calls(&calls, "/child").len(), 1);
     harness.shutdown().await;
 }
 

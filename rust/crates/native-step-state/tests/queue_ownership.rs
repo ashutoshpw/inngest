@@ -321,11 +321,17 @@ fn real_ownership_lifecycle_go_indexes_replay_and_both_renew_scavenge_orders() {
         let w=seed(&store).await;
         let mut client=QueueClient::connect(&store.config).await.unwrap();
         let (request,result,owner)=claim(&store,&mut client).await;
+        let history_fields = owner.history_item_fields().expect("claim snapshots history fields");
         let state=owner.state();
         assert_eq!(state.epoch,1);
         let mut c=store.connection();
         let leased=item(&mut c,w.item_id());
         assert_eq!(leased["genID"],1); assert_eq!(leased["data"]["atts"],0);
+        assert_eq!(history_fields.0, leased["data"]["atts"].as_i64().unwrap());
+        assert_eq!(
+            history_fields.1,
+            Some(uuid::Uuid::parse_str(leased["data"]["groupID"].as_str().unwrap()).unwrap().to_string())
+        );
         assert_eq!(leased["leaseID"],state.lease);
         assert_eq!(score(&mut c,"ready",w.item_id()),None);
         assert_eq!(score(&mut c,"partition_scavenger",w.item_id()),Some(state.exp as f64));
@@ -339,6 +345,8 @@ fn real_ownership_lifecycle_go_indexes_replay_and_both_renew_scavenge_orders() {
         let start=client.prepare_mark_started(&owner).await.unwrap();
         let started=client.apply(&start,&mut store.policy()).await;
         assert!(matches!(started,QueueOutcome::Applied(_)),"{started:?}");
+        let started_owner = start.owner(&started).unwrap();
+        assert_eq!(started_owner.history_item_fields(), Some(history_fields.clone()));
         let original_sat: String=c.hget(key("metadata"),"sat").unwrap();
         assert!(original_sat.parse::<i64>().unwrap()>0);
         let metadata_before: BTreeMap<String,String>=c.hgetall(key("metadata")).unwrap();
@@ -351,6 +359,7 @@ fn real_ownership_lifecycle_go_indexes_replay_and_both_renew_scavenge_orders() {
         let renewed=client.apply(&renewal,&mut store.policy()).await;
         assert!(matches!(renewed,QueueOutcome::Applied(_)),"{renewed:?}");
         let next=renewal.owner(&renewed).unwrap();
+        assert_eq!(next.history_item_fields(), Some(history_fields));
         assert_ne!(next.state().tok,state.tok); assert_ne!(next.state().lease,state.lease);
         assert_eq!(next.state().epoch,1);
         assert!(!client.authorize_http(&owner,&mut store.policy()).await.unwrap());
@@ -2489,6 +2498,6 @@ mod continuation;
 mod terminal_intent;
 
 mod internal_source;
-mod retry;
 #[path = "queue_ownership/model.rs"]
 mod model;
+mod retry;

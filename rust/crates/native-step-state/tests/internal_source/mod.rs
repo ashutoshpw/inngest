@@ -175,6 +175,9 @@ fn internal_child_schedule_claim_started_and_recursive_t1_use_real_readers() {
                     output: TerminalOutputV1::RawJson("[1e999]".into()),
                     error_json: None,
                     pinned_ids: vec![],
+                    attempt: 0,
+                    group_id: None,
+                    history_result: None,
                 },
             )
             .unwrap();
@@ -240,6 +243,9 @@ fn retry_reader_source(v2: bool, wide: bool) -> (ScheduleSource, PreparedSchedul
                 external_id: "01HF7YATZ8000000000000001A".into(),
                 internal_id: "01HF7YATZ8000000000000001B".into(),
             }],
+            attempt: 0,
+            group_id: None,
+            history_result: None,
         },
     )
     .unwrap();
@@ -426,6 +432,9 @@ fn retry_reader_public_and_internal_sources_resume_and_retain_history() {
                             output: TerminalOutputV1::RawJson("[1e999]".into()),
                             error_json: None,
                             pinned_ids: vec![],
+                            attempt: 0,
+                            group_id: None,
+                            history_result: None,
                         },
                     )
                     .unwrap();

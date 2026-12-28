@@ -1029,6 +1029,9 @@ fn retry_immutable_mutation_and_receipt_corruption_reject_after_progress() {
                     external_id: "01HF7YATZ8000000000000001A".into(),
                     internal_id: "01HF7YATZ8000000000000001B".into(),
                 }],
+                attempt: 0,
+                group_id: None,
+                history_result: None,
             },
         )
         .unwrap();

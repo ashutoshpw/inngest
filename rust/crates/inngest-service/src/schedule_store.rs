@@ -5,7 +5,7 @@
 //! answers. The schedule coordinator validates them and verifies Valkey receipts.
 
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, Row, SqlitePool};
+use sqlx::{Connection, Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 pub const CLAIM_WINDOW_MS: i64 = 30_000;
@@ -666,9 +666,29 @@ pub(crate) async fn reconcile_receipt(
     source: &native_step_state::schedule::ScheduleSource,
     skipped: bool,
 ) -> Result<CasResult, StoreError> {
-    validate_time(now)?;
     let mut connection = pool.acquire().await?;
     let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+    let result = reconcile_receipt_in(&mut tx, claim, now, hash, source, skipped).await?;
+    if result == CasResult::Written {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(result)
+}
+
+/// Apply receipt state inside a caller-owned transaction. Direct scheduling
+/// uses this form so `FunctionScheduled` history commits atomically with the
+/// outbox completion CAS.
+pub(crate) async fn reconcile_receipt_in(
+    tx: &mut Transaction<'_, Sqlite>,
+    claim: &Claim,
+    now: i64,
+    hash: &str,
+    source: &native_step_state::schedule::ScheduleSource,
+    skipped: bool,
+) -> Result<CasResult, StoreError> {
+    validate_time(now)?;
     let result = sqlx::query(
         "UPDATE native_outbox SET outcome = ?, completed_at = strftime('%Y-%m-%d %H:%M:%f', ? / 1000.0, 'unixepoch')
          WHERE id = ? AND claim_token = ? AND claim_until_ms = ? AND claim_until_ms > ?
@@ -680,7 +700,7 @@ pub(crate) async fn reconcile_receipt(
            AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
            AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)")
         .bind(if skipped { "skipped" } else { "applied" }).bind(now).bind(claim.id).bind(&claim.token)
-        .bind(claim.deadline_ms).bind(now).bind(hash).bind(claim.owner.as_str()).execute(&mut *tx).await?;
+        .bind(claim.deadline_ms).bind(now).bind(hash).bind(claim.owner.as_str()).execute(&mut **tx).await?;
     if result.rows_affected() != 1 {
         return Ok(CasResult::NotWritten);
     }
@@ -692,7 +712,7 @@ pub(crate) async fn reconcile_receipt(
              WHERE run_id = ? AND function_id = ? AND event_internal_id = ? AND status = 'queued'
                AND NOT EXISTS (SELECT 1 FROM function_finishes WHERE run_id = ?)")
             .bind(run_id.as_slice()).bind(&source.identity().function_id).bind(event_id.as_slice()).bind(run_id.as_slice())
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
         if status.rows_affected() != 1 {
             return Err(StoreError::InvalidSnapshot);
         }
@@ -701,12 +721,11 @@ pub(crate) async fn reconcile_receipt(
                AND NOT EXISTS (SELECT 1 FROM function_finishes WHERE run_id = ?)")
             .bind(run_id.as_slice()).bind(&source.identity().function_id).bind(source.function().version)
             .bind(event_id.as_slice()).bind(&source.identity().env_id).bind(run_id.as_slice())
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
         if deleted.rows_affected() != 1 {
             return Err(StoreError::InvalidSnapshot);
         }
     }
-    tx.commit().await?;
     Ok(CasResult::Written)
 }
 fn ulid_bytes(text: &str) -> Result<[u8; 16], StoreError> {

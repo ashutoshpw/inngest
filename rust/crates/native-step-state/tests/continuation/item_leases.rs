@@ -222,6 +222,9 @@ fn run_ending_from_one_step_leaves_its_leased_sibling_stale() {
                     external_id: "01HF7YATZ8000000000000001A".into(),
                     internal_id: "01HF7YATZ8000000000000001B".into(),
                 }],
+                attempt: 0,
+                group_id: None,
+                history_result: None,
             },
         )
         .unwrap();
