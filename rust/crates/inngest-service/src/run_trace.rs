@@ -142,8 +142,29 @@ pub(crate) async fn start_run(
     queued_at_ms: i64,
     started_at_ms: i64,
 ) -> Result<(), sqlx::Error> {
+    start_run_with_debug(db, identity, None, None, queued_at_ms, started_at_ms).await
+}
+
+/// Idempotently persist a run root with optional debugger correlation IDs.
+/// These facts come only from the validated retained schedule source.
+pub(crate) async fn start_run_with_debug(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+    debug_session_id: Option<&str>,
+    debug_run_id: Option<&str>,
+    queued_at_ms: i64,
+    started_at_ms: i64,
+) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
-    ensure_run_root_in(&mut tx, identity, queued_at_ms, started_at_ms).await?;
+    ensure_run_root_in(
+        &mut tx,
+        identity,
+        debug_session_id,
+        debug_run_id,
+        queued_at_ms,
+        started_at_ms,
+    )
+    .await?;
     let trace_id = trace_id(&identity.run_id);
     let root_span_id = root_span_id(&identity.run_id);
     let started_at = sqlite_timestamp(started_at_ms);
@@ -365,13 +386,15 @@ fn cancelled_trace_conflict() -> sqlx::Error {
 async fn ensure_run_root_in(
     tx: &mut SqliteConnection,
     identity: &RunIdentity,
+    debug_session_id: Option<&str>,
+    debug_run_id: Option<&str>,
     queued_at_ms: i64,
     started_at_ms: i64,
 ) -> Result<(), sqlx::Error> {
     let trace_id = trace_id(&identity.run_id);
     let root_span_id = root_span_id(&identity.run_id);
     let timestamp = sqlite_timestamp(started_at_ms);
-    let root_attributes = serde_json::json!({
+    let mut root_attributes = serde_json::json!({
         "dynamic.status": "Running",
         "run.id": identity.run_id,
         "function.id": identity.function_id,
@@ -380,8 +403,13 @@ async fn ensure_run_root_in(
         "env.id": identity.workspace_id,
         "queued_at": queued_at_ms,
         "started_at": started_at_ms
-    })
-    .to_string();
+    });
+    if let Some(debug_session_id) = debug_session_id {
+        root_attributes["debug.session.id"] = debug_session_id.into();
+    }
+    if let Some(debug_run_id) = debug_run_id {
+        root_attributes["debug.run.id"] = debug_run_id.into();
+    }
 
     let trigger_source = load_trigger_source(tx, &identity.run_id).await?;
     let trigger_ids = trigger_source.event_ids.join(",");
@@ -412,24 +440,64 @@ async fn ensure_run_root_in(
         "INSERT INTO spans
          (span_id, trace_id, parent_span_id, name, start_time, end_time,
           attributes, links, dynamic_span_id, account_id, app_id, function_id,
-          run_id, env_id, output, status, input, event_ids)
-         VALUES (?, ?, NULL, 'executor.run', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'Running', NULL, NULL)
+          run_id, env_id, output, debug_run_id, debug_session_id, status, input, event_ids)
+         VALUES (?, ?, NULL, 'executor.run', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'Running', NULL, NULL)
          ON CONFLICT(trace_id, span_id) DO NOTHING",
     )
     .bind(&root_span_id)
     .bind(&trace_id)
     .bind(&timestamp)
     .bind(&timestamp)
-    .bind(root_attributes)
+    .bind(root_attributes.to_string())
     .bind(&root_span_id)
     .bind(&identity.account_id)
     .bind(&identity.app_id)
     .bind(&identity.function_id)
     .bind(&identity.run_id)
     .bind(&identity.workspace_id)
+    .bind(debug_run_id)
+    .bind(debug_session_id)
     .execute(&mut *tx)
     .await?;
+    let existing_root = sqlx::query(
+        "SELECT debug_run_id, debug_session_id, attributes
+         FROM spans WHERE trace_id = ? AND span_id = ?",
+    )
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored_debug_run_id: Option<String> = existing_root.try_get("debug_run_id")?;
+    let stored_debug_session_id: Option<String> = existing_root.try_get("debug_session_id")?;
+    let stored_attributes: String = existing_root.try_get("attributes")?;
+    let stored_attributes: serde_json::Value = serde_json::from_str(&stored_attributes)
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let attribute_debug_run_id = optional_debug_attribute(&stored_attributes, "debug.run.id")?;
+    let attribute_debug_session_id =
+        optional_debug_attribute(&stored_attributes, "debug.session.id")?;
+    if stored_debug_run_id.as_deref() != debug_run_id
+        || stored_debug_session_id.as_deref() != debug_session_id
+        || attribute_debug_run_id.as_deref() != debug_run_id
+        || attribute_debug_session_id.as_deref() != debug_session_id
+    {
+        return Err(run_root_debug_conflict());
+    }
     Ok(())
+}
+
+fn optional_debug_attribute(
+    attributes: &serde_json::Value,
+    key: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    match attributes.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(run_root_debug_conflict()),
+    }
+}
+
+fn run_root_debug_conflict() -> sqlx::Error {
+    sqlx::Error::Protocol("run root debug metadata conflicts with retained schedule source".into())
 }
 
 /// Record only a real StepRun response. Planned, sleeping, waiting, and
@@ -2629,6 +2697,54 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(span_status, "Running");
+    }
+
+    #[tokio::test]
+    async fn run_root_replay_rejects_conflicting_debug_ids() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let identity = RunIdentity {
+            run_id: Ulid::new().to_string(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let debug_session_id = "01HF7YAT000000000000000008";
+        let debug_run_id = "01HF7YAT000000000000000009";
+        start_run_with_debug(
+            &db,
+            &identity,
+            Some(debug_session_id),
+            Some(debug_run_id),
+            1_800_000_000_000,
+            1_800_000_000_100,
+        )
+        .await
+        .unwrap();
+
+        sqlx::query("UPDATE spans SET debug_run_id = ? WHERE run_id = ?")
+            .bind("01HF7YAT00000000000000000A")
+            .bind(&identity.run_id)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let error = start_run_with_debug(
+            &db,
+            &identity,
+            Some(debug_session_id),
+            Some(debug_run_id),
+            1_800_000_000_000,
+            1_800_000_000_200,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("debug metadata conflicts"));
     }
 
     #[tokio::test]

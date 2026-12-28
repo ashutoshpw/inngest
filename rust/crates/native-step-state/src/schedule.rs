@@ -167,6 +167,12 @@ pub struct ScheduleSourceRerunV3 {
     /// an omitempty V3 extension so old V3 payloads keep their exact bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_step: Option<RerunFromStepV1>,
+    /// Optional debugger correlation IDs forwarded by GraphQL reruns. These
+    /// remain absent from older V3 payloads byte-for-byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_run_id: Option<String>,
 }
 
 /// A prevalidated projection of the original trace needed to restart from one
@@ -330,6 +336,14 @@ impl ScheduleSource {
     pub fn rerun_from_step(&self) -> Option<&RerunFromStepV1> {
         self.rerun().and_then(|source| source.from_step.as_ref())
     }
+    pub fn debug_session_id(&self) -> Option<&str> {
+        self.rerun()
+            .and_then(|source| source.debug_session_id.as_deref())
+    }
+    pub fn debug_run_id(&self) -> Option<&str> {
+        self.rerun()
+            .and_then(|source| source.debug_run_id.as_deref())
+    }
     /// Go's default run idempotency event key. Reruns use their newly allocated
     /// run ID so each dispatch is independent while retaining the source event.
     pub fn effective_event_id(&self) -> Result<String, ScheduleError> {
@@ -456,6 +470,14 @@ impl ScheduleSourceRerunV3 {
                 .from_step
                 .as_ref()
                 .is_some_and(|from_step| !valid_rerun_from_step(from_step))
+            || self
+                .debug_session_id
+                .as_deref()
+                .is_some_and(|id| enqueue::ulid_time(id).is_none())
+            || self
+                .debug_run_id
+                .as_deref()
+                .is_some_and(|id| enqueue::ulid_time(id).is_none())
         {
             return Err(ScheduleError::InvalidSource);
         }
@@ -1602,6 +1624,8 @@ mod batch_event_id_tests {
                 parent_schedule_sha256: Some("f".repeat(64)),
             },
             from_step: None,
+            debug_session_id: None,
+            debug_run_id: None,
         });
         let bytes = rerun.to_bytes().unwrap();
         assert!(
@@ -1613,6 +1637,8 @@ mod batch_event_id_tests {
         let decoded = ScheduleSource::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.to_bytes().unwrap(), bytes);
         assert_eq!(decoded.witness_version(), 3);
+        assert_eq!(decoded.debug_session_id(), None);
+        assert_eq!(decoded.debug_run_id(), None);
         assert_eq!(
             decoded.original_run_id(),
             Some("01HF7YAT000000000000000001")
@@ -1621,6 +1647,24 @@ mod batch_event_id_tests {
             decoded.effective_event_id().unwrap(),
             "01HF7YAT000000000000000005"
         );
+
+        let ScheduleSource::RerunV3(mut debug_rerun) = decoded.clone() else {
+            panic!("expected rerun source");
+        };
+        debug_rerun.debug_session_id = Some("01HF7YAT000000000000000006".into());
+        debug_rerun.debug_run_id = Some("01HF7YAT000000000000000007".into());
+        let debug_source = ScheduleSource::RerunV3(debug_rerun);
+        let debug_bytes = debug_source.to_bytes().unwrap();
+        let debug_decoded = ScheduleSource::from_bytes(&debug_bytes).unwrap();
+        assert_eq!(
+            debug_decoded.debug_session_id(),
+            Some("01HF7YAT000000000000000006")
+        );
+        assert_eq!(
+            debug_decoded.debug_run_id(),
+            Some("01HF7YAT000000000000000007")
+        );
+        assert_eq!(debug_decoded.to_bytes().unwrap(), debug_bytes);
 
         let prepared = prepare_source(&decoded, 1_700_000_000_200).unwrap();
         let item: serde_json::Value = serde_json::from_str(prepared.queue_item()).unwrap();
@@ -1723,6 +1767,8 @@ mod batch_event_id_tests {
                 parent_schedule_sha256: None,
             },
             from_step: None,
+            debug_session_id: None,
+            debug_run_id: None,
         };
         let mut same_run = valid.clone();
         same_run.schedule.identity.run_id = same_run.rerun.source_run_id.clone();
@@ -1731,6 +1777,13 @@ mod batch_event_id_tests {
         let mut bad_digest = valid.clone();
         bad_digest.rerun.parent_source_sha256 = "z".repeat(64);
         assert_eq!(bad_digest.to_bytes(), Err(ScheduleError::InvalidSource));
+
+        let mut malformed_debug_id = valid.clone();
+        malformed_debug_id.debug_session_id = Some("not-a-ulid".into());
+        assert_eq!(
+            malformed_debug_id.to_bytes(),
+            Err(ScheduleError::InvalidSource)
+        );
 
         let mut batch = valid.clone();
         batch.schedule.batch = Some(ScheduleBatch {

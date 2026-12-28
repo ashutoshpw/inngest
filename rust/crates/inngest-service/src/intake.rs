@@ -623,6 +623,8 @@ struct RerunRun {
     provenance: RerunProvenanceV1,
     run_id: [u8; 16],
     from_step: Option<native_step_state::schedule::RerunFromStepV1>,
+    debug_session_id: Option<String>,
+    debug_run_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -756,6 +758,8 @@ fn schedule_payload(
             schedule: source,
             rerun: rerun.provenance.clone(),
             from_step: rerun.from_step.clone(),
+            debug_session_id: rerun.debug_session_id.clone(),
+            debug_run_id: rerun.debug_run_id.clone(),
         }),
         _ => ScheduleSource::PublicV1(source),
     };
@@ -1158,6 +1162,8 @@ pub(crate) async fn schedule_rerun(
     event: &EventInput,
     provenance: RerunProvenanceV1,
     from_step: Option<native_step_state::schedule::RerunFromStepV1>,
+    debug_session_id: Option<String>,
+    debug_run_id: Option<String>,
     now_ms: i64,
 ) -> Result<String, IntakeError> {
     let schedule = match current_schedule(&mut *transaction, function_id)
@@ -1174,6 +1180,8 @@ pub(crate) async fn schedule_rerun(
         provenance,
         run_id,
         from_step,
+        debug_session_id,
+        debug_run_id,
     };
     schedule_runs(
         transaction,

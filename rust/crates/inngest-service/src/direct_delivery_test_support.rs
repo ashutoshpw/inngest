@@ -185,6 +185,8 @@ impl Fixture {
                     parent_schedule_sha256: Some("b".repeat(64)),
                 },
                 from_step: None,
+                debug_session_id: None,
+                debug_run_id: None,
             })
         } else {
             ScheduleSource::PublicV1(schedule)

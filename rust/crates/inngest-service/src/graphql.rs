@@ -172,8 +172,14 @@ impl MutationRoot {
             "user": user.map_or_else(serde_json::Map::new, |user| user.0),
         })
         .to_string();
-        let debug_session_id = debug_session_id.map(|id| id.0.to_string());
-        let debug_run_id = debug_run_id.map(|id| id.0.to_string());
+        let debug_session_id = debug_session_id
+            .map(|id| Ulid::from_string(&id.0).map(|id| id.to_string()))
+            .transpose()
+            .map_err(|error| Error::new(format!("invalid debug session ID: {error}")))?;
+        let debug_run_id = debug_run_id
+            .map(|id| Ulid::from_string(&id.0).map(|id| id.to_string()))
+            .transpose()
+            .map_err(|error| Error::new(format!("invalid debug run ID: {error}")))?;
         crate::intake::invoke(
             ctx.data::<SqlitePool>()?,
             None,
@@ -275,9 +281,6 @@ impl MutationRoot {
         if !runtime.direct_mode {
             return Err(Error::new("rerun is only supported for direct-worker runs"));
         }
-        if debug_session_id.is_some() || debug_run_id.is_some() {
-            return Err(Error::new("debug rerun IDs are not supported yet"));
-        }
         let run_id = Ulid::from_string(&run_id.0)
             .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
         let from_step_request = from_step
@@ -286,10 +289,14 @@ impl MutationRoot {
                 step_id: &from_step.step_id,
                 input: from_step.input.as_ref().map(|input| input.0.as_str()),
             });
+        let debug_session_id = debug_session_id.map(|id| id.0);
+        let debug_run_id = debug_run_id.map(|id| id.0);
         let new_run_id = crate::rerun::schedule(
             ctx.data::<SqlitePool>()?,
             &run_id.to_string(),
             from_step_request,
+            debug_session_id.as_deref(),
+            debug_run_id.as_deref(),
         )
         .await
         .map_err(|error| Error::new(error.message.into_owned()))?;
@@ -749,6 +756,7 @@ struct EventsQuery {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Enum)]
+#[graphql(name = "ConnectV1ConnectionStatus")]
 enum WorkerConnectionStatus {
     #[default]
     #[graphql(name = "CONNECTED")]
@@ -786,6 +794,7 @@ impl WorkerConnectionStatus {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Enum)]
+#[graphql(name = "ConnectV1WorkerConnectionsOrderByField")]
 enum WorkerConnectionsOrderByField {
     #[default]
     #[graphql(name = "CONNECTED_AT")]
@@ -807,6 +816,7 @@ impl WorkerConnectionsOrderByField {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+#[graphql(name = "ConnectV1WorkerConnectionsOrderByDirection")]
 enum WorkerConnectionsOrderByDirection {
     #[graphql(name = "ASC")]
     Asc,
@@ -815,17 +825,19 @@ enum WorkerConnectionsOrderByDirection {
 }
 
 #[derive(InputObject)]
+#[graphql(name = "ConnectV1WorkerConnectionsFilter")]
 struct WorkerConnectionsFilter {
     from: Option<GraphqlTime>,
     until: Option<GraphqlTime>,
-    #[graphql(default)]
-    time_field: WorkerConnectionsOrderByField,
+    #[graphql(default_with = "Some(WorkerConnectionsOrderByField::ConnectedAt)")]
+    time_field: Option<WorkerConnectionsOrderByField>,
     status: Option<Vec<WorkerConnectionStatus>>,
     #[graphql(name = "appIDs")]
     app_ids: Option<Vec<GraphqlUuid>>,
 }
 
 #[derive(InputObject)]
+#[graphql(name = "ConnectV1WorkerConnectionsOrderBy")]
 struct WorkerConnectionsOrderBy {
     field: WorkerConnectionsOrderByField,
     direction: WorkerConnectionsOrderByDirection,
@@ -945,8 +957,13 @@ fn paginate_worker_connections(
     let statuses = filter.status.as_deref().unwrap_or_default();
     let app_ids = filter.app_ids.as_deref().unwrap_or_default();
     snapshots.retain(|snapshot| {
-        worker_connection_time(snapshot, filter.time_field)
-            .is_some_and(|timestamp| timestamp >= from && timestamp < until)
+        worker_connection_time(
+            snapshot,
+            filter
+                .time_field
+                .unwrap_or(WorkerConnectionsOrderByField::ConnectedAt),
+        )
+        .is_some_and(|timestamp| timestamp >= from && timestamp < until)
             && (app_ids.is_empty()
                 || snapshot
                     .app_id
@@ -1217,8 +1234,8 @@ impl WorkerConnection {
     }
 
     #[graphql(name = "memBytes")]
-    async fn mem_bytes(&self) -> GraphqlInt64 {
-        GraphqlInt64(self.snapshot.mem_bytes)
+    async fn mem_bytes(&self) -> i64 {
+        self.snapshot.mem_bytes
     }
 
     async fn os(&self) -> &str {
@@ -1263,8 +1280,8 @@ impl StreamItem {
         &self.created_at
     }
 
-    async fn runs(&self) -> &[Option<FunctionRun>] {
-        &self.runs
+    async fn runs(&self) -> Option<&[Option<FunctionRun>]> {
+        Some(&self.runs)
     }
 
     #[graphql(name = "inBatch")]
@@ -2371,6 +2388,8 @@ struct RunTraceSpan {
     step_info: Option<TraceStepInfo>,
     step_id: Option<String>,
     parent_span_id: Option<String>,
+    debug_run_id: Option<GraphqlUlid>,
+    debug_session_id: Option<GraphqlUlid>,
     is_root: bool,
     children_spans: Vec<RunTraceSpan>,
 }
@@ -2572,6 +2591,14 @@ impl RunTraceSpan {
     #[graphql(name = "parentSpanID")]
     async fn parent_span_id(&self) -> Option<&str> {
         self.parent_span_id.as_deref()
+    }
+    #[graphql(name = "debugRunID")]
+    async fn debug_run_id(&self) -> Option<GraphqlUlid> {
+        self.debug_run_id.clone()
+    }
+    #[graphql(name = "debugSessionID")]
+    async fn debug_session_id(&self) -> Option<GraphqlUlid> {
+        self.debug_session_id.clone()
     }
     async fn is_root(&self) -> bool {
         self.is_root
@@ -5040,21 +5067,31 @@ async fn load_spans(
 ) -> async_graphql::Result<Vec<RunTraceSpan>> {
     let rows = sqlx::query(
         "SELECT span_id, trace_id, parent_span_id, name, start_time, end_time,
-                attributes, status
+                attributes, status, debug_run_id, debug_session_id
          FROM spans WHERE run_id = ? ORDER BY start_time, span_id",
     )
     .bind(run_id)
     .fetch_all(db)
     .await?;
-    let stored = rows
+    let mut stored = rows
         .into_iter()
         .map(|row| {
             let attributes: Option<String> = row.try_get("attributes")?;
-            let attributes = match attributes {
+            let mut attributes = match attributes {
                 Some(raw) => serde_json::from_str(&raw)
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
                 None => serde_json::json!({}),
             };
+            let debug_run_id: Option<String> = row.try_get("debug_run_id")?;
+            let debug_session_id: Option<String> = row.try_get("debug_session_id")?;
+            if let Some(attributes) = attributes.as_object_mut() {
+                if let Some(debug_run_id) = debug_run_id {
+                    attributes.insert("debug.run.id".to_owned(), debug_run_id.into());
+                }
+                if let Some(debug_session_id) = debug_session_id {
+                    attributes.insert("debug.session.id".to_owned(), debug_session_id.into());
+                }
+            }
             Ok(StoredSpan {
                 span_id: row.try_get("span_id")?,
                 trace_id: row.try_get("trace_id")?,
@@ -5067,6 +5104,38 @@ async fn load_spans(
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let root_debug_ids = stored
+        .iter()
+        .find(|span| span.parent_span_id.is_none())
+        .map(|root| {
+            (
+                root.attributes
+                    .get("debug.run.id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                root.attributes
+                    .get("debug.session.id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            )
+        });
+    if let Some((debug_run_id, debug_session_id)) = root_debug_ids {
+        for span in &mut stored {
+            let Some(attributes) = span.attributes.as_object_mut() else {
+                continue;
+            };
+            if let Some(debug_run_id) = &debug_run_id {
+                attributes
+                    .entry("debug.run.id".to_owned())
+                    .or_insert_with(|| debug_run_id.clone().into());
+            }
+            if let Some(debug_session_id) = &debug_session_id {
+                attributes
+                    .entry("debug.session.id".to_owned())
+                    .or_insert_with(|| debug_session_id.clone().into());
+            }
+        }
+    }
     if stored.iter().any(|span| span.trace_id != expected_trace_id) {
         return Err(Error::new("run spans do not share the run trace ID"));
     }
@@ -5400,6 +5469,8 @@ fn build_span(
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
         parent_span_id: span.parent_span_id.clone(),
+        debug_run_id: span_ulid_attribute(&span.attributes, "debug.run.id")?,
+        debug_session_id: span_ulid_attribute(&span.attributes, "debug.session.id")?,
         is_root: span.parent_span_id.is_none(),
         children_spans,
     })
@@ -5534,6 +5605,8 @@ fn build_step_retry_group(
     let step_op = last.step_op;
     let step_id = last.step_id.clone();
     let parent_span_id = last.parent_span_id.clone();
+    let debug_run_id = last.debug_run_id.clone();
+    let debug_session_id = last.debug_session_id.clone();
     let final_row = ordered
         .last()
         .ok_or_else(|| Error::new("step retry group has no final row"))?;
@@ -5586,6 +5659,8 @@ fn build_step_retry_group(
             step_info: None,
             step_id: last_attempt_step_id,
             parent_span_id: Some(last_attempt_span_id),
+            debug_run_id: debug_run_id.clone(),
+            debug_session_id: debug_session_id.clone(),
             is_root: false,
             children_spans: Vec::new(),
         });
@@ -5607,6 +5682,8 @@ fn build_step_retry_group(
         step_info: Some(TraceStepInfo::Run(RunStepInfo { step_type })),
         step_id,
         parent_span_id,
+        debug_run_id,
+        debug_session_id,
         is_root: false,
         children_spans: children,
     })
@@ -6167,7 +6244,7 @@ mod tests {
             7_100,
             Some("step-terminal-failure-output"),
         );
-        let retrying_failure = make_step(
+        let mut retrying_failure = make_step(
             "step-retrying-failure",
             "step-retrying-failure",
             "group-retrying-failure",
@@ -6178,6 +6255,8 @@ mod tests {
             8_100,
             Some("step-retrying-failure-output"),
         );
+        retrying_failure.attributes["debug.run.id"] = "01HF7YAT000000000000000008".into();
+        retrying_failure.attributes["debug.session.id"] = "01HF7YAT000000000000000009".into();
         let spans = vec![
             root.clone(),
             first,
@@ -6286,6 +6365,20 @@ mod tests {
         assert_eq!(retrying_failure.attempts, Some(0));
         assert_eq!(retrying_failure.output_id, None);
         assert!(retrying_failure.ended_at.is_none());
+        assert_eq!(
+            retrying_failure
+                .debug_run_id
+                .as_ref()
+                .map(|id| id.0.as_str()),
+            Some("01HF7YAT000000000000000008")
+        );
+        assert_eq!(
+            retrying_failure
+                .debug_session_id
+                .as_ref()
+                .map(|id| id.0.as_str()),
+            Some("01HF7YAT000000000000000009")
+        );
         assert_eq!(retrying_failure.children_spans.len(), 2);
         assert_eq!(retrying_failure.children_spans[0].name, "Attempt 0");
         assert!(matches!(
@@ -6296,6 +6389,17 @@ mod tests {
         assert_eq!(queued_attempt.span_id, "queued");
         assert_eq!(queued_attempt.name, "Attempt 1");
         assert_eq!(queued_attempt.attempts, Some(1));
+        assert_eq!(
+            queued_attempt.debug_run_id.as_ref().map(|id| id.0.as_str()),
+            Some("01HF7YAT000000000000000008")
+        );
+        assert_eq!(
+            queued_attempt
+                .debug_session_id
+                .as_ref()
+                .map(|id| id.0.as_str()),
+            Some("01HF7YAT000000000000000009")
+        );
         assert!(matches!(
             queued_attempt.status,
             super::RunTraceSpanStatus::Queued
@@ -6617,7 +6721,7 @@ mod tests {
             until: Some(GraphqlTime(
                 DateTime::<Utc>::from_timestamp_millis(3_000).unwrap(),
             )),
-            time_field: WorkerConnectionsOrderByField::ConnectedAt,
+            time_field: Some(WorkerConnectionsOrderByField::ConnectedAt),
             status: Some(vec![WorkerConnectionStatus::Ready]),
             app_ids: None,
         };
@@ -6683,7 +6787,7 @@ mod tests {
             until: Some(GraphqlTime(
                 DateTime::<Utc>::from_timestamp_millis(2_000).unwrap(),
             )),
-            time_field: WorkerConnectionsOrderByField::DisconnectedAt,
+            time_field: Some(WorkerConnectionsOrderByField::DisconnectedAt),
             status: None,
             app_ids: None,
         };
@@ -6710,7 +6814,7 @@ mod tests {
             None,
             Vec::new(),
             WorkerConnectionsFilter {
-                time_field: WorkerConnectionsOrderByField::LastHeartbeatAt,
+                time_field: Some(WorkerConnectionsOrderByField::LastHeartbeatAt),
                 ..filter()
             },
         )
@@ -7130,6 +7234,8 @@ mod tests {
                     "stepInfo",
                     "isRoot",
                     "parentSpanID",
+                    "debugRunID",
+                    "debugSessionID",
                 ][..],
             ),
             (

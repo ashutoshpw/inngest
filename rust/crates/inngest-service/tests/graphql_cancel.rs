@@ -58,12 +58,25 @@ async fn graph(addr: SocketAddr, run_id: &str) -> Value {
 }
 
 async fn graph_rerun(addr: SocketAddr, run_id: &str) -> String {
+    graph_rerun_with_debug(addr, run_id, None, None).await
+}
+
+async fn graph_rerun_with_debug(
+    addr: SocketAddr,
+    run_id: &str,
+    debug_session_id: Option<&str>,
+    debug_run_id: Option<&str>,
+) -> String {
     let response = post(
         addr,
         "/v0/gql",
         json!({
-            "query":"mutation Rerun($runID: ULID!) { rerun(runID: $runID) }",
-            "variables":{"runID":run_id}
+            "query":"mutation Rerun($runID: ULID!, $debugSessionID: ULID, $debugRunID: ULID) { rerun(runID: $runID, debugSessionID: $debugSessionID, debugRunID: $debugRunID) }",
+            "variables":{
+                "runID":run_id,
+                "debugSessionID":debug_session_id,
+                "debugRunID":debug_run_id
+            }
         }),
     )
     .await;
@@ -77,6 +90,25 @@ async fn graph_rerun(addr: SocketAddr, run_id: &str) -> String {
         .as_str()
         .expect("rerun returns a new ULID")
         .to_owned()
+}
+
+async fn graph_run_trace(addr: SocketAddr, run_id: &str) -> Value {
+    let response = post(
+        addr,
+        "/v0/gql",
+        json!({
+            "query":"query RunTrace($runID: String!) { runTrace(runID: $runID) { debugSessionID debugRunID childrenSpans { debugSessionID debugRunID childrenSpans { debugSessionID debugRunID } } } }",
+            "variables":{"runID":run_id}
+        }),
+    )
+    .await;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .expect("GraphQL response has HTTP headers");
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    let body: Value = serde_json::from_str(body).expect("GraphQL response is JSON");
+    assert!(body.get("errors").is_none(), "{body}");
+    body["data"]["runTrace"].clone()
 }
 
 async fn graph_rerun_from_step(
@@ -394,7 +426,15 @@ async fn rerun_mutation_schedules_completed_direct_runs_and_preserves_chain_root
         .unwrap();
     let completed = wait_completed_run(&pool, &calls, 1).await;
 
-    let first_rerun = graph_rerun(addr, &completed).await;
+    let debug_session_id = Ulid::new().to_string();
+    let debug_run_id = Ulid::new().to_string();
+    let first_rerun = graph_rerun_with_debug(
+        addr,
+        &completed,
+        Some(&debug_session_id),
+        Some(&debug_run_id),
+    )
+    .await;
     assert_ne!(first_rerun, completed);
     let first_status = wait_completed_run(&pool, &calls, 2).await;
     assert_eq!(first_status, first_rerun);
@@ -408,6 +448,21 @@ async fn rerun_mutation_schedules_completed_direct_runs_and_preserves_chain_root
     assert_eq!(first_source["v"], 3);
     assert_eq!(first_source["rerun"]["source_run_id"], completed);
     assert_eq!(first_source["rerun"]["original_run_id"], completed);
+    assert_eq!(first_source["debug_session_id"], debug_session_id);
+    assert_eq!(first_source["debug_run_id"], debug_run_id);
+    let first_trace = graph_run_trace(addr, &first_rerun).await;
+    assert_eq!(first_trace["debugSessionID"], debug_session_id);
+    assert_eq!(first_trace["debugRunID"], debug_run_id);
+    let child_spans = first_trace["childrenSpans"].as_array().unwrap();
+    assert!(!child_spans.is_empty());
+    for child in child_spans {
+        assert_eq!(child["debugSessionID"], debug_session_id);
+        assert_eq!(child["debugRunID"], debug_run_id);
+        for nested in child["childrenSpans"].as_array().unwrap() {
+            assert_eq!(nested["debugSessionID"], debug_session_id);
+            assert_eq!(nested["debugRunID"], debug_run_id);
+        }
+    }
     let first_original: Vec<u8> =
         sqlx::query_scalar("SELECT original_run_id FROM function_runs WHERE run_id = ?")
             .bind(
@@ -437,6 +492,8 @@ async fn rerun_mutation_schedules_completed_direct_runs_and_preserves_chain_root
     let second_source: Value = serde_json::from_str(&second_payload).unwrap();
     assert_eq!(second_source["rerun"]["source_run_id"], first_rerun);
     assert_eq!(second_source["rerun"]["original_run_id"], completed);
+    assert!(second_source.get("debug_session_id").is_none());
+    assert!(second_source.get("debug_run_id").is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
     stop.send(()).unwrap();

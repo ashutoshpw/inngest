@@ -252,9 +252,11 @@ where
             function_id: run_identity.function_id.clone(),
         };
         let request_started_at_ms = now_ms();
-        crate::run_trace::start_run(
+        crate::run_trace::start_run_with_debug(
             &self.pool,
             &trace_identity,
+            source.debug_session_id(),
+            source.debug_run_id(),
             source.scheduled_at_ms(),
             request_started_at_ms,
         )

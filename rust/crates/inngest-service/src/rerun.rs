@@ -33,6 +33,8 @@ pub(crate) async fn schedule(
     db: &SqlitePool,
     run_id: &str,
     from_step: Option<FromStepRequest<'_>>,
+    debug_session_id: Option<&str>,
+    debug_run_id: Option<&str>,
 ) -> Result<String, intake::IntakeError> {
     let parent_id = Ulid::from_string(run_id).map_err(|_| failure(400, "invalid run ID"))?;
     if parent_id.to_string() != run_id {
@@ -47,6 +49,8 @@ pub(crate) async fn schedule(
         .and_then(|request| request.input)
         .map(parse_from_step_input)
         .transpose()?;
+    let debug_session_id = canonical_debug_id(debug_session_id, "invalid debug session ID")?;
+    let debug_run_id = canonical_debug_id(debug_run_id, "invalid debug run ID")?;
     if from_step.is_some_and(|request| request.step_id.len() > 1024) {
         return Err(failure(400, "rerun step ID is too long"));
     }
@@ -123,6 +127,8 @@ pub(crate) async fn schedule(
         &event,
         provenance,
         from_step_plan,
+        debug_session_id,
+        debug_run_id,
         now_ms,
     )
     .await?;
@@ -131,6 +137,18 @@ pub(crate) async fn schedule(
         .await
         .map_err(|_| failure(500, "could not commit rerun"))?;
     Ok(rerun_id)
+}
+
+fn canonical_debug_id(
+    value: Option<&str>,
+    error_message: &'static str,
+) -> Result<Option<String>, intake::IntakeError> {
+    value
+        .map(|value| {
+            let id = Ulid::from_string(value).map_err(|_| failure(400, error_message))?;
+            Ok(id.to_string())
+        })
+        .transpose()
 }
 
 fn parse_from_step_input(raw: &str) -> Result<Value, intake::IntakeError> {

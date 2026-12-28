@@ -738,6 +738,8 @@ async fn direct_schedule_rejects_rerun_with_changed_parent_before_native_effects
             parent_schedule_sha256: None,
         },
         from_step: None,
+        debug_session_id: None,
+        debug_run_id: None,
     });
     let child_payload = String::from_utf8(child.to_bytes().unwrap()).unwrap();
     let child_run = support::ulid(child_run_id);
