@@ -834,3 +834,39 @@ fn direct_checkpoint_decoder_admits_yield_and_fallback_results_only() {
         SdkResponseError::ProfileSizeLimit
     );
 }
+
+#[test]
+fn direct_decoder_admits_legacy_step_opcode_without_changing_legacy_profile() {
+    let single = br#"{"op":"Step","id":"step-1","name":"first","data":{"ok":true}}"#;
+    assert_eq!(
+        decode(response(206, single)).unwrap_err().error,
+        SdkResponseError::UnsupportedOpcode("Step".into())
+    );
+    let SdkDisposition::StepRun(op) =
+        sdk_transport::sdk_response::decode_direct(response(206, single))
+            .unwrap()
+            .disposition
+    else {
+        panic!("expected direct Step to use the completed-step disposition")
+    };
+    assert_eq!(op.op, "Step");
+    assert_eq!(op.output(), br#"{"data":{"ok":true}}"#);
+
+    let parallel = br#"[{"op":"Step","id":"step-1","name":"first","data":{"ok":true}},{"op":"StepPlanned","id":"step-2","name":"second"}]"#;
+    assert_eq!(
+        decode(response(206, parallel)).unwrap_err().error,
+        SdkResponseError::UnsupportedParallel
+    );
+    let SdkDisposition::Parallel(ops) =
+        sdk_transport::sdk_response::decode_direct(response(206, parallel))
+            .unwrap()
+            .disposition
+    else {
+        panic!("expected a direct mixed Step/StepPlanned batch")
+    };
+    assert_eq!(
+        ops.iter().map(|op| op.op.as_str()).collect::<Vec<_>>(),
+        ["Step", "StepPlanned"]
+    );
+    assert_eq!(ops[0].output(), br#"{"data":{"ok":true}}"#);
+}

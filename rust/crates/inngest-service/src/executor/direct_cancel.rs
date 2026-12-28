@@ -422,7 +422,8 @@ where
          FROM native_pauses p
          LEFT JOIN function_runs f ON f.run_id = ? AND f.function_id = p.function_id
          WHERE p.run_id = ? AND p.cancel = 1 AND p.state = 'consumed'
-           AND (p.step_id IN ('timeout:start', 'timeout:finish') OR p.step_id GLOB 'cancel:*')",
+           AND (p.step_id IN ('singleton', 'timeout:start', 'timeout:finish')
+                OR p.step_id GLOB 'cancel:*')",
     )
     .bind(run_bytes.as_slice())
     .bind(&item.identifier.run_id)
@@ -452,11 +453,13 @@ where
         let step_id: String = row
             .try_get("step_id")
             .map_err(|error| store_error("read cancellation step", error))?;
-        if !matches!(step_id.as_str(), "timeout:start" | "timeout:finish")
-            && !valid_cancel_step(&step_id)
+        if !matches!(
+            step_id.as_str(),
+            "singleton" | "timeout:start" | "timeout:finish"
+        ) && !valid_cancel_step(&step_id)
         {
             return Err(DirectCancelError::Invalid(
-                "claimed run cancellation has an invalid step ID",
+                "claimed run cancellation has an invalid source step ID",
             ));
         }
         if function_id != item.identifier.function_id
@@ -466,7 +469,7 @@ where
             || state != "consumed"
         {
             return Err(DirectCancelError::Invalid(
-                "claimed run cancellation does not match its consumed timeout pause",
+                "claimed run cancellation does not match its consumed pause",
             ));
         }
     }

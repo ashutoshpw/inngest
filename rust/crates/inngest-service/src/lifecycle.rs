@@ -722,6 +722,7 @@ impl ServiceSession {
                         .as_bytes()
                         .to_vec(),
                     address_policy,
+                    run_limits: state.run_limits.clone(),
                     workers: self.queue_workers,
                     tick_interval: self.tick_interval,
                     retry_interval: self.retry_interval,
@@ -1272,6 +1273,7 @@ struct DirectWorkerOptions {
     keyspace: DirectKeyspace,
     signing_key: Vec<u8>,
     address_policy: AddressPolicy,
+    run_limits: crate::run_limits::SharedRunLimitOverrides,
     workers: usize,
     tick_interval: Duration,
     retry_interval: Option<Duration>,
@@ -1302,6 +1304,7 @@ async fn direct_worker_loop(
         keyspace,
         signing_key,
         address_policy,
+        run_limits,
         workers,
         tick_interval,
         retry_interval,
@@ -1327,7 +1330,8 @@ async fn direct_worker_loop(
                 executor,
                 address_policy,
                 &signing_key,
-            );
+            )
+            .with_run_limits(run_limits.clone());
             let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
                 DirectTerminalFinalizer::new_with_queue_keys(
                     pool.clone(),
@@ -1708,7 +1712,14 @@ async fn finish_direct_terminal<C: redis::aio::ConnectionLike + Clone + Send + S
     let result = finalizer
         .finish_claimed(info, item, end)
         .await
-        .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+        .map_err(|error| {
+            eprintln!(
+                "inngest-service: run {} queue item {}: direct terminal projection failed: {error}",
+                item.identifier.run_id,
+                item.job_id.as_deref().unwrap_or("unknown")
+            );
+            RunError::new(Retry::Always, error.to_string())
+        })?;
     admission
         .release_claimed(info, item)
         .await
@@ -1764,14 +1775,7 @@ fn terminal_failure(
                 ParsedOutput::Text(text) => Some(TerminalOutputV1::Text(text.clone())),
             });
             let (name, message, error) = sdk_failure_error_fields(failure);
-            let error_json = serde_json::to_string(&std::collections::BTreeMap::from([
-                ("error", error.as_str()),
-                ("message", message.as_str()),
-                ("name", name.as_str()),
-            ]))
-            .unwrap_or_else(|_| {
-                "{\"error\":\"Function execution error\",\"message\":\"Function execution error\",\"name\":\"Error\"}".into()
-            });
+            let error_json = canonical_standard_error_json(&error, &name, &message, None);
             return (output.unwrap_or(TerminalOutputV1::Absent), error_json);
         }
         crate::direct_worker::DirectRunFailure::Early { name, message } => (
@@ -1779,6 +1783,37 @@ fn terminal_failure(
             message.clone(),
             Some(TerminalOutputV1::Text(message.clone())),
         ),
+        crate::direct_worker::DirectRunFailure::Limit {
+            error,
+            name,
+            message,
+        } => {
+            let output_error = go_standard_error_json(error, name, message, None);
+            let error_json = canonical_standard_error_json(error, name, message, None);
+            let output = format!("{{\"error\":{output_error}}}");
+            return (TerminalOutputV1::RawJson(output), error_json);
+        }
+        crate::direct_worker::DirectRunFailure::Standard {
+            error,
+            name,
+            message,
+            stack,
+        } => {
+            let output_error = go_standard_error_json(error, name, message, Some(stack));
+            let error_json = canonical_standard_error_json(error, name, message, Some(stack));
+            let output = format!("{{\"error\":{output_error}}}");
+            return (TerminalOutputV1::RawJson(output), error_json);
+        }
+        crate::direct_worker::DirectRunFailure::ResponseTooLarge => {
+            let name = "output_too_large";
+            let message = "Your function's response body exceeds the maximum size limit";
+            let error = format!("{name}: {message}");
+            let error_json = canonical_standard_error_json(&error, name, message, None);
+            return (
+                TerminalOutputV1::RawJson("\"output_too_large\"".into()),
+                error_json,
+            );
+        }
         crate::direct_worker::DirectRunFailure::Transport(message) => (
             "Error",
             message.clone(),
@@ -1793,15 +1828,59 @@ fn terminal_failure(
     (output.unwrap_or(TerminalOutputV1::Absent), error_json)
 }
 
-fn sdk_failure_error_fields(
+/// Go's `StandardError.Serialize("error")` field order is observable in the
+/// user-visible function output string.
+fn go_standard_error_json(error: &str, name: &str, message: &str, stack: Option<&str>) -> String {
+    let quote = |value: &str| {
+        native_step_state::go_json::go_json(&serde_json::Value::String(value.to_owned()))
+            .expect("a string always has a Go-compatible JSON encoding")
+    };
+    let mut encoded = format!(
+        "{{\"error\":{},\"name\":{},\"message\":{}",
+        quote(error),
+        quote(name),
+        quote(message)
+    );
+    if let Some(stack) = stack.filter(|stack| !stack.is_empty()) {
+        encoded.push_str(&format!(",\"stack\":{}", quote(stack)));
+    }
+    encoded.push('}');
+    encoded
+}
+
+/// Native terminal DATA stores error_json as canonical Go map JSON. The
+/// user-visible finish output uses Go's StandardError struct field order via
+/// `go_standard_error_json`; this form is only the terminal event's map value.
+fn canonical_standard_error_json(
+    error: &str,
+    name: &str,
+    message: &str,
+    stack: Option<&str>,
+) -> String {
+    let mut fields = serde_json::Map::new();
+    fields.insert("error".into(), serde_json::Value::String(error.into()));
+    fields.insert("message".into(), serde_json::Value::String(message.into()));
+    fields.insert("name".into(), serde_json::Value::String(name.into()));
+    if let Some(stack) = stack.filter(|stack| !stack.is_empty()) {
+        fields.insert("stack".into(), serde_json::Value::String(stack.into()));
+    }
+    native_step_state::go_json::go_json(&serde_json::Value::Object(fields))
+        .expect("Go-compatible standard error fields always encode")
+}
+
+pub(crate) fn sdk_failure_error_fields(
     failure: &sdk_transport::sdk_response::SdkResponseFailure,
 ) -> (String, String, String) {
     use sdk_transport::sdk_response::{ParsedOutput, SdkResponseError};
 
     let fallback = format!("SDK response: {:?}", failure.error);
-    let default_error = match &failure.error {
-        SdkResponseError::HttpStatus(status) => format!("invalid status code: {status}"),
-        _ => fallback.clone(),
+    let default_error = if failure.source.no_retry {
+        "NonRetriableError".to_owned()
+    } else {
+        match &failure.error {
+            SdkResponseError::HttpStatus(status) => format!("invalid status code: {status}"),
+            _ => fallback.clone(),
+        }
     };
     let parsed = failure.output.as_ref().and_then(|output| match output {
         ParsedOutput::Object(bytes) | ParsedOutput::RawJson(bytes) => {
@@ -2573,11 +2652,166 @@ async fn finish_server(server: &mut Option<crate::ServerFuture>) -> io::Result<(
 mod tests {
     use super::{
         DIRECT_DISPATCH_DRAIN_BATCH, DIRECT_IDLE_RECOVERY_INTERVAL, DirectDrainAction,
-        DirectDrainBudget, DirectKeyspace, DirectRecoveryCadence, SessionLease, SessionMode,
-        retry_at_with_jitter, terminal_failure,
+        DirectDrainBudget, DirectKeyspace, DirectRecoveryCadence, DirectWorkerContext,
+        SessionLease, SessionMode, admission_heartbeat_interval, canonical_standard_error_json,
+        direct_worker_item, go_standard_error_json, retry_at_with_jitter, terminal_failure,
     };
     use sqlx::sqlite::SqlitePoolOptions;
-    use std::time::{Duration, Instant};
+    use std::{
+        net::TcpListener,
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    struct TestValkey {
+        child: Child,
+        _directory: tempfile::TempDir,
+        address: std::net::SocketAddr,
+        password: String,
+    }
+
+    impl Drop for TestValkey {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl TestValkey {
+        async fn start() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let password = uuid::Uuid::new_v4().to_string();
+            let binary = std::env::var_os("NATIVE_SCHEDULE_VALKEY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from("/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server")
+                });
+            let child = Command::new(binary)
+                .args([
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    &address.port().to_string(),
+                    "--requirepass",
+                    &password,
+                    "--appendonly",
+                    "yes",
+                    "--appendfsync",
+                    "always",
+                    "--save",
+                    "",
+                    "--dir",
+                    directory.path().to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let store = Self {
+                child,
+                _directory: directory,
+                address,
+                password,
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if store.connection().await.is_ok() {
+                    return store;
+                }
+                assert!(Instant::now() < deadline, "Valkey did not start");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        async fn connection(&self) -> redis::RedisResult<redis::aio::MultiplexedConnection> {
+            let client = redis::Client::open(format!(
+                "redis://:{}@{}:{}/",
+                self.password,
+                self.address.ip(),
+                self.address.port()
+            ))?;
+            client.get_multiplexed_async_connection().await
+        }
+    }
+
+    async fn counted_direct_sdk(
+        axum::extract::State(calls): axum::extract::State<Arc<AtomicUsize>>,
+        _body: axum::body::Bytes,
+    ) -> axum::http::Response<axum::body::Body> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        axum::http::Response::builder()
+            .status(axum::http::StatusCode::PARTIAL_CONTENT)
+            .header("content-type", "application/json")
+            .header("x-inngest-sdk", "inngest-js:v3.0.0")
+            .header("x-inngest-req-version", "2")
+            .body(axum::body::Body::from(
+                r#"[{"op":"RunComplete","data":{"done":true}}]"#,
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn direct_drain_yields_after_bounded_progress_and_resets_when_idle() {
+        let mut budget = DirectDrainBudget::default();
+        let mut yields = Vec::new();
+        for pass in 0..50 {
+            if budget.after_pass(true) == DirectDrainAction::Yield {
+                yields.push(pass);
+            }
+        }
+        assert_eq!(yields, [DIRECT_DISPATCH_DRAIN_BATCH - 1]);
+        assert_eq!(budget.progressed_passes, 18);
+
+        assert_eq!(budget.after_pass(false), DirectDrainAction::Idle);
+        assert_eq!(budget.progressed_passes, 0);
+        assert_eq!(budget.after_pass(true), DirectDrainAction::Continue);
+    }
+
+    #[test]
+    fn idle_recovery_is_bounded_and_backlog_drain_stays_immediate() {
+        let start = Instant::now();
+        let mut cadence = DirectRecoveryCadence::new(start);
+        assert!(cadence.due(start), "startup recovery runs immediately");
+
+        cadence.complete_poll(start, false);
+        assert!(!cadence.due(start + DIRECT_IDLE_RECOVERY_INTERVAL - Duration::from_millis(1)));
+        assert!(cadence.due(start + DIRECT_IDLE_RECOVERY_INTERVAL));
+        assert!(
+            !cadence.due(start + Duration::from_millis(250)),
+            "unrelated productive work does not bypass the recovery cadence"
+        );
+
+        let productive = start + Duration::from_millis(250);
+        cadence.complete_poll(productive, true);
+        assert!(
+            cadence.due(productive),
+            "a full or productive page drains immediately"
+        );
+    }
+
+    #[test]
+    fn admission_heartbeat_tracks_nondefault_queue_lease_duration() {
+        assert_eq!(
+            admission_heartbeat_interval(Duration::from_secs(30)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            admission_heartbeat_interval(Duration::from_millis(300)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            admission_heartbeat_interval(Duration::from_millis(1_000)),
+            Duration::from_nanos(333_333_333)
+        );
+    }
 
     #[test]
     fn direct_keyspace_is_stable_for_one_uuid_and_separate_between_stores() {
@@ -2594,6 +2828,744 @@ mod tests {
         );
         assert_ne!(first.queue.prefix, other.queue.prefix);
         assert!(DirectKeyspace::from_store_id("not-a-uuid".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn consumed_timeout_finalizes_a_durably_limited_start_before_sdk_dispatch() {
+        use native_step_state::{
+            RunIdentity,
+            pause_store::PauseStore,
+            queue_consumer::consume,
+            queue_item::KIND_START,
+            queue_store::QueueStore,
+            run_state::RunStateStore,
+            schedule::{
+                ScheduleConcurrencyV1, ScheduleConstraintsV1, ScheduleEvent, ScheduleFunction,
+                ScheduleSourceV1,
+            },
+        };
+        use sha2::Digest;
+
+        let store = TestValkey::start().await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+
+        let connection = store.connection().await.unwrap();
+        let keyspace = DirectKeyspace::from_store_id(uuid::Uuid::new_v4().to_string()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let run = ulid::Ulid::new();
+        let internal_event = ulid::Ulid::new();
+        let function_id = uuid::Uuid::new_v4().to_string();
+        let account_id = uuid::Uuid::new_v4().to_string();
+        let env_id = uuid::Uuid::new_v4().to_string();
+        let app_id = uuid::Uuid::new_v4().to_string();
+        let run_id = run.to_string();
+        let internal_event_id = internal_event.to_string();
+        let constraint_key = format!("f:{function_id}:slot");
+        let scheduled_at_ms = now
+            .max(i64::try_from(run.timestamp_ms()).unwrap())
+            .max(i64::try_from(internal_event.timestamp_ms()).unwrap());
+        let mut source = ScheduleSourceV1 {
+            v: 1,
+            identity: RunIdentity {
+                run_id: run_id.clone(),
+                function_id: function_id.clone(),
+                account_id: account_id.clone(),
+                env_id: env_id.clone(),
+                app_id: app_id.clone(),
+            },
+            internal_event_id: internal_event_id.clone(),
+            function: ScheduleFunction {
+                version: 1,
+                name: "Limited Function".into(),
+                slug: "limited-function".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: String::new(),
+                retries: 0,
+                priority_factor: None,
+            },
+            event: ScheduleEvent {
+                id: format!("event-{run_id}"),
+                name: "test/limited-start".into(),
+                data: serde_json::json!({}),
+                ts: now,
+                v: None,
+                user: serde_json::json!({}),
+                meta: None,
+            },
+            constraints: Some(ScheduleConstraintsV1 {
+                buckets: vec![ScheduleConcurrencyV1 {
+                    key: constraint_key.clone(),
+                    hash: "scope-hash".into(),
+                    limit: 1,
+                }],
+                throttle: None,
+            }),
+            received_at_ms: now,
+            scheduled_at_ms,
+            batch: None,
+        };
+        let sdk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sdk_address = sdk_listener.local_addr().unwrap();
+        source.function.step_uri = format!("http://{sdk_address}/serve");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sdk_calls = calls.clone();
+        let sdk_task = tokio::spawn(async move {
+            axum::serve(
+                sdk_listener,
+                axum::Router::new()
+                    .route("/serve", axum::routing::post(counted_direct_sdk))
+                    .with_state(sdk_calls),
+            )
+            .await
+            .unwrap();
+        });
+
+        let run_bytes = run.to_bytes();
+        let event_bytes = internal_event.to_bytes();
+        sqlx::query(
+            "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id)
+             VALUES (?, ?, 1, ?, ?)",
+        )
+        .bind(run_bytes.as_slice())
+        .bind(&function_id)
+        .bind(event_bytes.as_slice())
+        .bind(&env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+             VALUES (?, ?, ?, 'queued')",
+        )
+        .bind(run_bytes.as_slice())
+        .bind(&function_id)
+        .bind(event_bytes.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_ts)
+             VALUES (?, ?, ?, '{}', '{}', strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0,'unixepoch'))",
+        )
+        .bind(event_bytes.as_slice())
+        .bind(&source.event.id)
+        .bind(&source.event.name)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO functions(id,app_id,name,slug,config)
+             VALUES(?,?,'limited-function','limited-function',?)",
+        )
+        .bind(&function_id)
+        .bind(&app_id)
+        .bind(serde_json::json!({"fv": 1, "concurrency": {"fn": [{"limit": 1}]}}).to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let source_bytes = source.to_bytes().unwrap();
+        let outbox_id = sqlx::query(
+            "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+             VALUES (?, ?, ?, 'schedule_run', ?)",
+        )
+        .bind(&account_id)
+        .bind(&env_id)
+        .bind(format!("schedule:{run_id}"))
+        .bind(String::from_utf8(source_bytes).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let scheduler = crate::schedule_dispatch::direct::DirectScheduleConsumer::new_with_keys(
+            pool.clone(),
+            connection.clone(),
+            keyspace.state.clone(),
+            keyspace.queue.clone(),
+        );
+        assert_eq!(
+            scheduler.dispatch_next().await.unwrap(),
+            crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+        );
+        let queue = QueueStore::new(connection.clone(), keyspace.queue.clone());
+        let start = queue
+            .run_jobs(&run_id, &env_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| item.data.kind == KIND_START)
+            .expect("direct schedule should enqueue the start item");
+
+        let admission = crate::direct_admission::DirectAdmission::new(
+            pool.clone(),
+            connection.clone(),
+            keyspace.queue.clone(),
+        );
+        let usage_digest = format!(
+            "{:x}",
+            sha2::Sha256::digest(format!("{account_id}:{constraint_key}"))
+        );
+        let usage = format!("step-usage:{usage_digest}");
+        let step_key = admission.step_key(&usage_digest);
+        let mut seed_connection = connection.clone();
+        let _: () = redis::pipe()
+            .cmd("HSET")
+            .arg(admission.state_key())
+            .arg(&usage)
+            .arg(1)
+            .cmd("ZADD")
+            .arg(step_key)
+            .arg(now + 60_000)
+            .arg("other-holder|1")
+            .query_async(&mut seed_connection)
+            .await
+            .unwrap();
+
+        let executor = crate::executor::Executor {
+            state: RunStateStore::new(connection.clone(), keyspace.state.clone()),
+            queue: queue.clone(),
+            pauses: PauseStore::new(connection.clone(), keyspace.pause.clone()),
+        };
+        let adapter = crate::direct_worker::DirectRequestAdapter::new(
+            pool.clone(),
+            executor,
+            sdk_transport::sdk_http::AddressPolicy::AllowLoopback,
+            b"lifecycle-limited-timeout-test",
+        );
+        let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
+            DirectTerminalFinalizer::new_with_queue_keys(
+                pool.clone(),
+                connection.clone(),
+                keyspace.queue.clone(),
+            );
+        let fn_concurrency = crate::direct_fn_concurrency::DirectFnConcurrency::new(
+            pool.clone(),
+            connection.clone(),
+            keyspace.queue.clone(),
+        );
+        let (limited_tx, limited_rx) = tokio::sync::oneshot::channel();
+        let limited_tx = Arc::new(Mutex::new(Some(limited_tx)));
+        let (diagnostic_tx, diagnostic_rx) = tokio::sync::oneshot::channel();
+        let diagnostic_tx = Arc::new(Mutex::new(Some(diagnostic_tx)));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        let callback_pool = pool.clone();
+        let callback_keyspace = keyspace.clone();
+        let callback_connection = connection.clone();
+        let callback_adapter = adapter.clone();
+        let callback_finalizer = finalizer.clone();
+        let callback_fn_concurrency = fn_concurrency.clone();
+        let callback_admission = admission.clone();
+        let callback_limited_tx = limited_tx.clone();
+        let callback_diagnostic_tx = diagnostic_tx.clone();
+        let callback_done_tx = done_tx.clone();
+        let callback = move |info, item| {
+            let mut context = DirectWorkerContext {
+                pool: callback_pool.clone(),
+                keyspace: callback_keyspace.clone(),
+                connection: callback_connection.clone(),
+                adapter: callback_adapter.clone(),
+                finalizer: callback_finalizer.clone(),
+                fn_concurrency: callback_fn_concurrency.clone(),
+                admission: callback_admission.clone(),
+                lease_duration: Duration::from_secs(30),
+            };
+            let limited_tx = callback_limited_tx.clone();
+            let diagnostic_tx = callback_diagnostic_tx.clone();
+            let done_tx = callback_done_tx.clone();
+            async move {
+                let result = direct_worker_item(&mut context, info, item).await;
+                match &result {
+                    Err(error)
+                        if error.message == "direct concurrency or throttle limit reached" =>
+                    {
+                        if let Some(sender) = limited_tx.lock().unwrap().take() {
+                            let _ = sender.send((error.message.clone(), error.retry_at_ms));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(sender) = diagnostic_tx.lock().unwrap().take() {
+                            let _ = sender.send(error.message.clone());
+                        }
+                    }
+                    Ok(()) => {
+                        if let Some(sender) = done_tx.lock().unwrap().take() {
+                            let _ = sender.send(());
+                        }
+                    }
+                }
+                result
+            }
+        };
+        let options = native_step_state::queue_consumer::ConsumerOptions {
+            workers: 8,
+            partition_workers: 2,
+            poll_tick: Duration::from_millis(10),
+            sequential: true,
+            scavenger: false,
+            retry_interval: Some(Duration::from_millis(20)),
+            ..Default::default()
+        };
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let consumer = tokio::spawn(consume(queue.clone(), options, callback, async move {
+            let _ = stop_rx.await;
+        }));
+
+        let (message, retry_at_ms) = tokio::select! {
+            limited = tokio::time::timeout(Duration::from_secs(5), limited_rx) => {
+                limited.expect("start admission did not reach the real limited result").unwrap()
+            }
+            diagnostic = diagnostic_rx => {
+                panic!("start worker callback returned before limiting: {}", diagnostic.unwrap())
+            }
+        };
+        assert_eq!(message, "direct concurrency or throttle limit reached");
+        assert!(
+            retry_at_ms.is_some(),
+            "limited start should be parked for retry"
+        );
+        let requeued = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(item) = queue.load(&start.id).await
+                    && item.lease_id.is_none()
+                    && item.generation_id > start.generation_id
+                    && item.at_ms > chrono::Utc::now().timestamp_millis()
+                {
+                    return item;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Limited callback did not durably requeue its start");
+        assert!(requeued.at_ms >= retry_at_ms.unwrap());
+
+        let cancellation_now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO native_pauses
+             (run_id, step_id, function_id, account_id, event_name, expression,
+              trigger_event, created_at_ms, expires_at_ms, state, applied, cancel)
+             VALUES (?, 'timeout:start', ?, ?, '', NULL, '{}', ?, ?, 'consumed', 1, 1)",
+        )
+        .bind(&run_id)
+        .bind(&function_id)
+        .bind(&account_id)
+        .bind(cancellation_now)
+        .bind(cancellation_now + 60_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut wake_connection = connection.clone();
+        assert!(
+            crate::executor::direct_cancel::wake_native_cancel(
+                &mut wake_connection,
+                &keyspace.queue,
+                &function_id,
+                &account_id,
+                &run_id,
+            )
+            .await
+            .unwrap()
+                > 0
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("consumed timeout did not finalize the parked start")
+            .unwrap();
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), consumer)
+            .await
+            .expect("direct queue consumer did not stop")
+            .unwrap()
+            .unwrap();
+        sdk_task.abort();
+
+        let status: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_run_status WHERE run_id = ? AND status = 'cancelled'",
+        )
+        .bind(run_bytes.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let finishes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM function_finishes WHERE run_id = ? AND status = 'Cancelled'",
+        )
+        .bind(run_bytes.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let finalizations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_finalizations WHERE run_id = ?")
+                .bind(run_bytes.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((status, finishes, finalizations), (1, 1, 1));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "SDK must not run after cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_step_limit_uses_production_failure_projection_and_delivers_event_pair() {
+        use native_step_state::{
+            RunIdentity,
+            pause_store::PauseStore,
+            queue_consumer::{ConsumerOptions, consume},
+            queue_item::KIND_START,
+            queue_store::QueueStore,
+            run_state::RunStateStore,
+            schedule::{ScheduleEvent, ScheduleFunction, ScheduleSourceV1},
+        };
+
+        let store = TestValkey::start().await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        let connection = store.connection().await.unwrap();
+        let keyspace = DirectKeyspace::from_store_id(uuid::Uuid::new_v4().to_string()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let run = ulid::Ulid::new();
+        let internal_event = ulid::Ulid::new();
+        let function_id = uuid::Uuid::new_v4().to_string();
+        let account_id = uuid::Uuid::new_v4().to_string();
+        let env_id = uuid::Uuid::new_v4().to_string();
+        let app_id = uuid::Uuid::new_v4().to_string();
+        let run_id = run.to_string();
+        let event_internal_id = internal_event.to_string();
+        let scheduled_at_ms = now
+            .max(i64::try_from(run.timestamp_ms()).unwrap())
+            .max(i64::try_from(internal_event.timestamp_ms()).unwrap());
+        let source = ScheduleSourceV1 {
+            v: 1,
+            identity: RunIdentity {
+                run_id: run_id.clone(),
+                function_id: function_id.clone(),
+                account_id: account_id.clone(),
+                env_id: env_id.clone(),
+                app_id: app_id.clone(),
+            },
+            internal_event_id: event_internal_id.clone(),
+            function: ScheduleFunction {
+                version: 1,
+                name: "Limited Function".into(),
+                slug: "limited-function".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://127.0.0.1:9/unused".into(),
+                retries: 0,
+                priority_factor: None,
+            },
+            event: ScheduleEvent {
+                id: format!("event-{run_id}"),
+                name: "test/step-limit".into(),
+                data: serde_json::json!({}),
+                ts: now,
+                v: None,
+                user: serde_json::json!({}),
+                meta: None,
+            },
+            constraints: None,
+            received_at_ms: now,
+            scheduled_at_ms,
+            batch: None,
+        };
+        let run_bytes = run.to_bytes();
+        let event_bytes = internal_event.to_bytes();
+        sqlx::query(
+            "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id)
+             VALUES (?, ?, 1, ?, ?)",
+        )
+        .bind(run_bytes.as_slice())
+        .bind(&function_id)
+        .bind(event_bytes.as_slice())
+        .bind(&env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+             VALUES (?, ?, ?, 'queued')",
+        )
+        .bind(run_bytes.as_slice())
+        .bind(&function_id)
+        .bind(event_bytes.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_ts)
+             VALUES (?, ?, ?, '{}', '{}', strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0,'unixepoch'))",
+        )
+        .bind(event_bytes.as_slice())
+        .bind(&source.event.id)
+        .bind(&source.event.name)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO functions(id,app_id,name,slug,config)
+             VALUES(?,?,'limited-function','limited-function',?)",
+        )
+        .bind(&function_id)
+        .bind(&app_id)
+        .bind(serde_json::json!({"fv": 1}).to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let listener_app = uuid::Uuid::new_v4().to_string();
+        let listener_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url)
+             VALUES(?,'failure-listener','js','3.0.0','ok','failure-listener','http://127.0.0.1:9999')",
+        )
+        .bind(&listener_app)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO functions(id,app_id,name,slug,config) VALUES(?,?,'failure-listener','failure-listener',?)")
+            .bind(&listener_id)
+            .bind(&listener_app)
+            .bind(serde_json::json!({
+                "id": listener_id,
+                "fv": 1,
+                "name": "failure-listener",
+                "slug": "failure-listener",
+                "triggers": [
+                    {"event": "inngest/function.finished"},
+                    {"event": "inngest/function.failed"}
+                ],
+                "steps": [{"id": "step", "name": "step", "uri": "http://127.0.0.1:9999/handler"}]
+            }).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let source_bytes = source.to_bytes().unwrap();
+        let outbox_id = sqlx::query(
+            "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+             VALUES (?, ?, ?, 'schedule_run', ?)",
+        )
+        .bind(&account_id)
+        .bind(&env_id)
+        .bind(format!("schedule:{run_id}"))
+        .bind(String::from_utf8(source_bytes).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let scheduler = crate::schedule_dispatch::direct::DirectScheduleConsumer::new_with_keys(
+            pool.clone(),
+            connection.clone(),
+            keyspace.state.clone(),
+            keyspace.queue.clone(),
+        );
+        assert_eq!(
+            scheduler.dispatch_next().await.unwrap(),
+            crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+        );
+        let queue = QueueStore::new(connection.clone(), keyspace.queue.clone());
+        let _start = queue
+            .run_jobs(&run_id, &env_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| item.data.kind == KIND_START)
+            .expect("direct schedule should enqueue the start item");
+        let run_state = RunStateStore::new(connection.clone(), keyspace.state.clone());
+        let metadata_key = run_state.keys().metadata(&run_id);
+        let mut metadata_connection = connection.clone();
+        let _: i64 = redis::cmd("HSET")
+            .arg(metadata_key)
+            .arg("step_count")
+            .arg(1)
+            .query_async(&mut metadata_connection)
+            .await
+            .unwrap();
+
+        let run_limits = Arc::new(crate::run_limits::RunLimitOverrides::default());
+        run_limits.set_step_limit(function_id.clone(), 1).await;
+        let executor = crate::executor::Executor {
+            state: run_state,
+            queue: queue.clone(),
+            pauses: PauseStore::new(connection.clone(), keyspace.pause.clone()),
+        };
+        let adapter = crate::direct_worker::DirectRequestAdapter::new(
+            pool.clone(),
+            executor,
+            sdk_transport::sdk_http::AddressPolicy::AllowLoopback,
+            b"lifecycle-step-limit-test",
+        )
+        .with_run_limits(run_limits);
+        let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
+            DirectTerminalFinalizer::new_with_queue_keys(
+                pool.clone(),
+                connection.clone(),
+                keyspace.queue.clone(),
+            );
+        let fn_concurrency = crate::direct_fn_concurrency::DirectFnConcurrency::new(
+            pool.clone(),
+            connection.clone(),
+            keyspace.queue.clone(),
+        );
+        let admission = crate::direct_admission::DirectAdmission::new(
+            pool.clone(),
+            connection.clone(),
+            keyspace.queue.clone(),
+        );
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        let callback_pool = pool.clone();
+        let callback_keyspace = keyspace.clone();
+        let callback_connection = connection.clone();
+        let callback_adapter = adapter.clone();
+        let callback_finalizer = finalizer.clone();
+        let callback_fn_concurrency = fn_concurrency.clone();
+        let callback_admission = admission.clone();
+        let callback_done_tx = done_tx.clone();
+        let callback = move |info, item| {
+            let mut context = DirectWorkerContext {
+                pool: callback_pool.clone(),
+                keyspace: callback_keyspace.clone(),
+                connection: callback_connection.clone(),
+                adapter: callback_adapter.clone(),
+                finalizer: callback_finalizer.clone(),
+                fn_concurrency: callback_fn_concurrency.clone(),
+                admission: callback_admission.clone(),
+                lease_duration: Duration::from_secs(30),
+            };
+            let done_tx = callback_done_tx.clone();
+            async move {
+                let result = direct_worker_item(&mut context, info, item).await;
+                if let Some(sender) = done_tx.lock().unwrap().take() {
+                    let _ = sender.send(
+                        result
+                            .as_ref()
+                            .map(|_| ())
+                            .map_err(|error| error.message.clone()),
+                    );
+                }
+                result
+            }
+        };
+        let options = ConsumerOptions {
+            workers: 8,
+            partition_workers: 2,
+            poll_tick: Duration::from_millis(10),
+            sequential: true,
+            scavenger: false,
+            ..Default::default()
+        };
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let consumer = tokio::spawn(consume(queue, options, callback, async move {
+            let _ = stop_rx.await;
+        }));
+        tokio::time::timeout(Duration::from_secs(8), done_rx)
+            .await
+            .expect("step-limit run did not finish through the real queue callback")
+            .unwrap()
+            .unwrap_or_else(|error| panic!("terminal failure projection failed: {error}"));
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), consumer)
+            .await
+            .expect("direct queue consumer did not stop")
+            .unwrap()
+            .unwrap();
+
+        let status: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_run_status WHERE run_id = ? AND status = 'failed'",
+        )
+        .bind(run_bytes.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let finish: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM function_finishes WHERE run_id = ? AND status = 'Failed'",
+        )
+        .bind(run_bytes.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((status, finish), (1, 1));
+        let finish_output: String =
+            sqlx::query_scalar("SELECT output FROM function_finishes WHERE run_id = ?")
+                .bind(run_bytes.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            finish_output,
+            r#"{"error":{"error":"function has too many steps","name":"InngestErrFunctionOverflowed","message":"The function run exceeded the step limit of 1 steps."}}"#
+        );
+        let terminal_bytes: String =
+            sqlx::query_scalar("SELECT payload FROM native_finalizations WHERE run_id = ?")
+                .bind(run_bytes.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let terminal: serde_json::Value = serde_json::from_str(&terminal_bytes).unwrap();
+        assert_eq!(
+            terminal["error_json"],
+            r#"{"error":"function has too many steps","message":"The function run exceeded the step limit of 1 steps.","name":"InngestErrFunctionOverflowed"}"#
+        );
+        let names = terminal["generated_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| {
+                let delivery: serde_json::Value =
+                    serde_json::from_str(event["delivery_event_json"].as_str().unwrap()).unwrap();
+                delivery["name"].as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "inngest/function.finished".to_owned(),
+                "inngest/function.failed".to_owned()
+            ]
+        );
+        let delivered: Vec<String> = sqlx::query_scalar(
+            "SELECT e.event_name
+             FROM native_direct_event_deliveries d
+             JOIN events e ON e.rowid = d.event_rowid
+             WHERE e.event_name IN ('inngest/function.finished','inngest/function.failed')
+             ORDER BY e.event_name COLLATE BINARY",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            delivered,
+            [
+                "inngest/function.failed".to_owned(),
+                "inngest/function.finished".to_owned()
+            ]
+        );
+        let child_schedules: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_outbox
+             WHERE kind='schedule_run' AND dedupe_key LIKE 'schedule:%'
+               AND account_id = ? AND workspace_id = ?",
+        )
+        .bind(&account_id)
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(child_schedules, 3, "parent plus both lifecycle listeners");
     }
 
     #[test]
@@ -2631,6 +3603,10 @@ mod tests {
         assert_eq!(error["error"], "invalid status code: 500");
         assert_eq!(error["message"], "nope!");
         assert_eq!(error["name"], "Error");
+        assert_eq!(
+            error_json,
+            r#"{"error":"invalid status code: 500","message":"nope!","name":"Error"}"#
+        );
     }
 
     #[test]
@@ -2664,6 +3640,132 @@ mod tests {
         assert_eq!(error["error"], "invalid status code: 500");
         assert_eq!(error["message"], "invalid status code: 500");
         assert_eq!(error["name"], "Error");
+    }
+
+    #[test]
+    fn terminal_failure_uses_no_retry_error_for_unhandled_step_errors() {
+        use crate::direct_worker::DirectRunFailure;
+        use sdk_transport::{
+            sdk_http::SdkHttpResponse,
+            sdk_response::{ParsedOutput, SdkResponseError, SdkResponseFailure},
+        };
+
+        let body = br#"{"message":"unhandled step error: nope"}"#.to_vec();
+        let failure = DirectRunFailure::Sdk(SdkResponseFailure {
+            source: Box::new(SdkHttpResponse {
+                status: 500,
+                body: body.clone(),
+                sdk_version: None,
+                request_version: -1,
+                is_sdk: true,
+                no_retry: true,
+                retry_after: None,
+                retry_at_ms: None,
+                content_type: Some("application/json".into()),
+            }),
+            error: SdkResponseError::HttpStatus(500),
+            output: Some(ParsedOutput::Object(body)),
+        });
+
+        let (_, error_json) = terminal_failure(&failure);
+        let error: serde_json::Value = serde_json::from_str(&error_json).unwrap();
+        assert_eq!(error["error"], "NonRetriableError");
+        assert_eq!(error["message"], "unhandled step error: nope");
+        assert_eq!(error["name"], "Error");
+        assert_eq!(
+            error_json,
+            r#"{"error":"NonRetriableError","message":"unhandled step error: nope","name":"Error"}"#
+        );
+    }
+
+    #[test]
+    fn terminal_failure_maps_response_too_large_to_go_system_error() {
+        use crate::direct_worker::DirectRunFailure;
+        use native_step_state::terminal::TerminalOutputV1;
+
+        let (output, error_json) = terminal_failure(&DirectRunFailure::ResponseTooLarge);
+        assert_eq!(
+            output,
+            TerminalOutputV1::RawJson("\"output_too_large\"".into())
+        );
+        let error: serde_json::Value = serde_json::from_str(&error_json).unwrap();
+        assert_eq!(
+            error["error"],
+            "output_too_large: Your function's response body exceeds the maximum size limit"
+        );
+        assert_eq!(
+            error["message"],
+            "Your function's response body exceeds the maximum size limit"
+        );
+        assert_eq!(error["name"], "output_too_large");
+        assert_eq!(
+            error_json,
+            r#"{"error":"output_too_large: Your function's response body exceeds the maximum size limit","message":"Your function's response body exceeds the maximum size limit","name":"output_too_large"}"#
+        );
+    }
+
+    #[test]
+    fn terminal_failure_maps_direct_run_limits_to_go_standard_errors() {
+        use crate::direct_worker::DirectRunFailure;
+        use native_step_state::terminal::TerminalOutputV1;
+
+        let cases: [(String, &'static str, String); 2] = [
+            (
+                "function has too many steps".into(),
+                "InngestErrFunctionOverflowed",
+                "The function run exceeded the step limit of 1 steps.".into(),
+            ),
+            (
+                "InngestErrStateOverflowed: The function run exceeded the state size limit of 17 bytes.".into(),
+                "InngestErrStateOverflowed",
+                "The function run exceeded the state size limit of 17 bytes.".into(),
+            ),
+        ];
+        for (error, name, message) in cases {
+            let expected_output_error = go_standard_error_json(&error, name, &message, None);
+            let expected_error = canonical_standard_error_json(&error, name, &message, None);
+            let (output, error_json) = terminal_failure(&DirectRunFailure::Limit {
+                error: error.clone(),
+                name,
+                message: message.clone(),
+            });
+            let TerminalOutputV1::RawJson(output) = output else {
+                panic!("a generated run limit should use the Go StandardError output");
+            };
+            assert_eq!(output, format!("{{\"error\":{expected_output_error}}}"));
+            assert_eq!(error_json, expected_error);
+        }
+    }
+
+    #[test]
+    fn terminal_failure_preserves_go_standard_error_stack_field_order() {
+        use crate::direct_worker::DirectRunFailure;
+        use native_step_state::terminal::TerminalOutputV1;
+
+        let failure = DirectRunFailure::Standard {
+            error: "InvalidExpression: unexpected token".into(),
+            name: "InvalidExpression",
+            message: "invalid wait expression".into(),
+            stack: "parser stack at byte 3".into(),
+        };
+        let expected_output_error = go_standard_error_json(
+            "InvalidExpression: unexpected token",
+            "InvalidExpression",
+            "invalid wait expression",
+            Some("parser stack at byte 3"),
+        );
+        let expected_error = canonical_standard_error_json(
+            "InvalidExpression: unexpected token",
+            "InvalidExpression",
+            "invalid wait expression",
+            Some("parser stack at byte 3"),
+        );
+        let (output, error_json) = terminal_failure(&failure);
+        assert_eq!(error_json, expected_error);
+        assert_eq!(
+            output,
+            TerminalOutputV1::RawJson(format!("{{\"error\":{expected_output_error}}}"))
+        );
     }
 
     #[tokio::test]
@@ -2911,44 +4013,6 @@ mod tests {
         assert_eq!(
             retry_at_with_jitter(Some("soon"), now, 0, 1000, 0),
             Some(now + 15)
-        );
-    }
-    #[test]
-    fn direct_drain_yields_after_bounded_progress_and_resets_when_idle() {
-        let mut budget = DirectDrainBudget::default();
-        let mut yields = Vec::new();
-        for pass in 0..50 {
-            if budget.after_pass(true) == DirectDrainAction::Yield {
-                yields.push(pass);
-            }
-        }
-        assert_eq!(yields, [DIRECT_DISPATCH_DRAIN_BATCH - 1]);
-        assert_eq!(budget.progressed_passes, 18);
-
-        assert_eq!(budget.after_pass(false), DirectDrainAction::Idle);
-        assert_eq!(budget.progressed_passes, 0);
-        assert_eq!(budget.after_pass(true), DirectDrainAction::Continue);
-    }
-
-    #[test]
-    fn idle_recovery_is_bounded_and_backlog_drain_stays_immediate() {
-        let start = Instant::now();
-        let mut cadence = DirectRecoveryCadence::new(start);
-        assert!(cadence.due(start), "startup recovery runs immediately");
-
-        cadence.complete_poll(start, false);
-        assert!(!cadence.due(start + DIRECT_IDLE_RECOVERY_INTERVAL - Duration::from_millis(1)));
-        assert!(cadence.due(start + DIRECT_IDLE_RECOVERY_INTERVAL));
-        assert!(
-            !cadence.due(start + Duration::from_millis(250)),
-            "unrelated productive work does not bypass the recovery cadence"
-        );
-
-        let productive = start + Duration::from_millis(250);
-        cadence.complete_poll(productive, true);
-        assert!(
-            cadence.due(productive),
-            "a full or productive page drains immediately"
         );
     }
 }

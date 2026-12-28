@@ -6,6 +6,7 @@ use native_step_state::continuation::{
     HoldStep, INVOKE_TIMEOUT_OUTPUT, MAX_PARALLEL_STEPS, OrdinaryStepRun, PlanBatch, PlanStep,
     PlanWake, SleepStep,
 };
+use native_step_state::retry::{RetryFacts, RetryReason};
 
 // Go's scripts as build.rs embeds them, to seed state the way Go writes it.
 const SAVE_LUA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/saveResponse.lua"));
@@ -315,6 +316,119 @@ fn hold_continuation_saves_null_and_scores_the_runnable_successor_at_the_timeout
         assert!(client.scan(ScanMode::Ready).await.unwrap().is_empty());
     });
 }
+
+#[test]
+fn accepted_continuation_resets_the_function_attempt_to_zero() {
+    let runtime = rt();
+    runtime.block_on(async {
+        for kind in ["ordinary", "sleep", "wait", "plan"] {
+            let store = Store::with_config("hash-max-listpack-value 262144\n");
+            let schedule = seed(&store).await;
+            let mut client = QueueClient::connect(&store.config).await.unwrap();
+            let (_, first_owner) = started(&store, &mut client).await;
+            let retry = client
+                .prepare_retry(
+                    &first_owner,
+                    RetryFacts {
+                        reason: RetryReason::Request,
+                        requested_at_ms: 1,
+                        negotiated_request_version: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.apply(&retry, &mut store.policy()).await,
+                QueueOutcome::Applied(_)
+            ));
+            let (_, owner) = started(&store, &mut client).await;
+            assert_eq!(
+                item(&mut store.connection(), schedule.item_id())["data"]["atts"],
+                json!(1)
+            );
+            let continue_at_ms = client.server_time_ms().await.unwrap() + 1_000;
+            let request = match kind {
+                "ordinary" => client
+                    .prepare_continue(&owner, facts("after-retry", b"null"))
+                    .await
+                    .unwrap(),
+                "sleep" => client
+                    .prepare_sleep_continue(
+                        &owner,
+                        SleepStep {
+                            id: "sleep-after-retry",
+                            run_at_ms: continue_at_ms,
+                            negotiated_request_version: 0,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                "wait" => client
+                    .prepare_hold_continue(
+                        &owner,
+                        HoldStep {
+                            id: "wait-after-retry",
+                            hold_until_ms: continue_at_ms,
+                            negotiated_request_version: 0,
+                            invoke: false,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                "plan" => client
+                    .prepare_plan_continue(
+                        &owner,
+                        PlanBatch {
+                            steps: &[
+                                PlanStep {
+                                    id: "planned-after-retry-a",
+                                    wake: PlanWake::Run,
+                                },
+                                PlanStep {
+                                    id: "planned-after-retry-b",
+                                    wake: PlanWake::Run,
+                                },
+                            ],
+                            parent_outgoing: "",
+                            negotiated_request_version: 2,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            let outcome = client.apply(&request, &mut store.policy()).await;
+            let result = match outcome {
+                QueueOutcome::Applied(result) => result,
+                other => panic!("{kind} continuation failed: {other:?}"),
+            };
+            let mut connection = store.connection();
+            if kind == "plan" {
+                for planned in continuation_mutation(&request)["plan"]
+                    .as_array()
+                    .unwrap()
+                {
+                    assert_eq!(
+                        item(
+                            &mut connection,
+                            planned["successor_id"].as_str().unwrap()
+                        )["data"]["atts"],
+                        json!(0),
+                        "{kind} successor {} must start a fresh function attempt",
+                        planned["opcode_id"].as_str().unwrap()
+                    );
+                }
+            } else {
+                assert_eq!(
+                    item(&mut connection, &result.state.cur)["data"]["atts"],
+                    json!(0),
+                    "{kind} successor must start a fresh function attempt"
+                );
+            }
+        }
+    });
+}
+
 #[test]
 fn invoke_hold_saves_the_timeout_error_and_holds_an_edge_successor() {
     // Go handleGeneratorInvokeFunction + handlePauseTimeout: the timed-out

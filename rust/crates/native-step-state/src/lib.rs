@@ -21,6 +21,7 @@ pub mod schedule;
 pub mod schedule_inspect;
 pub mod terminal;
 pub mod terminal_effect;
+pub mod trace;
 pub use enqueue::{EnqueueRequest, QueueConfig, QueueMode};
 use serde::{Deserialize, Serialize};
 

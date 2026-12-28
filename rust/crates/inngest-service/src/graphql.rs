@@ -3143,9 +3143,9 @@ fn build_span(
         .and_then(serde_json::Value::as_str)
         .or(span.status.as_deref())
         .unwrap_or("Running");
-    let status = trace_span_status(status_label)?;
+    let mut status = trace_span_status(status_label)?;
     let stored_end = parse_db_time(&span.end_time);
-    let end = matches!(
+    let mut end = matches!(
         status,
         RunTraceSpanStatus::Completed
             | RunTraceSpanStatus::Cancelled
@@ -3276,23 +3276,70 @@ fn build_span(
         }
         Some(TraceStepOp::AiGateway) | None => None,
     };
-    let children_spans = all
+    let mut child_rows = all
         .iter()
         .filter(|candidate| candidate.parent_span_id.as_deref() == Some(&span.span_id))
+        .collect::<Vec<_>>();
+    let direct_execution_group = span.name == "executor.step.discovery"
+        && span
+            .attributes
+            .get("direct.execution.group")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    if direct_execution_group {
+        child_rows.sort_by(|left, right| {
+            let attempt = |candidate: &StoredSpan| {
+                candidate
+                    .attributes
+                    .get("step.attempt")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(i64::MAX)
+            };
+            attempt(left)
+                .cmp(&attempt(right))
+                .then_with(|| left.start_time.cmp(&right.start_time))
+                .then_with(|| left.span_id.cmp(&right.span_id))
+        });
+    }
+    let has_function_output = direct_execution_group
+        && child_rows.iter().any(|child| {
+            child
+                .attributes
+                .get("is.function.output")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        });
+    let first_child_name = child_rows.first().map(|child| child.name.clone());
+    let mut children_spans = child_rows
+        .into_iter()
         .map(|child| build_span(child, all, run_id))
         .collect::<async_graphql::Result<Vec<_>>>()?;
-    let duration = end.map(|end| {
+    if span.parent_span_id.is_none() {
+        let mut saw_finalization = false;
+        children_spans.retain(|child| {
+            if child.name != "Finalization" {
+                return true;
+            }
+            if saw_finalization {
+                false
+            } else {
+                saw_finalization = true;
+                true
+            }
+        });
+    }
+    let mut duration = end.map(|end| {
         end.signed_duration_since(start)
             .num_milliseconds()
             .clamp(0, i64::from(i32::MAX)) as i32
     });
-    let attempts = span
+    let mut attempts = span
         .attributes
         .get("step.attempt")
         .or_else(|| span.attributes.get("attempt"))
         .and_then(serde_json::Value::as_i64)
         .and_then(|attempt| i32::try_from(attempt).ok());
-    let name = span
+    let mut name = span
         .attributes
         .get("step.name")
         .and_then(serde_json::Value::as_str)
@@ -3306,6 +3353,51 @@ fn build_span(
         .transpose()?
         .unwrap_or(start);
 
+    let mut started_at = start;
+    let mut output_id = span
+        .attributes
+        .get("output.id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if direct_execution_group && !children_spans.is_empty() {
+        let mut last_step_queue_time = queued_at;
+        for (index, child) in children_spans.iter_mut().enumerate() {
+            child.name = format!("Attempt {index}");
+            child.queued_at = GraphqlTime(last_step_queue_time);
+            status = child.status;
+            end = child.ended_at.as_ref().map(|time| time.0);
+            if index == 0 {
+                started_at = child
+                    .started_at
+                    .as_ref()
+                    .map(|time| time.0)
+                    .unwrap_or(start);
+            }
+            if let Some(child_attempt) = child.attempts {
+                attempts =
+                    Some(attempts.map_or(child_attempt, |current| current.max(child_attempt)));
+            }
+            if let Some(child_end) = &child.ended_at {
+                last_step_queue_time = child_end.0;
+            }
+        }
+        if has_function_output {
+            name = "Finalization".to_owned();
+            // Go renders output from the Attempt children and avoids
+            // duplicating it on the synthetic Finalization group.
+            output_id = None;
+        } else if span.name.starts_with("executor.")
+            && let Some(first_child_name) = first_child_name
+        {
+            name = first_child_name;
+        }
+        duration = end.map(|end| {
+            end.signed_duration_since(started_at)
+                .num_milliseconds()
+                .clamp(0, i64::from(i32::MAX)) as i32
+        });
+    }
+
     Ok(RunTraceSpan {
         run_id: GraphqlUlid(run_id.to_owned()),
         span_id: span.span_id.clone(),
@@ -3314,13 +3406,9 @@ fn build_span(
         status,
         attempts,
         duration,
-        output_id: span
-            .attributes
-            .get("output.id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        output_id,
         queued_at: GraphqlTime(queued_at),
-        started_at: Some(GraphqlTime(start)),
+        started_at: Some(GraphqlTime(started_at)),
         ended_at: end.map(GraphqlTime),
         step_op,
         step_info,
@@ -3546,12 +3634,222 @@ async fn load_functions(
 
 #[cfg(test)]
 mod tests {
-    use super::{FunctionRunStatus, GraphSchema, function_run_status, schema};
+    use super::{
+        FunctionRunStatus, GraphSchema, StoredSpan, build_span, function_run_status, schema,
+    };
     use sqlx::sqlite::SqlitePoolOptions;
     use std::collections::BTreeMap;
 
     const GO_QUERY_SDL: &str = include_str!("../../../../pkg/coreapi/gql.query.graphql");
     const GO_SCHEMA_SDL: &str = include_str!("../../../../pkg/coreapi/gql.schema.graphql");
+
+    #[test]
+    fn direct_execution_attempts_group_as_finalization_in_attempt_order() {
+        let run_id = ulid::Ulid::new().to_string();
+        let make_span = |span_id: &str,
+                         parent_span_id: Option<&str>,
+                         name: &str,
+                         start_ms: i64,
+                         end_ms: i64,
+                         attributes: serde_json::Value,
+                         status: &str| StoredSpan {
+            span_id: span_id.to_owned(),
+            trace_id: "trace-id".to_owned(),
+            parent_span_id: parent_span_id.map(str::to_owned),
+            name: name.to_owned(),
+            start_time: crate::run_trace::sqlite_timestamp(start_ms),
+            end_time: crate::run_trace::sqlite_timestamp(end_ms),
+            attributes,
+            status: Some(status.to_owned()),
+        };
+        let parent = make_span(
+            "discovery",
+            Some("root"),
+            "executor.step.discovery",
+            1_000,
+            1_000,
+            serde_json::json!({
+                "dynamic.status": "Queued",
+                "queued_at": 1_000,
+                "direct.execution.group": true
+            }),
+            "Queued",
+        );
+        let second = make_span(
+            "execution-1",
+            Some("discovery"),
+            "executor.execution",
+            3_000,
+            4_000,
+            serde_json::json!({
+                "dynamic.status": "Completed",
+                "step.attempt": 1,
+                "is.function.output": true,
+                "output.id": "output-1"
+            }),
+            "Completed",
+        );
+        let first = make_span(
+            "execution-0",
+            Some("discovery"),
+            "executor.execution",
+            2_000,
+            2_500,
+            serde_json::json!({
+                "dynamic.status": "Completed",
+                "step.attempt": 0
+            }),
+            "Completed",
+        );
+        let spans = vec![parent.clone(), second, first];
+
+        let group = build_span(&parent, &spans, &run_id).unwrap();
+        assert_eq!(group.name, "Finalization");
+        assert!(matches!(group.status, super::RunTraceSpanStatus::Completed));
+        assert_eq!(group.attempts, Some(1));
+        assert_eq!(group.output_id, None);
+        assert_eq!(group.started_at.unwrap().0.timestamp_millis(), 2_000);
+        assert_eq!(group.ended_at.unwrap().0.timestamp_millis(), 4_000);
+        assert_eq!(group.children_spans.len(), 2);
+        assert_eq!(group.children_spans[0].name, "Attempt 0");
+        assert!(matches!(
+            group.children_spans[0].status,
+            super::RunTraceSpanStatus::Completed
+        ));
+        assert_eq!(group.children_spans[0].output_id, None);
+        assert_eq!(
+            group.children_spans[0].queued_at.0.timestamp_millis(),
+            1_000
+        );
+        assert_eq!(group.children_spans[1].name, "Attempt 1");
+        assert!(matches!(
+            group.children_spans[1].status,
+            super::RunTraceSpanStatus::Completed
+        ));
+        assert_eq!(
+            group.children_spans[1].output_id.as_deref(),
+            Some("output-1")
+        );
+        assert_eq!(
+            group.children_spans[1].queued_at.0.timestamp_millis(),
+            2_500
+        );
+
+        let discovery = make_span(
+            "discovery-no-output",
+            Some("root"),
+            "executor.step.discovery",
+            5_000,
+            5_000,
+            serde_json::json!({
+                "dynamic.status": "Queued",
+                "queued_at": 5_000,
+                "direct.execution.group": true
+            }),
+            "Queued",
+        );
+        let discovery_attempt = make_span(
+            "execution-no-output",
+            Some("discovery-no-output"),
+            "executor.execution",
+            5_000,
+            5_250,
+            serde_json::json!({
+                "dynamic.status": "Completed",
+                "step.attempt": 0
+            }),
+            "Completed",
+        );
+        let discovery_spans = vec![discovery.clone(), discovery_attempt];
+        let discovery_group = build_span(&discovery, &discovery_spans, &run_id).unwrap();
+        assert_eq!(discovery_group.name, "executor.execution");
+        assert_eq!(discovery_group.children_spans.len(), 1);
+        assert_eq!(discovery_group.children_spans[0].name, "Attempt 0");
+        assert_eq!(discovery_group.children_spans[0].output_id, None);
+    }
+
+    #[test]
+    fn run_trace_exposes_only_the_first_finalization_sibling() {
+        let run_id = ulid::Ulid::new().to_string();
+        let make_span = |span_id: &str,
+                         parent_span_id: Option<&str>,
+                         name: &str,
+                         start_ms: i64,
+                         end_ms: i64,
+                         attributes: serde_json::Value,
+                         status: &str| StoredSpan {
+            span_id: span_id.to_owned(),
+            trace_id: "trace-id".to_owned(),
+            parent_span_id: parent_span_id.map(str::to_owned),
+            name: name.to_owned(),
+            start_time: crate::run_trace::sqlite_timestamp(start_ms),
+            end_time: crate::run_trace::sqlite_timestamp(end_ms),
+            attributes,
+            status: Some(status.to_owned()),
+        };
+        let root = make_span(
+            "root",
+            None,
+            "executor.run",
+            1_000,
+            5_000,
+            serde_json::json!({"dynamic.status":"Completed"}),
+            "Completed",
+        );
+        let discovery = make_span(
+            "discovery",
+            Some("root"),
+            "executor.step.discovery",
+            1_500,
+            1_500,
+            serde_json::json!({
+                "dynamic.status":"Queued",
+                "queued_at": 1_500,
+                "direct.execution.group": true
+            }),
+            "Queued",
+        );
+        let execution = make_span(
+            "execution",
+            Some("discovery"),
+            "executor.execution",
+            2_000,
+            2_500,
+            serde_json::json!({
+                "dynamic.status":"Completed",
+                "step.attempt": 0,
+                "is.function.output": true,
+                "output.id":"attempt-output"
+            }),
+            "Completed",
+        );
+        let terminal = make_span(
+            "terminal-finalization",
+            Some("root"),
+            "Finalization",
+            3_000,
+            3_100,
+            serde_json::json!({"dynamic.status":"Completed"}),
+            "Completed",
+        );
+        let spans = vec![root.clone(), discovery, execution, terminal];
+
+        let run = build_span(&root, &spans, &run_id).unwrap();
+        assert_eq!(
+            run.children_spans
+                .iter()
+                .filter(|child| child.name == "Finalization")
+                .count(),
+            1
+        );
+        let finalization = run
+            .children_spans
+            .iter()
+            .find(|child| child.name == "Finalization")
+            .unwrap();
+        assert_eq!(finalization.span_id, "discovery");
+        assert_eq!(finalization.children_spans[0].name, "Attempt 0");
+    }
 
     #[test]
     fn function_run_status_accepts_known_labels_case_insensitively() {

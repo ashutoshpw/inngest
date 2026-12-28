@@ -5,7 +5,6 @@
 //! root and executed SDK steps, then advances the root with the run terminal.
 
 use base64::Engine as _;
-use sha2::Digest;
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use ulid::Ulid;
 
@@ -57,15 +56,13 @@ pub(crate) fn root_span_id(run_id: &str) -> String {
 /// Encode a Go-compatible span identifier for the preview output reader.
 /// Including the run ID keeps deterministic span IDs scoped to their run.
 pub(crate) fn span_output_id(run_id: &str, trace_id: &str, span_id: &str) -> String {
-    let identifier = serde_json::json!({
-        "sid": span_id,
-        "tid": trace_id,
-        "rid": run_id,
-        "preview": true
-    });
-    base64::engine::general_purpose::STANDARD.encode(
-        serde_json::to_vec(&identifier).expect("span identifier JSON serialization is infallible"),
-    )
+    // Match Go's cqrs.SpanIdentifier struct field order and its non-omitempty
+    // zero tenant UUIDs. The inputs are canonical run/trace/span identifiers,
+    // so none can contain JSON string escapes.
+    let identifier = format!(
+        "{{\"acctID\":\"00000000-0000-0000-0000-000000000000\",\"wsID\":\"00000000-0000-0000-0000-000000000000\",\"appID\":\"00000000-0000-0000-0000-000000000000\",\"fnID\":\"00000000-0000-0000-0000-000000000000\",\"tid\":\"{trace_id}\",\"sid\":\"{span_id}\",\"rid\":\"{run_id}\",\"preview\":true}}"
+    );
+    base64::engine::general_purpose::STANDARD.encode(identifier)
 }
 
 struct TriggerSource {
@@ -292,6 +289,8 @@ const MAX_TRACE_RECEIPT_PAYLOAD_BYTES: usize = sdk_transport::sdk_http::MAX_SDK_
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct TraceProjectionReceipt {
+    #[serde(default = "step_trace_receipt_kind")]
+    kind: String,
     receipt_key: String,
     identity: RunIdentity,
     span_id: String,
@@ -304,6 +303,14 @@ struct TraceProjectionReceipt {
     output: Option<String>,
     input: Option<String>,
     status: String,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    user_otel_ctx: Option<String>,
+}
+
+fn step_trace_receipt_kind() -> String {
+    "step".to_owned()
 }
 
 impl StepErrorStatus {
@@ -383,6 +390,228 @@ pub(crate) async fn enqueue_step_error_trace_receipt(
     .await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionAttemptStatus {
+    Completed,
+    Errored,
+    Failed,
+}
+
+impl ExecutionAttemptStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Errored => "Errored",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// Exact function-level response facts for one queue attempt. The serialized
+/// carrier binds its discovery parent to this run's canonical trace identity.
+pub(crate) struct ExecutionAttempt<'a> {
+    pub group_id: &'a str,
+    pub user_otel_ctx: &'a str,
+    pub attempt: u32,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub status: ExecutionAttemptStatus,
+    /// Go stores an output only when the response is a function result or
+    /// error. Discovery responses still get an execution attempt span.
+    pub output: Option<&'a str>,
+    pub retryable: bool,
+    pub response_status_code: Option<u16>,
+    pub response_output_size: usize,
+}
+
+pub(crate) async fn enqueue_execution_attempt_trace_receipt(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+    attempt: ExecutionAttempt<'_>,
+) -> Result<(), sqlx::Error> {
+    let created_at_ms = attempt.ended_at_ms;
+    enqueue_trace_receipt(
+        db,
+        execution_attempt_trace_receipt(identity, attempt)?,
+        created_at_ms,
+    )
+    .await
+}
+
+fn execution_attempt_trace_receipt(
+    identity: &RunIdentity,
+    attempt: ExecutionAttempt<'_>,
+) -> Result<TraceProjectionReceipt, sqlx::Error> {
+    if attempt.group_id.is_empty()
+        || attempt.group_id.len() > 256
+        || attempt
+            .output
+            .is_some_and(|output| output.len() > 8 * 1024 * 1024)
+    {
+        return Err(sqlx::Error::Protocol(
+            "execution attempt trace facts are outside their bounds".into(),
+        ));
+    }
+    let trace_id = trace_id(&identity.run_id);
+    let parent_span_id = execution_parent_span_id(&identity.run_id, attempt.user_otel_ctx)?;
+    let span_id = execution_attempt_span_id(attempt.group_id, attempt.attempt);
+    let output_id = attempt
+        .output
+        .map(|_| span_output_id(&identity.run_id, &trace_id, &span_id));
+    let mut attributes = serde_json::json!({
+        "dynamic.status": attempt.status.as_str(),
+        "run.id": identity.run_id,
+        "function.id": identity.function_id,
+        "app.id": identity.app_id,
+        "account.id": identity.account_id,
+        "env.id": identity.workspace_id,
+        "group.id": attempt.group_id,
+        "step.attempt": attempt.attempt,
+        "started_at": attempt.started_at_ms,
+        "ended_at": attempt.ended_at_ms,
+        "retryable": attempt.retryable,
+        "response.status_code": attempt.response_status_code,
+        "response.output_size": attempt.response_output_size
+    });
+    if !attempt.retryable {
+        attributes
+            .as_object_mut()
+            .expect("trace attributes are a JSON object")
+            .remove("retryable");
+    }
+    if let Some(output_id) = output_id {
+        attributes
+            .as_object_mut()
+            .expect("trace attributes are a JSON object")
+            .insert(
+                "is.function.output".to_owned(),
+                serde_json::Value::Bool(true),
+            );
+        attributes
+            .as_object_mut()
+            .expect("trace attributes are a JSON object")
+            .insert("output.id".to_owned(), serde_json::Value::String(output_id));
+    }
+    Ok(TraceProjectionReceipt {
+        kind: "execution".to_owned(),
+        receipt_key: span_id.clone(),
+        identity: identity.clone(),
+        span_id,
+        trace_id,
+        parent_span_id,
+        name: "executor.execution".to_owned(),
+        start_time_ms: attempt.started_at_ms,
+        end_time_ms: attempt.ended_at_ms,
+        attributes: attributes.to_string(),
+        output: attempt.output.map(str::to_owned),
+        input: None,
+        status: attempt.status.as_str().to_owned(),
+        group_id: Some(attempt.group_id.to_owned()),
+        user_otel_ctx: Some(attempt.user_otel_ctx.to_owned()),
+    })
+}
+
+fn execution_attempt_span_id(group_id: &str, attempt: u32) -> String {
+    deterministic_span_config(format!("executor.execution:{group_id}:{attempt}").as_bytes()).1
+}
+
+/// Preserve the authenticated discovery span while aligning legacy prepared
+/// carriers to the canonical trace ID used by `trace_runs`. New schedule
+/// witnesses already carry that ID; rebasing keeps older retained witnesses
+/// compatible without changing their persisted bytes.
+pub(crate) fn canonicalize_execution_trace_carrier(
+    run_id: &str,
+    carrier: &str,
+) -> Result<String, sqlx::Error> {
+    let mut carrier: serde_json::Value =
+        serde_json::from_str(carrier).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let context = carrier
+        .get_mut("ctx")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| sqlx::Error::Protocol("execution trace carrier has no ctx".into()))?;
+    let span_id = context
+        .get("sid")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| sqlx::Error::Protocol("execution trace carrier has no span ID".into()))?;
+    let traceparent = context
+        .get("traceparent")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            sqlx::Error::Protocol("execution trace carrier has no traceparent".into())
+        })?;
+    let parts = traceparent.split('-').collect::<Vec<_>>();
+    if parts.len() != 4
+        || parts[0] != "00"
+        || parts[1].len() != 32
+        || !parts[1].bytes().all(|byte| byte.is_ascii_hexdigit())
+        || parts[1].bytes().all(|byte| byte == b'0')
+        || parts[2] != span_id
+        || span_id.len() != 16
+        || !span_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || span_id.bytes().all(|byte| byte == b'0')
+        || parts[3].len() != 2
+        || !parts[3].bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(sqlx::Error::Protocol(
+            "execution trace carrier IDs are invalid".into(),
+        ));
+    }
+    let span_id = span_id.to_owned();
+    let flags = parts[3].to_owned();
+    let canonical_trace_id = trace_id(run_id);
+    context.insert(
+        "traceparent".to_owned(),
+        serde_json::Value::String(format!("00-{canonical_trace_id}-{span_id}-{flags}")),
+    );
+    serde_json::to_string(&carrier).map_err(|error| sqlx::Error::Encode(Box::new(error)))
+}
+
+/// A metadata-free continuation still needs a stable discovery parent. Its
+/// group seed keeps independent successful boundaries in separate groups.
+pub(crate) fn fallback_execution_trace_carrier(run_id: &str, group_id: &str) -> String {
+    let trace_id = trace_id(run_id);
+    let span_id =
+        deterministic_span_config(format!("executor.step.discovery:{group_id}").as_bytes()).1;
+    format!(
+        r#"{{"ctx":{{"sid":"{span_id}","traceparent":"00-{trace_id}-{span_id}-01"}},"ts":"0001-01-01T00:00:00Z"}}"#
+    )
+}
+
+fn execution_parent_span_id(run_id: &str, carrier: &str) -> Result<String, sqlx::Error> {
+    let carrier: serde_json::Value =
+        serde_json::from_str(carrier).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let context = carrier
+        .get("ctx")
+        .ok_or_else(|| sqlx::Error::Protocol("execution trace carrier has no ctx".into()))?;
+    let span_id = context
+        .get("sid")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| sqlx::Error::Protocol("execution trace carrier has no span ID".into()))?;
+    let traceparent = context
+        .get("traceparent")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            sqlx::Error::Protocol("execution trace carrier has no traceparent".into())
+        })?;
+    let parts = traceparent.split('-').collect::<Vec<_>>();
+    let expected_trace_id = trace_id(run_id);
+    if parts.len() != 4
+        || parts[0] != "00"
+        || parts[1].len() != 32
+        || parts[1] != expected_trace_id
+        || parts[2] != span_id
+        || span_id.len() != 16
+        || !span_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || parts[3].len() != 2
+        || !parts[3].bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(sqlx::Error::Protocol(
+            "execution trace carrier does not match the canonical run trace".into(),
+        ));
+    }
+    Ok(span_id.to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_trace_receipt(
     identity: &RunIdentity,
@@ -420,6 +649,7 @@ fn step_trace_receipt(
     })
     .to_string();
     TraceProjectionReceipt {
+        kind: "step".to_owned(),
         receipt_key: span_id.clone(),
         identity: identity.clone(),
         span_id,
@@ -432,6 +662,8 @@ fn step_trace_receipt(
         output: output.map(str::to_owned),
         input: input.map(str::to_owned),
         status: status.to_owned(),
+        group_id: None,
+        user_otel_ctx: None,
     }
 }
 
@@ -489,6 +721,9 @@ pub(crate) async fn project_pending_trace_receipts(
         let receipt: TraceProjectionReceipt =
             serde_json::from_str(&payload).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
         validate_trace_receipt(&mut tx, run_id, &receipt_key, &receipt).await?;
+        if receipt.kind == "execution" {
+            ensure_execution_parent_in(&mut tx, &receipt).await?;
+        }
         sqlx::query(
             "INSERT INTO spans
              (span_id, trace_id, parent_span_id, name, start_time, end_time,
@@ -575,13 +810,27 @@ async fn validate_trace_receipt(
     })?;
     let (expected_trace_id, expected_root_span_id) =
         deterministic_span_config(&run_ulid.to_bytes());
+    let expected_parent_span_id = match receipt.kind.as_str() {
+        "step" => expected_root_span_id,
+        "execution" => execution_parent_span_id(
+            row_run_id,
+            receipt.user_otel_ctx.as_deref().ok_or_else(|| {
+                sqlx::Error::Protocol("execution trace receipt has no carrier".into())
+            })?,
+        )?,
+        _ => {
+            return Err(sqlx::Error::Protocol(
+                "trace receipt kind is unsupported".into(),
+            ));
+        }
+    };
     if receipt.identity.account_id != account_id
         || receipt.identity.workspace_id != workspace_id
         || receipt.identity.app_id != app_id
         || receipt.identity.function_id != function_id
         || canonical_trace_id.as_slice() != expected_trace_id.as_bytes()
         || receipt.trace_id != expected_trace_id
-        || receipt.parent_span_id != expected_root_span_id
+        || receipt.parent_span_id != expected_parent_span_id
     {
         return Err(sqlx::Error::Protocol(
             "trace receipt identity does not match its canonical trace run".into(),
@@ -590,6 +839,9 @@ async fn validate_trace_receipt(
 
     let attributes: serde_json::Value = serde_json::from_str(&receipt.attributes)
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    if receipt.kind == "execution" {
+        return validate_execution_trace_receipt(receipt, &attributes);
+    }
     let step_id = receipt_string_attribute(&attributes, "step.id")?;
     let step_name = receipt_string_attribute(&attributes, "step.name")?;
     let step_op = receipt_string_attribute(&attributes, "step.op")?;
@@ -636,6 +888,193 @@ fn receipt_string_attribute<'a>(
         .get(key)
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| sqlx::Error::Protocol(format!("trace receipt has no {key} attribute")))
+}
+
+fn validate_execution_trace_receipt(
+    receipt: &TraceProjectionReceipt,
+    attributes: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    let group_id = receipt
+        .group_id
+        .as_deref()
+        .ok_or_else(|| sqlx::Error::Protocol("execution trace receipt has no group ID".into()))?;
+    let user_otel_ctx = receipt
+        .user_otel_ctx
+        .as_deref()
+        .ok_or_else(|| sqlx::Error::Protocol("execution trace receipt has no carrier".into()))?;
+    let attempt = attributes
+        .get("step.attempt")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|attempt| u32::try_from(attempt).ok())
+        .ok_or_else(|| sqlx::Error::Protocol("execution trace attempt is invalid".into()))?;
+    let status = match receipt.status.as_str() {
+        "Completed" => ExecutionAttemptStatus::Completed,
+        "Errored" => ExecutionAttemptStatus::Errored,
+        "Failed" => ExecutionAttemptStatus::Failed,
+        _ => {
+            return Err(sqlx::Error::Protocol(
+                "execution trace status is unsupported".into(),
+            ));
+        }
+    };
+    let retryable = attributes
+        .get("retryable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let response_status_code = match attributes.get("response.status_code") {
+        Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|status| u16::try_from(status).ok())
+                .ok_or_else(|| {
+                    sqlx::Error::Protocol("execution response status is invalid".into())
+                })?,
+        ),
+        None => {
+            return Err(sqlx::Error::Protocol(
+                "execution trace has no response status attribute".into(),
+            ));
+        }
+    };
+    let response_output_size = attributes
+        .get("response.output_size")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|size| usize::try_from(size).ok())
+        .ok_or_else(|| sqlx::Error::Protocol("execution response size is invalid".into()))?;
+    let is_function_output = attributes
+        .get("is.function.output")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let output = receipt.output.as_deref();
+    if let Some(output) = output {
+        let output_value: serde_json::Value =
+            serde_json::from_str(output).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        if !output_value.is_object() {
+            return Err(sqlx::Error::Protocol(
+                "function output trace payload must be a JSON object".into(),
+            ));
+        }
+    }
+    if is_function_output != output.is_some()
+        || (is_function_output
+            && attributes
+                .get("output.id")
+                .and_then(serde_json::Value::as_str)
+                .is_none())
+        || attributes
+            .get("group.id")
+            .and_then(serde_json::Value::as_str)
+            != Some(group_id)
+        || attributes
+            .get("started_at")
+            .and_then(serde_json::Value::as_i64)
+            != Some(receipt.start_time_ms)
+        || attributes
+            .get("ended_at")
+            .and_then(serde_json::Value::as_i64)
+            != Some(receipt.end_time_ms)
+    {
+        return Err(sqlx::Error::Protocol(
+            "execution trace attributes do not match the stored response facts".into(),
+        ));
+    }
+    let expected = execution_attempt_trace_receipt(
+        &receipt.identity,
+        ExecutionAttempt {
+            group_id,
+            user_otel_ctx,
+            attempt,
+            started_at_ms: receipt.start_time_ms,
+            ended_at_ms: receipt.end_time_ms,
+            status,
+            output,
+            retryable,
+            response_status_code,
+            response_output_size,
+        },
+    )?;
+    if receipt != &expected {
+        return Err(sqlx::Error::Protocol(
+            "execution trace receipt fields or deterministic span ID are inconsistent".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn ensure_execution_parent_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    receipt: &TraceProjectionReceipt,
+) -> Result<(), sqlx::Error> {
+    let group_id = receipt
+        .group_id
+        .as_deref()
+        .ok_or_else(|| sqlx::Error::Protocol("execution trace receipt has no group ID".into()))?;
+    let root_span_id = root_span_id(&receipt.identity.run_id);
+    let attributes = serde_json::json!({
+        "dynamic.status": "Queued",
+        "run.id": receipt.identity.run_id,
+        "function.id": receipt.identity.function_id,
+        "app.id": receipt.identity.app_id,
+        "account.id": receipt.identity.account_id,
+        "env.id": receipt.identity.workspace_id,
+        "group.id": group_id,
+        "queued_at": receipt.start_time_ms,
+        "direct.execution.group": true
+    })
+    .to_string();
+    sqlx::query(
+        "INSERT INTO spans
+         (span_id, trace_id, parent_span_id, name, start_time, end_time,
+          attributes, links, dynamic_span_id, account_id, app_id, function_id,
+          run_id, env_id, output, status, input, event_ids)
+         VALUES (?, ?, ?, 'executor.step.discovery', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'Queued', NULL, NULL)
+         ON CONFLICT(trace_id, span_id) DO NOTHING",
+    )
+    .bind(&receipt.parent_span_id)
+    .bind(&receipt.trace_id)
+    .bind(&root_span_id)
+    .bind(sqlite_timestamp(receipt.start_time_ms))
+    .bind(sqlite_timestamp(receipt.start_time_ms))
+    .bind(&attributes)
+    .bind(&receipt.parent_span_id)
+    .bind(&receipt.identity.account_id)
+    .bind(&receipt.identity.app_id)
+    .bind(&receipt.identity.function_id)
+    .bind(&receipt.identity.run_id)
+    .bind(&receipt.identity.workspace_id)
+    .execute(&mut **tx)
+    .await?;
+    let parent = sqlx::query(
+        "SELECT parent_span_id, name, account_id, env_id AS workspace_id, app_id, function_id,
+                json_extract(attributes, '$.\"group.id\"') AS group_id
+         FROM spans WHERE trace_id = ? AND span_id = ?",
+    )
+    .bind(&receipt.trace_id)
+    .bind(&receipt.parent_span_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| sqlx::Error::Protocol("execution discovery parent was not persisted".into()))?;
+    let parent_of_parent: Option<String> = parent.try_get("parent_span_id")?;
+    let name: String = parent.try_get("name")?;
+    let account_id: String = parent.try_get("account_id")?;
+    let workspace_id: String = parent.try_get("workspace_id")?;
+    let app_id: String = parent.try_get("app_id")?;
+    let function_id: String = parent.try_get("function_id")?;
+    let stored_group_id: Option<String> = parent.try_get("group_id")?;
+    if parent_of_parent.as_deref() != Some(root_span_id.as_str())
+        || name != "executor.step.discovery"
+        || account_id != receipt.identity.account_id
+        || workspace_id != receipt.identity.workspace_id
+        || app_id != receipt.identity.app_id
+        || function_id != receipt.identity.function_id
+        || stored_group_id.as_deref() != Some(group_id)
+    {
+        return Err(sqlx::Error::Protocol(
+            "execution discovery parent conflicts with its run identity".into(),
+        ));
+    }
+    Ok(())
 }
 
 const MAX_TRACE_RECEIPT_RUN_PAGE: usize = 128;
@@ -1841,78 +2280,7 @@ fn retry_step_span_id(step_id: &str, attempt: u32) -> String {
 /// ChaCha blocks by word, so implementing the first 24 stream bytes here
 /// preserves the trace/span IDs used by existing run and step spans.
 fn deterministic_span_config(seed: &[u8]) -> (String, String) {
-    let digest = sha2::Sha256::digest(seed);
-    let stream = go_chacha8_prefix(&digest);
-    (hex(&stream[..16]), hex(&stream[16..24]))
-}
-
-fn go_chacha8_prefix(seed: &[u8]) -> [u8; 24] {
-    const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
-    let key = seed
-        .chunks_exact(4)
-        .map(|word| u32::from_le_bytes(word.try_into().expect("four-byte word")))
-        .collect::<Vec<_>>();
-    assert_eq!(key.len(), 8, "SHA-256 gives the ChaCha8 key size");
-
-    let mut blocks = [[0u32; 16]; 4];
-    for (lane, block) in blocks.iter_mut().enumerate() {
-        block[..4].copy_from_slice(&CONSTANTS);
-        block[4..12].copy_from_slice(&key);
-        block[12] = lane as u32;
-        let original_key: [u32; 8] = block[4..12]
-            .try_into()
-            .expect("ChaCha8 key has eight words");
-        for _ in 0..4 {
-            quarter_round(block, 0, 4, 8, 12);
-            quarter_round(block, 1, 5, 9, 13);
-            quarter_round(block, 2, 6, 10, 14);
-            quarter_round(block, 3, 7, 11, 15);
-            quarter_round(block, 0, 5, 10, 15);
-            quarter_round(block, 1, 6, 11, 12);
-            quarter_round(block, 2, 7, 8, 13);
-            quarter_round(block, 3, 4, 9, 14);
-        }
-        for index in 0..8 {
-            block[index + 4] = block[index + 4].wrapping_add(original_key[index]);
-        }
-    }
-
-    let mut output = [0u8; 24];
-    let mut written = 0;
-    'rows: for word in 0..16 {
-        for block in &blocks {
-            let bytes = block[word].to_le_bytes();
-            let remaining = output.len() - written;
-            let copied = remaining.min(bytes.len());
-            output[written..written + copied].copy_from_slice(&bytes[..copied]);
-            written += copied;
-            if written == output.len() {
-                break 'rows;
-            }
-        }
-    }
-    output
-}
-
-fn quarter_round(words: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    words[a] = words[a].wrapping_add(words[b]);
-    words[d] = (words[d] ^ words[a]).rotate_left(16);
-    words[c] = words[c].wrapping_add(words[d]);
-    words[b] = (words[b] ^ words[c]).rotate_left(12);
-    words[a] = words[a].wrapping_add(words[b]);
-    words[d] = (words[d] ^ words[a]).rotate_left(8);
-    words[c] = words[c].wrapping_add(words[d]);
-    words[b] = (words[b] ^ words[c]).rotate_left(7);
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
+    native_step_state::trace::deterministic_span_config(seed)
 }
 
 pub(crate) fn sqlite_timestamp(ms: i64) -> String {
@@ -1951,6 +2319,27 @@ mod tests {
             step_span_id("my-step-id", 2, true),
             deterministic_span_config(b"sleep-step:my-step-id").1
         );
+    }
+
+    #[test]
+    fn legacy_execution_carrier_is_rebased_to_canonical_run_trace() {
+        let run_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let span_id = "0123456789abcdef";
+        let carrier = format!(
+            r#"{{"ctx":{{"sid":"{span_id}","traceparent":"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-{span_id}-01"}},"ts":"0001-01-01T00:00:00Z"}}"#
+        );
+        let canonical = canonicalize_execution_trace_carrier(run_id, &carrier).unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(
+            decoded["ctx"]["traceparent"],
+            format!("00-{}-{span_id}-01", trace_id(run_id))
+        );
+        assert_eq!(
+            execution_parent_span_id(run_id, &canonical).unwrap(),
+            span_id
+        );
+        let zero_span = carrier.replace(span_id, "0000000000000000");
+        assert!(canonicalize_execution_trace_carrier(run_id, &zero_span).is_err());
     }
 
     #[tokio::test]
@@ -2038,6 +2427,152 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status, "Completed");
+    }
+
+    #[tokio::test]
+    async fn function_attempt_receipts_keep_discovery_parent_and_attempt_outputs() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        start_run(&db, &identity, started_at - 10, started_at)
+            .await
+            .unwrap();
+        let parent_span_id = "0123456789abcdef";
+        let carrier = format!(
+            r#"{{"ctx":{{"sid":"{parent_span_id}","traceparent":"00-{}-{parent_span_id}-01"}},"ts":"0001-01-01T00:00:00Z"}}"#,
+            trace_id(&run_id)
+        );
+        let failed_output = r#"{"error":{"error":"nope!","name":"Error","message":"nope!"}}"#;
+        let completed_output = r#"{"data":true}"#;
+        for (attempt, status, output, retryable, response_status) in [
+            (0, ExecutionAttemptStatus::Completed, None, false, 206),
+            (
+                1,
+                ExecutionAttemptStatus::Errored,
+                Some(failed_output),
+                true,
+                500,
+            ),
+            (
+                2,
+                ExecutionAttemptStatus::Completed,
+                Some(completed_output),
+                false,
+                200,
+            ),
+        ] {
+            enqueue_execution_attempt_trace_receipt(
+                &db,
+                &identity,
+                ExecutionAttempt {
+                    group_id: "stable-group",
+                    user_otel_ctx: &carrier,
+                    attempt,
+                    started_at_ms: started_at + i64::from(attempt) * 100,
+                    ended_at_ms: started_at + i64::from(attempt) * 100 + 50,
+                    status,
+                    output,
+                    retryable,
+                    response_status_code: Some(response_status),
+                    response_output_size: output.map_or(0, str::len),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            project_pending_trace_receipts(&db, &run_id).await.unwrap(),
+            3
+        );
+        assert_eq!(
+            project_pending_trace_receipts(&db, &run_id).await.unwrap(),
+            0
+        );
+
+        let parent: (String, String, String, Option<String>) = sqlx::query_as(
+            r#"SELECT name, parent_span_id, status,
+                      json_extract(attributes, '$."group.id"')
+               FROM spans WHERE run_id = ? AND span_id = ?"#,
+        )
+        .bind(&run_id)
+        .bind(parent_span_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(parent.0, "executor.step.discovery");
+        assert_eq!(parent.1, root_span_id(&run_id));
+        assert_eq!(parent.2, "Queued");
+        assert_eq!(parent.3.as_deref(), Some("stable-group"));
+
+        let rows = sqlx::query(
+            r#"SELECT span_id, name, parent_span_id, status, output,
+                      json_extract(attributes, '$."step.attempt"') AS attempt,
+                      json_extract(attributes, '$."output.id"') AS output_id,
+                      json_extract(attributes, '$."is.function.output"') AS is_output
+               FROM spans WHERE run_id = ? AND name = 'executor.execution'
+               ORDER BY attempt"#,
+        )
+        .bind(&run_id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        for (index, row) in rows.iter().enumerate() {
+            let attempt = index as u32;
+            let expected_id = execution_attempt_span_id("stable-group", attempt);
+            let span_id: String = row.try_get("span_id").unwrap();
+            let name: String = row.try_get("name").unwrap();
+            let parent: Option<String> = row.try_get("parent_span_id").unwrap();
+            let status: String = row.try_get("status").unwrap();
+            let output: Option<String> = row.try_get("output").unwrap();
+            let stored_attempt: i64 = row.try_get("attempt").unwrap();
+            let output_id: Option<String> = row.try_get("output_id").unwrap();
+            let is_output: Option<i64> = row.try_get("is_output").unwrap();
+            assert_eq!(span_id, expected_id);
+            assert_eq!(name, "executor.execution");
+            assert_eq!(parent.as_deref(), Some(parent_span_id));
+            assert_eq!(stored_attempt, i64::from(attempt));
+            let expected_status = ["Completed", "Errored", "Completed"][index];
+            assert_eq!(status, expected_status);
+            if attempt == 0 {
+                assert_eq!(is_output, None);
+                assert_eq!(output_id, None);
+                assert_eq!(output, None);
+                continue;
+            }
+            assert_eq!(is_output, Some(1));
+            assert_eq!(
+                output_id.as_deref(),
+                Some(span_output_id(&run_id, &trace_id(&run_id), &span_id).as_str())
+            );
+            assert_eq!(
+                output.as_deref(),
+                Some(if attempt == 1 {
+                    failed_output
+                } else {
+                    completed_output
+                })
+            );
+        }
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_run_trace_receipts WHERE run_id = ?")
+                .bind(&run_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(receipts, 0);
     }
 
     #[tokio::test]
@@ -2862,6 +3397,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn span_output_id_matches_go_json_identifier_encoding() {
+        let run_id = Ulid::new().to_string();
+        let trace_id = trace_id(&run_id);
+        let span_id = "0123456789abcdef";
+        let encoded = span_output_id(&run_id, &trace_id, span_id);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let decoded = String::from_utf8(decoded).unwrap();
+        assert_eq!(
+            decoded,
+            format!(
+                "{{\"acctID\":\"00000000-0000-0000-0000-000000000000\",\"wsID\":\"00000000-0000-0000-0000-000000000000\",\"appID\":\"00000000-0000-0000-0000-000000000000\",\"fnID\":\"00000000-0000-0000-0000-000000000000\",\"tid\":\"{trace_id}\",\"sid\":\"{span_id}\",\"rid\":\"{run_id}\",\"preview\":true}}"
+            )
+        );
     }
 
     #[tokio::test]

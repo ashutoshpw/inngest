@@ -738,13 +738,15 @@ pub fn prepare_source(
     source: &ScheduleSource,
     prepared_at_ms: i64,
 ) -> Result<PreparedScheduleV1, ScheduleError> {
+    let trace = crate::trace::run_trace_id(&source.identity().run_id)
+        .ok_or(ScheduleError::InvalidSource)?;
     build(
         source,
         Generated {
             group: Uuid::new_v4().to_string(),
             run_span: Uuid::new_v4().simple().to_string()[..16].to_owned(),
             discovery_span: Uuid::new_v4().simple().to_string()[..16].to_owned(),
-            trace: Uuid::new_v4().simple().to_string(),
+            trace,
             prepared_at_ms,
         },
         true,
@@ -1276,5 +1278,24 @@ mod batch_event_id_tests {
             serde_json::json!(["01HF7YAT000000000000000002", "01HF7YAT000000000000000004"])
         );
         assert!(PreparedScheduleV1::from_bytes(current.as_bytes(), current.digest()).is_ok());
+
+        let newly_prepared = prepare_source(&source, 1_700_000_000_200).unwrap();
+        let newly_prepared_item: serde_json::Value =
+            serde_json::from_str(newly_prepared.queue_item()).unwrap();
+        let carrier: serde_json::Value = serde_json::from_str(
+            newly_prepared_item["data"]["metadata"]["user-otel-ctx"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let parts = carrier["ctx"]["traceparent"]
+            .as_str()
+            .unwrap()
+            .split('-')
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parts[1],
+            crate::trace::run_trace_id(&source.identity().run_id).unwrap()
+        );
     }
 }

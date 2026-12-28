@@ -105,6 +105,112 @@ fn syntax_errors(errors: &cel::ParseErrors) -> String {
         .join("\n")
 }
 
+/// Go cel-go reports unsupported source characters through its lexer, while
+/// this parser can also surface those bytes as a parser-level unexpected
+/// token. Rebuild that general lexical diagnostic for the persisted
+/// StandardError stack. The original parser error remains available in the
+/// caller's log and is used unchanged for non-lexical syntax failures.
+pub(crate) fn go_compile_error_stack(source: &str, error: &ExpressionError) -> String {
+    let native = error.to_string();
+    let ExpressionError::Compile(details) = error else {
+        return native;
+    };
+    let diagnostics = details
+        .lines()
+        .filter_map(parse_diagnostic_header)
+        .collect::<Vec<_>>();
+    if diagnostics.is_empty()
+        || !diagnostics.iter().any(|(line, column, diagnostic)| {
+            is_lexical_diagnostic(source, *line, *column, diagnostic)
+        })
+    {
+        return native;
+    }
+
+    let rendered = diagnostics
+        .iter()
+        .filter_map(|(line, column, diagnostic)| {
+            format_go_diagnostic(source, *line, *column, diagnostic)
+        })
+        .collect::<Vec<_>>();
+    if rendered.is_empty() {
+        native
+    } else {
+        format!("error compiling expression: {}", rendered.join("\n"))
+    }
+}
+
+fn is_lexical_diagnostic(source: &str, line: usize, column: usize, diagnostic: &str) -> bool {
+    let Some(source_line) = source.split('\n').nth(line.saturating_sub(1)) else {
+        return false;
+    };
+    let source_line = source_line.strip_suffix('\r').unwrap_or(source_line);
+    let byte_offset = column.saturating_sub(1);
+    if source_line.get(..byte_offset).is_none() {
+        return false;
+    }
+    let Some(offending) = source_line[byte_offset..].chars().next() else {
+        return false;
+    };
+    diagnostic == "unexpected character"
+        || diagnostic.starts_with("unexpected single '&'")
+        || diagnostic.starts_with("unexpected single '|'")
+        || (diagnostic == "unexpected token" && offending == '=')
+}
+
+fn format_go_diagnostic(
+    source: &str,
+    line: usize,
+    column: usize,
+    diagnostic: &str,
+) -> Option<String> {
+    let source_line = source.split('\n').nth(line.saturating_sub(1))?;
+    let source_line = source_line.strip_suffix('\r').unwrap_or(source_line);
+    let byte_offset = column.saturating_sub(1);
+    let prefix = source_line.get(..byte_offset)?;
+    let offending = source_line[byte_offset..].chars().next();
+    let go_column = prefix.chars().count() + 1;
+
+    let message = if is_lexical_diagnostic(source, line, column, diagnostic) {
+        let offending = offending?;
+        let mut token = String::new();
+        token.push(offending);
+        if matches!(offending, '=' | '&' | '|')
+            && let Some(next) = source_line[byte_offset + offending.len_utf8()..]
+                .chars()
+                .next()
+        {
+            token.push(next);
+        }
+        format!("Syntax error: token recognition error at: '{token}'")
+    } else {
+        diagnostic.to_owned()
+    };
+
+    let mut rendered = format!("ERROR: <input>:{line}:{go_column}: {message}");
+    let snippet = source_line.replace('\t', " ");
+    if snippet.len() <= 16_384 {
+        let caret_prefix = prefix
+            .chars()
+            .map(|character| if character.len_utf8() > 1 { "．" } else { "." })
+            .collect::<String>();
+        let caret = if offending.is_some_and(|character| character.len_utf8() > 1) {
+            "＾"
+        } else {
+            "^"
+        };
+        rendered.push_str(&format!("\n | {snippet}\n | {caret_prefix}{caret}"));
+    }
+    Some(rendered)
+}
+
+fn parse_diagnostic_header(header: &str) -> Option<(usize, usize, &str)> {
+    let rest = header.strip_prefix("ERROR: <input>:")?;
+    let (line, rest) = rest.split_once(':')?;
+    let (column, diagnostic) = rest.split_once(": ")?;
+    Some((line.parse().ok()?, column.parse().ok()?, diagnostic))
+}
+
 /// cel-go's visitor refuses a path with more than 250 operators, selections,
 /// indexes and member calls (the logical operators and `!`/`-` do not count).
 fn too_deep(root: &IdedExpr) -> bool {
@@ -296,6 +402,105 @@ fn bind(value: &Value) -> CelValue {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn go_compile_stack_formats_lexical_errors_by_source_position() {
+        for (source, line, column, token) in [
+            ("event.data.userId === async.data.userId", 1, 21, "= "),
+            ("a === b", 1, 5, "= "),
+            ("a &", 1, 3, "&"),
+            ("a == b &&\nx === y", 2, 5, "= "),
+            ("a @", 1, 3, "@"),
+        ] {
+            let error = validate(source, None).unwrap_err();
+            assert!(
+                matches!(&error, ExpressionError::Compile(_)),
+                "expected compile error for {source:?}: {error}"
+            );
+            let native_cause = error.to_string();
+            assert!(native_cause.contains("unexpected"), "{native_cause}");
+            let line_text = source.split('\n').nth(line - 1).unwrap();
+            let expected = format!(
+                "error compiling expression: ERROR: <input>:{line}:{column}: Syntax error: token recognition error at: '{token}'\n | {line_text}\n | {}^",
+                ".".repeat(column - 1)
+            );
+            assert_eq!(
+                go_compile_error_stack(source, &error),
+                expected,
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_compile_stack_keeps_nonlexical_native_parser_diagnostics() {
+        let source = "event.data.id ==";
+        let error = validate(source, None).unwrap_err();
+        assert!(matches!(&error, ExpressionError::Compile(_)));
+        let native_cause = error.to_string();
+        assert_eq!(go_compile_error_stack(source, &error), native_cause);
+    }
+
+    #[test]
+    fn go_compile_stack_converts_utf8_offsets_to_go_columns_and_carets() {
+        for (source, expected) in [
+            (
+                "\"é\" === \"é\"",
+                "error compiling expression: ERROR: <input>:1:7: Syntax error: token recognition error at: '= '\n | \"é\" === \"é\"\n | .．....^",
+            ),
+            (
+                "\"🙂\" === \"🙂\"",
+                "error compiling expression: ERROR: <input>:1:7: Syntax error: token recognition error at: '= '\n | \"🙂\" === \"🙂\"\n | .．....^",
+            ),
+            (
+                "é",
+                "error compiling expression: ERROR: <input>:1:1: Syntax error: token recognition error at: 'é'\n | é\n | ＾",
+            ),
+        ] {
+            let error = validate(source, None).unwrap_err();
+            assert_eq!(
+                go_compile_error_stack(source, &error),
+                expected,
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_compile_stack_renders_tabs_and_long_snippets_like_cel_go() {
+        let source = "a\t=== b";
+        let error = validate(source, None).unwrap_err();
+        assert_eq!(
+            go_compile_error_stack(source, &error),
+            "error compiling expression: ERROR: <input>:1:5: Syntax error: token recognition error at: '= '\n | a === b\n | ....^"
+        );
+
+        let source = format!("a @{}", " ".repeat(16_384));
+        let error = ExpressionError::Compile("ERROR: <input>:1:3: unexpected character".to_owned());
+        assert_eq!(
+            go_compile_error_stack(&source, &error),
+            "error compiling expression: ERROR: <input>:1:3: Syntax error: token recognition error at: '@'"
+        );
+    }
+
+    #[test]
+    fn go_compile_stack_keeps_later_diagnostics_after_a_lexical_error() {
+        let source = "a @ b";
+        let error = ExpressionError::Compile(
+            "ERROR: <input>:1:3: unexpected character\nERROR: <input>:1:5: mismatched input 'b' expecting <EOF>"
+                .to_owned(),
+        );
+        let stack = go_compile_error_stack(source, &error);
+        assert_eq!(stack.matches("ERROR: <input>").count(), 2, "{stack}");
+        assert!(
+            stack.contains("ERROR: <input>:1:3: Syntax error: token recognition error at: '@'"),
+            "{stack}"
+        );
+        assert!(
+            stack.contains("ERROR: <input>:1:5: mismatched input 'b' expecting <EOF>"),
+            "{stack}"
+        );
+    }
 
     fn run(text: &str, event: Value, incoming: Value) -> Result<bool, ExpressionError> {
         Expression::parse(text)?.matches(&event, &incoming)

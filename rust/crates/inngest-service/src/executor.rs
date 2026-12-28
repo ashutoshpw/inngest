@@ -43,7 +43,7 @@ const TRIGGER: &str = "$trigger";
 /// Go `consts.DefaultRetryCount`.
 const DEFAULT_MAX_ATTEMPTS: i64 = 4;
 /// Go `consts.DefaultMaxStepLimit`.
-const MAX_STEPS: usize = 1_000;
+pub(crate) const MAX_STEPS: usize = 1_000;
 /// Go `consts.DefaultMaxStateSizeLimit`.
 const MAX_STATE_SIZE: usize = native_step_state::DEFAULT_MAX_STATE;
 /// Go `consts.MaxStepOutputSize` (4 MiB), applied to wrapped direct resumes.
@@ -86,11 +86,28 @@ pub enum Handled {
         name: &'static str,
         message: String,
     },
+    /// Go `WrappedStandardError`: preserve the error string and parser cause
+    /// that are serialized into the function's terminal output.
+    FailedStandard {
+        error: String,
+        name: &'static str,
+        message: String,
+        stack: String,
+    },
 }
 
 /// Why a response was not fully handled.
 enum Abort {
-    Fail { name: &'static str, message: String },
+    Fail {
+        name: &'static str,
+        message: String,
+    },
+    FailStandard {
+        error: String,
+        name: &'static str,
+        message: String,
+        stack: String,
+    },
     Error(RunError),
 }
 impl From<RunStateError> for Abort {
@@ -138,13 +155,30 @@ fn validate_wait_expressions(ops: &[GeneratorOpcode], run_id: &str) -> Result<()
             Err(error @ ExpressionError::Policy(_)) => eprintln!(
                 "inngest-service: run {run_id}: waitForEvent If expression failed validation: {error}"
             ),
-            Err(error) => {
+            Err(error @ ExpressionError::Compile(_)) => {
+                let name = "InvalidExpression";
+                let message = "Wait for event If expression failed to compile";
                 eprintln!(
                     "inngest-service: run {run_id}: invalid waitForEvent expression: {error}"
                 );
-                return Err(Abort::Fail {
-                    name: "InvalidExpression",
-                    message: "Wait for event If expression failed to compile".into(),
+                return Err(Abort::FailStandard {
+                    error: format!("{name}: {message}"),
+                    name,
+                    message: message.into(),
+                    stack: crate::expression::go_compile_error_stack(&expression, &error),
+                });
+            }
+            Err(error) => {
+                let name = "InvalidExpression";
+                let message = "Wait for event If expression is invalid";
+                eprintln!(
+                    "inngest-service: run {run_id}: invalid waitForEvent expression: {error}"
+                );
+                return Err(Abort::FailStandard {
+                    error: format!("{name}: {message}"),
+                    name,
+                    message: message.into(),
+                    stack: error.to_string(),
                 });
             }
         }
@@ -339,6 +373,17 @@ where
         match self.handle_ops(run, reply, publisher).await {
             Ok(()) => Ok(Handled::Continued),
             Err(Abort::Fail { name, message }) => Ok(Handled::Failed { name, message }),
+            Err(Abort::FailStandard {
+                error,
+                name,
+                message,
+                stack,
+            }) => Ok(Handled::FailedStandard {
+                error,
+                name,
+                message,
+                stack,
+            }),
             Err(Abort::Error(error)) => Err(error),
         }
     }

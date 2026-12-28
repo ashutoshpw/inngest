@@ -254,6 +254,7 @@ struct SdkSnapshot {
     events: Vec<Vec<u8>>,
     actions: BTreeMap<String, Vec<u8>>,
     stack: Vec<String>,
+    step_count: i64,
     stack_index: usize,
     rv: i64,
     die: bool,
@@ -947,17 +948,17 @@ impl EffectDispatcher {
         } = permit;
         let function_id = &facts.retained.source.identity().function_id;
         let step_limit = self.run_limits.step_limit(function_id).await;
-        if step_limit > 0 && snapshot.stack.len() as i64 >= step_limit {
-            let message =
-                format!("The function run exceeded the step limit of {step_limit} steps.");
+        if let Some(failure) =
+            crate::run_limits::step_limit_failure(snapshot.step_count, step_limit)
+        {
             return Ok(OwnedSdkOutcome::LimitExceeded {
                 authority: OwnedSdkAuthority {
                     owner: authority.owner,
                     invocation,
                 },
-                error: "function has too many steps".to_owned(),
-                name: "InngestErrFunctionOverflowed",
-                message,
+                error: failure.error,
+                name: failure.name,
+                message: failure.message,
             });
         }
         // Go executor.Cancel: a cancelled run makes no further SDK calls.
@@ -1140,16 +1141,14 @@ impl EffectDispatcher {
                 let function_id = facts.retained.source.identity().function_id.as_str();
                 if let Some(state_size) = response_state_size(&snapshot, &response.disposition) {
                     let limit = self.run_limits.state_size_limit(function_id).await;
-                    if state_size as i128 > limit as i128 {
-                        let name = "InngestErrStateOverflowed";
-                        let message = format!(
-                            "The function run exceeded the state size limit of {limit} bytes."
-                        );
+                    if let Some(failure) =
+                        crate::run_limits::state_size_limit_failure(state_size, limit)
+                    {
                         return Ok(OwnedSdkOutcome::LimitExceeded {
                             authority,
-                            error: format!("{name}: {message}"),
-                            name,
-                            message,
+                            error: failure.error,
+                            name: failure.name,
+                            message: failure.message,
                         });
                     }
                 }
@@ -1859,7 +1858,8 @@ fn snapshot_from_redis(
     {
         return Err(invariant());
     }
-    if canonical_i64(metadata.get("step_count").ok_or_else(invariant)?)? != stack.len() as i64 {
+    let step_count = canonical_i64(metadata.get("step_count").ok_or_else(invariant)?)?;
+    if step_count != stack.len() as i64 {
         return Err(invariant());
     }
     let saved_actions = actions.keys().cloned().collect();
@@ -1975,6 +1975,7 @@ fn snapshot_from_redis(
             .collect(),
         actions,
         stack,
+        step_count,
         stack_index,
         rv,
         die,
@@ -2188,6 +2189,7 @@ mod response_state_size_tests {
             events: vec![],
             actions: BTreeMap::new(),
             stack: vec![],
+            step_count: 0,
             stack_index: 0,
             rv: 2,
             die: false,

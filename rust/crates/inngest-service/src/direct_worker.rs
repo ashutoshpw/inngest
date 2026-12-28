@@ -30,11 +30,27 @@ const CONNECT_BUDGET: Duration = Duration::from_secs(15);
 const GO_HTTP_DRIVER_ENV: &str = "";
 const RUN_INTEGRITY_BLOCK: &str = "direct_queue_integrity_failure";
 const CLAIM_CHECK_BUDGET: Duration = Duration::from_millis(250);
+const CANCEL_WAKE_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
 pub enum DirectRunFailure {
     Sdk(SdkResponseFailure),
-    Early { name: &'static str, message: String },
+    Early {
+        name: &'static str,
+        message: String,
+    },
+    Standard {
+        error: String,
+        name: &'static str,
+        message: String,
+        stack: String,
+    },
+    Limit {
+        error: String,
+        name: &'static str,
+        message: String,
+    },
+    ResponseTooLarge,
     Transport(String),
 }
 
@@ -50,12 +66,18 @@ pub enum DirectRunOutcome {
     Failed { run: Run, failure: DirectRunFailure },
 }
 
+struct LoadedScheduleSource {
+    source: ScheduleSource,
+    trace_carrier: String,
+}
+
 #[derive(Clone)]
 pub struct DirectRequestAdapter<C> {
     pool: SqlitePool,
     executor: Executor<C>,
     address_policy: AddressPolicy,
     signing_key: Vec<u8>,
+    run_limits: crate::run_limits::SharedRunLimitOverrides,
 }
 
 impl<C> DirectRequestAdapter<C>
@@ -73,7 +95,16 @@ where
             executor,
             address_policy,
             signing_key: signing_key.to_vec(),
+            run_limits: std::sync::Arc::new(crate::run_limits::RunLimitOverrides::default()),
         }
+    }
+
+    pub(crate) fn with_run_limits(
+        mut self,
+        run_limits: crate::run_limits::SharedRunLimitOverrides,
+    ) -> Self {
+        self.run_limits = run_limits;
+        self
     }
 
     /// Executes one leased native queue item through the local SDK transport
@@ -109,8 +140,9 @@ where
             return Ok(DirectRunOutcome::NoRequest);
         }
         if item.kind == KIND_PAUSE {
-            let source = self.load_source(&item).await?;
-            self.handle_pause_timeout(info, &item, &source).await?;
+            let loaded = self.load_source(&item).await?;
+            self.handle_pause_timeout(info, &item, &loaded.source)
+                .await?;
             return Ok(DirectRunOutcome::NoRequest);
         }
         if !matches!(
@@ -123,7 +155,17 @@ where
             ));
         }
 
-        let source = self.load_source(&item).await?;
+        let loaded = self.load_source(&item).await?;
+        let source = loaded.source;
+        let trace_carrier = crate::run_trace::canonicalize_execution_trace_carrier(
+            &source.identity().run_id,
+            &loaded.trace_carrier,
+        )
+        .map_err(|error| {
+            invariant(format!(
+                "prepared execution trace carrier is invalid: {error}"
+            ))
+        })?;
         // A cancellation can be durably consumed while this start or edge is
         // still waiting in the native queue. Finish it before invoking user
         // code; the post-response check below still fences cancellations that
@@ -138,7 +180,11 @@ where
             .ok_or_else(|| invariant("registered retry count overflowed"))?;
         let Some(run) = self
             .executor
-            .prepare(item, &source.function().step_id, i64::from(step_attempts))
+            .prepare(
+                item.clone(),
+                &source.function().step_id,
+                i64::from(step_attempts),
+            )
             .await?
         else {
             return Ok(DirectRunOutcome::NoRequest);
@@ -193,6 +239,19 @@ where
                 "inngest-service: run {}: project pending trace receipts before SDK request: {error}",
                 trace_identity.run_id
             );
+        }
+        let step_limit = self.run_limits.step_limit(&run_identity.function_id).await;
+        if let Some(failure) =
+            crate::run_limits::step_limit_failure(run.metadata.step_count, step_limit)
+        {
+            return Ok(DirectRunOutcome::Failed {
+                run,
+                failure: DirectRunFailure::Limit {
+                    error: failure.error,
+                    name: failure.name,
+                    message: failure.message,
+                },
+            });
         }
         let saved_steps = self
             .executor
@@ -285,36 +344,11 @@ where
         if !registered {
             return Ok(DirectRunOutcome::NoRequest);
         }
-        let response = if run.metadata.request_version == -1 {
-            let Some(first_event) = events.first() else {
-                return Err(invariant("scheduled run has no trigger event"));
-            };
-            client
-                .execute_initial(
-                    InitialSdkCall {
-                        url: &source.function().step_uri,
-                        signing_key: &self.signing_key,
-                        edge_step_id,
-                        request: InitialRequest {
-                            account_id: &source.identity().account_id,
-                            function_id: &source.identity().function_id,
-                            run_id: &source.identity().run_id,
-                            environment: GO_HTTP_DRIVER_ENV,
-                            step_id: &source.function().step_id,
-                            attempt,
-                            max_attempts: configured_attempts,
-                            queue_item_id: &queue_item_id,
-                            job_id: Some(&info.job_id),
-                            request_id: Some(&request_id),
-                            generation_id: Some(generation),
-                            event_json: first_event,
-                            later_events_json: &events[1..],
-                        },
-                    },
-                    budget,
-                    std::future::pending::<()>(),
-                )
-                .await
+        if run.metadata.request_version == -1 && events.is_empty() {
+            return Err(invariant("scheduled run has no trigger event"));
+        }
+        let replay_state = if run.metadata.request_version == -1 {
+            None
         } else {
             let steps = self
                 .executor
@@ -324,48 +358,154 @@ where
                 .map_err(|error| retry_always(format!("could not load run steps: {error}")))?;
             let state_size = usize::try_from(run.metadata.state_size)
                 .map_err(|_| invariant("run state size is invalid"))?;
-            client
-                .execute_replay(
-                    ReplaySdkCall {
-                        url: &source.function().step_uri,
-                        signing_key: &self.signing_key,
-                        edge_step_id,
-                        request: ReplayRequest {
-                            account_id: &source.identity().account_id,
-                            function_id: &source.identity().function_id,
-                            run_id: &source.identity().run_id,
-                            environment: GO_HTTP_DRIVER_ENV,
-                            step_id: &source.function().step_id,
-                            max_attempts: configured_attempts,
-                            queue_item_id: &queue_item_id,
-                            job_id: Some(&info.job_id),
-                            request_id: Some(&request_id),
-                            generation_id: Some(generation),
-                            events_json: &events,
-                            steps_json: &steps,
-                            stack: &run.metadata.stack,
-                            stack_index: run.stack_index,
-                            attempt,
-                            request_version: run.metadata.request_version,
-                            disable_immediate_execution: run.metadata.force_step_plan,
-                            state_size,
-                            defers: &BTreeMap::new(),
-                        },
-                    },
-                    budget,
-                    std::future::pending::<()>(),
-                )
-                .await
+            Some((steps, state_size))
         };
+        let execution_started_at_ms = now_ms();
+        let response_future = async {
+            if run.metadata.request_version == -1 {
+                let first_event = &events[0];
+                client
+                    .execute_initial(
+                        InitialSdkCall {
+                            url: &source.function().step_uri,
+                            signing_key: &self.signing_key,
+                            edge_step_id,
+                            request: InitialRequest {
+                                account_id: &source.identity().account_id,
+                                function_id: &source.identity().function_id,
+                                run_id: &source.identity().run_id,
+                                environment: GO_HTTP_DRIVER_ENV,
+                                step_id: &source.function().step_id,
+                                attempt,
+                                max_attempts: configured_attempts,
+                                queue_item_id: &queue_item_id,
+                                job_id: Some(&info.job_id),
+                                request_id: Some(&request_id),
+                                generation_id: Some(generation),
+                                event_json: first_event,
+                                later_events_json: &events[1..],
+                            },
+                        },
+                        budget,
+                        std::future::pending::<()>(),
+                    )
+                    .await
+            } else {
+                let (steps, state_size) = replay_state
+                    .as_ref()
+                    .expect("replay state was prepared for a replay request");
+                client
+                    .execute_replay(
+                        ReplaySdkCall {
+                            url: &source.function().step_uri,
+                            signing_key: &self.signing_key,
+                            edge_step_id,
+                            request: ReplayRequest {
+                                account_id: &source.identity().account_id,
+                                function_id: &source.identity().function_id,
+                                run_id: &source.identity().run_id,
+                                environment: GO_HTTP_DRIVER_ENV,
+                                step_id: &source.function().step_id,
+                                max_attempts: configured_attempts,
+                                queue_item_id: &queue_item_id,
+                                job_id: Some(&info.job_id),
+                                request_id: Some(&request_id),
+                                generation_id: Some(generation),
+                                events_json: &events,
+                                steps_json: steps,
+                                stack: &run.metadata.stack,
+                                stack_index: run.stack_index,
+                                attempt,
+                                request_version: run.metadata.request_version,
+                                disable_immediate_execution: run.metadata.force_step_plan,
+                                state_size: *state_size,
+                                defers: &BTreeMap::new(),
+                            },
+                        },
+                        budget,
+                        std::future::pending::<()>(),
+                    )
+                    .await
+            }
+        };
+        let response = tokio::select! {
+            biased;
+            _ = self.wait_for_direct_cancel(&source) => {
+                return Ok(DirectRunOutcome::Cancelled);
+            }
+            response = response_future => response,
+        };
+        let response_received_at_ms = now_ms();
+
+        // A terminal owner may have won while the HTTP request was in flight.
+        // Do not turn its late response into run-state writes or a retry.
+        if self.current_claim_bounded(info).await?.is_none() {
+            return Ok(DirectRunOutcome::NoRequest);
+        }
+        if !self.run_is_active(&item).await? {
+            return Ok(DirectRunOutcome::NoRequest);
+        }
+        if self.direct_cancel_requested(&source).await? {
+            return Ok(DirectRunOutcome::Cancelled);
+        }
 
         let response = match response {
             Ok(response) => response,
-            Err(error) => {
-                return self.transport_failure(
+            Err(sdk_transport::sdk_http::SdkHttpError::ResponseTooLarge) => {
+                let retryable = run.item.attempt.saturating_add(1) < i64::from(configured_attempts);
+                let message = output_too_large_message();
+                let error = format!("output_too_large: {message}");
+                let output =
+                    function_error_trace_output("output_too_large", &message, Some(&error));
+                self.record_execution_attempt_trace(
+                    &trace_identity,
+                    &trace_carrier,
+                    &run.item.group_id,
+                    attempt,
+                    execution_started_at_ms,
+                    response_received_at_ms,
+                    if retryable {
+                        crate::run_trace::ExecutionAttemptStatus::Errored
+                    } else {
+                        crate::run_trace::ExecutionAttemptStatus::Failed
+                    },
+                    Some(&output),
+                    retryable,
+                    None,
+                    sdk_transport::sdk_http::MAX_SDK_RESPONSE_BODY_SIZE.saturating_add(1),
+                )
+                .await;
+                if retryable {
+                    return Err(RunError::new(Retry::Attempts, output_too_large_message()));
+                }
+                return Ok(DirectRunOutcome::Failed {
                     run,
-                    configured_attempts,
-                    go_transport_failure_message(error),
-                );
+                    failure: DirectRunFailure::ResponseTooLarge,
+                });
+            }
+            Err(error) => {
+                let message = go_transport_failure_message(error);
+                let retryable = run.item.attempt.saturating_add(1) < i64::from(configured_attempts);
+                let output = function_error_trace_output("Error", &message, None);
+                self.record_execution_attempt_trace(
+                    &trace_identity,
+                    &trace_carrier,
+                    &run.item.group_id,
+                    attempt,
+                    execution_started_at_ms,
+                    response_received_at_ms,
+                    if retryable {
+                        crate::run_trace::ExecutionAttemptStatus::Errored
+                    } else {
+                        crate::run_trace::ExecutionAttemptStatus::Failed
+                    },
+                    Some(&output),
+                    retryable,
+                    None,
+                    0,
+                )
+                .await;
+                return self.transport_failure(run, configured_attempts, message);
             }
         };
         // The direct executor persists StepRun checkpoints and can therefore
@@ -374,9 +514,36 @@ where
         // its admitted response profile.
         let decoded = match sdk_response::decode_direct(response) {
             Ok(decoded) => decoded,
-            Err(failure) => return self.response_failure(run, failure, configured_attempts),
+            Err(failure) => {
+                let retryable = failure.retryable()
+                    && run.item.attempt.saturating_add(1) < i64::from(configured_attempts);
+                let (name, message, error) = crate::lifecycle::sdk_failure_error_fields(&failure);
+                let output = function_error_trace_output(&name, &message, Some(&error));
+                self.record_execution_attempt_trace(
+                    &trace_identity,
+                    &trace_carrier,
+                    &run.item.group_id,
+                    attempt,
+                    execution_started_at_ms,
+                    response_received_at_ms,
+                    if retryable {
+                        crate::run_trace::ExecutionAttemptStatus::Errored
+                    } else {
+                        crate::run_trace::ExecutionAttemptStatus::Failed
+                    },
+                    Some(&output),
+                    retryable,
+                    Some(failure.source.status),
+                    failure.source.body.len(),
+                )
+                .await;
+                return self.response_failure(run, failure, configured_attempts);
+            }
         };
         if self.current_claim_bounded(info).await?.is_none() {
+            return Ok(DirectRunOutcome::NoRequest);
+        }
+        if !self.run_is_active(&item).await? {
             return Ok(DirectRunOutcome::NoRequest);
         }
         if self.direct_cancel_requested(&source).await? {
@@ -386,7 +553,76 @@ where
             source: response,
             disposition,
         } = decoded;
+        if let Some(failure) = response_step_limit_failure(&disposition) {
+            let output =
+                function_error_trace_output(failure.name, &failure.message, Some(&failure.error));
+            self.record_execution_attempt_trace(
+                &trace_identity,
+                &trace_carrier,
+                &run.item.group_id,
+                attempt,
+                execution_started_at_ms,
+                response_received_at_ms,
+                crate::run_trace::ExecutionAttemptStatus::Failed,
+                Some(&output),
+                false,
+                Some(response.status),
+                response.body.len(),
+            )
+            .await;
+            return Ok(DirectRunOutcome::Failed {
+                run,
+                failure: DirectRunFailure::Limit {
+                    error: failure.error,
+                    name: failure.name,
+                    message: failure.message,
+                },
+            });
+        }
+        if let Some(failure) = self.response_limit_failure(&run, &disposition).await? {
+            let output =
+                function_error_trace_output(failure.name, &failure.message, Some(&failure.error));
+            self.record_execution_attempt_trace(
+                &trace_identity,
+                &trace_carrier,
+                &run.item.group_id,
+                attempt,
+                execution_started_at_ms,
+                response_received_at_ms,
+                crate::run_trace::ExecutionAttemptStatus::Failed,
+                Some(&output),
+                false,
+                Some(response.status),
+                response.body.len(),
+            )
+            .await;
+            return Ok(DirectRunOutcome::Failed {
+                run,
+                failure: DirectRunFailure::Limit {
+                    error: failure.error,
+                    name: failure.name,
+                    message: failure.message,
+                },
+            });
+        }
         if let SdkDisposition::RunComplete(output) = disposition {
+            let output_json = output.json();
+            let trace_output = function_trace_output("data", &output_json)
+                .ok_or_else(|| invariant("parsed SDK output was not valid JSON"))?;
+            self.record_execution_attempt_trace(
+                &trace_identity,
+                &trace_carrier,
+                &run.item.group_id,
+                attempt,
+                execution_started_at_ms,
+                response_received_at_ms,
+                crate::run_trace::ExecutionAttemptStatus::Completed,
+                Some(&trace_output),
+                false,
+                Some(response.status),
+                response.body.len(),
+            )
+            .await;
             return Ok(DirectRunOutcome::Completed { run, output });
         }
         let handled_at_ms = now_ms();
@@ -466,17 +702,20 @@ where
                         }
                     }
                 }
-                if let Err(trace_error) = crate::run_trace::project_pending_trace_receipts(
-                    &self.pool,
-                    &trace_identity.run_id,
+                self.record_execution_attempt_trace(
+                    &trace_identity,
+                    &trace_carrier,
+                    &run.item.group_id,
+                    attempt,
+                    execution_started_at_ms,
+                    handled_at_ms,
+                    crate::run_trace::ExecutionAttemptStatus::Completed,
+                    None,
+                    false,
+                    Some(response.status),
+                    response.body.len(),
                 )
-                .await
-                {
-                    eprintln!(
-                        "inngest-service: run {}: project StepError retry trace receipts: {trace_error}",
-                        trace_identity.run_id
-                    );
-                }
+                .await;
                 if error.retry == Retry::Never {
                     return Ok(DirectRunOutcome::Failed {
                         run,
@@ -517,17 +756,40 @@ where
                     Vec::new()
                 }
             },
-            Handled::Failed { .. } => Vec::new(),
+            Handled::Failed { .. } | Handled::FailedStandard { .. } => Vec::new(),
         };
-        if let Err(error) =
-            crate::run_trace::project_pending_trace_receipts(&self.pool, &trace_identity.run_id)
-                .await
-        {
-            eprintln!(
-                "inngest-service: run {}: project accepted direct response trace receipts: {error}",
-                trace_identity.run_id
-            );
-        }
+        let attempt_output = match &handled {
+            Handled::Continued => None,
+            Handled::Failed { name, message } => {
+                Some(function_error_trace_output(name, message, None))
+            }
+            Handled::FailedStandard {
+                error,
+                name,
+                message,
+                stack,
+            } => Some(function_standard_error_trace_output(
+                name, message, error, stack,
+            )),
+        };
+        self.record_execution_attempt_trace(
+            &trace_identity,
+            &trace_carrier,
+            &run.item.group_id,
+            attempt,
+            execution_started_at_ms,
+            handled_at_ms,
+            if matches!(&handled, Handled::Continued) {
+                crate::run_trace::ExecutionAttemptStatus::Completed
+            } else {
+                crate::run_trace::ExecutionAttemptStatus::Failed
+            },
+            attempt_output.as_deref(),
+            false,
+            Some(response.status),
+            response.body.len(),
+        )
+        .await;
         if matches!(&handled, Handled::Continued) {
             for update in trace_updates {
                 let TraceAfter::Waiting(step_id) = update;
@@ -551,6 +813,20 @@ where
             Handled::Failed { name, message } => Ok(DirectRunOutcome::Failed {
                 run,
                 failure: DirectRunFailure::Early { name, message },
+            }),
+            Handled::FailedStandard {
+                error,
+                name,
+                message,
+                stack,
+            } => Ok(DirectRunOutcome::Failed {
+                run,
+                failure: DirectRunFailure::Standard {
+                    error,
+                    name,
+                    message,
+                    stack,
+                },
             }),
         }
     }
@@ -803,6 +1079,55 @@ where
         Ok(true)
     }
 
+    async fn response_limit_failure(
+        &self,
+        run: &Run,
+        disposition: &SdkDisposition,
+    ) -> Result<Option<crate::run_limits::RunLimitFailure>, RunError> {
+        let ops: Vec<&GeneratorOpcode> = match disposition {
+            SdkDisposition::StepRun(opcode) => vec![opcode],
+            SdkDisposition::Parallel(ops) => ops.iter().collect(),
+            _ => return Ok(None),
+        };
+        let ops = ops
+            .into_iter()
+            .filter(|opcode| matches!(opcode.op.as_str(), "Step" | "StepRun"))
+            .collect::<Vec<_>>();
+        if ops.is_empty() {
+            return Ok(None);
+        }
+
+        let function_id = &run.metadata.identifier.function_id;
+        let run_id = &run.metadata.identifier.run_id;
+        let saved_outputs = self
+            .executor
+            .state
+            .load_step_outputs(function_id, run_id)
+            .await
+            .map_err(|error| retry_always(format!("could not load saved step outputs: {error}")))?;
+        let inputs = self
+            .executor
+            .state
+            .load_step_inputs(function_id, run_id)
+            .await
+            .map_err(|error| retry_always(format!("could not load step inputs: {error}")))?;
+        let state_size = usize::try_from(run.metadata.state_size)
+            .map_err(|_| invariant("run state size is invalid"))?;
+        let updates = ops
+            .into_iter()
+            .map(|opcode| (opcode.id.as_str(), opcode.output().len()))
+            .collect::<Vec<_>>();
+        let Some(state_size) = projected_state_size(state_size, &saved_outputs, &inputs, &updates)?
+        else {
+            return Ok(None);
+        };
+
+        let limit = self.run_limits.state_size_limit(function_id).await;
+        Ok(crate::run_limits::state_size_limit_failure(
+            state_size, limit,
+        ))
+    }
+
     async fn direct_cancel_requested(&self, source: &ScheduleSource) -> Result<bool, RunError> {
         let identity = source.identity();
         let run_id = crate::run_status::ulid_bytes(&identity.run_id)
@@ -834,6 +1159,40 @@ where
         .fetch_one(&self.pool)
         .await
         .map_err(|_| retry_always("could not check direct run cancellation"))
+    }
+
+    /// Waits on the durable per-run marker while an SDK request is in flight.
+    /// The SQL pause remains the authority; the marker only wakes this poll.
+    /// Errors are retried because abandoning an accepted HTTP request would
+    /// make a transient Valkey read failure replay user code.
+    async fn wait_for_direct_cancel(&self, source: &ScheduleSource) {
+        let run_id = source.identity().run_id.clone();
+        let mut logged_read_error = false;
+        loop {
+            match self.executor.queue.cancel_wake_requested(&run_id).await {
+                Ok(true) => match self.direct_cancel_requested(source).await {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) if !logged_read_error => {
+                        eprintln!(
+                            "inngest-service: run {run_id}: cancellation marker verification failed: {}",
+                            error.message
+                        );
+                        logged_read_error = true;
+                    }
+                    Err(_) => {}
+                },
+                Ok(false) => {}
+                Err(error) if !logged_read_error => {
+                    eprintln!(
+                        "inngest-service: run {run_id}: cancellation marker read failed: {error}"
+                    );
+                    logged_read_error = true;
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(CANCEL_WAKE_POLL).await;
+        }
     }
 
     async fn block_current_run(&self, info: &RunInfo) -> Result<bool, RunError> {
@@ -921,7 +1280,7 @@ where
         Ok(true)
     }
 
-    async fn load_source(&self, item: &Item) -> Result<ScheduleSource, RunError> {
+    async fn load_source(&self, item: &Item) -> Result<LoadedScheduleSource, RunError> {
         let rows = sqlx::query(
             "SELECT o.id, o.account_id, o.workspace_id, o.payload,
                     o.prepared_payload, o.prepared_sha256,
@@ -998,11 +1357,22 @@ where
         if witness.source_digest() != source_sha256 {
             return Err(invariant("schedule witness does not bind retained source"));
         }
+        let queue_item: serde_json::Value = serde_json::from_str(witness.queue_item())
+            .map_err(|_| invariant("schedule witness queue item is invalid"))?;
+        let trace_carrier = queue_item
+            .pointer("/data/metadata/user-otel-ctx")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invariant("schedule witness has no execution trace carrier"))?
+            .to_owned();
+        let trace_carrier = execution_trace_carrier_for_item(item, &trace_carrier)?;
         if let Some(internal) = source.internal() {
             self.verify_internal_source(internal, &payload, outbox_id)
                 .await?;
         }
-        Ok(source)
+        Ok(LoadedScheduleSource {
+            source,
+            trace_carrier,
+        })
     }
 
     async fn verify_internal_source(
@@ -1057,6 +1427,56 @@ where
         })
     }
 
+    #[allow(clippy::too_many_arguments)] // Keeps each accepted HTTP response's exact trace facts together.
+    async fn record_execution_attempt_trace(
+        &self,
+        identity: &crate::run_trace::RunIdentity,
+        trace_carrier: &str,
+        group_id: &str,
+        attempt: u32,
+        started_at_ms: i64,
+        ended_at_ms: i64,
+        status: crate::run_trace::ExecutionAttemptStatus,
+        output: Option<&str>,
+        retryable: bool,
+        response_status_code: Option<u16>,
+        response_output_size: usize,
+    ) {
+        if let Err(error) = crate::run_trace::enqueue_execution_attempt_trace_receipt(
+            &self.pool,
+            identity,
+            crate::run_trace::ExecutionAttempt {
+                group_id,
+                user_otel_ctx: trace_carrier,
+                attempt,
+                started_at_ms,
+                ended_at_ms,
+                status,
+                output,
+                retryable,
+                response_status_code,
+                response_output_size,
+            },
+        )
+        .await
+        {
+            // Response state may already be durable. Do not retry user code to
+            // recover a failed trace receipt insert.
+            eprintln!(
+                "inngest-service: run {}: persist accepted SDK execution attempt: {error}",
+                identity.run_id
+            );
+        }
+        if let Err(error) =
+            crate::run_trace::project_pending_trace_receipts(&self.pool, &identity.run_id).await
+        {
+            eprintln!(
+                "inngest-service: run {}: project SDK execution attempt receipts: {error}",
+                identity.run_id
+            );
+        }
+    }
+
     fn transport_failure(
         &self,
         run: Run,
@@ -1076,6 +1496,63 @@ where
 #[derive(Debug)]
 enum TraceAfter {
     Waiting(String),
+}
+
+fn function_trace_output(key: &str, raw_json: &[u8]) -> Option<String> {
+    if !matches!(key, "data" | "error")
+        || serde_json::from_slice::<serde_json::Value>(raw_json).is_err()
+    {
+        return None;
+    }
+    let raw_json = std::str::from_utf8(raw_json).ok()?;
+    Some(format!("{{\"{key}\":{raw_json}}}"))
+}
+
+fn function_error_trace_output(name: &str, message: &str, error: Option<&str>) -> String {
+    let mut fields = serde_json::Map::new();
+    if let Some(error) = error {
+        fields.insert(
+            "error".to_owned(),
+            serde_json::Value::String(error.to_owned()),
+        );
+    }
+    fields.insert(
+        "message".to_owned(),
+        serde_json::Value::String(message.to_owned()),
+    );
+    fields.insert(
+        "name".to_owned(),
+        serde_json::Value::String(name.to_owned()),
+    );
+    serde_json::json!({"error": fields}).to_string()
+}
+
+fn function_standard_error_trace_output(
+    name: &str,
+    message: &str,
+    error: &str,
+    stack: &str,
+) -> String {
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "error".to_owned(),
+        serde_json::Value::String(error.to_owned()),
+    );
+    fields.insert(
+        "message".to_owned(),
+        serde_json::Value::String(message.to_owned()),
+    );
+    fields.insert(
+        "name".to_owned(),
+        serde_json::Value::String(name.to_owned()),
+    );
+    if !stack.is_empty() {
+        fields.insert(
+            "stack".to_owned(),
+            serde_json::Value::String(stack.to_owned()),
+        );
+    }
+    serde_json::json!({"error": fields}).to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1258,6 +1735,36 @@ fn disposition_ops(disposition: SdkDisposition) -> Vec<GeneratorOpcode> {
     }
 }
 
+fn disposition_opcode_count(disposition: &SdkDisposition) -> usize {
+    match disposition {
+        SdkDisposition::Parallel(ops) => ops.len(),
+        SdkDisposition::RunComplete(_) => 0,
+        SdkDisposition::StepRun(_)
+        | SdkDisposition::StepError(_)
+        | SdkDisposition::StepFailed(_)
+        | SdkDisposition::Sleep(_)
+        | SdkDisposition::WaitForEvent(_)
+        | SdkDisposition::WaitForSignal(_)
+        | SdkDisposition::InvokeFunction(_) => 1,
+    }
+}
+
+fn response_step_limit_failure(
+    disposition: &SdkDisposition,
+) -> Option<crate::run_limits::RunLimitFailure> {
+    if disposition_opcode_count(disposition) <= crate::executor::MAX_STEPS {
+        return None;
+    }
+    Some(crate::run_limits::RunLimitFailure {
+        error: "function has too many steps".to_owned(),
+        name: "InngestErrFunctionOverflowed",
+        message: format!(
+            "The function run exceeded the step limit of {} steps.",
+            crate::executor::MAX_STEPS
+        ),
+    })
+}
+
 fn dispatch_request_id(now: i64, job: &str, generation: u64) -> Result<String, RunError> {
     if !(0..(1_i64 << 48)).contains(&now) {
         return Err(invariant("request timestamp is outside ULID range"));
@@ -1267,6 +1774,27 @@ fn dispatch_request_id(now: i64, job: &str, generation: u64) -> Result<String, R
     bytes[..6].copy_from_slice(&now.to_be_bytes()[2..]);
     bytes[6..].copy_from_slice(&digest[..10]);
     Ok(crate::intake::ulid_string(&bytes))
+}
+
+fn projected_state_size(
+    state_size: usize,
+    saved_outputs: &BTreeMap<String, Vec<u8>>,
+    inputs: &BTreeMap<String, Vec<u8>>,
+    updates: &[(&str, usize)],
+) -> Result<Option<usize>, RunError> {
+    let mut state_size = state_size;
+    let mut changed = false;
+    for (id, output_size) in updates {
+        if saved_outputs.contains_key(*id) {
+            continue;
+        }
+        state_size = state_size
+            .checked_add(*output_size)
+            .and_then(|size| size.checked_sub(inputs.get(*id).map_or(0, Vec::len)))
+            .ok_or_else(|| invariant("run state size accounting overflowed"))?;
+        changed = true;
+    }
+    Ok(changed.then_some(state_size))
 }
 
 fn same_item(left: &Item, right: &Item) -> bool {
@@ -1282,6 +1810,57 @@ fn now_ms() -> i64 {
         .map_or(0, |time| time.as_millis() as i64)
 }
 
+fn execution_trace_carrier_for_item(
+    item: &Item,
+    prepared_carrier: &str,
+) -> Result<String, RunError> {
+    let prepared_trace_id = trace_carrier_trace_id(prepared_carrier)?;
+    match (item.kind.as_str(), item.metadata.get("user-otel-ctx")) {
+        (KIND_START, Some(serde_json::Value::String(carrier))) if carrier == prepared_carrier => {
+            Ok(carrier.clone())
+        }
+        (KIND_START, _) => Err(invariant(
+            "start queue trace carrier differs from prepared schedule witness",
+        )),
+        (_, Some(serde_json::Value::String(carrier)))
+            if trace_carrier_trace_id(carrier)? == prepared_trace_id =>
+        {
+            Ok(carrier.clone())
+        }
+        (_, Some(serde_json::Value::String(_))) => Err(invariant(
+            "queue item trace carrier differs from prepared schedule trace",
+        )),
+        (_, Some(_)) => Err(invariant("queue item trace carrier is invalid")),
+        (_, None) => Ok(crate::run_trace::fallback_execution_trace_carrier(
+            &item.identifier.run_id,
+            &item.group_id,
+        )),
+    }
+}
+
+fn trace_carrier_trace_id(carrier: &str) -> Result<String, RunError> {
+    let value: serde_json::Value = serde_json::from_str(carrier)
+        .map_err(|_| invariant("queue item trace carrier is invalid"))?;
+    let traceparent = value
+        .pointer("/ctx/traceparent")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invariant("queue item trace carrier is invalid"))?;
+    let parts = traceparent.split('-').collect::<Vec<_>>();
+    if parts.len() != 4
+        || parts[0] != "00"
+        || parts[1].len() != 32
+        || !parts[1].bytes().all(|byte| byte.is_ascii_hexdigit())
+        || parts[1].bytes().all(|byte| byte == b'0')
+        || parts[2].len() != 16
+        || !parts[2].bytes().all(|byte| byte.is_ascii_hexdigit())
+        || parts[3].len() != 2
+        || !parts[3].bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(invariant("queue item trace carrier is invalid"));
+    }
+    Ok(parts[1].to_owned())
+}
+
 fn go_transport_failure_message(error: sdk_transport::sdk_http::SdkHttpError) -> String {
     match error {
         sdk_transport::sdk_http::SdkHttpError::ResponseBodyFailed => {
@@ -1289,6 +1868,10 @@ fn go_transport_failure_message(error: sdk_transport::sdk_http::SdkHttpError) ->
         }
         error => error.to_string(),
     }
+}
+
+fn output_too_large_message() -> String {
+    "output_too_large: Your function's response body exceeds the maximum size limit".into()
 }
 
 fn invariant(message: impl Into<String>) -> RunError {
@@ -1303,6 +1886,20 @@ fn retry_always(message: impl Into<String>) -> RunError {
 mod tests {
     use super::*;
 
+    fn planned_opcode(index: usize) -> GeneratorOpcode {
+        GeneratorOpcode {
+            op: "StepPlanned".into(),
+            id: format!("step-{index}"),
+            name: format!("step-{index}"),
+            display_name: None,
+            data: None,
+            opts: None,
+            error: None,
+            raw: serde_json::value::RawValue::from_string(r#"{"op":"StepPlanned"}"#.to_owned())
+                .unwrap(),
+        }
+    }
+
     #[test]
     fn response_body_read_failure_uses_go_user_message() {
         assert_eq!(
@@ -1312,6 +1909,141 @@ mod tests {
         assert_eq!(
             go_transport_failure_message(sdk_transport::sdk_http::SdkHttpError::DnsFailure),
             "SDK transport: DnsFailure"
+        );
+    }
+
+    #[test]
+    fn prepared_trace_carrier_allows_omission_but_rejects_mismatch() {
+        let carrier = r#"{"ctx":{"sid":"0123456789abcdef","traceparent":"00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"}}"#;
+        let start = Item {
+            kind: KIND_START.to_owned(),
+            metadata: BTreeMap::from([(
+                "user-otel-ctx".to_owned(),
+                serde_json::Value::String(carrier.to_owned()),
+            )]),
+            ..Item::default()
+        };
+        assert_eq!(
+            execution_trace_carrier_for_item(&start, carrier).unwrap(),
+            carrier
+        );
+
+        let mismatched_start = Item {
+            kind: KIND_START.to_owned(),
+            metadata: BTreeMap::from([(
+                "user-otel-ctx".to_owned(),
+                serde_json::Value::String("tampered".to_owned()),
+            )]),
+            ..Item::default()
+        };
+        assert_eq!(
+            execution_trace_carrier_for_item(&mismatched_start, carrier)
+                .unwrap_err()
+                .retry,
+            Retry::Never
+        );
+
+        let successor = Item {
+            kind: KIND_EDGE.to_owned(),
+            group_id: "next-group".to_owned(),
+            identifier: native_step_state::run_state::Identifier {
+                run_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                ..Default::default()
+            },
+            ..Item::default()
+        };
+        let omitted = execution_trace_carrier_for_item(&successor, carrier).unwrap();
+        assert_eq!(
+            omitted,
+            crate::run_trace::fallback_execution_trace_carrier(
+                &successor.identifier.run_id,
+                &successor.group_id,
+            )
+        );
+
+        let mismatched_successor = Item {
+            metadata: BTreeMap::from([(
+                "user-otel-ctx".to_owned(),
+                serde_json::Value::String(carrier.replace(
+                    "0123456789abcdef0123456789abcdef",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                )),
+            )]),
+            ..successor.clone()
+        };
+        assert_eq!(
+            execution_trace_carrier_for_item(&mismatched_successor, carrier)
+                .unwrap_err()
+                .retry,
+            Retry::Never
+        );
+    }
+
+    #[test]
+    fn response_step_limit_rejects_only_more_than_one_thousand_operations() {
+        let exactly_at_limit = SdkDisposition::Parallel(
+            (0..crate::executor::MAX_STEPS)
+                .map(planned_opcode)
+                .collect(),
+        );
+        assert!(response_step_limit_failure(&exactly_at_limit).is_none());
+
+        let over_limit = SdkDisposition::Parallel(
+            (0..=crate::executor::MAX_STEPS)
+                .map(planned_opcode)
+                .collect(),
+        );
+        let failure = response_step_limit_failure(&over_limit).unwrap();
+        assert_eq!(failure.error, "function has too many steps");
+        assert_eq!(failure.name, "InngestErrFunctionOverflowed");
+        assert_eq!(
+            failure.message,
+            "The function run exceeded the step limit of 1000 steps."
+        );
+    }
+
+    #[test]
+    fn standard_error_attempt_output_keeps_parser_stack() {
+        assert_eq!(
+            function_standard_error_trace_output(
+                "InvalidExpression",
+                "Wait for event If expression failed to compile",
+                "InvalidExpression: Wait for event If expression failed to compile",
+                "unexpected token",
+            ),
+            r#"{"error":{"error":"InvalidExpression: Wait for event If expression failed to compile","message":"Wait for event If expression failed to compile","name":"InvalidExpression","stack":"unexpected token"}}"#
+        );
+        assert_eq!(
+            function_standard_error_trace_output("Error", "failure", "failure", ""),
+            r#"{"error":{"error":"failure","message":"failure","name":"Error"}}"#
+        );
+    }
+
+    #[test]
+    fn projected_state_size_replaces_inputs_and_ignores_saved_outputs() {
+        let mut saved_outputs = BTreeMap::new();
+        saved_outputs.insert("already-done".into(), b"12345".to_vec());
+        let mut inputs = BTreeMap::new();
+        inputs.insert("replace".into(), b"1234".to_vec());
+
+        assert_eq!(
+            projected_state_size(
+                20,
+                &saved_outputs,
+                &inputs,
+                &[("replace", 7), ("already-done", 100)],
+            )
+            .unwrap(),
+            Some(23),
+        );
+    }
+
+    #[test]
+    fn projected_state_size_has_no_change_without_new_step_outputs() {
+        let saved_outputs = BTreeMap::from([("done".into(), b"1".to_vec())]);
+        assert_eq!(
+            projected_state_size(20, &saved_outputs, &BTreeMap::new(), &[("done", 2)]).unwrap(),
+            None,
         );
     }
 }

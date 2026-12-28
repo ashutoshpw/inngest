@@ -821,6 +821,142 @@ async fn direct_sdk_start_step_sleep_complete_projects_one_terminal() {
 }
 
 #[tokio::test]
+async fn failed_terminal_projects_failed_and_finished_event_pair() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let (source, queue) = schedule_one(&store, &db).await;
+    let listener_app = uuid::Uuid::new_v4().to_string();
+    let listener_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url)
+         VALUES(?,'failure-listener','js','3.0.0','ok','failure-listener','http://127.0.0.1:9999')",
+    )
+    .bind(&listener_app)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let listener_config = serde_json::json!({
+        "id": listener_id,
+        "fv": 1,
+        "name": "failure-listener",
+        "slug": "failure-listener",
+        "triggers": [
+            {"event": "inngest/function.finished"},
+            {"event": "inngest/function.failed"}
+        ],
+        "steps": [{"id": "step", "name": "step", "uri": "http://127.0.0.1:9999/handler"}]
+    });
+    sqlx::query("INSERT INTO functions(id,app_id,name,slug,config) VALUES(?,?,'failure-listener','failure-listener',?)")
+        .bind(&listener_id)
+        .bind(&listener_app)
+        .bind(listener_config.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
+    let (done_tx, done_rx) = oneshot::channel();
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let run = move |info: native_step_state::queue_consumer::RunInfo,
+                    item: native_step_state::queue_item::Item| {
+        let finalizer = finalizer.clone();
+        let done_tx = done_tx.clone();
+        async move {
+            let result = finalizer
+                .finish_claimed(
+                    &info,
+                    &item,
+                    DirectTerminalEnd::Failed {
+                        output: TerminalOutputV1::RawJson(
+                            r#"{"error":{"error":"function failed","name":"Error","message":"function failed"}}"#.into(),
+                        ),
+                        error_json: r#"{"error":"function failed","message":"function failed","name":"Error"}"#.into(),
+                    },
+                )
+                .await;
+            let outcome = result
+                .as_ref()
+                .map(|result| result.terminal.clone())
+                .map_err(ToString::to_string);
+            if let Some(sender) = done_tx.lock().unwrap().take() {
+                let _ = sender.send(outcome);
+            }
+            result
+                .map(|_| ())
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let consumer = tokio::spawn(consume(queue, consumer_options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    let terminal = tokio::time::timeout(Duration::from_secs(8), done_rx)
+        .await
+        .expect("failed terminal did not project")
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminal.payload().status.as_str(), "Failed");
+    let generated_names = terminal
+        .payload()
+        .generated_events
+        .iter()
+        .map(|event| {
+            serde_json::from_str::<Value>(&event.delivery_event_json).unwrap()["name"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        generated_names,
+        [
+            "inngest/function.finished".to_owned(),
+            "inngest/function.failed".to_owned()
+        ]
+    );
+    let (status, finishes, payload) =
+        terminal_counts(&db, &ulid(&source.identity.run_id), "failed", "Failed").await;
+    assert_eq!((status, finishes), (1, 1));
+    assert_eq!(payload.unwrap().as_bytes(), terminal.as_bytes());
+
+    let delivered: Vec<String> = sqlx::query_scalar(
+        "SELECT e.event_name
+         FROM native_direct_event_deliveries d
+         JOIN events e ON e.rowid = d.event_rowid
+         WHERE e.event_name IN ('inngest/function.finished','inngest/function.failed')
+         ORDER BY e.event_name COLLATE BINARY",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        delivered,
+        [
+            "inngest/function.failed".to_owned(),
+            "inngest/function.finished".to_owned()
+        ]
+    );
+    let child_schedules: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_outbox
+         WHERE kind='schedule_run' AND dedupe_key LIKE 'schedule:%'
+           AND account_id = ? AND workspace_id = ?",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(child_schedules, 3, "parent plus both lifecycle listeners");
+
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn direct_start_records_finish_clock_and_cancel_during_http_wins_response() {
     let calls = Arc::new(AtomicUsize::new(0));
     let requested = Arc::new(Notify::new());

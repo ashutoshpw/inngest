@@ -253,16 +253,19 @@ fn decode_inner(
                 admit_ordinary(&op)?;
                 return Ok(SdkDisposition::Parallel(vec![op]));
             }
-            if !matches!(
-                op.op.as_str(),
-                "StepRun"
-                    | "StepError"
-                    | "StepFailed"
-                    | "Sleep"
-                    | "WaitForEvent"
-                    | "WaitForSignal"
-                    | "InvokeFunction"
-            ) {
+            let direct_step = allow_direct_checkpoint_ops && op.op == "Step";
+            if !direct_step
+                && !matches!(
+                    op.op.as_str(),
+                    "StepRun"
+                        | "StepError"
+                        | "StepFailed"
+                        | "Sleep"
+                        | "WaitForEvent"
+                        | "WaitForSignal"
+                        | "InvokeFunction"
+                )
+            {
                 return Err(SdkResponseError::UnsupportedOpcode(op.op));
             }
             admit_step(&op)?;
@@ -271,7 +274,10 @@ fn decode_inner(
                 "WaitForEvent" => SdkDisposition::WaitForEvent(op),
                 "WaitForSignal" => SdkDisposition::WaitForSignal(op),
                 "InvokeFunction" => SdkDisposition::InvokeFunction(op),
-                "StepRun" => SdkDisposition::StepRun(op),
+                // Go routes OpcodeStep and OpcodeStepRun through the same
+                // completed-step handler. The legacy decoder keeps rejecting
+                // OpcodeStep until it has the direct response path.
+                "Step" | "StepRun" => SdkDisposition::StepRun(op),
                 "StepError" => SdkDisposition::StepError(op),
                 _ => SdkDisposition::StepFailed(op),
             });
@@ -697,7 +703,10 @@ fn decode_parallel(
                 | "DiscoveryRequest"
         );
         let direct_checkpoint_result = allow_direct_checkpoint_ops
-            && matches!(op.op.as_str(), "StepRun" | "StepError" | "StepFailed");
+            && matches!(
+                op.op.as_str(),
+                "Step" | "StepRun" | "StepError" | "StepFailed"
+            );
         if (!standard_parallel_op && !direct_checkpoint_result)
             || op.id.is_empty()
             || !ids.insert(op.id.as_str())
@@ -718,7 +727,7 @@ fn opcode_output(op: &GeneratorOpcode) -> Vec<u8> {
                 compact_go_json(&serde_json::to_vec(&op.error).expect("raw JSON and strings"));
             [b"{\"error\":".as_slice(), &error, b"}"].concat()
         }
-        "StepRun" => {
+        "Step" | "StepRun" => {
             let data = op
                 .data
                 .as_ref()

@@ -984,6 +984,49 @@ async fn consumed_cancel_on_pause_alone_finalizes_native_claim() {
     assert_eq!(pauses, 0);
 }
 
+#[tokio::test]
+async fn consumed_singleton_pause_alone_finalizes_native_claim() {
+    let (store, db, source, queue, now) = setup().await;
+    sqlx::query(
+        "INSERT INTO native_pauses
+         (run_id, step_id, function_id, account_id, event_name, trigger_event,
+          created_at_ms, expires_at_ms, state, opcode, cancel)
+         VALUES (?, 'singleton', ?, ?, NULL, '{}', ?, ?, 'consumed', 'WaitForEvent', 1)",
+    )
+    .bind(&source.identity.run_id)
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.account_id)
+    .bind(now)
+    .bind(now + 60_000)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let handled = consume_cancelled_items(&store, &db, &source, &queue, 1).await;
+    assert_eq!(handled, [("start".to_owned(), true)]);
+    let terminal: (String, i64, i64) = sqlx::query_as(
+        "SELECT n.status,
+                (SELECT count(*) FROM native_finalizations WHERE run_id = n.run_id),
+                (SELECT count(*) FROM function_finishes WHERE run_id = n.run_id AND status = 'Cancelled')
+         FROM native_run_status n WHERE n.run_id = ?",
+    )
+    .bind(support::ulid(&source.identity.run_id).as_slice())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(terminal, ("cancelled".into(), 1, 1));
+    let pauses: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM native_pauses WHERE run_id = ? AND cancel = 1")
+            .bind(&source.identity.run_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pauses, 0,
+        "terminal projection must retire the singleton pause"
+    );
+}
+
 /// Reports the first completed `EXISTS run_cancel_wake` read for one run.
 /// This lets the test place the durable marker strictly after a false poll.
 #[derive(Clone)]

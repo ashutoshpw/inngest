@@ -46,6 +46,26 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+fn assert_invalid_expression_standard_error(handled: Handled, expression: &str, message: &str) {
+    let Handled::FailedStandard {
+        error,
+        name,
+        message: actual_message,
+        stack,
+    } = handled
+    else {
+        panic!("invalid expression did not produce a standard error: {handled:?}");
+    };
+    assert_eq!(error, format!("InvalidExpression: {message}"));
+    assert_eq!(name, "InvalidExpression");
+    assert_eq!(actual_message, message);
+    assert!(stack.starts_with("error compiling expression:"));
+    assert!(
+        stack.contains(expression),
+        "parser stack omitted source: {stack}"
+    );
+}
+
 fn sqlite_timestamp_ms(timestamp: &str) -> i64 {
     chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f")
         .unwrap()
@@ -934,12 +954,10 @@ async fn malformed_wait_expressions_fail_before_writes_with_or_without_trigger_e
             "opts": {"timeout": "30s", "if": expression}
         }]));
 
-        assert_eq!(
+        assert_invalid_expression_standard_error(
             executor.handle_response(&run, reply(&op)).await.unwrap(),
-            Handled::Failed {
-                name: "InvalidExpression",
-                message: "Wait for event If expression failed to compile".into(),
-            }
+            expression,
+            "Wait for event If expression failed to compile",
         );
         assert_eq!(queue_size(&valkey).await, 0);
         assert_eq!(
@@ -987,12 +1005,10 @@ async fn invalid_wait_expression_precedes_too_long_timeout() {
         "opts": {"timeout": "367d", "if": "1 =="}
     }]));
 
-    assert_eq!(
+    assert_invalid_expression_standard_error(
         executor.handle_response(&run, reply(&op)).await.unwrap(),
-        Handled::Failed {
-            name: "InvalidExpression",
-            message: "Wait for event If expression failed to compile".into(),
-        }
+        "1 ==",
+        "Wait for event If expression failed to compile",
     );
     assert_eq!(queue_size(&valkey).await, 0);
     assert_eq!(
