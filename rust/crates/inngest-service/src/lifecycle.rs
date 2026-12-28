@@ -29,7 +29,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
 };
 
@@ -1277,6 +1277,18 @@ struct DirectWorkerOptions {
     retry_interval: Option<Duration>,
 }
 
+struct DirectWorkerContext<C> {
+    pool: SqlitePool,
+    keyspace: DirectKeyspace,
+    connection: C,
+    adapter: crate::direct_worker::DirectRequestAdapter<C>,
+    finalizer:
+        crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer<C>,
+    fn_concurrency: crate::direct_fn_concurrency::DirectFnConcurrency<C>,
+    admission: crate::direct_admission::DirectAdmission<C>,
+    lease_duration: Duration,
+}
+
 /// Runs the native queue consumer for one direct-owned keyspace. A connection
 /// failure closes this consumer instance; the outer loop reconnects without
 /// changing the durable store identity or allowing legacy queue items in.
@@ -1327,46 +1339,71 @@ async fn direct_worker_loop(
                 connection.clone(),
                 keyspace.queue.clone(),
             );
-            let callback = {
-                let pool = pool.clone();
-                let keyspace = keyspace.clone();
-                move |info, item| {
-                    let pool = pool.clone();
-                    let keyspace = keyspace.clone();
-                    let adapter = adapter.clone();
-                    let finalizer = finalizer.clone();
-                    let fn_concurrency = fn_concurrency.clone();
-                    let mut connection = connection.clone();
-                    async move {
-                        direct_worker_item(
-                            &pool,
-                            &keyspace,
-                            &mut connection,
-                            &adapter,
-                            &finalizer,
-                            &fn_concurrency,
-                            info,
-                            item,
-                        )
-                        .await
-                    }
-                }
-            };
-            let options = native_step_state::queue_consumer::ConsumerOptions {
+            let admission = crate::direct_admission::DirectAdmission::new(
+                pool.clone(),
+                connection.clone(),
+                keyspace.queue.clone(),
+            );
+            let wake_admission = admission.clone();
+            let consumer_options = native_step_state::queue_consumer::ConsumerOptions {
                 workers,
                 poll_tick: tick_interval,
                 retry_interval,
                 ..Default::default()
             };
-            let result = native_step_state::queue_consumer::consume(
-                queue,
-                options,
-                callback,
-                task_shutdown.clone().cancelled(),
-            )
-            .await;
-            if let Err(error) = result {
-                eprintln!("inngest-service: direct queue consumer: {error}");
+            let lease_duration = consumer_options.lease_duration;
+            let callback = {
+                let pool = pool.clone();
+                let keyspace = keyspace.clone();
+                move |info, item| {
+                    let context = DirectWorkerContext {
+                        pool: pool.clone(),
+                        keyspace: keyspace.clone(),
+                        connection: connection.clone(),
+                        adapter: adapter.clone(),
+                        finalizer: finalizer.clone(),
+                        fn_concurrency: fn_concurrency.clone(),
+                        admission: admission.clone(),
+                        lease_duration,
+                    };
+                    async move {
+                        let mut context = context;
+                        direct_worker_item(&mut context, info, item).await
+                    }
+                }
+            };
+            let (capacity_wakeup_tx, mut capacity_wakeup_rx) = mpsc::channel(workers.max(1));
+            let consumer_shutdown = task_shutdown.clone();
+            let mut consumer = Box::pin(
+                native_step_state::queue_consumer::consume_with_retry_wakeup(
+                    queue,
+                    consumer_options,
+                    callback,
+                    capacity_wakeup_tx,
+                    consumer_shutdown.cancelled(),
+                ),
+            );
+            loop {
+                tokio::select! {
+                    result = &mut consumer => {
+                        if let Err(error) = result {
+                            eprintln!("inngest-service: direct queue consumer: {error}");
+                        }
+                        break;
+                    }
+                    Some((item, wakeup)) = capacity_wakeup_rx.recv() => {
+                        let wakeup = crate::direct_admission::CapacityWakeup {
+                            usage: wakeup.usage,
+                            generation: wakeup.generation,
+                        };
+                        if let Err(error) = wake_admission.wake_settled_retry(&item, &wakeup).await {
+                            eprintln!(
+                                "inngest-service: capacity retry wake for {}: {error}",
+                                item.id
+                            );
+                        }
+                    }
+                }
             }
             if task_shutdown.until().is_some() {
                 break;
@@ -1382,19 +1419,20 @@ async fn direct_worker_loop(
 }
 
 async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>(
-    pool: &SqlitePool,
-    keyspace: &DirectKeyspace,
-    connection: &mut C,
-    adapter: &crate::direct_worker::DirectRequestAdapter<C>,
-    finalizer: &crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer<
-        C,
-    >,
-    fn_concurrency: &crate::direct_fn_concurrency::DirectFnConcurrency<C>,
+    context: &mut DirectWorkerContext<C>,
     info: native_step_state::queue_consumer::RunInfo,
     item: native_step_state::queue_item::Item,
 ) -> Result<(), native_step_state::queue_consumer::RunError> {
     use native_step_state::queue_consumer::{Retry, RunError};
     use native_step_state::queue_item::KIND_CANCEL;
+
+    let pool = &context.pool;
+    let keyspace = &context.keyspace;
+    let connection = &mut context.connection;
+    let adapter = &context.adapter;
+    let finalizer = &context.finalizer;
+    let fn_concurrency = &context.fn_concurrency;
+    let admission = &context.admission;
 
     if item.kind == KIND_CANCEL {
         let cancellation = crate::executor::direct_cancel::decode_item(&item)
@@ -1433,33 +1471,33 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
             | native_step_state::queue_item::KIND_EDGE
             | native_step_state::queue_item::KIND_EDGE_ERROR
             | native_step_state::queue_item::KIND_SLEEP
-    ) {
-        if let Some(result) =
-            crate::executor::direct_cancel::finalize_claimed(pool, finalizer, &info, &item)
-                .await
-                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
-        {
-            fn_concurrency
-                .release_after_terminal(&result.terminal)
-                .await
-                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
-            return Ok(());
-        }
+    ) && let Some(result) =
+        crate::executor::direct_cancel::finalize_claimed(pool, finalizer, &info, &item)
+            .await
+            .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
+    {
+        admission
+            .release_claimed(&info, &item)
+            .await
+            .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+        fn_concurrency
+            .release_after_terminal(&result.terminal)
+            .await
+            .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+        return Ok(());
     }
 
-    if item.kind == native_step_state::queue_item::KIND_START {
-        match fn_concurrency.acquire_claimed_start(&info, &item).await {
-            Ok(
-                crate::direct_fn_concurrency::AcquireOutcome::NoFunctionLimit
-                | crate::direct_fn_concurrency::AcquireOutcome::Acquired
-                | crate::direct_fn_concurrency::AcquireOutcome::AlreadyHeld,
-            ) => {}
-            Ok(crate::direct_fn_concurrency::AcquireOutcome::Limited) => {
-                let mut error = RunError::new(Retry::Always, "function concurrency limit reached");
-                error.retry_at_ms = Some(now_ms().saturating_add(DIRECT_FN_CONCURRENCY_RETRY_MS));
-                return Err(error);
-            }
-            Ok(crate::direct_fn_concurrency::AcquireOutcome::Terminal) => {
+    let needs_admission = matches!(
+        item.kind.as_str(),
+        native_step_state::queue_item::KIND_START
+            | native_step_state::queue_item::KIND_EDGE
+            | native_step_state::queue_item::KIND_EDGE_ERROR
+            | native_step_state::queue_item::KIND_SLEEP
+    );
+    let function_hold = if item.kind == native_step_state::queue_item::KIND_START {
+        match fn_concurrency.prepare_claimed_start(&info, &item).await {
+            Ok(crate::direct_fn_concurrency::PreparedStartAdmission::Ready(hold)) => hold,
+            Ok(crate::direct_fn_concurrency::PreparedStartAdmission::Terminal) => {
                 let result = finalizer
                     .recover_run(&item.identifier.run_id)
                     .await
@@ -1470,6 +1508,10 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
                             "terminal receipt disappeared during function concurrency admission",
                         )
                     })?;
+                admission
+                    .release_claimed(&info, &item)
+                    .await
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
                 fn_concurrency
                     .release_after_terminal(&result.terminal)
                     .await
@@ -1477,32 +1519,119 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
                 return Ok(());
             }
             Err(error) => {
-                let retry = if error.retries_without_attempt() {
-                    Retry::Always
-                } else {
-                    Retry::Attempts
-                };
-                return Err(RunError::new(retry, error.to_string()));
+                return Err(RunError::new(Retry::Always, error.to_string()));
+            }
+        }
+    } else {
+        None
+    };
+
+    if needs_admission {
+        match admission
+            .admit_claimed(&info, &item, function_hold)
+            .await
+            .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
+        {
+            crate::direct_admission::AdmissionOutcome::Admitted
+            | crate::direct_admission::AdmissionOutcome::AlreadyHeld => {}
+            crate::direct_admission::AdmissionOutcome::Limited {
+                retry_at_ms,
+                capacity_wakeup,
+            } => {
+                let mut error = RunError::new(
+                    Retry::Always,
+                    "direct concurrency or throttle limit reached",
+                );
+                error.retry_at_ms = retry_at_ms
+                    .or_else(|| Some(now_ms().saturating_add(DIRECT_FN_CONCURRENCY_RETRY_MS)));
+                error.capacity_wakeup =
+                    capacity_wakeup.map(|wakeup| native_step_state::queue_consumer::RetryWakeup {
+                        usage: wakeup.usage,
+                        generation: wakeup.generation,
+                    });
+                return Err(error);
+            }
+            crate::direct_admission::AdmissionOutcome::Terminal => {
+                let result = finalizer
+                    .recover_run(&item.identifier.run_id)
+                    .await
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
+                    .ok_or_else(|| {
+                        RunError::new(
+                            Retry::Always,
+                            "terminal receipt disappeared during direct admission",
+                        )
+                    })?;
+                admission
+                    .release_claimed(&info, &item)
+                    .await
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+                fn_concurrency
+                    .release_after_terminal(&result.terminal)
+                    .await
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+                return Ok(());
             }
         }
     }
 
-    match adapter.handle(info.clone(), item.clone()).await? {
+    let adapter_result = if needs_admission {
+        handle_direct_with_admission_lease(admission, adapter, &info, &item, context.lease_duration)
+            .await
+    } else {
+        adapter.handle(info.clone(), item.clone()).await
+    };
+    let outcome = match adapter_result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if needs_admission {
+                admission
+                    .release_claimed(&info, &item)
+                    .await
+                    .map_err(|release_error| {
+                        RunError::new(Retry::Always, release_error.to_string())
+                    })?;
+            }
+            return Err(error);
+        }
+    };
+    match outcome {
         crate::direct_worker::DirectRunOutcome::NoRequest
-        | crate::direct_worker::DirectRunOutcome::Continued => Ok(()),
+        | crate::direct_worker::DirectRunOutcome::Continued => {
+            if needs_admission {
+                admission
+                    .release_claimed(&info, &item)
+                    .await
+                    .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+            }
+            Ok(())
+        }
         crate::direct_worker::DirectRunOutcome::Cancelled => finish_direct_terminal(
             finalizer,
             fn_concurrency,
+            admission,
             &info,
             &item,
             crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Cancelled,
         )
         .await,
         crate::direct_worker::DirectRunOutcome::Completed { output, .. } => {
-            let output = terminal_output(output)?;
+            let output = match terminal_output(output) {
+                Ok(output) => output,
+                Err(error) => {
+                    admission
+                        .release_claimed(&info, &item)
+                        .await
+                        .map_err(|release_error| {
+                            RunError::new(Retry::Always, release_error.to_string())
+                        })?;
+                    return Err(error);
+                }
+            };
             finish_direct_terminal(
                 finalizer,
                 fn_concurrency,
+                admission,
                 &info,
                 &item,
                 crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Completed(output),
@@ -1514,6 +1643,7 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
             finish_direct_terminal(
                 finalizer,
                 fn_concurrency,
+                admission,
                 &info,
                 &item,
                 crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd::Failed {
@@ -1526,11 +1656,50 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
     }
 }
 
+async fn handle_direct_with_admission_lease<C: redis::aio::ConnectionLike + Clone + Send + Sync>(
+    admission: &crate::direct_admission::DirectAdmission<C>,
+    adapter: &crate::direct_worker::DirectRequestAdapter<C>,
+    info: &native_step_state::queue_consumer::RunInfo,
+    item: &native_step_state::queue_item::Item,
+    lease_duration: Duration,
+) -> Result<crate::direct_worker::DirectRunOutcome, native_step_state::queue_consumer::RunError> {
+    use native_step_state::queue_consumer::{Retry, RunError};
+
+    let request = adapter.handle(info.clone(), item.clone());
+    tokio::pin!(request);
+    let interval = admission_heartbeat_interval(lease_duration);
+    let mut renew = tokio::time::interval_at((Instant::now() + interval).into(), interval);
+    loop {
+        tokio::select! {
+            result = &mut request => return result,
+            _ = renew.tick() => match admission.renew_claimed(info, item).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(RunError::new(Retry::Always, "direct step capacity lease was lost"));
+                }
+                Err(error) => {
+                    return Err(RunError::new(Retry::Always, error.to_string()));
+                }
+            }
+        }
+    }
+}
+
+fn admission_heartbeat_interval(lease_duration: Duration) -> Duration {
+    let interval = (lease_duration / 3).min(Duration::from_secs(10));
+    if interval.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        interval
+    }
+}
+
 async fn finish_direct_terminal<C: redis::aio::ConnectionLike + Clone + Send + Sync>(
     finalizer: &crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer<
         C,
     >,
     fn_concurrency: &crate::direct_fn_concurrency::DirectFnConcurrency<C>,
+    admission: &crate::direct_admission::DirectAdmission<C>,
     info: &native_step_state::queue_consumer::RunInfo,
     item: &native_step_state::queue_item::Item,
     end: crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalEnd,
@@ -1538,6 +1707,10 @@ async fn finish_direct_terminal<C: redis::aio::ConnectionLike + Clone + Send + S
     use native_step_state::queue_consumer::{Retry, RunError};
     let result = finalizer
         .finish_claimed(info, item, end)
+        .await
+        .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+    admission
+        .release_claimed(info, item)
         .await
         .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
     fn_concurrency

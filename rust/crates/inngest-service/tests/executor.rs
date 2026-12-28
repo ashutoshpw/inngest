@@ -184,6 +184,7 @@ async fn seed_invoke_parent_source(pool: &sqlx::SqlitePool, run: &Run) {
             user: json!({}),
             meta: None,
         },
+        constraints: None,
         received_at_ms: timestamp,
         scheduled_at_ms: timestamp,
         batch: None,

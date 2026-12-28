@@ -5,6 +5,7 @@ pub mod cli;
 mod config;
 mod cron;
 mod debounce;
+pub(crate) mod direct_admission;
 pub(crate) mod direct_fn_concurrency;
 mod direct_signal;
 pub mod direct_worker;

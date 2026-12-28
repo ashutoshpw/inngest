@@ -8,7 +8,10 @@
 //! order and claims the first one that is admitted.
 use crate::expression::{Expression, display_value, validate};
 use native_step_state::queue::{ClaimGate, QueueCandidate, QueueClient};
-use native_step_state::schedule::{ScheduleError, ScheduleSourceV1};
+use native_step_state::schedule::{
+    ScheduleConcurrencyV1, ScheduleConstraintsV1, ScheduleError, ScheduleSourceV1,
+    ScheduleThrottleV1,
+};
 use serde_json::{Map, Value, json};
 use sqlx::SqlitePool;
 use std::{
@@ -71,6 +74,112 @@ impl Scope {
             Self::Env => "e",
             Self::Account => "a",
         }
+    }
+}
+
+/// Snapshots the queue's step concurrency buckets and start throttle from the
+/// canonical function config plus the accepted Event.Map. The retained source
+/// then owns these facts across registration updates and schedule retries.
+pub(crate) fn schedule_constraints(
+    function_id: &str,
+    account_id: &str,
+    workspace_id: &str,
+    concurrency: Option<&Value>,
+    throttle_config: Option<&Value>,
+    event: &Value,
+) -> Result<Option<ScheduleConstraintsV1>, &'static str> {
+    let entries = match concurrency.filter(|value| !value.is_null()) {
+        None => &[][..],
+        Some(Value::Array(entries)) => entries.as_slice(),
+        Some(Value::Object(fields)) => match fields.get("step") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(entries)) => entries.as_slice(),
+            Some(_) => return Err("registered step concurrency is not an array"),
+        },
+        Some(_) => return Err("registered concurrency config is invalid"),
+    };
+
+    let mut buckets = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let fields = entry
+            .as_object()
+            .ok_or("registered step concurrency entry is invalid")?;
+        let limit = fields
+            .get("limit")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        if limit <= 0 {
+            continue;
+        }
+        if limit > i32::MAX as i64 {
+            return Err("registered step concurrency limit is too large");
+        }
+        let scope = match fields.get("scope").and_then(Value::as_str) {
+            None => Scope::Fn,
+            Some(scope) => {
+                Scope::parse(scope).ok_or("registered step concurrency scope is invalid")?
+            }
+        };
+        let key = match fields.get("key") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(key)) => Some(key.as_str()),
+            Some(_) => return Err("registered step concurrency key is invalid"),
+        };
+        let (key, hash) = match key {
+            None if scope == Scope::Fn => (format!("p:{function_id}"), String::new()),
+            None => return Err("scoped step concurrency requires a key"),
+            Some(expression) => {
+                let parsed = Expression::parse(expression)
+                    .map_err(|_| "registered step concurrency expression is invalid")?;
+                let evaluated = parsed
+                    .value(event)
+                    .map(|value| display_value(&value))
+                    .unwrap_or_else(|_| "<nil>".to_owned());
+                let scope_id = match scope {
+                    Scope::Fn => function_id,
+                    Scope::Env => workspace_id,
+                    Scope::Account => account_id,
+                };
+                let hash = fields
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map_or_else(|| xxhash36(expression), str::to_owned);
+                (
+                    format!("{}:{scope_id}:{}", scope.prefix(), xxhash36(&evaluated)),
+                    hash,
+                )
+            }
+        };
+        buckets.push(ScheduleConcurrencyV1 { key, hash, limit });
+    }
+    if buckets.len() > MAX_CONCURRENCY_LIMITS {
+        return Err("registered step concurrency exceeds its limit count");
+    }
+
+    let throttle = throttle_config
+        .filter(|value| !value.is_null())
+        .map(|config| {
+            let parsed =
+                Throttle::from_config(config).ok_or("registered throttle config is invalid")?;
+            if parsed.limit > i32::MAX as u64 || parsed.burst > i32::MAX as u64 {
+                return Err("registered throttle values are too large");
+            }
+            let key_expression = config.get("key").and_then(Value::as_str).unwrap_or("");
+            Ok(ScheduleThrottleV1 {
+                key: parsed.key(function_id, Some(event)),
+                limit: parsed.limit as i64,
+                burst: parsed.burst as i64,
+                period: (parsed.period_ms / 1_000.0) as i64,
+                key_expression_hash: xxhash36(key_expression),
+            })
+        })
+        .transpose()?;
+
+    if buckets.is_empty() && throttle.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(ScheduleConstraintsV1 { buckets, throttle }))
     }
 }
 
@@ -793,6 +902,71 @@ mod tests {
         rejected(json!({"limit": 1, "key": "event.data.a +"}));
         rejected(json!({"fn": [{"limit": 1}]}));
         assert_eq!(parse_concurrency(Some(&Value::Null)), Ok(None));
+    }
+
+    #[test]
+    fn schedule_constraints_snapshot_evaluates_step_keys_and_throttle_once() {
+        let function_id = "10000000-0000-4000-8000-000000000001";
+        let account_id = "10000000-0000-4000-8000-000000000002";
+        let workspace_id = "10000000-0000-4000-8000-000000000003";
+        let concurrency = json!({
+            "fn": [{"limit": 2, "scope": "fn"}],
+            "step": [
+                {"limit": 1, "scope": "env", "key": "event.data.team"},
+                {"limit": 4, "scope": "fn"}
+            ]
+        });
+        let throttle = json!({
+            "limit": 3,
+            "burst": 1,
+            "period": "10.5s",
+            "key": "event.data.customer"
+        });
+        let event = json!({
+            "name": "flow/test",
+            "id": "external-id",
+            "ts": 1_800_000_000_000_i64,
+            "data": {"team": "core", "customer": "customer-7"},
+            "user": {}
+        });
+        let snapshot = schedule_constraints(
+            function_id,
+            account_id,
+            workspace_id,
+            Some(&concurrency),
+            Some(&throttle),
+            &event,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            snapshot.buckets,
+            [
+                ScheduleConcurrencyV1 {
+                    key: format!("e:{workspace_id}:{}", xxhash36("core")),
+                    hash: xxhash36("event.data.team"),
+                    limit: 1,
+                },
+                ScheduleConcurrencyV1 {
+                    key: format!("p:{function_id}"),
+                    hash: String::new(),
+                    limit: 4,
+                },
+            ]
+        );
+        let throttle = snapshot.throttle.unwrap();
+        assert_eq!(
+            throttle.key,
+            format!("{}-{}", xxhash36(function_id), xxhash36("customer-7"))
+        );
+        // Go truncates a subsecond fraction after converting Period to seconds.
+        assert_eq!(throttle.period, 10);
+        assert_eq!(throttle.limit, 3);
+        assert_eq!(throttle.burst, 1);
+        assert_eq!(
+            throttle.key_expression_hash,
+            xxhash36("event.data.customer")
+        );
     }
 
     #[test]

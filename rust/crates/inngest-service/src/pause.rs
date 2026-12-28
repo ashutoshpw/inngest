@@ -1601,6 +1601,7 @@ mod tests {
                 user: json!({}),
                 meta: None,
             },
+            constraints: None,
             received_at_ms: BASE_MS as i64,
             scheduled_at_ms: BASE_MS as i64 + 1,
             batch: None,

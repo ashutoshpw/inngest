@@ -44,6 +44,7 @@ fn main() {
     ] {
         queue(name);
     }
+    native_queue("wakeRequeued");
 }
 
 fn copy(name: &str) {
@@ -62,6 +63,26 @@ fn queue(name: &str) {
     let path = root.join(format!("queue/{name}.lua"));
     println!("cargo:rerun-if-changed={}", path.display());
     let source = fs::read_to_string(path).expect("Go queue script is required");
+    let mut expanded = source.clone();
+    for directive in source.split(OPEN).skip(1) {
+        let include = &directive[..directive.find(')').expect("unclosed include")];
+        let path = root.join("includes").join(include);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let body = fs::read_to_string(path).expect("queue include is required");
+        expanded = expanded.replace(&format!("{OPEN}{include})"), &body);
+    }
+    fs::write(out_dir().join(format!("{name}.lua")), expanded).unwrap();
+}
+
+// Native-only queue scripts use the same Go helpers while adding guards that
+// must not change the scripts shared with legacy workers.
+fn native_queue(name: &str) {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let source_path = manifest.join(format!("src/lua/{name}.lua"));
+    println!("cargo:rerun-if-changed={}", source_path.display());
+    let source = fs::read_to_string(&source_path).expect("native queue script is required");
+    let root = lua_root();
+    const OPEN: &str = "-- $include(";
     let mut expanded = source.clone();
     for directive in source.split(OPEN).skip(1) {
         let include = &directive[..directive.find(')').expect("unclosed include")];

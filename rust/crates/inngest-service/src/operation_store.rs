@@ -1275,6 +1275,7 @@ mod tests {
                 user: json!({}),
                 meta: None,
             },
+            constraints: None,
             received_at_ms: NOW,
             scheduled_at_ms: NOW,
             batch: None,

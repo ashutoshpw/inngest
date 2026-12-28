@@ -94,7 +94,7 @@ fn registration_matches_the_go_fixtures() {
 }
 
 #[test]
-fn direct_mode_accepts_function_semaphores_without_changing_legacy_validation() {
+fn direct_mode_accepts_function_and_step_constraints_without_changing_legacy_validation() {
     let request = json!({
         "v": "1",
         "url": "http://localhost:3000/api/inngest",
@@ -136,18 +136,49 @@ fn direct_mode_accepts_function_semaphores_without_changing_legacy_validation() 
         matches!(legacy.functions, Err(errors) if errors.iter().any(|e| e.contains("semaphores are not supported")))
     );
 
+    let mut step_only = request.clone();
+    step_only["functions"][0]["concurrency"] =
+        json!({"step": [{"limit": 3, "key": "event.data.customer"}]});
+    let parsed = parse_direct(&serde_json::to_vec(&step_only).unwrap()).unwrap();
+    assert_eq!(
+        parsed.functions.unwrap()[0].config["concurrency"],
+        json!([{
+            "limit": 3,
+            "scope": "fn",
+            "key": "event.data.customer",
+            "hash": crate::flow::xxhash36("event.data.customer")
+        }])
+    );
+
+    let mut combined = request.clone();
+    combined["functions"][0]["concurrency"]["step"] =
+        json!([{"limit": 3, "key": "event.data.customer"}]);
+    let parsed = parse_direct(&serde_json::to_vec(&combined).unwrap()).unwrap();
+    assert_eq!(
+        parsed.functions.unwrap()[0].config["concurrency"]["step"][0]["limit"],
+        json!(3)
+    );
+
+    let mut legacy_step = request.clone();
+    legacy_step["functions"][0]["concurrency"] =
+        json!([{"limit": 4, "scope": "env", "key": "event.data.customer"}]);
+    let parsed = parse_direct(&serde_json::to_vec(&legacy_step).unwrap()).unwrap();
+    assert_eq!(
+        parsed.functions.unwrap()[0].config["concurrency"][0]["scope"],
+        json!("env")
+    );
+
     for unsupported in [
-        json!({"step": [{"limit": 2, "key": "event.data.customer"}]}),
-        json!({
-            "fn": [{"limit": 2}],
-            "step": [{"limit": 1, "key": "event.data.customer"}]
-        }),
-        json!([{"limit": 2, "key": "event.data.customer"}]),
+        json!({"fn": [{"limit": 0}]}),
+        json!([{"limit": 1}, {"limit": 2}, {"limit": 3}]),
     ] {
         let mut unsupported_request = request.clone();
-        unsupported_request["functions"][0]["concurrency"] = unsupported;
+        unsupported_request["functions"][0]["concurrency"] = unsupported.clone();
         let body = serde_json::to_vec(&unsupported_request).unwrap();
         let direct = parse_direct(&body).unwrap();
-        assert!(matches!(direct.functions, Err(errors) if !errors.is_empty()));
+        assert!(
+            matches!(direct.functions, Err(errors) if !errors.is_empty()),
+            "accepted unsupported direct concurrency: {unsupported}"
+        );
     }
 }

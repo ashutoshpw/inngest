@@ -6,6 +6,7 @@
 //! safe. Direct-mode registration, start admission and terminal recovery all
 //! use this owner; the legacy scheduler does not.
 
+use crate::direct_admission::FunctionHold;
 use native_step_state::{
     queue_consumer::RunInfo,
     queue_item::{Item, KIND_START},
@@ -14,11 +15,14 @@ use native_step_state::{
     terminal::TerminalPayload,
 };
 use redis::{Script, aio::ConnectionLike};
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
-    collections::BTreeMap,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicU8, Ordering},
@@ -31,10 +35,12 @@ const MAX_FUNCTION_SEMAPHORES: usize = 8;
 const MAX_CAPACITY: i64 = i32::MAX as i64;
 const MAX_CONFIG_VERSION: i64 = (1_i64 << 53) - 1;
 const MAX_RECOVERY_SCAN: usize = 64;
+#[cfg(test)]
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 
 static SET_CAPACITIES: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("direct_fn_concurrency_capacities.lua")));
+#[cfg(test)]
 static ACQUIRE: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("direct_fn_concurrency_acquire.lua")));
 static RELEASE: LazyLock<Script> =
@@ -71,19 +77,6 @@ impl std::fmt::Display for DirectFnConcurrencyError {
 
 impl std::error::Error for DirectFnConcurrencyError {}
 
-impl DirectFnConcurrencyError {
-    pub(crate) fn retries_without_attempt(&self) -> bool {
-        matches!(
-            self,
-            Self::Sql(_)
-                | Self::RetainedSource(crate::operation_store::StoreError::Sqlite(_))
-                | Self::Retryable(_)
-                | Self::Redis(_)
-                | Self::Injected(_)
-        )
-    }
-}
-
 impl From<sqlx::Error> for DirectFnConcurrencyError {
     fn from(error: sqlx::Error) -> Self {
         Self::Sql(error)
@@ -99,6 +92,7 @@ impl From<redis::RedisError> for DirectFnConcurrencyError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub(crate) enum DirectFnConcurrencyFaultPoint {
+    #[cfg(test)]
     AfterAcquireWrite = 1,
     AfterReleaseWrite = 2,
 }
@@ -119,6 +113,7 @@ impl DirectFnConcurrencyFaults {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AcquireOutcome {
     NoFunctionLimit,
@@ -128,12 +123,23 @@ pub(crate) enum AcquireOutcome {
     Terminal,
 }
 
+/// A start was verified against its retained direct source and current
+/// registration. The function hold is returned for the joint admission Lua
+/// transaction, so it is acquired atomically with the start's step buckets
+/// and throttle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PreparedStartAdmission {
+    Terminal,
+    Ready(Option<crate::direct_admission::FunctionHold>),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReleaseOutcome {
     Released,
     AlreadyReleased,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Bucket {
     usage: String,
@@ -142,6 +148,7 @@ struct Bucket {
     weight: i64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct RunHold {
     version: u8,
@@ -230,11 +237,42 @@ where
     /// Acquires the current registered fn semaphore for one live `start` item.
     /// The SQL check is a source/tenant/direct-owner fence; the Valkey script
     /// then atomically checks every bucket and writes the per-run hold.
+    #[cfg(test)]
     pub(crate) async fn acquire_claimed_start(
         &self,
         info: &RunInfo,
         item: &Item,
     ) -> Result<AcquireOutcome, DirectFnConcurrencyError> {
+        let prepared = self.prepare_claimed_start(info, item).await?;
+        let hold = match prepared {
+            PreparedStartAdmission::Terminal => return Ok(AcquireOutcome::Terminal),
+            PreparedStartAdmission::Ready(None) => return Ok(AcquireOutcome::NoFunctionLimit),
+            PreparedStartAdmission::Ready(Some(hold)) => hold,
+        };
+        let record = normalized_hold(
+            &hold.account_id,
+            &hold.function_id,
+            hold.buckets
+                .into_iter()
+                .map(|bucket| Bucket {
+                    usage: bucket.usage,
+                    capacity: bucket.capacity,
+                    limit: bucket.limit,
+                    weight: bucket.weight,
+                })
+                .collect(),
+        )?;
+        self.acquire_record(&item.identifier.run_id, &record).await
+    }
+
+    /// Validates a live start item and materializes its function hold without
+    /// acquiring it. DirectAdmission consumes the hold in the same Valkey Lua
+    /// transaction as the start's step constraints and throttle.
+    pub(crate) async fn prepare_claimed_start(
+        &self,
+        info: &RunInfo,
+        item: &Item,
+    ) -> Result<PreparedStartAdmission, DirectFnConcurrencyError> {
         if item.kind != KIND_START {
             return Err(DirectFnConcurrencyError::Invalid(
                 "function concurrency applies only to a start item",
@@ -244,7 +282,7 @@ where
         let run = Ulid::from_string(&item.identifier.run_id)
             .map_err(|_| DirectFnConcurrencyError::Invalid("start item run ID is malformed"))?;
         if self.has_terminal_receipt(&item.identifier.run_id).await? {
-            return Ok(AcquireOutcome::Terminal);
+            return Ok(PreparedStartAdmission::Terminal);
         }
         let (source, config) = match self.load_direct_run(run.to_bytes(), item).await {
             Ok(loaded) => loaded,
@@ -253,7 +291,7 @@ where
                 // first receipt check. Recheck the receipt before classifying
                 // the stale start as a policy failure.
                 if self.has_terminal_receipt(&item.identifier.run_id).await? {
-                    return Ok(AcquireOutcome::Terminal);
+                    return Ok(PreparedStartAdmission::Terminal);
                 }
                 return Err(error);
             }
@@ -275,11 +313,11 @@ where
         )
         .await?;
         if limits.is_empty() {
-            return Ok(AcquireOutcome::NoFunctionLimit);
+            return Ok(PreparedStartAdmission::Ready(None));
         }
         let buckets = limits
             .iter()
-            .map(|limit| Bucket {
+            .map(|limit| crate::direct_admission::FunctionBucket {
                 usage: usage_field(
                     &source.identity().account_id,
                     &limit.sem_id,
@@ -290,13 +328,14 @@ where
                 weight: 1,
             })
             .collect();
-        let record = normalized_hold(
-            &source.identity().account_id,
-            &source.identity().function_id,
-            buckets,
-        )?;
-        self.acquire_record(&source.identity().run_id, &record)
-            .await
+        Ok(PreparedStartAdmission::Ready(Some(
+            crate::direct_admission::FunctionHold {
+                version: 1,
+                account_id: source.identity().account_id.clone(),
+                function_id: source.identity().function_id.clone(),
+                buckets,
+            },
+        )))
     }
 
     /// Releases the run's fn hold after its durable terminal receipt and SQL
@@ -416,16 +455,43 @@ where
         Ulid::from_string(run_id)
             .map_err(|_| DirectFnConcurrencyError::Invalid("terminal run ID is malformed"))?;
         let mut connection = self.connection.clone();
-        let result: String = RELEASE
+        let raw_hold: Option<String> = redis::cmd("HGET")
+            .arg(self.state_key())
+            .arg(run_field(run_id))
+            .query_async(&mut connection)
+            .await?;
+        let hold: Option<FunctionHold> = raw_hold
+            .as_ref()
+            .map(|raw| serde_json::from_str(raw))
+            .transpose()
+            .map_err(|_| DirectFnConcurrencyError::Invalid("function hold is malformed"))?;
+        let admission = crate::direct_admission::DirectAdmission::new(
+            self.pool.clone(),
+            self.connection.clone(),
+            self.queue_keys.clone(),
+        );
+        let generation_keys = hold
+            .as_ref()
+            .into_iter()
+            .flat_map(|hold| &hold.buckets)
+            .map(|bucket| admission.capacity_generation_key(&bucket.usage))
+            .collect::<Vec<_>>();
+        let mut script = RELEASE.prepare_invoke();
+        script
             .key(self.state_key())
-            .key(self.terminal_receipts_key())
+            .key(self.terminal_receipts_key());
+        for key in &generation_keys {
+            script.key(key);
+        }
+        script
             .arg(run_field(run_id))
             .arg(run_id)
             .arg(account_id)
             .arg(function_id)
             .arg(terminal_bytes)
-            .invoke_async(&mut connection)
-            .await?;
+            .arg(raw_hold.as_deref().unwrap_or(""));
+        let mut connection = self.connection.clone();
+        let result: String = script.invoke_async(&mut connection).await?;
         let outcome = match result.as_str() {
             "RELEASED" => ReleaseOutcome::Released,
             "ALREADY_RELEASED" => ReleaseOutcome::AlreadyReleased,
@@ -444,6 +510,11 @@ where
                     "terminal release receipt bytes changed".into(),
                 ));
             }
+            "HOLD_MISMATCH" => {
+                return Err(DirectFnConcurrencyError::Retryable(
+                    "function hold changed before terminal release",
+                ));
+            }
             _ => {
                 return Err(DirectFnConcurrencyError::Script(
                     "release script returned an unknown result".into(),
@@ -458,6 +529,21 @@ where
             return Err(DirectFnConcurrencyError::Injected(
                 DirectFnConcurrencyFaultPoint::AfterReleaseWrite,
             ));
+        }
+        if outcome == ReleaseOutcome::Released
+            && let Some(hold) = hold.as_ref()
+        {
+            for bucket in &hold.buckets {
+                if let Err(error) = admission.wake_waiters_for_usage(&bucket.usage).await {
+                    // The terminal release and usage generation increment
+                    // already committed. Queue retries retain their 2s
+                    // fallback, so a failed scan must not re-run accepted
+                    // SDK work or terminal projection.
+                    eprintln!(
+                        "direct function concurrency: capacity waiter scan failed; queued retry will use its fallback: {error}"
+                    );
+                }
+            }
         }
         Ok(outcome)
     }
@@ -561,6 +647,7 @@ where
         Ok(())
     }
 
+    #[cfg(test)]
     async fn acquire_record(
         &self,
         run_id: &str,
@@ -823,28 +910,26 @@ fn parse_function_limit_specs(
         return Ok(Vec::new());
     };
     let Some(concurrency) = concurrency.as_object() else {
-        // Legacy numeric and array forms are StepConcurrency. They remain
-        // supported by the legacy queue, but the direct queue has no step
-        // semaphore admission yet and must not silently skip them.
-        return Err(DirectFnConcurrencyError::Invalid(
-            "direct worker does not enforce step-scoped concurrency",
-        ));
+        // Legacy numeric/array forms are step limits and are enforced by the
+        // direct admission owner from the retained schedule snapshot.
+        return if config.get("concurrency").is_some_and(Value::is_array) {
+            Ok(Vec::new())
+        } else {
+            Err(DirectFnConcurrencyError::Invalid(
+                "registered function concurrency config is malformed",
+            ))
+        };
     };
     if !concurrency.contains_key("fn") && !concurrency.contains_key("step") {
-        // A legacy object such as {limit, key, scope} is also StepConcurrency.
         return Err(DirectFnConcurrencyError::Invalid(
-            "direct worker does not enforce step-scoped concurrency",
+            "registered function concurrency config is malformed",
         ));
     }
     if let Some(step_limits) = concurrency.get("step") {
         match step_limits {
             Value::Null => {}
             Value::Array(limits) if limits.is_empty() => {}
-            Value::Array(_) => {
-                return Err(DirectFnConcurrencyError::Invalid(
-                    "direct worker does not enforce step-scoped concurrency",
-                ));
-            }
+            Value::Array(_) => {}
             _ => {
                 return Err(DirectFnConcurrencyError::Invalid(
                     "registered function concurrency step field is not an array",
@@ -916,9 +1001,9 @@ fn parse_function_limit_specs(
     }])
 }
 
-/// Direct registrations accept only the new function-scoped semaphore shape.
-/// The legacy parser remains unchanged because numeric, object, and array
-/// forms are step-scoped constraints in Go's registration model.
+/// Direct registrations normalize legacy step limits and accept function
+/// semaphores in the `{fn, step}` form. The legacy parser stays on its existing
+/// non-semaphore validation path.
 pub(crate) fn parse_registration_concurrency(
     value: Option<&Value>,
 ) -> Result<Option<Value>, &'static str> {
@@ -926,36 +1011,30 @@ pub(crate) fn parse_registration_concurrency(
         return Ok(None);
     };
     let Some(fields) = value.as_object() else {
-        return Err("direct worker does not enforce step-scoped concurrency");
+        return crate::flow::parse_concurrency(Some(value));
     };
     if !fields.contains_key("fn") && !fields.contains_key("step") {
-        return Err("direct worker does not enforce step-scoped concurrency");
+        return crate::flow::parse_concurrency(Some(value));
     }
+    let step = fields
+        .get("step")
+        .filter(|value| !value.is_null())
+        .map(|value| crate::flow::parse_concurrency(Some(value)))
+        .transpose()?
+        .flatten()
+        .filter(|value| !value.as_array().is_some_and(Vec::is_empty));
     let fn_limits = match fields.get("fn") {
         Some(Value::Array(limits)) => limits,
         Some(Value::Null) | None => {
-            if fields
-                .get("step")
-                .and_then(Value::as_array)
-                .is_some_and(|limits| limits.is_empty())
-            {
-                return Ok(None);
-            }
-            return Err("direct worker does not enforce step-scoped concurrency");
+            return Ok(step.map(|step| json!({ "step": step })));
         }
         Some(_) => return Err("function concurrency fn field is not an array"),
     };
-    if fields
-        .get("step")
-        .is_some_and(|step| !step.is_null() && !step.as_array().is_some_and(Vec::is_empty))
-    {
-        return Err("direct worker does not enforce step-scoped concurrency");
-    }
     if fn_limits.len() > 1 {
         return Err("Only one function concurrency limit is allowed");
     }
     let Some(limit) = fn_limits.first() else {
-        return Ok(None);
+        return Ok(step.map(|step| json!({ "step": step })));
     };
     let Some(limit_fields) = limit.as_object() else {
         return Err("function concurrency entry is not an object");
@@ -986,9 +1065,14 @@ pub(crate) fn parse_registration_concurrency(
         canonical_limit.insert("key".to_owned(), json!(key));
         canonical_limit.insert("id".to_owned(), json!(crate::flow::xxhash36(key)));
     }
-    Ok(Some(json!({"fn": [Value::Object(canonical_limit)]})))
+    let function = json!([Value::Object(canonical_limit)]);
+    Ok(Some(match step {
+        Some(step) => json!({ "fn": function, "step": step }),
+        None => json!({ "fn": function }),
+    }))
 }
 
+#[cfg(test)]
 fn normalized_hold(
     account_id: &str,
     function_id: &str,
@@ -1141,6 +1225,7 @@ fn function_limits_for_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use sqlx::sqlite::SqlitePoolOptions;
     use std::{
         net::TcpListener,
@@ -1310,6 +1395,7 @@ mod tests {
                 user: json!({}),
                 meta: None,
             },
+            constraints: None,
             received_at_ms: now_ms,
             scheduled_at_ms: now_ms,
             batch: None,
@@ -1399,6 +1485,637 @@ mod tests {
         .await
         .unwrap()
         .last_insert_rowid()
+    }
+
+    #[tokio::test]
+    async fn direct_admission_atomically_enforces_snapshot_and_function_limits() {
+        use native_step_state::{
+            queue_consumer::{ConsumerOptions, RetryWakeup, RunError, consume_with_retry_wakeup},
+            queue_item::Item,
+            queue_store::{QueueKeys, QueueStore},
+            schedule::{ScheduleConcurrencyV1, ScheduleConstraintsV1, ScheduleThrottleV1},
+        };
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Mutex, mpsc, oneshot};
+
+        let valkey = TestValkey::start().await;
+        let connection = valkey.connection().await.unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+
+        let mut source = terminal_test_source(now_ms());
+        source.constraints = Some(ScheduleConstraintsV1 {
+            buckets: vec![ScheduleConcurrencyV1 {
+                key: format!("f:{}:customer", source.identity.function_id),
+                hash: "snapshot-customer-hash".into(),
+                limit: 1,
+            }],
+            throttle: Some(ScheduleThrottleV1 {
+                key: "snapshot-throttle-customer".into(),
+                limit: 1,
+                burst: 0,
+                period: 60,
+                key_expression_hash: "snapshot-throttle-expression".into(),
+            }),
+        });
+        let outbox_id = persist_terminal_test_source(&pool, &source).await;
+        let queue_keys = QueueKeys::default();
+        let scheduler = crate::schedule_dispatch::direct::DirectScheduleConsumer::new_with_keys(
+            pool.clone(),
+            connection.clone(),
+            native_step_state::run_state::RunStateKeys::default(),
+            queue_keys.clone(),
+        );
+        assert_eq!(
+            scheduler.dispatch_next().await.unwrap(),
+            crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+        );
+        // A changed registration must not replace the per-run constraints
+        // captured in the immutable schedule source.
+        sqlx::query("UPDATE functions SET config = ? WHERE id = ?")
+            .bind(
+                json!({
+                    "fv": 1,
+                    "concurrency": {
+                        "fn": [{"limit": 1}],
+                        "step": []
+                    }
+                })
+                .to_string(),
+            )
+            .bind(&source.identity.function_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let queue = QueueStore::new(connection.clone(), queue_keys.clone());
+        let admission = crate::direct_admission::DirectAdmission::new(
+            pool.clone(),
+            connection.clone(),
+            queue_keys.clone(),
+        );
+        let fn_concurrency =
+            DirectFnConcurrency::new(pool.clone(), connection.clone(), queue_keys.clone());
+        let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
+            DirectTerminalFinalizer::new_with_queue_keys(
+                pool,
+                connection.clone(),
+                queue_keys.clone(),
+            );
+        let constraint_key = &source.constraints.as_ref().unwrap().buckets[0].key;
+        let constraint_digest = format!(
+            "{:x}",
+            Sha256::digest(format!("{}:{constraint_key}", source.identity.account_id).as_bytes())
+        );
+        let step_key = admission.step_key(&constraint_digest);
+        let step_usage = format!("step-usage:{constraint_digest}");
+        let throttle_key = admission.throttle_key(
+            &source.identity.account_id,
+            &source
+                .constraints
+                .as_ref()
+                .unwrap()
+                .throttle
+                .as_ref()
+                .unwrap()
+                .key,
+        );
+        let mut check_connection = valkey.connection().await.unwrap();
+        let capacity_holder_run = "01JTEST00000000000000000099";
+        let capacity_holder_job = "capacity-holder";
+        let capacity_holder = format!(
+            "item:{:x}",
+            Sha256::digest(format!("{capacity_holder_run}:{capacity_holder_job}").as_bytes())
+        );
+        let _: () = redis::cmd("ZADD")
+            .arg(&step_key)
+            .arg(now_ms() + 10_000)
+            .arg(format!("{capacity_holder}|1"))
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.state_key())
+            .arg(&step_usage)
+            .arg(1)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+
+        let (limited_tx, mut limited_rx) = mpsc::unbounded_channel();
+        let (settle_limited_tx, settle_limited_rx) = oneshot::channel::<()>();
+        let settle_limited_rx = std::sync::Arc::new(Mutex::new(Some(settle_limited_rx)));
+        let (admitted_tx, mut admitted_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = std::sync::Arc::new(Mutex::new(Some(release_rx)));
+        let (released_tx, mut released_rx) = mpsc::unbounded_channel();
+        let (terminal_committed_tx, mut terminal_committed_rx) = mpsc::unbounded_channel();
+        let (terminal_replayed_tx, mut terminal_replayed_rx) = mpsc::unbounded_channel();
+        let callback_admission = admission.clone();
+        let callback_fn_concurrency = fn_concurrency.clone();
+        let callback_finalizer = finalizer.clone();
+        let callback_release = release_rx.clone();
+        let callback_settle_limited = settle_limited_rx.clone();
+        let callback_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let callback = move |info, item: Item| {
+            let admission = callback_admission.clone();
+            let fn_concurrency = callback_fn_concurrency.clone();
+            let finalizer = callback_finalizer.clone();
+            let release = callback_release.clone();
+            let settle_limited = callback_settle_limited.clone();
+            let limited = limited_tx.clone();
+            let admitted = admitted_tx.clone();
+            let released = released_tx.clone();
+            let terminal_committed = terminal_committed_tx.clone();
+            let terminal_replayed = terminal_replayed_tx.clone();
+            let call = callback_calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call >= 2 {
+                    let result = finalizer
+                        .finish_claimed(
+                            &info,
+                            &item,
+                            crate::schedule_dispatch::effect_dispatch::direct_terminal::
+                                DirectTerminalEnd::Completed(
+                                    native_step_state::terminal::TerminalOutputV1::Empty,
+                                ),
+                        )
+                        .await
+                        .unwrap();
+                    let released_step = admission.release_claimed(&info, &item).await;
+                    let released_function = fn_concurrency
+                        .release_after_terminal(&result.terminal)
+                        .await;
+                    let _ = terminal_replayed.send((
+                        item.attempt,
+                        result.replayed,
+                        released_step,
+                        released_function,
+                    ));
+                    return Ok::<(), RunError>(());
+                }
+                let function_hold = match fn_concurrency.prepare_claimed_start(&info, &item).await {
+                    Ok(crate::direct_fn_concurrency::PreparedStartAdmission::Ready(hold)) => hold,
+                    Ok(crate::direct_fn_concurrency::PreparedStartAdmission::Terminal) => {
+                        return Err(RunError::new(
+                            native_step_state::queue_consumer::Retry::Always,
+                            "unexpected terminal start in admission test",
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(RunError::new(
+                            native_step_state::queue_consumer::Retry::Always,
+                            error.to_string(),
+                        ));
+                    }
+                };
+                let first = admission
+                    .admit_claimed(&info, &item, function_hold.clone())
+                    .await;
+                if call == 0 {
+                    let mut wrong_item = item.clone();
+                    wrong_item.env_id = "wrong-workspace".into();
+                    let wrong_item_result = admission.admit_claimed(&info, &wrong_item, None).await;
+                    let capacity_wakeup = first
+                        .as_ref()
+                        .ok()
+                        .and_then(|outcome| match outcome {
+                            crate::direct_admission::AdmissionOutcome::Limited {
+                                capacity_wakeup,
+                                ..
+                            } => capacity_wakeup.as_ref(),
+                            _ => None,
+                        })
+                        .map(|wakeup| RetryWakeup {
+                            usage: wakeup.usage.clone(),
+                            generation: wakeup.generation,
+                        });
+                    let _ = limited.send((info.clone(), item.clone(), first, wrong_item_result));
+                    let Some(settle_limited) = settle_limited.lock().await.take() else {
+                        return Err(RunError::new(
+                            native_step_state::queue_consumer::Retry::Always,
+                            "limited retry settlement signal was already taken",
+                        ));
+                    };
+                    let _ = settle_limited.await;
+                    let mut error = RunError::new(
+                        native_step_state::queue_consumer::Retry::Always,
+                        "direct concurrency limit reached",
+                    );
+                    // Use a long RetryAt fallback so this test can only pass
+                    // through the release-before-settle wake path. Production
+                    // keeps its normal bounded fallback for lost signals.
+                    error.retry_at_ms = Some(now_ms().saturating_add(60_000));
+                    error.capacity_wakeup = capacity_wakeup;
+                    return Err(error);
+                }
+                // The first admission attempt above is the production-shaped
+                // call. Do not call it twice here: a second call would only
+                // prove the idempotent `AlreadyHeld` path and could hide a
+                // retry that failed to acquire capacity.
+                let accepted = first;
+                let was_admitted = matches!(
+                    &accepted,
+                    Ok(crate::direct_admission::AdmissionOutcome::Admitted
+                        | crate::direct_admission::AdmissionOutcome::AlreadyHeld)
+                );
+                let _ = admitted.send((call, info.clone(), item.clone(), item.attempt, accepted));
+                if !was_admitted {
+                    let mut error = RunError::new(
+                        native_step_state::queue_consumer::Retry::Always,
+                        "direct concurrency remained limited in retry test",
+                    );
+                    error.retry_at_ms = Some(now_ms().saturating_add(100));
+                    return Err(error);
+                }
+
+                let Some(release) = release.lock().await.take() else {
+                    return Err(RunError::new(
+                        native_step_state::queue_consumer::Retry::Always,
+                        "admission test release signal was already taken",
+                    ));
+                };
+                tokio::pin!(release);
+                let heartbeat = Duration::from_millis(40);
+                let mut renew =
+                    tokio::time::interval_at((Instant::now() + heartbeat).into(), heartbeat);
+                loop {
+                    tokio::select! {
+                        _ = &mut release => break,
+                        _ = renew.tick() => {
+                            match admission.renew_claimed(&info, &item).await {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    return Err(RunError::new(
+                                        native_step_state::queue_consumer::Retry::Always,
+                                        "direct step lease was lost in admission test",
+                                    ));
+                                }
+                                Err(error) => {
+                                    return Err(RunError::new(
+                                        native_step_state::queue_consumer::Retry::Always,
+                                        error.to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                let released_result = admission.release_claimed(&info, &item).await;
+                let _ = released.send(released_result);
+                let retry_hold = match fn_concurrency.prepare_claimed_start(&info, &item).await {
+                    Ok(crate::direct_fn_concurrency::PreparedStartAdmission::Ready(hold)) => hold,
+                    Ok(crate::direct_fn_concurrency::PreparedStartAdmission::Terminal) => {
+                        return Err(RunError::new(
+                            native_step_state::queue_consumer::Retry::Always,
+                            "unexpected terminal start before test finalization",
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(RunError::new(
+                            native_step_state::queue_consumer::Retry::Always,
+                            error.to_string(),
+                        ));
+                    }
+                };
+                let reacquired = admission.admit_claimed(&info, &item, retry_hold).await;
+                if !matches!(
+                    reacquired,
+                    Ok(crate::direct_admission::AdmissionOutcome::Admitted
+                        | crate::direct_admission::AdmissionOutcome::AlreadyHeld)
+                ) {
+                    return Err(RunError::new(
+                        native_step_state::queue_consumer::Retry::Always,
+                        "capacity could not be reacquired for terminal replay test",
+                    ));
+                }
+                let terminal = finalizer
+                    .finish_claimed(
+                        &info,
+                        &item,
+                        crate::schedule_dispatch::effect_dispatch::direct_terminal::
+                            DirectTerminalEnd::Completed(
+                                native_step_state::terminal::TerminalOutputV1::Empty,
+                            ),
+                    )
+                    .await
+                    .map_err(|error| {
+                        RunError::new(
+                            native_step_state::queue_consumer::Retry::Always,
+                            error.to_string(),
+                        )
+                    })?;
+                let _ = terminal_committed.send(terminal.replayed);
+                let mut error = RunError::new(
+                    native_step_state::queue_consumer::Retry::Always,
+                    "simulate crash after terminal projection before capacity release",
+                );
+                error.retry_at_ms = Some(now_ms().saturating_add(100));
+                Err(error)
+            }
+        };
+        let (capacity_wakeup_tx, mut capacity_wakeup_rx) = mpsc::channel(5);
+        let consumer = tokio::spawn(consume_with_retry_wakeup(
+            queue.clone(),
+            ConsumerOptions {
+                workers: 5,
+                poll_tick: Duration::from_millis(10),
+                sequential: true,
+                scavenger: false,
+                lease_duration: Duration::from_millis(300),
+                ..ConsumerOptions::default()
+            },
+            callback,
+            capacity_wakeup_tx,
+            std::future::pending::<()>(),
+        ));
+
+        let (limited_info, limited_item, first, wrong_item_result) =
+            tokio::time::timeout(Duration::from_secs(8), limited_rx.recv())
+                .await
+                .expect("native queue did not pass a claimed item to direct admission")
+                .expect("direct admission proof channel closed");
+        let capacity_wakeup = match first.unwrap() {
+            crate::direct_admission::AdmissionOutcome::Limited {
+                retry_at_ms: None,
+                capacity_wakeup: Some(wakeup),
+            } => wakeup,
+            other => panic!("expected a capacity-limited admission, got {other:?}"),
+        };
+        let capacity_generation_key = admission.capacity_generation_key(&capacity_wakeup.usage);
+        let registered_generation: Option<String> = redis::cmd("GET")
+            .arg(&capacity_generation_key)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(registered_generation.as_deref(), Some("0"));
+        assert!(matches!(
+            wrong_item_result,
+            Err(crate::direct_admission::AdmissionError::Invalid(
+                "queue item claim changed before admission"
+            ))
+        ));
+        let limited_holder = format!(
+            "item:{:x}",
+            Sha256::digest(
+                format!("{}:{}", limited_item.identifier.run_id, limited_info.job_id).as_bytes()
+            )
+        );
+        let hold_after_limit: Option<String> = redis::cmd("HGET")
+            .arg(admission.holds_key())
+            .arg(limited_holder)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            hold_after_limit, None,
+            "a limited attempt must not hold step capacity"
+        );
+
+        let function_usage = usage_field(
+            &source.identity.account_id,
+            &format!("fn:{}", source.identity.function_id),
+            "",
+        );
+        let function_hold: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(run_field(&source.identity.run_id))
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        let throttle_state: Option<String> = redis::cmd("GET")
+            .arg(&throttle_key)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        let function_usage_before: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&function_usage)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(function_hold, None);
+        assert_eq!(throttle_state, None);
+        assert_eq!(function_usage_before, None);
+
+        let capacity_holder_token = Ulid::from_parts((now_ms() + 30_000) as u64, 0).to_string();
+        let capacity_holder_record = json!({
+            "version": 1,
+            "run_id": capacity_holder_run,
+            "job_id": capacity_holder_job,
+            "lease_id": capacity_holder_token,
+            "lease_until_ms": now_ms() + 30_000,
+            "buckets": [{
+                "digest": constraint_digest,
+                "usage": step_usage,
+                "weight": 1,
+            }],
+        })
+        .to_string();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.holds_key())
+            .arg(&capacity_holder)
+            .arg(capacity_holder_record)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        let released_before_settle = admission
+            .release_holder_for_test(&capacity_holder, &capacity_holder_token)
+            .await
+            .unwrap();
+        assert!(released_before_settle);
+        let still_leased = queue.load(&limited_info.job_id).await.unwrap();
+        assert_eq!(still_leased.generation_id, limited_info.generation_id);
+        assert!(still_leased.lease_id.is_some());
+
+        settle_limited_tx
+            .send(())
+            .expect("limited callback is waiting to settle");
+        let (settled_item, queue_wakeup) =
+            tokio::time::timeout(Duration::from_secs(8), capacity_wakeup_rx.recv())
+                .await
+                .expect("queue consumer did not publish the durable capacity retry")
+                .expect("capacity retry wake channel closed");
+        assert_eq!(queue_wakeup.usage, capacity_wakeup.usage);
+        assert_eq!(queue_wakeup.generation, capacity_wakeup.generation);
+        assert_eq!(settled_item.generation_id, limited_info.generation_id + 1);
+        assert!(settled_item.lease_id.is_none());
+        assert_eq!(
+            queue
+                .wake_requeued_if(
+                    &settled_item.id,
+                    "wrong-run",
+                    settled_item.generation_id,
+                    now_ms(),
+                )
+                .await
+                .unwrap(),
+            native_step_state::queue_store::WakeRequeueOutcome::Stale
+        );
+        assert_eq!(
+            queue
+                .wake_requeued_if(
+                    &settled_item.id,
+                    &settled_item.data.identifier.run_id,
+                    settled_item.generation_id + 1,
+                    now_ms(),
+                )
+                .await
+                .unwrap(),
+            native_step_state::queue_store::WakeRequeueOutcome::Stale
+        );
+        assert!(
+            admission
+                .wake_settled_retry(&settled_item, &capacity_wakeup)
+                .await
+                .unwrap()
+        );
+        let generation_after_wake: Option<String> = redis::cmd("GET")
+            .arg(&capacity_generation_key)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(generation_after_wake, None);
+        let (admission_call, admitted_info, admitted_item, admitted_attempt, admitted) =
+            tokio::time::timeout(Duration::from_secs(8), admitted_rx.recv())
+                .await
+                .expect("queue did not retry direct admission after capacity became available")
+                .expect("direct admission retry result channel closed");
+        assert_eq!(admitted_info.job_id, limited_info.job_id);
+        assert_eq!(
+            admitted_item.identifier.run_id,
+            limited_item.identifier.run_id
+        );
+        assert_eq!(
+            admitted_attempt, 0,
+            "capacity retry must not consume an attempt"
+        );
+        assert!(
+            matches!(
+                admitted.unwrap(),
+                crate::direct_admission::AdmissionOutcome::Admitted
+                    | crate::direct_admission::AdmissionOutcome::AlreadyHeld
+            ),
+            "admission callback call {admission_call} for {} was not admitted",
+            admitted_info.job_id
+        );
+        let usage: Option<i64> = redis::cmd("HGET")
+            .arg(format!(
+                "{{{}}}:direct:fn-concurrency",
+                QueueKeys::default().prefix
+            ))
+            .arg(&step_usage)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(usage, Some(1));
+        let function_usage_after: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&function_usage)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(function_usage_after.as_deref(), Some("1"));
+        let throttle_state: Option<String> = redis::cmd("GET")
+            .arg(&throttle_key)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert!(throttle_state.is_some());
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        release_tx.send(()).unwrap();
+        let release_result = tokio::time::timeout(Duration::from_secs(8), released_rx.recv())
+            .await
+            .expect("direct step capacity release did not finish")
+            .expect("direct step capacity release channel closed");
+        assert!(release_result.unwrap());
+        let terminal_first_projection =
+            tokio::time::timeout(Duration::from_secs(8), terminal_committed_rx.recv())
+                .await
+                .expect("terminal projection did not finish in the first callback")
+                .expect("terminal projection result channel closed");
+        assert!(
+            !terminal_first_projection,
+            "first projection unexpectedly replayed"
+        );
+        let usage_after_reacquire: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&step_usage)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(usage_after_reacquire.as_deref(), Some("1"));
+
+        let (terminal_attempt, terminal_replayed, released_step, released_function) =
+            tokio::time::timeout(Duration::from_secs(8), terminal_replayed_rx.recv())
+                .await
+                .expect("terminal receipt replay did not release capacity")
+                .expect("terminal replay result channel closed");
+        assert_eq!(
+            terminal_attempt, 0,
+            "terminal replay must not consume an attempt"
+        );
+        assert!(
+            terminal_replayed,
+            "second callback did not replay the durable receipt"
+        );
+        assert!(released_step.unwrap());
+        assert_eq!(
+            released_function.unwrap(),
+            ReleaseOutcome::Released,
+            "function capacity should release after receipt replay"
+        );
+
+        let usage_after_terminal_replay: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&step_usage)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(usage_after_terminal_replay, None);
+        let function_usage_after_terminal: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&function_usage)
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(function_usage_after_terminal, None);
+        let function_hold_after_terminal: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(run_field(&source.identity.run_id))
+            .query_async(&mut check_connection)
+            .await
+            .unwrap();
+        assert_eq!(function_hold_after_terminal, None);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match queue.load(&admitted_info.job_id).await {
+                    Err(native_step_state::queue_store::QueueError::ItemNotFound) => break,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Err(error) => panic!("queue item lookup failed after release: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("queue item was not settled after callback release");
+        assert!(matches!(
+            admission
+                .renew_claimed(&admitted_info, &admitted_item)
+                .await,
+            Err(crate::direct_admission::AdmissionError::Invalid(
+                "queue item lease is missing"
+            ))
+        ));
+
+        consumer.abort();
+        let _ = consumer.await;
     }
 
     #[tokio::test]
@@ -1638,6 +2355,61 @@ mod tests {
                 .unwrap(),
             AcquireOutcome::Terminal
         );
+    }
+
+    #[tokio::test]
+    async fn waiter_scan_failure_after_terminal_release_does_not_retry_completion() {
+        let (_valkey, owner) = test_owner().await;
+        set_caps(&owner, &[("wake-failure", 1)]).await;
+        let run_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let hold = hold("fn-a", vec![bucket("wake-failure", 1)]);
+        assert_eq!(
+            owner.acquire_record(run_id, &hold).await.unwrap(),
+            AcquireOutcome::Acquired
+        );
+
+        let mut connection = owner.connection.clone();
+        redis::cmd("HSET")
+            .arg(owner.terminal_receipts_key())
+            .arg(run_id)
+            .arg("immutable-terminal-receipt")
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        let usage_key = &hold.buckets[0].usage;
+        let suffix = format!("{:x}", Sha256::digest(usage_key.as_bytes()));
+        let waiters_key = format!(
+            "{{{}}}:direct:admission-waiters:{suffix}",
+            owner.queue_keys.prefix
+        );
+        let generation_key = format!("{waiters_key}:generation");
+        let _: () = redis::cmd("SET")
+            .arg(&waiters_key)
+            .arg("injected-wrong-type")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&generation_key)
+            .arg(0)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            owner
+                .release_record(run_id, "account", "fn-a", b"immutable-terminal-receipt")
+                .await
+                .unwrap(),
+            ReleaseOutcome::Released
+        );
+        assert_eq!(usage(&owner, "wake-failure").await, 0);
+        let generation: Option<String> = redis::cmd("GET")
+            .arg(&generation_key)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(generation.as_deref(), Some("1"));
     }
 
     #[tokio::test]
@@ -2016,26 +2788,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_step_only_and_mixed_fn_step_concurrency_until_enforced() {
+    fn function_semaphore_parser_leaves_step_limits_to_direct_admission() {
         let function_id = "00000000-0000-4000-8000-000000000123";
-        for config in [
-            json!({"concurrency":{"step":[{"limit":2,"key":"event.data.id"}]}}),
-            json!({"concurrency":{
+        let step_only = json!({
+            "concurrency":{"step":[{"limit":2,"key":"event.data.id"}]}
+        });
+        assert!(parse_function_limit_specs(function_id, &step_only)
+            .unwrap()
+            .is_empty());
+
+        let mixed = json!({
+            "concurrency":{
                 "fn":[{"limit":2}],
                 "step":[{"limit":2,"key":"event.data.id"}]
-            }}),
-        ] {
-            assert!(matches!(
-                parse_function_limit_specs(function_id, &config),
-                Err(DirectFnConcurrencyError::Invalid(
-                    "direct worker does not enforce step-scoped concurrency"
-                ))
-            ));
-        }
+            }
+        });
+        let function_limits = parse_function_limit_specs(function_id, &mixed).unwrap();
+        assert_eq!(function_limits.len(), 1);
+        assert_eq!(function_limits[0].limit, 2);
     }
 
     #[test]
-    fn allows_empty_step_shape_but_rejects_unenforced_legacy_step_limits() {
+    fn allows_empty_and_legacy_step_shapes_without_function_semaphores() {
         let function_id = "00000000-0000-4000-8000-000000000123";
         let config = json!({"concurrency":{
             "fn":[{"limit":2}],
@@ -2048,22 +2822,23 @@ mod tests {
             1
         );
 
-        for config in [
+        for concurrency in [
             json!({"concurrency":[{"limit":2,"key":"event.data.id"}]}),
             json!({"concurrency":{"limit":2,"key":"event.data.id"}}),
             json!({"concurrency":2}),
         ] {
-            assert!(matches!(
-                parse_function_limit_specs(function_id, &config),
-                Err(DirectFnConcurrencyError::Invalid(
-                    "direct worker does not enforce step-scoped concurrency"
-                ))
-            ));
+            let normalized = parse_registration_concurrency(concurrency.get("concurrency"))
+                .unwrap()
+                .unwrap();
+            let config = json!({"concurrency": normalized});
+            assert!(parse_function_limit_specs(function_id, &config)
+                .unwrap()
+                .is_empty());
         }
     }
 
     #[test]
-    fn direct_registration_accepts_only_fn_semaphores_and_keeps_legacy_rejection_separate() {
+    fn direct_registration_accepts_step_and_fn_constraints_with_legacy_rejection_separate() {
         let direct = parse_registration_concurrency(Some(&json!({
             "fn": [{ "limit": 2, "key": "event.data.customer" }],
             "step": []
@@ -2079,11 +2854,11 @@ mod tests {
         assert_eq!(direct.get("step"), None);
 
         for unsupported in [
-            json!(2),
-            json!([{"limit": 2, "key": "event.data.customer"}]),
-            json!({"limit": 2, "key": "event.data.customer"}),
-            json!({"fn": [{"limit": 2}], "step": [{"limit": 1}]}),
-            json!({"fn": [{"limit": 2, "scope": "app"}]}),
+            json!({"fn": [{"limit": 0}]}),
+            json!({"fn": [{"limit": 1}, {"limit": 2}]}),
+            json!({"fn": [{"limit": 2, "scope": "env"}]}),
+            json!({"fn": [{"limit": 2, "key": 123}]}),
+            json!({"fn": 2}),
         ] {
             assert!(
                 parse_registration_concurrency(Some(&unsupported)).is_err(),

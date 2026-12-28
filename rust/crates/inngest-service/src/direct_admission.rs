@@ -1,0 +1,2266 @@
+//! Atomic direct queue admission for function semaphores, step concurrency,
+//! and start throttles. The caller verifies the exact native queue lease and
+//! retained SQL owner before invoking the Lua transaction here.
+
+use native_step_state::{
+    queue_consumer::RunInfo,
+    queue_item::{Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_SLEEP, KIND_START, QueueItem},
+    queue_store::{QueueKeys, QueueStore, WakeRequeueOutcome},
+    schedule::{ScheduleConcurrencyV1, ScheduleConstraintsV1},
+};
+use redis::{Script, aio::ConnectionLike};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, SqlitePool};
+use std::{
+    collections::BTreeMap,
+    sync::LazyLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use ulid::Ulid;
+
+const MAX_BUCKETS: usize = 8;
+const MAX_CAPACITY: i64 = i32::MAX as i64;
+const WAITER_SCAN_LIMIT: isize = 31;
+
+static ACQUIRE: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("direct_admission_acquire.lua")));
+static RENEW: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("direct_admission_renew.lua")));
+static RELEASE: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("direct_admission_release.lua")));
+static REMOVE_WAITER: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("direct_admission_waiter_remove.lua")));
+
+/// Same wire shape as the persistent `RunHold` used by direct fn concurrency.
+/// Keeping the shape identical lets the terminal recovery/release path consume
+/// a hold written atomically with the other start constraints.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct FunctionHold {
+    pub version: u8,
+    pub account_id: String,
+    pub function_id: String,
+    pub buckets: Vec<FunctionBucket>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct FunctionBucket {
+    pub usage: String,
+    pub capacity: String,
+    pub limit: i64,
+    pub weight: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionOutcome {
+    Admitted,
+    AlreadyHeld,
+    Limited {
+        retry_at_ms: Option<i64>,
+        capacity_wakeup: Option<CapacityWakeup>,
+    },
+    Terminal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CapacityWakeup {
+    pub usage: String,
+    pub generation: i64,
+}
+
+#[derive(Debug)]
+pub(crate) enum AdmissionError {
+    Invalid(&'static str),
+    Sql(sqlx::Error),
+    Queue(native_step_state::queue_store::QueueError),
+    RetainedSource(crate::operation_store::StoreError),
+    Redis(redis::RedisError),
+    Script(&'static str),
+}
+
+impl std::fmt::Display for AdmissionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => formatter.write_str(message),
+            Self::Sql(error) => write!(formatter, "direct admission SQL: {error}"),
+            Self::Queue(error) => write!(formatter, "direct admission queue: {error}"),
+            Self::RetainedSource(error) => write!(formatter, "direct admission source: {error}"),
+            Self::Redis(error) => write!(formatter, "direct admission Valkey: {error}"),
+            Self::Script(message) => write!(formatter, "direct admission: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for AdmissionError {}
+
+impl From<sqlx::Error> for AdmissionError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+impl From<native_step_state::queue_store::QueueError> for AdmissionError {
+    fn from(error: native_step_state::queue_store::QueueError) -> Self {
+        Self::Queue(error)
+    }
+}
+
+impl From<redis::RedisError> for AdmissionError {
+    fn from(error: redis::RedisError) -> Self {
+        Self::Redis(error)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DirectAdmission<C> {
+    pool: SqlitePool,
+    connection: C,
+    queue_keys: QueueKeys,
+}
+
+impl<C> DirectAdmission<C>
+where
+    C: ConnectionLike + Clone + Send + Sync,
+{
+    pub(crate) fn new(pool: SqlitePool, connection: C, queue_keys: QueueKeys) -> Self {
+        Self {
+            pool,
+            connection,
+            queue_keys,
+        }
+    }
+
+    /// Validates a live queue claim and direct SQL owner, then atomically
+    /// acquires every applicable constraint. Function holds and throttles are
+    /// start-only; custom concurrency is acquired for each step item.
+    pub(crate) async fn admit_claimed(
+        &self,
+        info: &RunInfo,
+        item: &Item,
+        function_hold: Option<FunctionHold>,
+    ) -> Result<AdmissionOutcome, AdmissionError> {
+        self.verify_claim(info, item).await?;
+        if self.has_terminal_receipt(&item.identifier.run_id).await? {
+            return Ok(AdmissionOutcome::Terminal);
+        }
+        let constraints = match self.verify_direct_run(item).await {
+            Ok(constraints) => constraints,
+            Err(_) if self.has_terminal_receipt(&item.identifier.run_id).await? => {
+                // A concurrent finalizer can commit after the first receipt
+                // read but before the SQL owner/status check.
+                return Ok(AdmissionOutcome::Terminal);
+            }
+            Err(error) => return Err(error),
+        };
+
+        let is_start = item.kind == KIND_START;
+        if function_hold.is_some() && !is_start {
+            return Err(AdmissionError::Invalid(
+                "function hold was supplied for a non-start item",
+            ));
+        }
+        if function_hold.as_ref().is_some_and(|hold| {
+            hold.account_id != item.identifier.account_id
+                || hold.function_id != item.identifier.function_id
+                || hold.version != 1
+                || hold.buckets.is_empty()
+                || hold.buckets.len() > MAX_BUCKETS
+                || hold.buckets.iter().any(|bucket| {
+                    bucket.usage.is_empty()
+                        || bucket.capacity.is_empty()
+                        || !(1..=MAX_CAPACITY).contains(&bucket.limit)
+                        || !(1..=MAX_CAPACITY).contains(&bucket.weight)
+                })
+        }) {
+            return Err(AdmissionError::Invalid("function hold binding is invalid"));
+        }
+        if item
+            .semaphores
+            .iter()
+            .chain(&item.identifier.semaphores)
+            .any(|semaphore| semaphore.release == 0)
+        {
+            return Err(AdmissionError::Invalid(
+                "direct worker has no current capacity for an auto-release semaphore",
+            ));
+        }
+        if !is_start && !item.semaphores.is_empty() {
+            return Err(AdmissionError::Invalid(
+                "direct step carries an unsupported item semaphore",
+            ));
+        }
+        if is_start {
+            validate_function_semaphores(item, function_hold.as_ref())?;
+        } else {
+            self.validate_persisted_function_semaphores(item).await?;
+        }
+
+        let buckets = step_buckets(item, constraints.as_ref())?;
+        let throttle = if is_start {
+            constraints
+                .as_ref()
+                .and_then(|constraints| constraints.throttle.as_ref())
+                .map(ThrottleInput::from_snapshot)
+                .transpose()?
+        } else {
+            None
+        };
+
+        let current = info
+            .current_lease_id()
+            .await
+            .ok_or(AdmissionError::Invalid("queue claim has no current lease"))?;
+        let lease_until_ms = lease_timestamp(&current)?;
+        let holder = holder_field(&info.job_id, &item.identifier.run_id)?;
+        let plan = AdmissionPlan {
+            version: 1,
+            run_id: item.identifier.run_id.clone(),
+            account_id: item.identifier.account_id.clone(),
+            function_id: item.identifier.function_id.clone(),
+            app_id: item.identifier.app_id.clone(),
+            function_version: item.identifier.function_version,
+            event_id: item.identifier.event_id.clone(),
+            env_id: item.env_id.clone(),
+            kind: item.kind.clone(),
+            job_id: info.job_id.clone(),
+            generation_id: info.generation_id,
+            holder,
+            lease_id: current.clone(),
+            lease_until_ms,
+            start: is_start,
+            function_hold,
+            buckets,
+            throttle,
+        };
+        let outcome = self.execute_plan(&plan).await?;
+        let after = info
+            .current_lease_id()
+            .await
+            .ok_or(AdmissionError::Invalid(
+                "queue lease was lost during admission",
+            ))?;
+        if after != current {
+            // The queue consumer may renew while the Lua transaction runs.
+            // The run and item are still the same claim, so transfer the step
+            // lease to the published token before returning. Function holds
+            // and throttle admission are already committed atomically and
+            // must remain paired with this valid start.
+            if matches!(self.renew_claimed(info, item).await, Ok(true)) {
+                return Ok(outcome);
+            }
+            let _ = self.release_holder(&plan.holder, &current).await;
+            return Err(AdmissionError::Invalid(
+                "queue lease changed during admission",
+            ));
+        }
+        if let Err(error) = self.verify_claim(info, item).await {
+            let _ = self.release_holder(&plan.holder, &current).await;
+            return Err(error);
+        }
+        Ok(outcome)
+    }
+
+    async fn validate_persisted_function_semaphores(
+        &self,
+        item: &Item,
+    ) -> Result<(), AdmissionError> {
+        if item.identifier.semaphores.is_empty() {
+            return Ok(());
+        }
+        let run_field = format!("run:{}", item.identifier.run_id);
+        let mut connection = self.connection.clone();
+        let raw: Option<String> = redis::cmd("HGET")
+            .arg(self.state_key())
+            .arg(run_field)
+            .query_async(&mut connection)
+            .await?;
+        let raw = raw.ok_or(AdmissionError::Invalid(
+            "direct run is missing its persisted function semaphore hold",
+        ))?;
+        let hold: FunctionHold = serde_json::from_str(&raw)
+            .map_err(|_| AdmissionError::Script("stored function hold is malformed"))?;
+        if hold.version != 1
+            || hold.account_id != item.identifier.account_id
+            || hold.function_id != item.identifier.function_id
+            || hold.buckets.is_empty()
+            || hold.buckets.len() > MAX_BUCKETS
+            || hold.buckets.iter().any(|bucket| {
+                bucket.usage.is_empty()
+                    || bucket.capacity.is_empty()
+                    || !(1..=MAX_CAPACITY).contains(&bucket.limit)
+                    || !(1..=MAX_CAPACITY).contains(&bucket.weight)
+            })
+        {
+            return Err(AdmissionError::Invalid(
+                "persisted function hold does not match the direct run",
+            ));
+        }
+        validate_function_semaphores(item, Some(&hold))
+    }
+
+    /// Renews an admitted item's step capacities against the consumer's latest
+    /// claim token. Function-wide holds do not expire here.
+    pub(crate) async fn renew_claimed(
+        &self,
+        info: &RunInfo,
+        item: &Item,
+    ) -> Result<bool, AdmissionError> {
+        self.verify_claim(info, item).await?;
+        let holder = holder_field(&info.job_id, &item.identifier.run_id)?;
+        let mut connection = self.connection.clone();
+        let raw: Option<String> = redis::cmd("HGET")
+            .arg(self.holds_key())
+            .arg(&holder)
+            .query_async(&mut connection)
+            .await?;
+        let Some(raw) = raw else { return Ok(true) };
+        let mut record: StepLeaseRecord = serde_json::from_str(&raw)
+            .map_err(|_| AdmissionError::Script("stored step lease is malformed"))?;
+        if record.run_id != item.identifier.run_id || record.job_id != info.job_id {
+            return Err(AdmissionError::Script("step lease holder binding changed"));
+        }
+        let token = info
+            .current_lease_id()
+            .await
+            .ok_or(AdmissionError::Invalid(
+                "queue lease was lost during renewal",
+            ))?;
+        let deadline = lease_timestamp(&token)?;
+        if deadline <= now_ms() {
+            return Err(AdmissionError::Invalid(
+                "queue lease expired during renewal",
+            ));
+        }
+        record.lease_id = token;
+        record.lease_until_ms = deadline;
+        let updated = serde_json::to_string(&record)
+            .map_err(|_| AdmissionError::Invalid("step lease could not be encoded"))?;
+        let bucket_keys = record
+            .buckets
+            .iter()
+            .map(|bucket| self.step_key(&bucket.digest))
+            .collect::<Vec<_>>();
+        let mut connection = self.connection.clone();
+        let mut script = RENEW.prepare_invoke();
+        script.key(self.holds_key());
+        for key in &bucket_keys {
+            script.key(key);
+        }
+        script.arg(&holder).arg(raw).arg(updated).arg(deadline);
+        let result: String = script.invoke_async(&mut connection).await?;
+        match result.as_str() {
+            "RENEWED" | "ALREADY_RENEWED" => Ok(true),
+            "MISSING" | "STALE" | "EXPIRED" => Ok(false),
+            _ => Err(AdmissionError::Script(
+                "renew script returned an unknown result",
+            )),
+        }
+    }
+
+    /// Releases the step portion of an admission after its callback finishes.
+    /// The exact queue token fences a delayed release from a replacement lease.
+    pub(crate) async fn release_claimed(
+        &self,
+        info: &RunInfo,
+        item: &Item,
+    ) -> Result<bool, AdmissionError> {
+        self.verify_claim(info, item).await?;
+        let holder = holder_field(&info.job_id, &item.identifier.run_id)?;
+        let mut connection = self.connection.clone();
+        let before: Option<String> = redis::cmd("HGET")
+            .arg(self.holds_key())
+            .arg(&holder)
+            .query_async(&mut connection)
+            .await?;
+        if before.is_none() {
+            return Ok(false);
+        }
+        // The native consumer renews the queue token while this callback is
+        // running. Mirror that newest token into the step lease before the
+        // normal callback path releases it, otherwise a completion between
+        // queue renewal and the next heartbeat could leave the old lease
+        // charged until scavenging.
+        if !self.renew_claimed(info, item).await? {
+            return Err(AdmissionError::Invalid(
+                "step capacity lease was lost before release",
+            ));
+        }
+        let Some(token) = info.current_lease_id().await else {
+            return Err(AdmissionError::Invalid(
+                "queue claim was lost before step capacity release",
+            ));
+        };
+        if self.release_holder(&holder, &token).await? {
+            Ok(true)
+        } else {
+            Err(AdmissionError::Invalid(
+                "step capacity lease changed before release",
+            ))
+        }
+    }
+
+    async fn release_holder(&self, holder: &str, token: &str) -> Result<bool, AdmissionError> {
+        let mut connection = self.connection.clone();
+        let raw: Option<String> = redis::cmd("HGET")
+            .arg(self.holds_key())
+            .arg(holder)
+            .query_async(&mut connection)
+            .await?;
+        let Some(raw) = raw else { return Ok(false) };
+        let record: StepLeaseRecord = serde_json::from_str(&raw)
+            .map_err(|_| AdmissionError::Script("stored step lease is malformed"))?;
+        if record.lease_id != token {
+            return Ok(false);
+        }
+        let bucket_keys = record
+            .buckets
+            .iter()
+            .map(|bucket| self.step_key(&bucket.digest))
+            .collect::<Vec<_>>();
+        let generation_keys = record
+            .buckets
+            .iter()
+            .map(|bucket| self.waiter_keys(&bucket.usage).generation)
+            .collect::<Vec<_>>();
+        let mut connection = self.connection.clone();
+        let mut script = RELEASE.prepare_invoke();
+        script.key(self.state_key()).key(self.holds_key());
+        for key in &bucket_keys {
+            script.key(key);
+        }
+        for key in &generation_keys {
+            script.key(key);
+        }
+        script.arg(holder).arg(raw).arg(token);
+        let result: String = script.invoke_async(&mut connection).await?;
+        match result.as_str() {
+            "RELEASED" => {
+                for bucket in &record.buckets {
+                    if let Err(error) = self.wake_waiters_for_usage(&bucket.usage).await {
+                        // The release and capacity-generation increment already
+                        // committed in Lua. Limited queue items retain their
+                        // Retry::Always fallback deadline, so a failed scan must
+                        // not turn accepted SDK work into another callback attempt.
+                        eprintln!(
+                            "direct admission: capacity waiter scan failed; queued retry will use its fallback: {error}"
+                        );
+                    }
+                }
+                Ok(true)
+            }
+            "ALREADY_RELEASED" | "STALE" => Ok(false),
+            _ => Err(AdmissionError::Script(
+                "release script returned an unknown result",
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn release_holder_for_test(
+        &self,
+        holder: &str,
+        token: &str,
+    ) -> Result<bool, AdmissionError> {
+        self.release_holder(holder, token).await
+    }
+
+    async fn execute_plan(&self, plan: &AdmissionPlan) -> Result<AdmissionOutcome, AdmissionError> {
+        let encoded = serde_json::to_string(plan)
+            .map_err(|_| AdmissionError::Invalid("admission plan could not be encoded"))?;
+        let mut connection = self.connection.clone();
+        let mut script = ACQUIRE.prepare_invoke();
+        script
+            .key(self.state_key())
+            .key(self.terminal_receipts_key())
+            .key(self.holds_key())
+            .key(self.queue_keys.queue_item());
+        for bucket in &plan.buckets {
+            script.key(self.step_key(&bucket.digest));
+        }
+        let step_waiters = plan
+            .buckets
+            .iter()
+            .map(|bucket| self.waiter_keys(&bucket.usage))
+            .collect::<Vec<_>>();
+        for keys in &step_waiters {
+            script.key(&keys.waiters);
+        }
+        for keys in &step_waiters {
+            script.key(&keys.metadata);
+        }
+        for keys in &step_waiters {
+            script.key(&keys.generation);
+        }
+        let function_waiters = plan
+            .function_hold
+            .as_ref()
+            .into_iter()
+            .flat_map(|hold| &hold.buckets)
+            .map(|bucket| self.waiter_keys(&bucket.usage))
+            .collect::<Vec<_>>();
+        for keys in &function_waiters {
+            script.key(&keys.waiters);
+        }
+        for keys in &function_waiters {
+            script.key(&keys.metadata);
+        }
+        for keys in &function_waiters {
+            script.key(&keys.generation);
+        }
+        let throttle_key = plan.throttle.as_ref().map_or_else(
+            || self.state_key(),
+            |throttle| self.throttle_key(&plan.account_id, &throttle.key),
+        );
+        script.key(throttle_key).arg(encoded);
+        let result: String = script.invoke_async(&mut connection).await?;
+        if result == "ADMITTED" {
+            return Ok(AdmissionOutcome::Admitted);
+        }
+        if result == "ALREADY_HELD" {
+            return Ok(AdmissionOutcome::AlreadyHeld);
+        }
+        if result == "TERMINAL" {
+            return Ok(AdmissionOutcome::Terminal);
+        }
+        if result == "LIMITED" || result == "PRUNE_MORE" || result == "LEASE_CONFLICT" {
+            return Ok(AdmissionOutcome::Limited {
+                retry_at_ms: None,
+                capacity_wakeup: None,
+            });
+        }
+        if let Some(limited) = result.strip_prefix("LIMITED:") {
+            let mut fields = limited.split(':');
+            let kind = fields.next();
+            let index = fields
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| *value > 0);
+            let generation = fields.next().and_then(|value| value.parse::<i64>().ok());
+            if fields.next().is_some() {
+                return Err(AdmissionError::Script(
+                    "capacity wake response has extra fields",
+                ));
+            }
+            let (kind, index, generation) = match (kind, index, generation) {
+                (Some(kind @ ("STEP" | "FUNCTION")), Some(index), Some(generation))
+                    if generation >= 0 =>
+                {
+                    (kind, index, generation)
+                }
+                _ => {
+                    return Err(AdmissionError::Script(
+                        "capacity wake response is malformed",
+                    ));
+                }
+            };
+            let usage = match kind {
+                "STEP" => plan
+                    .buckets
+                    .get(index - 1)
+                    .map(|bucket| bucket.usage.clone()),
+                "FUNCTION" => plan
+                    .function_hold
+                    .as_ref()
+                    .and_then(|hold| hold.buckets.get(index - 1))
+                    .map(|bucket| bucket.usage.clone()),
+                _ => None,
+            }
+            .ok_or(AdmissionError::Script(
+                "capacity wake response points outside its plan",
+            ))?;
+            return Ok(AdmissionOutcome::Limited {
+                retry_at_ms: None,
+                capacity_wakeup: Some(CapacityWakeup { usage, generation }),
+            });
+        }
+        if let Some(retry) = result.strip_prefix("THROTTLED:") {
+            let retry_at_ms = retry
+                .parse::<i64>()
+                .map_err(|_| AdmissionError::Script("throttle retry time is malformed"))?;
+            return Ok(AdmissionOutcome::Limited {
+                retry_at_ms: Some(retry_at_ms),
+                capacity_wakeup: None,
+            });
+        }
+        Err(AdmissionError::Script(match result.as_str() {
+            "INVALID_PLAN" => "admission plan is invalid",
+            "CAPACITY_MISMATCH" => "function semaphore capacity is not synchronized",
+            "RUN_BINDING_MISMATCH" => "run already has a different function hold",
+            "HOLDER_MISMATCH" => "queue item already has a conflicting step lease",
+            "CORRUPT_STATE" => "stored admission state is malformed",
+            "LEASE_EXPIRED" => "queue claim expired before admission",
+            "QUEUE_CLAIM_CHANGED" => "queue claim changed before atomic admission",
+            _ => "acquire script returned an unknown result",
+        }))
+    }
+
+    async fn has_terminal_receipt(&self, run_id: &str) -> Result<bool, AdmissionError> {
+        Ulid::from_string(run_id)
+            .map_err(|_| AdmissionError::Invalid("queue item run ID is malformed"))?;
+        let mut connection = self.connection.clone();
+        let exists: i64 = redis::cmd("HEXISTS")
+            .arg(self.terminal_receipts_key())
+            .arg(run_id)
+            .query_async(&mut connection)
+            .await?;
+        Ok(exists == 1)
+    }
+
+    pub(crate) fn state_key(&self) -> String {
+        format!("{{{}}}:direct:fn-concurrency", self.queue_keys.prefix)
+    }
+    fn terminal_receipts_key(&self) -> String {
+        format!("{{{}}}:direct:terminal:receipts", self.queue_keys.prefix)
+    }
+    pub(crate) fn holds_key(&self) -> String {
+        format!("{{{}}}:direct:step-holds", self.queue_keys.prefix)
+    }
+    pub(crate) fn step_key(&self, digest: &str) -> String {
+        format!("{{{}}}:direct:step-bucket:{digest}", self.queue_keys.prefix)
+    }
+    pub(crate) fn throttle_key(&self, account_id: &str, key: &str) -> String {
+        format!(
+            "{{{}}}:direct:throttle:{}",
+            self.queue_keys.prefix,
+            digest(&format!("{account_id}:{key}"))
+        )
+    }
+
+    fn waiter_keys(&self, usage: &str) -> WaiterKeys {
+        let suffix = digest(usage);
+        let prefix = format!(
+            "{{{}}}:direct:admission-waiters:{suffix}",
+            self.queue_keys.prefix
+        );
+        WaiterKeys {
+            waiters: prefix.clone(),
+            metadata: format!("{prefix}:meta"),
+            generation: format!("{prefix}:generation"),
+        }
+    }
+
+    pub(crate) fn capacity_generation_key(&self, usage: &str) -> String {
+        self.waiter_keys(usage).generation
+    }
+
+    /// Called only after a requeued item is durably stored. If capacity was
+    /// released between the failed admission and this queue mutation, advance
+    /// just this exact retry now instead of waiting for its fallback time.
+    pub(crate) async fn wake_settled_retry(
+        &self,
+        item: &QueueItem,
+        wakeup: &CapacityWakeup,
+    ) -> Result<bool, AdmissionError> {
+        self.wake_exact_waiter(
+            &item.id,
+            &item.data.identifier.run_id,
+            item.generation_id,
+            wakeup,
+        )
+        .await
+    }
+
+    pub(crate) async fn wake_waiters_for_usage(&self, usage: &str) -> Result<bool, AdmissionError> {
+        let keys = self.waiter_keys(usage);
+        let mut connection = self.connection.clone();
+        let expired: Vec<String> = redis::cmd("ZRANGEBYSCORE")
+            .arg(&keys.waiters)
+            .arg("-inf")
+            .arg(now_ms())
+            .arg("LIMIT")
+            .arg(0)
+            .arg(WAITER_SCAN_LIMIT)
+            .query_async(&mut connection)
+            .await?;
+        for job_id in expired {
+            let mut connection = self.connection.clone();
+            let metadata: Option<String> = redis::cmd("HGET")
+                .arg(&keys.metadata)
+                .arg(&job_id)
+                .query_async(&mut connection)
+                .await?;
+            if let Some(metadata) = metadata {
+                self.remove_waiter(&keys, &job_id, &metadata).await?;
+            } else {
+                self.remove_waiter_without_metadata(&keys, &job_id).await?;
+            }
+        }
+        let mut connection = self.connection.clone();
+        let current_generation: Option<String> = redis::cmd("GET")
+            .arg(&keys.generation)
+            .query_async(&mut connection)
+            .await?;
+        let Some(current_generation) = current_generation else {
+            return Ok(false);
+        };
+        let current_generation = current_generation
+            .parse::<i64>()
+            .map_err(|_| AdmissionError::Script("capacity wake generation is malformed"))?;
+        let mut connection = self.connection.clone();
+        let jobs: Vec<String> = redis::cmd("ZRANGE")
+            .arg(&keys.waiters)
+            .arg(0)
+            .arg(WAITER_SCAN_LIMIT)
+            .query_async(&mut connection)
+            .await?;
+        let queue = QueueStore::new(self.connection.clone(), self.queue_keys.clone());
+        for job_id in jobs {
+            let mut connection = self.connection.clone();
+            let metadata: Option<String> = redis::cmd("HGET")
+                .arg(&keys.metadata)
+                .arg(&job_id)
+                .query_async(&mut connection)
+                .await?;
+            let Some(metadata) = metadata else {
+                self.remove_waiter_without_metadata(&keys, &job_id).await?;
+                continue;
+            };
+            let Some(waiter) = ParsedWaiter::parse(&metadata) else {
+                self.remove_waiter(&keys, &job_id, &metadata).await?;
+                continue;
+            };
+            if waiter.capacity_generation >= current_generation {
+                continue;
+            }
+            if self.has_terminal_receipt(&waiter.run_id).await? {
+                self.remove_waiter(&keys, &job_id, &metadata).await?;
+                continue;
+            }
+            let stored = match queue.load(&job_id).await {
+                Ok(stored) => stored,
+                Err(native_step_state::queue_store::QueueError::ItemNotFound) => {
+                    self.remove_waiter(&keys, &job_id, &metadata).await?;
+                    continue;
+                }
+                Err(error) => return Err(AdmissionError::Queue(error)),
+            };
+            if stored.data.identifier.run_id != waiter.run_id {
+                self.remove_waiter(&keys, &job_id, &metadata).await?;
+                continue;
+            }
+            if stored.generation_id < waiter.queue_generation {
+                // The callback received the capacity result but the consumer
+                // has not committed its retry yet. Its post-settle hook will
+                // check this same durable generation after requeue.
+                continue;
+            }
+            if stored.generation_id > waiter.queue_generation {
+                self.remove_waiter(&keys, &job_id, &metadata).await?;
+                continue;
+            }
+            let outcome = queue
+                .wake_requeued_if(&job_id, &waiter.run_id, waiter.queue_generation, now_ms())
+                .await?;
+            match outcome {
+                WakeRequeueOutcome::Woken => {
+                    self.remove_waiter(&keys, &job_id, &metadata).await?;
+                    return Ok(true);
+                }
+                WakeRequeueOutcome::Leased
+                | WakeRequeueOutcome::Missing
+                | WakeRequeueOutcome::Stale => {
+                    self.remove_waiter(&keys, &job_id, &metadata).await?;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    async fn wake_exact_waiter(
+        &self,
+        job_id: &str,
+        run_id: &str,
+        queue_generation: i64,
+        wakeup: &CapacityWakeup,
+    ) -> Result<bool, AdmissionError> {
+        let keys = self.waiter_keys(&wakeup.usage);
+        let mut connection = self.connection.clone();
+        let metadata: Option<String> = redis::cmd("HGET")
+            .arg(&keys.metadata)
+            .arg(job_id)
+            .query_async(&mut connection)
+            .await?;
+        let Some(metadata) = metadata else {
+            return Ok(false);
+        };
+        let Some(waiter) = ParsedWaiter::parse(&metadata) else {
+            self.remove_waiter(&keys, job_id, &metadata).await?;
+            return Ok(false);
+        };
+        if waiter.run_id != run_id
+            || waiter.queue_generation != queue_generation
+            || waiter.capacity_generation != wakeup.generation
+        {
+            return Ok(false);
+        }
+        if self.has_terminal_receipt(run_id).await? {
+            self.remove_waiter(&keys, job_id, &metadata).await?;
+            return Ok(false);
+        }
+        let current_generation: Option<String> = redis::cmd("GET")
+            .arg(&keys.generation)
+            .query_async(&mut connection)
+            .await?;
+        let Some(current_generation) = current_generation else {
+            return Ok(false);
+        };
+        let current_generation = current_generation
+            .parse::<i64>()
+            .map_err(|_| AdmissionError::Script("capacity wake generation is malformed"))?;
+        if current_generation <= wakeup.generation {
+            return Ok(false);
+        }
+        let queue = QueueStore::new(self.connection.clone(), self.queue_keys.clone());
+        let outcome = queue
+            .wake_requeued_if(job_id, run_id, queue_generation, now_ms())
+            .await?;
+        match outcome {
+            WakeRequeueOutcome::Woken => {
+                self.remove_waiter(&keys, job_id, &metadata).await?;
+                Ok(true)
+            }
+            WakeRequeueOutcome::Missing
+            | WakeRequeueOutcome::Leased
+            | WakeRequeueOutcome::Stale => {
+                self.remove_waiter(&keys, job_id, &metadata).await?;
+                Ok(false)
+            }
+        }
+    }
+
+    async fn remove_waiter(
+        &self,
+        keys: &WaiterKeys,
+        job_id: &str,
+        expected_metadata: &str,
+    ) -> Result<(), AdmissionError> {
+        let mut connection = self.connection.clone();
+        let mut script = REMOVE_WAITER.prepare_invoke();
+        script
+            .key(&keys.waiters)
+            .key(&keys.metadata)
+            .key(&keys.generation)
+            .arg(job_id)
+            .arg(expected_metadata);
+        let _: String = script.invoke_async(&mut connection).await?;
+        Ok(())
+    }
+
+    async fn remove_waiter_without_metadata(
+        &self,
+        keys: &WaiterKeys,
+        job_id: &str,
+    ) -> Result<(), AdmissionError> {
+        let mut connection = self.connection.clone();
+        let mut script = REMOVE_WAITER.prepare_invoke();
+        script
+            .key(&keys.waiters)
+            .key(&keys.metadata)
+            .key(&keys.generation)
+            .arg(job_id)
+            .arg("");
+        let _: String = script.invoke_async(&mut connection).await?;
+        Ok(())
+    }
+
+    async fn verify_claim(&self, info: &RunInfo, item: &Item) -> Result<(), AdmissionError> {
+        let before = info
+            .current_lease_id()
+            .await
+            .ok_or(AdmissionError::Invalid("queue claim has no current lease"))?;
+        let store = QueueStore::new(self.connection.clone(), self.queue_keys.clone());
+        let stored = store
+            .load(&info.job_id)
+            .await
+            .map_err(|_| AdmissionError::Invalid("queue item lease is missing"))?;
+        let after = info
+            .current_lease_id()
+            .await
+            .ok_or(AdmissionError::Invalid("queue claim was lost"))?;
+        if before != after
+            || stored.id != info.job_id
+            || stored.generation_id != info.generation_id
+            || stored.lease_id.as_deref() != Some(after.as_str())
+            || lease_timestamp(&after)? <= now_ms()
+            || serde_json::to_value(&stored.data).ok() != serde_json::to_value(item).ok()
+        {
+            return Err(AdmissionError::Invalid(
+                "queue item claim changed before admission",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn verify_direct_run(
+        &self,
+        item: &Item,
+    ) -> Result<Option<ScheduleConstraintsV1>, AdmissionError> {
+        if !matches!(
+            item.kind.as_str(),
+            KIND_START | KIND_EDGE | KIND_EDGE_ERROR | KIND_SLEEP
+        ) {
+            return Err(AdmissionError::Invalid(
+                "queue item kind does not support admission",
+            ));
+        }
+        let run = Ulid::from_string(&item.identifier.run_id)
+            .map_err(|_| AdmissionError::Invalid("queue item run ID is malformed"))?;
+        let mut connection = self.pool.acquire().await?;
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+        let retained = crate::operation_store::retained_source_in(&mut transaction, run.to_bytes())
+            .await
+            .map_err(AdmissionError::RetainedSource)?;
+        let source = &retained.source;
+        let outbox_id = match retained.facts.authority {
+            native_step_state::operation::SourceAuthority::Schedule { outbox_id } => outbox_id,
+            native_step_state::operation::SourceAuthority::Adoption { .. } => {
+                return Err(AdmissionError::Invalid(
+                    "direct admission requires a schedule owner",
+                ));
+            }
+        };
+        if source.identity().run_id != item.identifier.run_id
+            || source.identity().account_id != item.identifier.account_id
+            || source.identity().env_id != item.env_id
+            || source.identity().function_id != item.identifier.function_id
+            || source.identity().app_id != item.identifier.app_id
+            || source.internal_event_id() != &item.identifier.event_id
+            || i64::from(source.function().version) != item.identifier.function_version
+        {
+            return Err(AdmissionError::Invalid(
+                "queue item differs from its retained source",
+            ));
+        }
+        let authorized: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM native_run_owners ro
+                 JOIN native_outbox o ON o.id = ro.outbox_id
+                 JOIN native_run_status n ON n.run_id = ?
+                 WHERE ro.run_id = ? AND ro.outbox_id = ? AND ro.owner = 'direct'
+                   AND o.kind = 'schedule_run' AND o.account_id = ? AND o.workspace_id = ?
+                   AND n.function_id = ? AND n.status IN ('queued', 'running')
+                   AND n.blocked_reason IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM native_finalizations t WHERE t.run_id = n.run_id)
+                   AND NOT EXISTS(SELECT 1 FROM function_finishes f WHERE f.run_id = n.run_id)
+             )",
+        )
+        .bind(run.to_bytes().as_slice())
+        .bind(&item.identifier.run_id)
+        .bind(outbox_id)
+        .bind(&item.identifier.account_id)
+        .bind(&item.env_id)
+        .bind(&item.identifier.function_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if authorized != 1 {
+            return Err(AdmissionError::Invalid(
+                "run is not an active direct-owned run",
+            ));
+        }
+        let constraints = source.constraints().cloned();
+        transaction.commit().await?;
+        Ok(constraints)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AdmissionPlan {
+    version: u8,
+    run_id: String,
+    account_id: String,
+    function_id: String,
+    app_id: String,
+    function_version: i64,
+    event_id: String,
+    env_id: String,
+    kind: String,
+    job_id: String,
+    generation_id: i64,
+    holder: String,
+    lease_id: String,
+    lease_until_ms: i64,
+    start: bool,
+    function_hold: Option<FunctionHold>,
+    buckets: Vec<StepBucket>,
+    throttle: Option<ThrottleInput>,
+}
+
+#[derive(Clone, Debug)]
+struct WaiterKeys {
+    waiters: String,
+    metadata: String,
+    generation: String,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedWaiter {
+    run_id: String,
+    queue_generation: i64,
+    capacity_generation: i64,
+}
+
+impl ParsedWaiter {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut fields = raw.split('|');
+        let run_id = fields.next()?.to_owned();
+        let queue_generation = fields.next()?.parse::<i64>().ok()?;
+        let capacity_generation = fields.next()?.parse::<i64>().ok()?;
+        if fields.next().is_some()
+            || Ulid::from_string(&run_id).is_err()
+            || queue_generation < 1
+            || capacity_generation < 0
+        {
+            return None;
+        }
+        Some(Self {
+            run_id,
+            queue_generation,
+            capacity_generation,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct StepBucket {
+    digest: String,
+    usage: String,
+    limit: i64,
+    weight: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct StoredStepBucket {
+    digest: String,
+    usage: String,
+    weight: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct StepLeaseRecord {
+    version: u8,
+    run_id: String,
+    job_id: String,
+    lease_id: String,
+    lease_until_ms: i64,
+    buckets: Vec<StoredStepBucket>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ThrottleInput {
+    key: String,
+    limit: i64,
+    burst: i64,
+    period_ms: i64,
+}
+
+fn validate_function_semaphores(
+    item: &Item,
+    hold: Option<&FunctionHold>,
+) -> Result<(), AdmissionError> {
+    let semaphores = item
+        .semaphores
+        .iter()
+        .chain(&item.identifier.semaphores)
+        .filter(|semaphore| semaphore.release != 0)
+        .collect::<Vec<_>>();
+    if semaphores.is_empty() {
+        return Ok(());
+    }
+    let hold = hold.ok_or(AdmissionError::Invalid(
+        "start item has an unhandled manual semaphore",
+    ))?;
+    for semaphore in semaphores {
+        if semaphore.id.is_empty() || !(1..=MAX_CAPACITY).contains(&semaphore.weight) {
+            return Err(AdmissionError::Invalid(
+                "function semaphore metadata is malformed",
+            ));
+        }
+        let usage = format!(
+            "usage:{}:{}:{}",
+            item.identifier.account_id, semaphore.id, semaphore.evaluated_key_hash
+        );
+        let matches = hold
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.usage == usage && bucket.weight == semaphore.weight)
+            .count();
+        if matches != 1 {
+            return Err(AdmissionError::Invalid(
+                "manual semaphore is not represented by the function hold",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl ThrottleInput {
+    fn from_snapshot(
+        throttle: &native_step_state::schedule::ScheduleThrottleV1,
+    ) -> Result<Self, AdmissionError> {
+        if throttle.key.is_empty()
+            || !(1..=MAX_CAPACITY).contains(&throttle.limit)
+            || throttle.burst < 0
+            || throttle.burst > MAX_CAPACITY
+            || throttle.period < 0
+        {
+            return Err(AdmissionError::Invalid("throttle snapshot is malformed"));
+        }
+        let period_ms = throttle
+            .period
+            .checked_mul(1_000)
+            .ok_or(AdmissionError::Invalid("throttle period overflowed"))?;
+        Ok(Self {
+            key: throttle.key.clone(),
+            limit: throttle.limit,
+            burst: throttle.burst,
+            period_ms,
+        })
+    }
+}
+
+fn step_buckets(
+    item: &Item,
+    constraints: Option<&ScheduleConstraintsV1>,
+) -> Result<Vec<StepBucket>, AdmissionError> {
+    let mut buckets = BTreeMap::<String, StepBucket>::new();
+    let mut keys = constraints
+        .into_iter()
+        .flat_map(|constraints| constraints.buckets.iter().cloned())
+        .collect::<Vec<_>>();
+    keys.extend(
+        item.effective_concurrency_keys()
+            .iter()
+            .map(|key| ScheduleConcurrencyV1 {
+                key: key.key.clone(),
+                hash: key.hash.clone(),
+                limit: key.limit,
+            }),
+    );
+    for key in keys {
+        if key.limit == 0 {
+            continue;
+        }
+        if !(1..=MAX_CAPACITY).contains(&key.limit) {
+            return Err(AdmissionError::Invalid(
+                "step concurrency item is malformed",
+            ));
+        }
+        let mut components = key.key.split(':');
+        let scope = components.next().unwrap_or_default();
+        let entity = components.next().unwrap_or_default();
+        let evaluated = components.next().unwrap_or_default();
+        match scope {
+            "p" if evaluated.is_empty() && entity == item.identifier.function_id => {
+                if components.next().is_some() || !key.hash.is_empty() {
+                    return Err(AdmissionError::Invalid(
+                        "partition concurrency key is malformed",
+                    ));
+                }
+            }
+            "f" | "e" | "a" => {
+                if components.next().is_some() || evaluated.is_empty() || key.hash.is_empty() {
+                    return Err(AdmissionError::Invalid("step concurrency key is malformed"));
+                }
+                let expected = match scope {
+                    "f" => item.identifier.function_id.as_str(),
+                    "e" => item.env_id.as_str(),
+                    "a" => item.identifier.account_id.as_str(),
+                    _ => unreachable!(),
+                };
+                if entity != expected {
+                    return Err(AdmissionError::Invalid(
+                        "step concurrency key crossed its tenant scope",
+                    ));
+                }
+            }
+            _ => return Err(AdmissionError::Invalid("step concurrency scope is invalid")),
+        }
+        let fingerprint = digest(&format!("{}:{}", item.identifier.account_id, key.key));
+        let usage = format!("step-usage:{fingerprint}");
+        match buckets.get_mut(&fingerprint) {
+            Some(existing) if existing.limit == key.limit => {
+                existing.weight = existing
+                    .weight
+                    .checked_add(1)
+                    .filter(|weight| *weight <= MAX_CAPACITY)
+                    .ok_or(AdmissionError::Invalid(
+                        "step concurrency weight overflowed",
+                    ))?;
+            }
+            Some(_) => {
+                return Err(AdmissionError::Invalid(
+                    "duplicate step concurrency limits conflict",
+                ));
+            }
+            None => {
+                buckets.insert(
+                    fingerprint.clone(),
+                    StepBucket {
+                        digest: fingerprint,
+                        usage,
+                        limit: key.limit,
+                        weight: 1,
+                    },
+                );
+            }
+        }
+    }
+    if buckets.len() > MAX_BUCKETS {
+        return Err(AdmissionError::Invalid(
+            "step concurrency count exceeds its bound",
+        ));
+    }
+    Ok(buckets.into_values().collect())
+}
+
+fn holder_field(job_id: &str, run_id: &str) -> Result<String, AdmissionError> {
+    if job_id.is_empty() || job_id.len() > 1024 || job_id.contains('|') {
+        return Err(AdmissionError::Invalid("queue job ID is invalid"));
+    }
+    Ok(format!("item:{}", digest(&format!("{run_id}:{job_id}"))))
+}
+
+fn digest(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+fn lease_timestamp(lease_id: &str) -> Result<i64, AdmissionError> {
+    Ulid::from_string(lease_id)
+        .map(|lease| lease.timestamp_ms() as i64)
+        .map_err(|_| AdmissionError::Invalid("queue lease ID is malformed"))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::{
+        net::TcpListener,
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    struct TestValkey {
+        child: Child,
+        _directory: tempfile::TempDir,
+        address: std::net::SocketAddr,
+        password: String,
+    }
+
+    impl Drop for TestValkey {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl TestValkey {
+        async fn start() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let password = uuid::Uuid::new_v4().to_string();
+            let binary = std::env::var_os("NATIVE_SCHEDULE_VALKEY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from("/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server")
+                });
+            let child = Command::new(binary)
+                .args([
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    &address.port().to_string(),
+                    "--requirepass",
+                    &password,
+                    "--appendonly",
+                    "yes",
+                    "--appendfsync",
+                    "always",
+                    "--save",
+                    "",
+                    "--dir",
+                    directory.path().to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let store = Self {
+                child,
+                _directory: directory,
+                address,
+                password,
+            };
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                if store.connection().await.is_ok() {
+                    return store;
+                }
+                assert!(Instant::now() < end, "Valkey did not start");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        async fn connection(&self) -> redis::RedisResult<redis::aio::MultiplexedConnection> {
+            let client = redis::Client::open(format!(
+                "redis://:{}@{}:{}/",
+                self.password,
+                self.address.ip(),
+                self.address.port()
+            ))?;
+            client.get_multiplexed_async_connection().await
+        }
+    }
+
+    async fn admission(store: &TestValkey) -> DirectAdmission<redis::aio::MultiplexedConnection> {
+        let pool = SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        DirectAdmission::new(
+            pool,
+            store.connection().await.unwrap(),
+            QueueKeys {
+                prefix: "admission-test".into(),
+            },
+        )
+    }
+
+    fn token(expires_at_ms: i64) -> String {
+        Ulid::from_parts(expires_at_ms as u64, 0).to_string()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_plan(
+        run_id: &str,
+        job_id: &str,
+        holder: &str,
+        lease_id: &str,
+        until: i64,
+        buckets: Vec<StepBucket>,
+        function_hold: Option<FunctionHold>,
+        throttle: Option<ThrottleInput>,
+        start: bool,
+    ) -> AdmissionPlan {
+        AdmissionPlan {
+            version: 1,
+            run_id: run_id.into(),
+            account_id: "account-a".into(),
+            function_id: "function-a".into(),
+            app_id: "app-a".into(),
+            function_version: 1,
+            event_id: "01JTEST00000000000000000006".into(),
+            env_id: "workspace-a".into(),
+            kind: if start { KIND_START } else { KIND_EDGE }.into(),
+            job_id: job_id.into(),
+            generation_id: 1,
+            holder: holder.into(),
+            lease_id: lease_id.into(),
+            lease_until_ms: until,
+            start,
+            function_hold,
+            buckets,
+            throttle,
+        }
+    }
+
+    fn step_bucket(key: &str, limit: i64) -> StepBucket {
+        let digest = digest(key);
+        StepBucket {
+            usage: format!("step-usage:{digest}"),
+            digest,
+            limit,
+            weight: 1,
+        }
+    }
+
+    fn function_hold() -> FunctionHold {
+        FunctionHold {
+            version: 1,
+            account_id: "account-a".into(),
+            function_id: "function-a".into(),
+            buckets: vec![FunctionBucket {
+                usage: "usage:account-a:fn:function-a:".into(),
+                capacity: "cap:account-a:fn:function-a".into(),
+                limit: 1,
+                weight: 1,
+            }],
+        }
+    }
+
+    async fn seed_test_queue_claim(
+        admission: &DirectAdmission<redis::aio::MultiplexedConnection>,
+        plan: &AdmissionPlan,
+    ) -> Result<(), AdmissionError> {
+        // The production script fences admission against the exact currently
+        // leased queue row. Low-level Lua tests seed that row from their plan
+        // so each test still exercises the same atomic guard.
+        let queue_row = serde_json::json!({
+            "id": plan.job_id,
+            "leaseID": plan.lease_id,
+            "genID": plan.generation_id,
+            "wfID": plan.function_id,
+            "wsID": plan.env_id,
+            "data": {
+                "kind": plan.kind,
+                "wsID": plan.env_id,
+                "identifier": {
+                    "runID": plan.run_id,
+                    "aID": plan.account_id,
+                    "wID": plan.function_id,
+                    "wsID": plan.env_id,
+                    "appID": plan.app_id,
+                    "wv": plan.function_version,
+                    "evtID": plan.event_id,
+                }
+            }
+        });
+        let mut connection = admission.connection.clone();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.queue_keys.queue_item())
+            .arg(&plan.job_id)
+            .arg(queue_row.to_string())
+            .query_async(&mut connection)
+            .await?;
+        Ok(())
+    }
+
+    async fn execute_test_plan(
+        admission: &DirectAdmission<redis::aio::MultiplexedConnection>,
+        plan: &AdmissionPlan,
+    ) -> Result<AdmissionOutcome, AdmissionError> {
+        seed_test_queue_claim(admission, plan).await?;
+        admission.execute_plan(plan).await
+    }
+
+    #[tokio::test]
+    async fn identical_function_and_workspace_keys_are_isolated_by_account() {
+        use native_step_state::{queue_item::Item, run_state::Identifier};
+
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let constraints = ScheduleConstraintsV1 {
+            buckets: vec![ScheduleConcurrencyV1 {
+                key: "f:same-function:customer".into(),
+                hash: "same-expression".into(),
+                limit: 1,
+            }],
+            throttle: None,
+        };
+        let mut first = Item {
+            kind: KIND_EDGE.into(),
+            env_id: "same-workspace".into(),
+            identifier: Identifier {
+                function_id: "same-function".into(),
+                account_id: "account-one".into(),
+                ..Identifier::default()
+            },
+            ..Item::default()
+        };
+        let first_bucket = step_buckets(&first, Some(&constraints)).unwrap();
+        first.identifier.account_id = "account-two".into();
+        let second_bucket = step_buckets(&first, Some(&constraints)).unwrap();
+        assert_ne!(first_bucket[0].digest, second_bucket[0].digest);
+        assert_ne!(
+            admission.throttle_key("account-one", "same-throttle"),
+            admission.throttle_key("account-two", "same-throttle")
+        );
+
+        let throttle = Some(ThrottleInput {
+            key: "same-throttle".into(),
+            limit: 1,
+            burst: 0,
+            period_ms: 60_000,
+        });
+        let until = now_ms() + 30_000;
+        let mut first_plan = test_plan(
+            "01JTEST00000000000000000007",
+            "job-account-one",
+            "item:account-one",
+            &token(until),
+            until,
+            first_bucket,
+            None,
+            throttle.clone(),
+            true,
+        );
+        first_plan.account_id = "account-one".into();
+        first_plan.function_id = "same-function".into();
+        first_plan.env_id = "same-workspace".into();
+        first_plan.app_id = "app-one".into();
+        first_plan.event_id = "01JTEST00000000000000000017".into();
+
+        let mut second_plan = test_plan(
+            "01JTEST00000000000000000008",
+            "job-account-two",
+            "item:account-two",
+            &token(until),
+            until,
+            second_bucket,
+            None,
+            throttle,
+            true,
+        );
+        second_plan.account_id = "account-two".into();
+        second_plan.function_id = "same-function".into();
+        second_plan.env_id = "same-workspace".into();
+        second_plan.app_id = "app-two".into();
+        second_plan.event_id = "01JTEST00000000000000000018".into();
+
+        assert_eq!(
+            execute_test_plan(&admission, &first_plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &second_plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+        let mut connection = valkey.connection().await.unwrap();
+        for plan in [&first_plan, &second_plan] {
+            let usage = &plan.buckets[0].usage;
+            let used: Option<String> = redis::cmd("HGET")
+                .arg(admission.state_key())
+                .arg(usage)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            assert_eq!(used.as_deref(), Some("1"));
+            let throttle_key = admission.throttle_key(&plan.account_id, "same-throttle");
+            let tat: Option<String> = redis::cmd("GET")
+                .arg(throttle_key)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            assert!(tat.is_some());
+        }
+    }
+
+    #[test]
+    fn function_scoped_step_limit_without_key_is_admitted_by_shape() {
+        use native_step_state::{queue_item::Item, run_state::Identifier};
+
+        let item = Item {
+            kind: KIND_EDGE.into(),
+            identifier: Identifier {
+                function_id: "function-a".into(),
+                account_id: "account-a".into(),
+                ..Identifier::default()
+            },
+            ..Item::default()
+        };
+        let constraints = ScheduleConstraintsV1 {
+            buckets: vec![ScheduleConcurrencyV1 {
+                key: "p:function-a".into(),
+                hash: String::new(),
+                limit: 1,
+            }],
+            throttle: None,
+        };
+        let buckets = step_buckets(&item, Some(&constraints)).unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].weight, 1);
+    }
+
+    #[test]
+    fn manual_semaphore_metadata_must_match_the_direct_function_hold() {
+        use native_step_state::{
+            queue_item::Item,
+            run_state::{Identifier, Semaphore},
+        };
+
+        let semaphore = Semaphore {
+            id: "fn:function-a".into(),
+            evaluated_key_hash: String::new(),
+            weight: 1,
+            release: 1,
+        };
+        let item = Item {
+            kind: KIND_START.into(),
+            identifier: Identifier {
+                function_id: "function-a".into(),
+                account_id: "account-a".into(),
+                semaphores: vec![semaphore.clone()],
+                ..Identifier::default()
+            },
+            semaphores: vec![semaphore],
+            ..Item::default()
+        };
+        let hold = function_hold();
+        assert!(validate_function_semaphores(&item, Some(&hold)).is_ok());
+        assert!(matches!(
+            validate_function_semaphores(&item, None),
+            Err(AdmissionError::Invalid(
+                "start item has an unhandled manual semaphore"
+            ))
+        ));
+
+        let mut mismatched = hold;
+        mismatched.buckets[0].usage = "usage:account-a:fn:other-function:".into();
+        assert!(matches!(
+            validate_function_semaphores(&item, Some(&mismatched)),
+            Err(AdmissionError::Invalid(
+                "manual semaphore is not represented by the function hold"
+            ))
+        ));
+    }
+
+    async fn set_capacity(connection: &mut redis::aio::MultiplexedConnection, hold: &FunctionHold) {
+        let bucket = &hold.buckets[0];
+        let _: () = redis::cmd("HSET")
+            .arg("{admission-test}:direct:fn-concurrency")
+            .arg(&bucket.capacity)
+            .arg(bucket.limit)
+            .query_async(connection)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn joint_limit_does_not_consume_fn_hold_or_throttle() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let hold = function_hold();
+        let bucket = step_bucket("f:function-a:step-customer", 1);
+        let mut connection = valkey.connection().await.unwrap();
+        set_capacity(&mut connection, &hold).await;
+        let bucket_key = admission.step_key(&bucket.digest);
+        let _: () = redis::cmd("ZADD")
+            .arg(&bucket_key)
+            .arg(now_ms() + 10_000)
+            .arg("other-holder|1")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .arg(1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        let plan = test_plan(
+            "01JTEST00000000000000000000",
+            "job-a",
+            "item:a",
+            &token(now_ms() + 30_000),
+            now_ms() + 30_000,
+            vec![bucket.clone()],
+            Some(hold.clone()),
+            Some(ThrottleInput {
+                key: "throttle-a".into(),
+                limit: 1,
+                burst: 0,
+                period_ms: 10_000,
+            }),
+            true,
+        );
+        let mut capacity_connection = valkey.connection().await.unwrap();
+        set_capacity(&mut capacity_connection, &hold).await;
+        assert!(matches!(
+            execute_test_plan(&admission, &plan).await.unwrap(),
+            AdmissionOutcome::Limited {
+                retry_at_ms: None,
+                capacity_wakeup: Some(_),
+            }
+        ));
+        let usage: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&hold.buckets[0].usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let run: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg("run:01JTEST00000000000000000000")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let throttle: Option<String> = redis::cmd("GET")
+            .arg(admission.throttle_key("account-a", "throttle-a"))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(usage, None);
+        assert_eq!(run, None);
+        assert_eq!(throttle, None);
+    }
+
+    #[tokio::test]
+    async fn lua_rejects_replaced_queue_lease_before_writing_any_capacity() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let until = now_ms() + 30_000;
+        let hold = function_hold();
+        let bucket = step_bucket("f:function-a:atomic-fence", 1);
+        let plan = test_plan(
+            "01JTEST00000000000000000019",
+            "job-atomic-fence",
+            "item:atomic-fence",
+            &token(until),
+            until,
+            vec![bucket.clone()],
+            Some(hold.clone()),
+            Some(ThrottleInput {
+                key: "atomic-fence-throttle".into(),
+                limit: 1,
+                burst: 0,
+                period_ms: 60_000,
+            }),
+            true,
+        );
+        seed_test_queue_claim(&admission, &plan).await.unwrap();
+        let replacement = serde_json::json!({
+            "id": plan.job_id,
+            "leaseID": token(until + 1_000),
+            "genID": plan.generation_id + 1,
+            "wfID": plan.function_id,
+            "wsID": plan.env_id,
+            "data": {
+                "kind": plan.kind,
+                "wsID": plan.env_id,
+                "identifier": {
+                    "runID": plan.run_id,
+                    "aID": plan.account_id,
+                    "wID": plan.function_id,
+                    "wsID": plan.env_id,
+                    "appID": plan.app_id,
+                    "wv": plan.function_version,
+                    "evtID": plan.event_id,
+                }
+            }
+        });
+        let mut connection = valkey.connection().await.unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.queue_keys.queue_item())
+            .arg(&plan.job_id)
+            .arg(replacement.to_string())
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            admission.execute_plan(&plan).await,
+            Err(AdmissionError::Script(
+                "queue claim changed before atomic admission"
+            ))
+        ));
+        let held: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&hold.buckets[0].usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let step_used: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let throttle: Option<String> = redis::cmd("GET")
+            .arg(admission.throttle_key(&plan.account_id, "atomic-fence-throttle"))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(held, None);
+        assert_eq!(step_used, None);
+        assert_eq!(throttle, None);
+    }
+
+    #[tokio::test]
+    async fn same_lease_replay_is_idempotent_for_all_constraint_writes() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let until = now_ms() + 30_000;
+        let bucket = step_bucket("f:function-a:replay", 1);
+        let hold = function_hold();
+        let plan = test_plan(
+            "01JTEST00000000000000000025",
+            "job-replay",
+            "item:replay",
+            &token(until),
+            until,
+            vec![bucket.clone()],
+            Some(hold.clone()),
+            Some(ThrottleInput {
+                key: "replay-throttle".into(),
+                limit: 1,
+                burst: 0,
+                period_ms: 60_000,
+            }),
+            true,
+        );
+        let mut capacity_connection = valkey.connection().await.unwrap();
+        set_capacity(&mut capacity_connection, &hold).await;
+        assert_eq!(
+            execute_test_plan(&admission, &plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+        let throttle_key = admission.throttle_key(&plan.account_id, "replay-throttle");
+        let mut connection = valkey.connection().await.unwrap();
+        let tat_before: String = redis::cmd("GET")
+            .arg(&throttle_key)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            execute_test_plan(&admission, &plan).await.unwrap(),
+            AdmissionOutcome::AlreadyHeld
+        );
+        let tat_after: String = redis::cmd("GET")
+            .arg(&throttle_key)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(tat_after, tat_before);
+        for usage_key in [&hold.buckets[0].usage, &bucket.usage] {
+            let used: Option<String> = redis::cmd("HGET")
+                .arg(admission.state_key())
+                .arg(usage_key)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            assert_eq!(used.as_deref(), Some("1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn go_gcra_throttle_retries_without_consuming_twice_on_start_replay() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let mut connection = valkey.connection().await.unwrap();
+        let until = now_ms() + 30_000;
+        let throttle = Some(ThrottleInput {
+            key: "same-key".into(),
+            limit: 1,
+            burst: 0,
+            period_ms: 10_000,
+        });
+        let first = test_plan(
+            "01JTEST00000000000000000001",
+            "job-1",
+            "item:1",
+            &token(until),
+            until,
+            vec![],
+            None,
+            throttle.clone(),
+            true,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &first).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let second = test_plan(
+            "01JTEST00000000000000000002",
+            "job-2",
+            "item:2",
+            &token(until),
+            until,
+            vec![],
+            None,
+            throttle,
+            true,
+        );
+        let AdmissionOutcome::Limited {
+            retry_at_ms: Some(retry_at),
+            capacity_wakeup: None,
+        } = execute_test_plan(&admission, &second).await.unwrap()
+        else {
+            panic!("second start should be throttle limited");
+        };
+        assert!(retry_at > now_ms());
+
+        let retry = test_plan(
+            &first.run_id,
+            &first.job_id,
+            &first.holder,
+            &token(until + 1_000),
+            until + 1_000,
+            vec![],
+            None,
+            first.throttle.clone(),
+            true,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &retry).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let marker_field = format!("start:{}", first.run_id);
+        let marker: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&marker_field)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(marker.as_deref(), Some("account-a|function-a"));
+
+        let terminal_key = admission.terminal_receipts_key();
+        let terminal_bytes = b"sealed-terminal-bytes";
+        let _: () = redis::cmd("HSET")
+            .arg(&terminal_key)
+            .arg(&first.run_id)
+            .arg(terminal_bytes)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let release = Script::new(include_str!("direct_fn_concurrency_release.lua"));
+        let stale: String = release
+            .key(admission.state_key())
+            .key(&terminal_key)
+            .arg(format!("run:{}", first.run_id))
+            .arg(&first.run_id)
+            .arg(&first.account_id)
+            .arg(&first.function_id)
+            .arg(b"wrong-terminal-bytes")
+            .invoke_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(stale, "TERMINAL_RECEIPT_MISMATCH");
+        let marker: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&marker_field)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(marker.as_deref(), Some("account-a|function-a"));
+
+        let released: String = release
+            .key(admission.state_key())
+            .key(&terminal_key)
+            .arg(format!("run:{}", first.run_id))
+            .arg(&first.run_id)
+            .arg(&first.account_id)
+            .arg(&first.function_id)
+            .arg(terminal_bytes)
+            .invoke_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(released, "ALREADY_RELEASED");
+        let marker: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&marker_field)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(marker, None);
+    }
+
+    #[tokio::test]
+    async fn go_gcra_limit_and_burst_match_the_configured_window() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let until = now_ms() + 30_000;
+        let make_plan = |run_id: &str, job_id: &str, key: &str, burst| {
+            test_plan(
+                run_id,
+                job_id,
+                &format!("item:{job_id}"),
+                &token(until),
+                until,
+                vec![],
+                None,
+                Some(ThrottleInput {
+                    key: key.into(),
+                    limit: 2,
+                    burst,
+                    period_ms: 10_000,
+                }),
+                true,
+            )
+        };
+
+        let no_burst = "limit-two-no-burst";
+        assert_eq!(
+            execute_test_plan(
+                &admission,
+                &make_plan("01JTEST00000000000000000020", "job-20", no_burst, 0),
+            )
+            .await
+            .unwrap(),
+            AdmissionOutcome::Admitted
+        );
+        let limited_at_ms = now_ms();
+        let no_burst_second = execute_test_plan(
+            &admission,
+            &make_plan("01JTEST00000000000000000021", "job-21", no_burst, 0),
+        )
+        .await
+        .unwrap();
+        let AdmissionOutcome::Limited {
+            retry_at_ms: Some(retry_at),
+            capacity_wakeup: None,
+        } = no_burst_second
+        else {
+            panic!("a second request at the same time must exceed limit=2, burst=0");
+        };
+        assert!((limited_at_ms + 4_000..=limited_at_ms + 6_000).contains(&retry_at));
+
+        let with_burst = "limit-two-one-burst";
+        for (run_id, job_id) in [
+            ("01JTEST00000000000000000022", "job-22"),
+            ("01JTEST00000000000000000023", "job-23"),
+        ] {
+            assert_eq!(
+                execute_test_plan(&admission, &make_plan(run_id, job_id, with_burst, 1))
+                    .await
+                    .unwrap(),
+                AdmissionOutcome::Admitted
+            );
+        }
+        assert!(matches!(
+            execute_test_plan(
+                &admission,
+                &make_plan("01JTEST00000000000000000024", "job-24", with_burst, 1)
+            )
+            .await
+            .unwrap(),
+            AdmissionOutcome::Limited {
+                retry_at_ms: Some(_),
+                capacity_wakeup: None,
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unconstrained_start_does_not_create_a_per_run_marker() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let mut connection = valkey.connection().await.unwrap();
+        let until = now_ms() + 30_000;
+        let plan = test_plan(
+            "01JTEST00000000000000000003",
+            "job-unconstrained",
+            "item:unconstrained",
+            &token(until),
+            until,
+            vec![],
+            None,
+            None,
+            true,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+        let marker: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(format!("start:{}", plan.run_id))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(marker, None);
+    }
+
+    #[tokio::test]
+    async fn lease_renewal_and_release_are_fenced_by_holder_token() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let bucket = step_bucket("f:function-a:step-customer", 1);
+        let deadline = now_ms() + 5_000;
+        let old_token = token(deadline);
+        let plan = test_plan(
+            "01JTEST00000000000000000003",
+            "job-3",
+            "item:3",
+            &old_token,
+            deadline,
+            vec![bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let mut connection = valkey.connection().await.unwrap();
+        let old_raw: String = redis::cmd("HGET")
+            .arg(admission.holds_key())
+            .arg(&plan.holder)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let old_record: StepLeaseRecord = serde_json::from_str(&old_raw).unwrap();
+        let new_deadline = deadline + 5_000;
+        let new_token = token(new_deadline);
+        let mut new_record = old_record.clone();
+        new_record.lease_id = new_token.clone();
+        new_record.lease_until_ms = new_deadline;
+        let updated_raw = serde_json::to_string(&new_record).unwrap();
+        let result: String = RENEW
+            .key(admission.holds_key())
+            .key(admission.step_key(&bucket.digest))
+            .arg(&plan.holder)
+            .arg(&old_raw)
+            .arg(&updated_raw)
+            .arg(new_deadline)
+            .invoke_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(result, "RENEWED");
+
+        let stale_release: String = RELEASE
+            .key(admission.state_key())
+            .key(admission.holds_key())
+            .key(admission.step_key(&bucket.digest))
+            .key(admission.waiter_keys(&bucket.usage).generation)
+            .arg(&plan.holder)
+            .arg(&updated_raw)
+            .arg(&old_token)
+            .invoke_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(stale_release, "STALE");
+        let used: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(used.as_deref(), Some("1"));
+
+        let released: String = RELEASE
+            .key(admission.state_key())
+            .key(admission.holds_key())
+            .key(admission.step_key(&bucket.digest))
+            .key(admission.waiter_keys(&bucket.usage).generation)
+            .arg(&plan.holder)
+            .arg(&updated_raw)
+            .arg(&new_token)
+            .invoke_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(released, "RELEASED");
+        let next_deadline = now_ms() + 20_000;
+        let next = test_plan(
+            "01JTEST00000000000000000004",
+            "job-4",
+            "item:4",
+            &token(next_deadline),
+            next_deadline,
+            vec![bucket],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &next).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+    }
+
+    #[tokio::test]
+    async fn waiter_scan_failure_after_step_release_keeps_callback_successful() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let until = now_ms() + 30_000;
+        let plan = test_plan(
+            "01JTEST00000000000000000005",
+            "job-release-wake-failure",
+            "item:release-wake-failure",
+            &token(until),
+            until,
+            vec![step_bucket("f:function-a:release-wake-failure", 1)],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let bucket = &plan.buckets[0];
+        let keys = admission.waiter_keys(&bucket.usage);
+        let mut connection = valkey.connection().await.unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&keys.waiters)
+            .arg("injected-wrong-type")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&keys.generation)
+            .arg(0)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        assert!(
+            admission
+                .release_holder_for_test(&plan.holder, &plan.lease_id)
+                .await
+                .unwrap()
+        );
+        let used: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(used, None);
+        let generation: Option<String> = redis::cmd("GET")
+            .arg(&keys.generation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(generation.as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn terminal_receipt_prevents_stale_reacquisition() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let mut connection = valkey.connection().await.unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.terminal_receipts_key())
+            .arg("01JTEST00000000000000000005")
+            .arg("terminal")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let deadline = now_ms() + 30_000;
+        let plan = test_plan(
+            "01JTEST00000000000000000005",
+            "job-5",
+            "item:5",
+            &token(deadline),
+            deadline,
+            vec![step_bucket("f:function-a:step", 1)],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &plan).await.unwrap(),
+            AdmissionOutcome::Terminal
+        );
+        let used: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&plan.buckets[0].usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(used, None);
+    }
+
+    #[test]
+    fn claimed_lifecycle_api_is_available_for_the_next_integration_slice() {
+        let _admit = DirectAdmission::<redis::aio::MultiplexedConnection>::admit_claimed;
+        let _renew = DirectAdmission::<redis::aio::MultiplexedConnection>::renew_claimed;
+        let _release = DirectAdmission::<redis::aio::MultiplexedConnection>::release_claimed;
+    }
+}

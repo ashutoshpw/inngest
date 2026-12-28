@@ -87,6 +87,11 @@ pub(crate) struct FunctionSchedule {
     pub(crate) step_name: String,
     pub(crate) step_uri: String,
     pub(crate) retries: i64,
+    /// Canonical registered concurrency config, retained to snapshot the
+    /// accepted event's direct queue buckets at schedule time.
+    pub(crate) concurrency: Option<Value>,
+    /// Canonical registered start throttle config.
+    pub(crate) throttle: Option<Value>,
     /// Go inngest.Function.Cancel entries (`cancelOn`).
     pub(crate) cancel: Vec<Value>,
     /// Go inngest.Function.RateLimit (also the `idempotency` option).
@@ -527,6 +532,21 @@ fn schedule_payload(
     // Go executor.schedule: the factor is computed once from the trigger event.
     let priority_factor =
         Some(schedule.priority_factor(&event_map(event))).filter(|factor| *factor != 0);
+    let event_map = event_map(event);
+    let constraints = crate::flow::schedule_constraints(
+        &schedule.function_id,
+        ACCOUNT_ID,
+        WORKSPACE_ID,
+        schedule.concurrency.as_ref(),
+        schedule.throttle.as_ref(),
+        &event_map,
+    )
+    .map_err(|_| {
+        error(
+            501,
+            "registered flow constraints are outside the direct profile",
+        )
+    })?;
     let source = ScheduleSourceV1 {
         v: 1,
         identity: RunIdentity {
@@ -547,6 +567,7 @@ fn schedule_payload(
             user: event.user.clone(),
             meta: session_meta(&event.sessions),
         },
+        constraints,
         received_at_ms: now_ms,
         scheduled_at_ms: match origin {
             RunOrigin::Batch(run) => run
@@ -2097,6 +2118,14 @@ pub(crate) fn select_function_schedule(
         app_id,
         function_id: id,
         function_version,
+        concurrency: function
+            .get("concurrency")
+            .filter(|value| !value.is_null())
+            .cloned(),
+        throttle: function
+            .get("throttle")
+            .filter(|value| !value.is_null())
+            .cloned(),
         name: function_name.to_owned(),
         slug: slug.to_owned(),
         step_id: step_id.to_owned(),
@@ -2438,6 +2467,121 @@ mod tests {
         assert_eq!(rejected.status, 501);
     }
 
+    #[test]
+    fn schedule_constraints_are_snapshotted_from_function_and_accepted_event() {
+        let function_id = "10000000-0000-4000-8000-000000000001";
+        let app_id = "10000000-0000-4000-8000-000000000004";
+        let config = json!({
+            "fv": 1,
+            "name": "flow function",
+            "slug": "flow-function",
+            "triggers": [{"event": "flow/test"}],
+            "concurrency": {
+                "fn": [{"limit": 2, "scope": "fn"}],
+                "step": [{
+                    "limit": 3,
+                    "scope": "env",
+                    "key": "event.data.team",
+                    "hash": crate::flow::xxhash36("event.data.team")
+                }]
+            },
+            "throttle": {
+                "limit": 5,
+                "burst": 1,
+                "period": "10s",
+                "key": "event.data.customer"
+            },
+            "steps": [{
+                "id": "step",
+                "name": "Step 1",
+                "uri": "http://localhost:3000/api/inngest?fnId=another-fn",
+                "retries": 0
+            }]
+        });
+        let schedule = match_function(
+            function_id,
+            app_id.into(),
+            "serve",
+            &config.to_string(),
+            "flow/test",
+            &json!({}),
+        )
+        .unwrap()
+        .unwrap();
+        let now_ms = 1_800_000_000_000;
+        let run_id = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA=="), 0).unwrap();
+        let internal_id = seeded_ulid(Some("1743130137367,eii2YKXRVTJPuA=="), 1).unwrap();
+        let event = EventInput {
+            external_id: "flow-external".into(),
+            name: "flow/test".into(),
+            data: json!({"team": "core", "customer": "customer-7"}),
+            user: json!({}),
+            version: None,
+            timestamp_ms: now_ms,
+            sessions: Default::default(),
+        };
+        let payload = schedule_payload(
+            &schedule,
+            &internal_id,
+            run_id,
+            &event,
+            now_ms,
+            RunOrigin::Event,
+        )
+        .unwrap();
+        let persisted = ScheduleSourceV1::from_bytes(payload.as_bytes()).unwrap();
+        let constraints = persisted.constraints.as_ref().unwrap();
+        assert_eq!(
+            constraints.buckets[0].key,
+            format!(
+                "e:{}:{}",
+                super::WORKSPACE_ID,
+                crate::flow::xxhash36("core")
+            )
+        );
+        assert_eq!(constraints.buckets[0].limit, 3);
+        let throttle = constraints.throttle.as_ref().unwrap();
+        assert_eq!(
+            throttle.key,
+            format!(
+                "{}-{}",
+                crate::flow::xxhash36(function_id),
+                crate::flow::xxhash36("customer-7")
+            )
+        );
+        assert_eq!(throttle.period, 10);
+
+        let exact_source_bytes = persisted.to_bytes().unwrap();
+        let reloaded = ScheduleSourceV1::from_bytes(&exact_source_bytes).unwrap();
+        assert_eq!(reloaded.to_bytes().unwrap(), exact_source_bytes);
+        // A later registration update cannot alter the outbox source or the
+        // constraints used when a prepared schedule is replayed.
+        let mut changed_registration = schedule;
+        changed_registration.concurrency = None;
+        changed_registration.throttle = None;
+        let changed_payload = schedule_payload(
+            &changed_registration,
+            &internal_id,
+            run_id,
+            &event,
+            now_ms,
+            RunOrigin::Event,
+        )
+        .unwrap();
+        assert!(
+            ScheduleSourceV1::from_bytes(changed_payload.as_bytes())
+                .unwrap()
+                .constraints
+                .is_none()
+        );
+        assert_eq!(
+            ScheduleSourceV1::from_bytes(payload.as_bytes())
+                .unwrap()
+                .constraints,
+            reloaded.constraints
+        );
+    }
+
     async fn seed_invoked_function(
         pool: &SqlitePool,
         rate_limit: Option<serde_json::Value>,
@@ -2524,6 +2668,7 @@ mod tests {
                 user: json!({}),
                 meta: None,
             },
+            constraints: None,
             received_at_ms: publication.receipt_at_ms,
             scheduled_at_ms: publication.receipt_at_ms,
             batch: None,

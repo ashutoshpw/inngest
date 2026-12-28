@@ -37,6 +37,7 @@ go_script!(LEASE, "lease.lua");
 go_script!(EXTEND_LEASE, "extendLease.lua");
 go_script!(REQUEUE, "requeue.lua");
 go_script!(REQUEUE_BY_ID, "requeueByID.lua");
+go_script!(WAKE_REQUEUED, "wakeRequeued.lua");
 go_script!(DEQUEUE, "dequeue.lua");
 go_script!(REMOVE_ITEM, "removeItem.lua");
 
@@ -76,6 +77,16 @@ pub enum QueueError {
     },
     /// Stored or supplied data that cannot be encoded or decoded.
     Invalid(String),
+}
+
+/// Outcome of an exact capacity-wakeup requeue. A stale or leased item is a
+/// normal race with another queue consumer and does not imply a Redis error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeRequeueOutcome {
+    Woken,
+    Missing,
+    Leased,
+    Stale,
 }
 impl std::fmt::Display for QueueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -701,6 +712,54 @@ where
             -1 => Err(QueueError::ItemNotFound),
             -2 => Err(QueueError::AlreadyLeased),
             other => Err(unknown("requeueing by ID", other)),
+        }
+    }
+
+    /// Moves a requeued item to `now_ms` only while it is still the exact
+    /// direct capacity retry. `stored_id` is the queue hash ID, not the
+    /// original job ID accepted by `requeue_by_job_id`.
+    pub async fn wake_requeued_if(
+        &self,
+        stored_id: &str,
+        expected_run_id: &str,
+        expected_generation: i64,
+        now_ms: i64,
+    ) -> Result<WakeRequeueOutcome, QueueError> {
+        let item = match self.load(stored_id).await {
+            Ok(item) => item,
+            Err(QueueError::ItemNotFound) => return Ok(WakeRequeueOutcome::Missing),
+            Err(error) => return Err(error),
+        };
+        let keys = &self.keys;
+        let partition = Partition::of(&item);
+        let account = account(&item);
+        let names = [
+            keys.queue_item(),
+            keys.partition_item(),
+            keys.global_partition_index(),
+            keys.global_account_index(),
+            keys.account_partition_index(account),
+            keys.ready_queue(partition.id),
+            keys.earliest_peek_time(&item.id),
+        ];
+        let mut connection = self.connection.clone();
+        let status: i64 = keyed(&WAKE_REQUEUED, &names)
+            .arg(stored_id)
+            .arg(now_ms)
+            .arg(now_ms)
+            .arg(marshal(&partition)?)
+            .arg(partition.id)
+            .arg(account)
+            .arg(expected_run_id)
+            .arg(expected_generation)
+            .invoke_async(&mut connection)
+            .await?;
+        match status {
+            0 => Ok(WakeRequeueOutcome::Woken),
+            -1 => Ok(WakeRequeueOutcome::Missing),
+            -2 => Ok(WakeRequeueOutcome::Leased),
+            -3 => Ok(WakeRequeueOutcome::Stale),
+            other => Err(unknown("waking a capacity-limited item", other)),
         }
     }
 

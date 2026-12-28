@@ -104,12 +104,49 @@ pub struct ScheduleSourceV1 {
     pub internal_event_id: String,
     pub function: ScheduleFunction,
     pub event: ScheduleEvent,
+    /// Flow-control facts evaluated from the registered function and this
+    /// accepted event. Older schedule rows omit the field and retain their
+    /// original serialized bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<ScheduleConstraintsV1>,
     pub received_at_ms: i64,
     pub scheduled_at_ms: i64,
     /// Set for a run started by an event batch: `internal_event_id` and
     /// `event` are the batch's first event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<ScheduleBatch>,
+}
+/// Immutable per-run concurrency and throttle facts. Keys are already
+/// evaluated against the accepted trigger event, like Go's scheduled cck and
+/// throttle fields.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleConstraintsV1 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<ScheduleConcurrencyV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle: Option<ScheduleThrottleV1>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleConcurrencyV1 {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleThrottleV1 {
+    pub key: String,
+    pub limit: i64,
+    pub burst: i64,
+    /// Whole seconds, matching Go's `int(Throttle.Period.Seconds())`.
+    pub period: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_expression_hash: String,
 }
 /// Go `execution.ScheduleRequest.BatchID` and the batch's events after the
 /// first (`Events[1:]`).
@@ -169,6 +206,12 @@ impl ScheduleSource {
         match self {
             Self::PublicV1(s) => &s.function,
             Self::InternalV2(s) => &s.function,
+        }
+    }
+    pub fn constraints(&self) -> Option<&ScheduleConstraintsV1> {
+        match self {
+            Self::PublicV1(s) => s.constraints.as_ref(),
+            Self::InternalV2(_) => None,
         }
     }
     pub fn internal_event_id(&self) -> &String {
@@ -406,6 +449,38 @@ impl ScheduleSourceV1 {
                     return Err(ScheduleError::InvalidSource);
                 }
             }
+        }
+        if let Some(constraints) = &self.constraints
+            && (constraints.buckets.len() > 8
+                || constraints.buckets.iter().any(|bucket| {
+                    let mut parts = bucket.key.split(':');
+                    let scope = parts.next().unwrap_or_default();
+                    let entity = parts.next().unwrap_or_default();
+                    let value = parts.next().unwrap_or_default();
+                    let tenant_matches = match scope {
+                        "p" => entity == self.identity.function_id && value.is_empty(),
+                        "f" => entity == self.identity.function_id && !value.is_empty(),
+                        "e" => entity == self.identity.env_id && !value.is_empty(),
+                        "a" => entity == self.identity.account_id && !value.is_empty(),
+                        _ => false,
+                    } && parts.next().is_none();
+                    !tenant_matches
+                        || bucket.key.is_empty()
+                        || bucket.key.len() > 1024
+                        || bucket.hash.len() > 1024
+                        || (scope != "p" && bucket.hash.is_empty())
+                        || !(1..=i32::MAX as i64).contains(&bucket.limit)
+                })
+                || constraints.throttle.as_ref().is_some_and(|throttle| {
+                    throttle.key.is_empty()
+                        || throttle.key.len() > 1024
+                        || throttle.key_expression_hash.len() > 1024
+                        || !(1..=i32::MAX as i64).contains(&throttle.limit)
+                        || !(0..=i32::MAX as i64).contains(&throttle.burst)
+                        || !(0..=MAX_MS).contains(&throttle.period)
+                }))
+        {
+            return Err(ScheduleError::InvalidSource);
         }
         // M4 admission is intentionally narrower than Go event validation.
         // Check the actual Go-escaped bulk and doubly escaped event map before

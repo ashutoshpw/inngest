@@ -151,6 +151,35 @@ fn source() -> ScheduleSourceV1 {
 fn witness() -> PreparedScheduleV1 {
     prepare(&source(), 1_700_000_000_100).unwrap()
 }
+
+#[test]
+fn optional_flow_snapshot_preserves_old_source_bytes_and_roundtrips_new_values() {
+    let legacy = source();
+    let legacy_bytes = legacy.to_bytes().unwrap();
+    assert!(!String::from_utf8_lossy(&legacy_bytes).contains("constraints"));
+    let reparsed = ScheduleSourceV1::from_bytes(&legacy_bytes).unwrap();
+    assert_eq!(reparsed.to_bytes().unwrap(), legacy_bytes);
+
+    let mut snapshotted = legacy;
+    snapshotted.constraints = Some(native_step_state::schedule::ScheduleConstraintsV1 {
+        buckets: vec![native_step_state::schedule::ScheduleConcurrencyV1 {
+            key: "e:00000000-0000-4000-b000-000000000000:example".into(),
+            hash: "expression-hash".into(),
+            limit: 3,
+        }],
+        throttle: Some(native_step_state::schedule::ScheduleThrottleV1 {
+            key: "throttle-key".into(),
+            limit: 4,
+            burst: 1,
+            period: 10,
+            key_expression_hash: "throttle-expression-hash".into(),
+        }),
+    });
+    let bytes = snapshotted.to_bytes().unwrap();
+    let reparsed = ScheduleSourceV1::from_bytes(&bytes).unwrap();
+    assert_eq!(reparsed.to_bytes().unwrap(), bytes);
+    assert_eq!(reparsed.constraints, snapshotted.constraints);
+}
 fn envelope(client: &mut ScheduleClient) -> ClaimEnvelope {
     ClaimEnvelope::new(
         uuid::Uuid::new_v4().to_string(),

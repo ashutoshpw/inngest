@@ -155,6 +155,7 @@ impl Fixture {
                 user: serde_json::json!({}),
                 meta: None,
             },
+            constraints: None,
             received_at_ms: now_ms,
             scheduled_at_ms: now_ms.saturating_add(1),
             batch: None,

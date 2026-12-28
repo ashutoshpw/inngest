@@ -571,6 +571,7 @@ impl InternalSourceV2 {
                 user: json!({}),
                 meta: None,
             },
+            constraints: None,
             received_at_ms: self.received_at_ms,
             scheduled_at_ms: self.scheduled_at_ms,
             batch: None,

@@ -187,6 +187,10 @@ pub struct RunError {
     pub retry: Retry,
     /// Go `RetryAtError`: when to retry instead of the backoff.
     pub retry_at_ms: Option<i64>,
+    /// Optional work-conserving wake for a retry that is parked on external
+    /// capacity. The consumer publishes it only after the retry is durably
+    /// requeued, so a release cannot be consumed before queue mutation.
+    pub capacity_wakeup: Option<RetryWakeup>,
     pub message: String,
 }
 impl RunError {
@@ -194,9 +198,19 @@ impl RunError {
         Self {
             retry,
             retry_at_ms: None,
+            capacity_wakeup: None,
             message: message.into(),
         }
     }
+}
+
+/// Identifies the capacity generation observed by a failed admission. The
+/// service owns the interpretation of `usage`; the queue only forwards it
+/// after the no-attempt retry has been stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryWakeup {
+    pub usage: String,
+    pub generation: i64,
 }
 
 struct Leased {
@@ -216,6 +230,7 @@ struct Inner<C, F> {
     store: QueueStore<C>,
     options: ConsumerOptions,
     run: F,
+    retry_wakeup_tx: Option<mpsc::Sender<(QueueItem, RetryWakeup)>>,
     workers: Arc<Semaphore>,
     partition_workers: Arc<Semaphore>,
     sequential_lease: Mutex<Option<String>>,
@@ -260,12 +275,45 @@ where
     F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
     R: Future<Output = Result<(), RunError>> + Send + 'static,
 {
+    consume_inner(store, options, run, None, shutdown).await
+}
+
+/// Runs queue items like [`consume`], and reports capacity-limited retry items
+/// after their retry record has been stored. Ordinary retries are not sent.
+pub async fn consume_with_retry_wakeup<C, F, R>(
+    store: QueueStore<C>,
+    options: ConsumerOptions,
+    run: F,
+    retry_wakeup_tx: mpsc::Sender<(QueueItem, RetryWakeup)>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), QueueError>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+    F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
+    R: Future<Output = Result<(), RunError>> + Send + 'static,
+{
+    consume_inner(store, options, run, Some(retry_wakeup_tx), shutdown).await
+}
+
+async fn consume_inner<C, F, R>(
+    store: QueueStore<C>,
+    options: ConsumerOptions,
+    run: F,
+    retry_wakeup_tx: Option<mpsc::Sender<(QueueItem, RetryWakeup)>>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), QueueError>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+    F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
+    R: Future<Output = Result<(), RunError>> + Send + 'static,
+{
     validate_worker_count(options.workers)?;
     let workers = options.workers.max(1);
     let inner = Arc::new(Inner {
         workers: Arc::new(Semaphore::new(workers)),
         partition_workers: Arc::new(Semaphore::new(options.partition_workers.max(1))),
         sequential_lease: Mutex::new(None),
+        retry_wakeup_tx,
         store,
         options,
         run,
@@ -673,6 +721,7 @@ where
         });
         let outcome = match retry {
             Some(error) => {
+                let capacity_wakeup = error.capacity_wakeup.clone();
                 let now = now_ms();
                 let at = error
                     .retry_at_ms
@@ -680,7 +729,17 @@ where
                 if error.retry != Retry::Always {
                     item.data.attempt += 1;
                 }
-                self.store.requeue(item, at, now).await.map(drop)
+                match self.store.requeue(item, at, now).await {
+                    Ok(requeued) => {
+                        if let (Some(wakeup), Some(sender)) =
+                            (capacity_wakeup, self.retry_wakeup_tx.as_ref())
+                        {
+                            let _ = sender.send((requeued, wakeup)).await;
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
             }
             None => self.store.dequeue(&item).await,
         };
