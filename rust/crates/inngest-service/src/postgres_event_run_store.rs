@@ -403,55 +403,746 @@ async fn has_extension_artifacts(connection: &mut PgConnection) -> Result<bool, 
 }
 
 async fn validate_schema(connection: &mut PgConnection) -> Result<(), String> {
-    let identity_columns: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM information_schema.columns
+    let columns: Vec<(String, String, String, Option<i32>, String, String)> = sqlx::query_as(
+        "SELECT table_name, column_name, data_type, character_maximum_length,
+                is_nullable, is_identity
+         FROM information_schema.columns
          WHERE table_schema = current_schema()
-           AND table_name IN ('events', 'function_runs')
-           AND column_name = 'rust_row_id' AND data_type = 'bigint'
-           AND is_identity = 'YES' AND is_nullable = 'NO'",
+           AND (table_name IN ('native_run_status', 'native_outbox', 'native_run_owners',
+                               'native_function_event_dedupe')
+                OR (table_name = 'function_runs' AND column_name = 'workspace_id')
+                OR (table_name IN ('events', 'function_runs') AND column_name = 'rust_row_id'))
+         ORDER BY table_name, column_name",
     )
-    .fetch_one(&mut *connection)
+    .fetch_all(&mut *connection)
     .await
-    .map_err(|error| format!("could not validate event/run row identities: {error}"))?;
-    let native_tables: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM information_schema.tables
-         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
-           AND table_name IN ('native_run_status', 'native_outbox', 'native_run_owners',
-                              'native_function_event_dedupe')",
+    .map_err(|error| format!("could not validate native event/run columns: {error}"))?;
+    let identity_modes: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT table_name, column_name, identity_generation
+         FROM information_schema.columns
+         WHERE table_schema = current_schema() AND is_identity = 'YES'
+           AND ((table_name IN ('events', 'function_runs') AND column_name = 'rust_row_id')
+             OR (table_name = 'native_outbox' AND column_name = 'id'))
+         ORDER BY table_name, column_name",
     )
-    .fetch_one(&mut *connection)
+    .fetch_all(&mut *connection)
     .await
-    .map_err(|error| format!("could not validate native event/run tables: {error}"))?;
-    let workspace_column: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM information_schema.columns
-            WHERE table_schema = current_schema() AND table_name = 'function_runs'
-              AND column_name = 'workspace_id' AND data_type = 'uuid'
-              AND is_nullable = 'YES'
-         )",
+    .map_err(|error| format!("could not validate native event/run identity modes: {error}"))?;
+    let defaults: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT table_name, column_name, column_default
+         FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND ((table_name = 'native_run_status'
+                 AND column_name IN ('created_at', 'updated_at'))
+             OR (table_name = 'native_outbox'
+                 AND column_name IN ('available_at', 'attempts', 'had_unknown')))
+         ORDER BY table_name, column_name",
     )
-    .fetch_one(&mut *connection)
+    .fetch_all(&mut *connection)
     .await
-    .map_err(|error| format!("could not validate function-run workspace identity: {error}"))?;
-    let triggers: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM pg_trigger AS trigger
+    .map_err(|error| format!("could not validate native event/run defaults: {error}"))?;
+    let constraints: Vec<(String, String, String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT conname, contype::text, pg_get_constraintdef(oid),
+                condeferrable, condeferred, convalidated
+         FROM pg_constraint
+         WHERE conrelid IN (to_regclass('native_run_status'), to_regclass('native_outbox'),
+                            to_regclass('native_run_owners'),
+                            to_regclass('native_function_event_dedupe'))
+           AND connamespace = current_schema()::regnamespace
+         ORDER BY conrelid::regclass::text, conname",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| format!("could not validate native event/run constraints: {error}"))?;
+    let indexes: Vec<(
+        String,
+        String,
+        String,
+        bool,
+        bool,
+        bool,
+        i16,
+        i16,
+        Vec<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT index_class.relname, table_class.relname, access_method.amname,
+                    index_info.indisunique, index_info.indisvalid, index_info.indisready,
+                    index_info.indnkeyatts, index_info.indnatts,
+                    ARRAY(SELECT pg_get_indexdef(index_info.indexrelid, key.position, TRUE)
+                          FROM generate_series(1, index_info.indnkeyatts::integer) AS key(position)
+                          ORDER BY key.position),
+                    pg_get_expr(index_info.indpred, index_info.indrelid)
+             FROM pg_index AS index_info
+             JOIN pg_class AS index_class ON index_class.oid = index_info.indexrelid
+             JOIN pg_am AS access_method ON access_method.oid = index_class.relam
+             JOIN pg_namespace AS namespace ON namespace.oid = index_class.relnamespace
+             JOIN pg_class AS table_class ON table_class.oid = index_info.indrelid
+             WHERE namespace.nspname = current_schema()
+               AND index_class.relname IN
+                   ('events_rust_row_id_unique', 'function_runs_rust_row_id_unique',
+                    'function_runs_rust_workspace_run_idx', 'native_outbox_available_idx',
+                    'native_outbox_recovery_available_idx',
+                    'native_function_event_dedupe_expiry_idx')
+             ORDER BY index_class.relname",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| format!("could not validate event/run indexes: {error}"))?;
+    let triggers: Vec<(String, String, String, i16, String)> = sqlx::query_as(
+        "SELECT trigger.tgname, relation.relname, trigger.tgenabled::text,
+                trigger.tgtype, procedure.proname
+         FROM pg_trigger AS trigger
          JOIN pg_class AS relation ON relation.oid = trigger.tgrelid
          JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+         JOIN pg_proc AS procedure ON procedure.oid = trigger.tgfoid
          WHERE namespace.nspname = current_schema() AND NOT trigger.tgisinternal
-           AND trigger.tgenabled = 'O'
-           AND ((relation.relname = 'native_outbox' AND trigger.tgname IN
-                 ('native_outbox_source_immutable', 'native_schedule_owner_insert'))
-             OR (relation.relname = 'native_run_owners' AND trigger.tgname IN
-                 ('native_run_owners_insert_guard', 'native_run_owners_update_guard',
-                  'native_run_owners_no_delete')))",
+           AND relation.relname IN ('native_outbox', 'native_run_owners')
+         ORDER BY trigger.tgname",
     )
-    .fetch_one(&mut *connection)
+    .fetch_all(&mut *connection)
     .await
-    .map_err(|error| format!("could not validate native event/run guards: {error}"))?;
-    if identity_columns != 2 || native_tables != 4 || triggers != 5 || !workspace_column {
-        return Err("Rust PostgreSQL event/run schema does not match its migration".to_owned());
+    .map_err(|error| format!("could not validate native event/run triggers: {error}"))?;
+    let functions: Vec<(
+        String,
+        String,
+        String,
+        String,
+        i16,
+        bool,
+        String,
+        bool,
+        bool,
+        String,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT procedure.proname, procedure.prosrc, language.lanname,
+                pg_get_function_result(procedure.oid), procedure.pronargs,
+                procedure.prosecdef, procedure.provolatile::text,
+                procedure.proisstrict, procedure.proleakproof,
+                procedure.proparallel::text, procedure.proconfig IS NULL
+         FROM pg_proc AS procedure
+         JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace
+         JOIN pg_language AS language ON language.oid = procedure.prolang
+         WHERE namespace.nspname = current_schema()
+           AND procedure.proname IN ('native_outbox_preserve_source',
+                                     'native_run_owner_guard',
+                                     'native_schedule_owner_insert')
+         ORDER BY procedure.proname",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| format!("could not validate native event/run trigger functions: {error}"))?;
+
+    if !event_run_columns_match(&columns)
+        || !event_run_identity_modes_match(&identity_modes)
+        || !event_run_defaults_match(&defaults)
+        || !event_run_constraints_match(&constraints)
+        || !event_run_indexes_match(&indexes)
+        || !event_run_triggers_match(&triggers)
+        || !event_run_functions_match(&functions)
+    {
+        return Err(format!(
+            "Rust PostgreSQL event/run schema does not match its migration \
+             (columns={}, identity_modes={}, defaults={}, constraints={}, indexes={}, triggers={}, functions={})",
+            columns.len(),
+            identity_modes.len(),
+            defaults.len(),
+            constraints.len(),
+            indexes.len(),
+            triggers.len(),
+            functions.len(),
+        ));
     }
     Ok(())
+}
+
+fn event_run_identity_modes_match(actual: &[(String, String, String)]) -> bool {
+    let mut expected = vec![
+        ("events", "rust_row_id", "BY DEFAULT"),
+        ("function_runs", "rust_row_id", "BY DEFAULT"),
+        ("native_outbox", "id", "BY DEFAULT"),
+    ]
+    .into_iter()
+    .map(|(table, column, generation)| (table.to_owned(), column.to_owned(), generation.to_owned()))
+    .collect::<Vec<_>>();
+    expected.sort();
+    let mut actual = actual.to_vec();
+    actual.sort();
+    expected == actual
+}
+
+fn event_run_defaults_match(actual: &[(String, String, String)]) -> bool {
+    let mut expected = vec![
+        ("native_outbox", "attempts", "0"),
+        ("native_outbox", "available_at", "CURRENT_TIMESTAMP"),
+        ("native_outbox", "had_unknown", "0"),
+        ("native_run_status", "created_at", "CURRENT_TIMESTAMP"),
+        ("native_run_status", "updated_at", "CURRENT_TIMESTAMP"),
+    ]
+    .into_iter()
+    .map(|(table, column, default)| (table.to_owned(), column.to_owned(), default.to_owned()))
+    .collect::<Vec<_>>();
+    expected.sort();
+    let mut actual = actual.to_vec();
+    actual.sort();
+    expected == actual
+}
+
+fn event_run_columns_match(
+    actual: &[(String, String, String, Option<i32>, String, String)],
+) -> bool {
+    let mut expected = vec![
+        ("events", "rust_row_id", "bigint", None, "NO", "YES"),
+        ("function_runs", "rust_row_id", "bigint", None, "NO", "YES"),
+        ("function_runs", "workspace_id", "uuid", None, "YES", "NO"),
+        (
+            "native_function_event_dedupe",
+            "account_id",
+            "character",
+            Some(36),
+            "NO",
+            "NO",
+        ),
+        (
+            "native_function_event_dedupe",
+            "created_at_ms",
+            "bigint",
+            None,
+            "NO",
+            "NO",
+        ),
+        (
+            "native_function_event_dedupe",
+            "event_id",
+            "character varying",
+            None,
+            "NO",
+            "NO",
+        ),
+        (
+            "native_function_event_dedupe",
+            "expires_at_ms",
+            "bigint",
+            None,
+            "NO",
+            "NO",
+        ),
+        (
+            "native_function_event_dedupe",
+            "function_id",
+            "character",
+            Some(36),
+            "NO",
+            "NO",
+        ),
+        (
+            "native_function_event_dedupe",
+            "run_id",
+            "bytea",
+            None,
+            "NO",
+            "NO",
+        ),
+        (
+            "native_function_event_dedupe",
+            "workspace_id",
+            "character",
+            Some(36),
+            "NO",
+            "NO",
+        ),
+        (
+            "native_outbox",
+            "account_id",
+            "character",
+            Some(36),
+            "NO",
+            "NO",
+        ),
+        ("native_outbox", "attempts", "integer", None, "NO", "NO"),
+        (
+            "native_outbox",
+            "available_at",
+            "timestamp without time zone",
+            None,
+            "NO",
+            "NO",
+        ),
+        (
+            "native_outbox",
+            "claim_token",
+            "character varying",
+            None,
+            "YES",
+            "NO",
+        ),
+        (
+            "native_outbox",
+            "claim_until",
+            "timestamp without time zone",
+            None,
+            "YES",
+            "NO",
+        ),
+        (
+            "native_outbox",
+            "claim_until_ms",
+            "bigint",
+            None,
+            "YES",
+            "NO",
+        ),
+        (
+            "native_outbox",
+            "completed_at",
+            "timestamp without time zone",
+            None,
+            "YES",
+            "NO",
+        ),
+        (
+            "native_outbox",
+            "dedupe_key",
+            "character varying",
+            None,
+            "NO",
+            "NO",
+        ),
+        ("native_outbox", "had_unknown", "smallint", None, "NO", "NO"),
+        ("native_outbox", "id", "bigint", None, "NO", "YES"),
+        (
+            "native_outbox",
+            "kind",
+            "character varying",
+            None,
+            "NO",
+            "NO",
+        ),
+        ("native_outbox", "last_error", "text", None, "YES", "NO"),
+        ("native_outbox", "outcome", "text", None, "YES", "NO"),
+        ("native_outbox", "payload", "text", None, "NO", "NO"),
+        (
+            "native_outbox",
+            "prepared_payload",
+            "text",
+            None,
+            "YES",
+            "NO",
+        ),
+        (
+            "native_outbox",
+            "prepared_sha256",
+            "text",
+            None,
+            "YES",
+            "NO",
+        ),
+        ("native_outbox", "recovery_halt", "text", None, "YES", "NO"),
+        (
+            "native_outbox",
+            "workspace_id",
+            "character",
+            Some(36),
+            "NO",
+            "NO",
+        ),
+        ("native_run_owners", "outbox_id", "bigint", None, "NO", "NO"),
+        ("native_run_owners", "owner", "text", None, "NO", "NO"),
+        ("native_run_owners", "run_id", "text", None, "NO", "NO"),
+        (
+            "native_run_status",
+            "blocked_reason",
+            "text",
+            None,
+            "YES",
+            "NO",
+        ),
+        (
+            "native_run_status",
+            "created_at",
+            "timestamp without time zone",
+            None,
+            "NO",
+            "NO",
+        ),
+        (
+            "native_run_status",
+            "event_internal_id",
+            "bytea",
+            None,
+            "NO",
+            "NO",
+        ),
+        (
+            "native_run_status",
+            "function_id",
+            "character",
+            Some(36),
+            "NO",
+            "NO",
+        ),
+        ("native_run_status", "run_id", "bytea", None, "NO", "NO"),
+        (
+            "native_run_status",
+            "status",
+            "character varying",
+            None,
+            "NO",
+            "NO",
+        ),
+        (
+            "native_run_status",
+            "updated_at",
+            "timestamp without time zone",
+            None,
+            "NO",
+            "NO",
+        ),
+    ]
+    .into_iter()
+    .map(|(table, column, data_type, length, nullable, identity)| {
+        (
+            table.to_owned(),
+            column.to_owned(),
+            data_type.to_owned(),
+            length,
+            nullable.to_owned(),
+            identity.to_owned(),
+        )
+    })
+    .collect::<Vec<_>>();
+    expected.sort();
+    let mut actual = actual.to_vec();
+    actual.sort();
+    expected == actual
+}
+
+fn event_run_constraints_match(actual: &[(String, String, String, bool, bool, bool)]) -> bool {
+    let expected = [
+        (
+            "native_function_event_dedupe_check",
+            "c",
+            "check((expires_at_ms>created_at_ms))",
+        ),
+        (
+            "native_function_event_dedupe_pkey",
+            "p",
+            "primarykey(account_id,workspace_id,function_id,event_id)",
+        ),
+        (
+            "native_function_event_dedupe_run_id_check",
+            "c",
+            "check((octet_length(run_id)=16))",
+        ),
+        ("native_outbox_attempts_check", "c", "check((attempts>=0))"),
+        (
+            "native_outbox_check",
+            "c",
+            "check((((prepared_payloadisnull)and(prepared_sha256isnull))or((prepared_payloadisnotnull)and(prepared_sha256~'^[0-9a-f]{64}$'::text))))",
+        ),
+        (
+            "native_outbox_claim_until_ms_check",
+            "c",
+            "check(((claim_until_msisnull)or(claim_until_ms>=0)))",
+        ),
+        ("native_outbox_dedupe_key_key", "u", "unique(dedupe_key)"),
+        (
+            "native_outbox_had_unknown_check",
+            "c",
+            "check((had_unknown=any(array[0,1])))",
+        ),
+        (
+            "native_outbox_outcome_check",
+            "c",
+            "check(((outcomeisnull)or(outcome=any(array['applied'::text,'skipped'::text,'blocked'::text]))))",
+        ),
+        ("native_outbox_pkey", "p", "primarykey(id)"),
+        (
+            "native_run_owners_outbox_id_fkey",
+            "f",
+            "foreignkey(outbox_id)referencesnative_outbox(id)ondeleterestrict",
+        ),
+        ("native_run_owners_outbox_id_key", "u", "unique(outbox_id)"),
+        (
+            "native_run_owners_owner_check",
+            "c",
+            "check((owner=any(array['legacy'::text,'direct'::text])))",
+        ),
+        ("native_run_owners_pkey", "p", "primarykey(run_id)"),
+        (
+            "native_run_owners_run_id_check",
+            "c",
+            "check(((length(run_id)>=1)and(length(run_id)<=128)))",
+        ),
+        (
+            "native_run_status_event_internal_id_check",
+            "c",
+            "check((octet_length(event_internal_id)=16))",
+        ),
+        ("native_run_status_pkey", "p", "primarykey(run_id)"),
+        (
+            "native_run_status_run_id_check",
+            "c",
+            "check((octet_length(run_id)=16))",
+        ),
+    ];
+    actual.len() == expected.len()
+        && actual.iter().all(
+            |(name, kind, definition, deferrable, deferred, validated)| {
+                !deferrable
+                    && !deferred
+                    && *validated
+                    && expected
+                        .iter()
+                        .any(|(expected_name, expected_type, expected_definition)| {
+                            name == expected_name
+                                && kind == expected_type
+                                && normalize_definition(definition) == *expected_definition
+                        })
+            },
+        )
+}
+
+fn event_run_indexes_match(
+    actual: &[(
+        String,
+        String,
+        String,
+        bool,
+        bool,
+        bool,
+        i16,
+        i16,
+        Vec<String>,
+        Option<String>,
+    )],
+) -> bool {
+    let expected = [
+        (
+            "events_rust_row_id_unique",
+            "events",
+            true,
+            vec!["rust_row_id"],
+        ),
+        (
+            "function_runs_rust_row_id_unique",
+            "function_runs",
+            true,
+            vec!["rust_row_id"],
+        ),
+        (
+            "function_runs_rust_workspace_run_idx",
+            "function_runs",
+            false,
+            vec!["workspace_id", "run_id"],
+        ),
+        (
+            "native_function_event_dedupe_expiry_idx",
+            "native_function_event_dedupe",
+            false,
+            vec!["expires_at_ms"],
+        ),
+        (
+            "native_outbox_available_idx",
+            "native_outbox",
+            false,
+            vec!["completed_at", "available_at", "claim_until", "id"],
+        ),
+        (
+            "native_outbox_recovery_available_idx",
+            "native_outbox",
+            false,
+            vec![
+                "outcome",
+                "recovery_halt",
+                "available_at",
+                "claim_until_ms",
+                "id",
+            ],
+        ),
+    ];
+    actual.len() == expected.len()
+        && expected.iter().all(
+            |(expected_name, expected_table, expected_unique, expected_columns)| {
+                actual.iter().any(
+                    |(
+                        name,
+                        table,
+                        access_method,
+                        unique,
+                        valid,
+                        ready,
+                        key_columns,
+                        total_columns,
+                        columns,
+                        predicate,
+                    )| {
+                        name == expected_name
+                            && table == expected_table
+                            && access_method == "btree"
+                            && unique == expected_unique
+                            && *valid
+                            && *ready
+                            && usize::try_from(*key_columns).ok() == Some(expected_columns.len())
+                            && usize::try_from(*total_columns).ok() == Some(expected_columns.len())
+                            && columns
+                                .iter()
+                                .map(String::as_str)
+                                .eq(expected_columns.iter().copied())
+                            && predicate.is_none()
+                    },
+                )
+            },
+        )
+}
+
+fn event_run_triggers_match(actual: &[(String, String, String, i16, String)]) -> bool {
+    let expected = [
+        (
+            "native_outbox_source_immutable",
+            "native_outbox",
+            "O",
+            19,
+            "native_outbox_preserve_source",
+        ),
+        (
+            "native_run_owners_insert_guard",
+            "native_run_owners",
+            "O",
+            7,
+            "native_run_owner_guard",
+        ),
+        (
+            "native_run_owners_no_delete",
+            "native_run_owners",
+            "O",
+            11,
+            "native_run_owner_guard",
+        ),
+        (
+            "native_run_owners_update_guard",
+            "native_run_owners",
+            "O",
+            19,
+            "native_run_owner_guard",
+        ),
+        (
+            "native_schedule_owner_insert",
+            "native_outbox",
+            "O",
+            5,
+            "native_schedule_owner_insert",
+        ),
+    ];
+    actual.len() == expected.len()
+        && expected.iter().all(
+            |(
+                expected_name,
+                expected_table,
+                expected_enabled,
+                expected_type,
+                expected_function,
+            )| {
+                actual
+                    .iter()
+                    .any(|(name, table, enabled, trigger_type, function)| {
+                        name == expected_name
+                            && table == expected_table
+                            && enabled == expected_enabled
+                            && trigger_type == expected_type
+                            && function == expected_function
+                    })
+            },
+        )
+}
+
+fn event_run_functions_match(
+    actual: &[(
+        String,
+        String,
+        String,
+        String,
+        i16,
+        bool,
+        String,
+        bool,
+        bool,
+        String,
+        bool,
+    )],
+) -> bool {
+    let expected_names = [
+        "native_outbox_preserve_source",
+        "native_run_owner_guard",
+        "native_schedule_owner_insert",
+    ];
+    actual.len() == expected_names.len()
+        && expected_names.iter().all(|expected_name| {
+            let Some(expected_body) = migration_function_body(expected_name) else {
+                return false;
+            };
+            actual.iter().any(
+                |(
+                    name,
+                    body,
+                    language,
+                    result,
+                    argument_count,
+                    security_definer,
+                    volatility,
+                    strict,
+                    leakproof,
+                    parallel,
+                    has_no_config,
+                )| {
+                    name == expected_name
+                        && body.trim() == expected_body.trim()
+                        && language == "plpgsql"
+                        && result == "trigger"
+                        && *argument_count == 0
+                        && !security_definer
+                        && volatility == "v"
+                        && !strict
+                        && !leakproof
+                        && parallel == "u"
+                        && *has_no_config
+                },
+            )
+        })
+}
+
+fn migration_function_body(name: &str) -> Option<&str> {
+    let marker = format!("CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$");
+    let start = MIGRATION_SQL.find(&marker)? + marker.len();
+    let body = &MIGRATION_SQL[start..];
+    let end = body.find("$$;")?;
+    Some(&body[..end])
+}
+
+fn normalize_definition(definition: &str) -> String {
+    let mut normalized = String::with_capacity(definition.len());
+    let mut characters = definition.chars().peekable();
+    let mut in_string = false;
+    while let Some(character) = characters.next() {
+        if character == '\'' {
+            normalized.push(character);
+            if in_string && characters.peek() == Some(&'\'') {
+                if let Some(escaped_quote) = characters.next() {
+                    normalized.push(escaped_quote);
+                }
+            } else {
+                in_string = !in_string;
+            }
+        } else if character.is_ascii_whitespace() && !in_string {
+            continue;
+        } else if in_string {
+            normalized.push(character);
+        } else {
+            normalized.extend(character.to_lowercase());
+        }
+    }
+    normalized
 }
 
 #[cfg(test)]
@@ -814,5 +1505,204 @@ mod tests {
 
             pool.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_event_run_migration_rejects_schema_drift() {
+        let Some(uri) = env::var("RUST_EVENT_RUN_TEST_DRIFT_URI").ok() else {
+            eprintln!(
+                "skipping PostgreSQL event/run schema drift test; run rust/scripts/test-postgres-history.sh"
+            );
+            return;
+        };
+        let pool = database(&uri).await;
+        migrate(&pool).await.unwrap();
+
+        sqlx::query(
+            "ALTER TABLE native_outbox ALTER COLUMN attempts TYPE bigint USING attempts::bigint",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "column type drift must fail closed"
+        );
+        sqlx::query(
+            "ALTER TABLE native_outbox ALTER COLUMN attempts TYPE integer USING attempts::integer",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("ALTER TABLE native_outbox ALTER COLUMN attempts DROP DEFAULT")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "missing runtime defaults must fail closed"
+        );
+        sqlx::query("ALTER TABLE native_outbox ALTER COLUMN attempts SET DEFAULT 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+
+        sqlx::query("ALTER TABLE events ALTER COLUMN rust_row_id SET GENERATED ALWAYS")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "identity generation mode drift must fail closed"
+        );
+        sqlx::query("ALTER TABLE events ALTER COLUMN rust_row_id SET GENERATED BY DEFAULT")
+            .execute(&pool)
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+
+        sqlx::raw_sql(
+            "ALTER TABLE native_outbox DROP CONSTRAINT native_outbox_attempts_check;
+             ALTER TABLE native_outbox ADD CONSTRAINT native_outbox_attempts_check
+                 CHECK (attempts >= -1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "weakened checks must fail closed"
+        );
+        sqlx::raw_sql(
+            "ALTER TABLE native_outbox DROP CONSTRAINT native_outbox_attempts_check;
+             ALTER TABLE native_outbox ADD CONSTRAINT native_outbox_attempts_check
+                 CHECK (attempts >= 0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        migrate(&pool).await.unwrap();
+
+        sqlx::raw_sql(
+            "ALTER TABLE native_outbox DROP CONSTRAINT native_outbox_attempts_check;
+             ALTER TABLE native_outbox ADD CONSTRAINT native_outbox_attempts_check
+                 CHECK (attempts >= 0) NOT VALID;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "unvalidated constraints must fail closed"
+        );
+        sqlx::raw_sql(
+            "ALTER TABLE native_outbox DROP CONSTRAINT native_outbox_attempts_check;
+             ALTER TABLE native_outbox ADD CONSTRAINT native_outbox_attempts_check
+                 CHECK (attempts >= 0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        migrate(&pool).await.unwrap();
+
+        sqlx::raw_sql(
+            "ALTER TABLE native_run_owners DROP CONSTRAINT native_run_owners_outbox_id_fkey;
+             ALTER TABLE native_run_owners
+                 ADD CONSTRAINT native_run_owners_outbox_id_fkey
+                 FOREIGN KEY (outbox_id) REFERENCES native_outbox(id)
+                 ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "deferrable constraints must fail closed"
+        );
+        sqlx::raw_sql(
+            "ALTER TABLE native_run_owners DROP CONSTRAINT native_run_owners_outbox_id_fkey;
+             ALTER TABLE native_run_owners
+                 ADD CONSTRAINT native_run_owners_outbox_id_fkey
+                 FOREIGN KEY (outbox_id) REFERENCES native_outbox(id)
+                 ON DELETE RESTRICT;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        migrate(&pool).await.unwrap();
+
+        sqlx::raw_sql(
+            "DROP INDEX native_function_event_dedupe_expiry_idx;
+             CREATE INDEX native_function_event_dedupe_expiry_idx
+                 ON native_function_event_dedupe USING hash (expires_at_ms);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "non-btree scheduling indexes must fail closed"
+        );
+        sqlx::raw_sql(
+            "DROP INDEX native_function_event_dedupe_expiry_idx;
+             CREATE INDEX native_function_event_dedupe_expiry_idx
+                 ON native_function_event_dedupe (expires_at_ms);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        migrate(&pool).await.unwrap();
+
+        sqlx::raw_sql(
+            "CREATE OR REPLACE FUNCTION native_outbox_preserve_source()
+             RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "weakened trigger functions must fail closed"
+        );
+        let expected_body = migration_function_body("native_outbox_preserve_source").unwrap();
+        let restore_function = format!(
+            "CREATE OR REPLACE FUNCTION native_outbox_preserve_source()
+             RETURNS trigger LANGUAGE plpgsql AS $rust$ {expected_body} $rust$;"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(restore_function.clone()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+
+        let privileged_function = format!(
+            "CREATE OR REPLACE FUNCTION native_outbox_preserve_source()
+             RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $rust$ {expected_body} $rust$;"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(privileged_function))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "privileged trigger functions must fail closed"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(restore_function))
+            .execute(&pool)
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+
+        sqlx::query("DROP TRIGGER native_run_owners_insert_guard ON native_run_owners")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            migrate(&pool).await.is_err(),
+            "missing guards must fail closed"
+        );
+        pool.close().await;
     }
 }

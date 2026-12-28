@@ -32,17 +32,20 @@ go_uri="postgres://postgres:postgres@127.0.0.1:${port}/history_go_seeded?sslmode
 empty_uri="postgres://postgres:postgres@127.0.0.1:${port}/history_empty?sslmode=disable"
 event_run_fresh_uri="postgres://postgres:postgres@127.0.0.1:${port}/event_run_fresh?sslmode=disable"
 event_run_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/event_run_go_seeded?sslmode=disable"
+event_run_drift_uri="postgres://postgres:postgres@127.0.0.1:${port}/event_run_drift?sslmode=disable"
 "$docker_bin" exec "$container_name" createdb -U postgres history_fresh
 "$docker_bin" exec "$container_name" createdb -U postgres history_go_seeded
 "$docker_bin" exec "$container_name" createdb -U postgres history_empty
 "$docker_bin" exec "$container_name" createdb -U postgres event_run_fresh
 "$docker_bin" exec "$container_name" createdb -U postgres event_run_go_seeded
+"$docker_bin" exec "$container_name" createdb -U postgres event_run_drift
 
 cd "$repo_root"
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$fresh_uri" empty
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$go_uri" seed-go-history
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$event_run_fresh_uri" empty
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$event_run_go_uri" seed-go-event-run
+"$go_bin" run ./rust/scripts/postgres_history_fixture "$event_run_drift_uri" empty
 
 RUST_HISTORY_TEST_FRESH_URI="$fresh_uri" \
 RUST_HISTORY_TEST_GO_URI="$go_uri" \
@@ -51,5 +54,6 @@ RUST_APP_FUNCTION_TEST_FRESH_URI="$fresh_uri" \
 RUST_APP_FUNCTION_TEST_GO_URI="$go_uri" \
 RUST_EVENT_RUN_TEST_FRESH_URI="$event_run_fresh_uri" \
 RUST_EVENT_RUN_TEST_GO_URI="$event_run_go_uri" \
+RUST_EVENT_RUN_TEST_DRIFT_URI="$event_run_drift_uri" \
 	"$cargo_bin" +1.94.0 test --locked --offline --manifest-path rust/Cargo.toml \
 		-p inngest-service --features postgres-history --lib postgres_ -- --nocapture
