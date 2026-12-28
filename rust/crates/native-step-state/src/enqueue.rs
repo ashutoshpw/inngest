@@ -195,6 +195,7 @@ pub(crate) struct StartConfig<'a> {
     pub queue: &'a QueueConfig,
     pub identity: &'a crate::RunIdentity,
     pub event_id: &'a str,
+    pub event_ids: &'a [String],
     pub effective_event_id: &'a str,
     pub function_version: u32,
     pub group_id: &'a str,
@@ -215,6 +216,12 @@ impl EnqueueRequest {
             || d.queue.prefix.is_empty()
             || d.queue.prefix.contains(['{', '}'])
             || ulid_time(d.event_id).is_none()
+            || d.event_ids.is_empty()
+            || d.event_ids.len() > crate::schedule::MAX_BATCH_EVENTS
+            || d.event_ids.first().map(String::as_str) != Some(d.event_id)
+            || d.event_ids
+                .iter()
+                .any(|event_id| ulid_time(event_id).is_none())
             || d.function_version == 0
             || !crate::schedule::canonical_uuid(d.group_id)
             || d.scheduled_at_ms <= 0
@@ -277,7 +284,6 @@ impl EnqueueRequest {
             return Err(PreparationError::InvalidConfiguration);
         }
 
-        let event_ids = [d.event_id.to_owned()];
         let item = encode(&QueueItem {
             id: &stored_id,
             at: stored_at_ms,
@@ -297,7 +303,7 @@ impl EnqueueRequest {
                     function: &id.function_id,
                     wv: d.function_version,
                     event: d.event_id,
-                    events: &event_ids,
+                    events: d.event_ids,
                     account: &id.account_id,
                     env: &id.env_id,
                     app: &id.app_id,

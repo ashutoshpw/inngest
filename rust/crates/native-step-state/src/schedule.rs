@@ -538,6 +538,17 @@ impl ScheduleSourceV1 {
     }
 }
 impl SourceView<'_> {
+    fn internal_event_ids(&self) -> Vec<String> {
+        std::iter::once(self.internal_event_id.to_owned())
+            .chain(
+                self.batch
+                    .iter()
+                    .flat_map(|batch| &batch.events)
+                    .map(|event| event.internal_event_id.clone()),
+            )
+            .collect()
+    }
+
     fn idempotency_key(&self) -> String {
         format!(
             "{}-{}",
@@ -644,6 +655,12 @@ struct Witness {
     queue_keys: Vec<String>,
     queue_key_types: Vec<String>,
     queue_args: Vec<String>,
+    /// Added after effect format 1 was in use. Absence means an older witness
+    /// whose queue item intentionally carried only the first trigger event ID.
+    /// Presence opts into the complete batch event ID list without changing
+    /// the schedule source wire or invalidating an older prepared witness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queue_event_ids: Option<Vec<String>>,
 }
 /// Generic validated PublicV1/InternalV2 witness holder. The legacy type name
 /// and public-v1 wire remain compatible.
@@ -693,8 +710,8 @@ impl PreparedScheduleV1 {
         }
         let w: Witness =
             serde_json::from_slice(bytes).map_err(|_| ScheduleError::InvalidWitness)?;
-        let regenerated =
-            build(&w.source, w.generated.clone()).map_err(|_| ScheduleError::InvalidWitness)?;
+        let regenerated = build(&w.source, w.generated.clone(), w.queue_event_ids.is_some())
+            .map_err(|_| ScheduleError::InvalidWitness)?;
         // This is validation, never replacement: retain the caller's stored bytes.
         if regenerated.bytes != bytes {
             return Err(ScheduleError::InvalidWitness);
@@ -730,9 +747,14 @@ pub fn prepare_source(
             trace: Uuid::new_v4().simple().to_string(),
             prepared_at_ms,
         },
+        true,
     )
 }
-fn build(original: &ScheduleSource, g: Generated) -> Result<PreparedScheduleV1, ScheduleError> {
+fn build(
+    original: &ScheduleSource,
+    g: Generated,
+    include_batch_event_ids: bool,
+) -> Result<PreparedScheduleV1, ScheduleError> {
     let view = original.view()?;
     let source = &view;
     if !timestamp(g.prepared_at_ms)
@@ -768,6 +790,12 @@ fn build(original: &ScheduleSource, g: Generated) -> Result<PreparedScheduleV1, 
     }
     let logical = source.idempotency_key();
     let job_id = format!("{}:{logical}", id.function_id);
+    let event_ids = source.internal_event_ids();
+    let queue_event_ids = if include_batch_event_ids {
+        event_ids.clone()
+    } else {
+        event_ids.iter().take(1).cloned().collect()
+    };
     let carrier = enqueue::encode(
         &serde_json::json!({"ctx":{"sid":g.discovery_span,"traceparent":format!("00-{}-{}-01",g.trace,g.discovery_span)},"ts":"0001-01-01T00:00:00Z"}),
     );
@@ -781,7 +809,16 @@ fn build(original: &ScheduleSource, g: Generated) -> Result<PreparedScheduleV1, 
             queue: &queue,
             identity: id,
             event_id: source.internal_event_id,
-            effective_event_id: &source.event.id,
+            event_ids: &queue_event_ids,
+            effective_event_id: if include_batch_event_ids {
+                source
+                    .batch
+                    .map_or(source.event.id.as_str(), |batch| batch.id.as_str())
+            } else {
+                // Old prepared witnesses used the external first event ID for
+                // both their queue identity and first-run idempotency hash.
+                source.event.id.as_str()
+            },
             function_version: source.function.version,
             group_id: &g.group,
             carrier: &carrier,
@@ -799,7 +836,15 @@ fn build(original: &ScheduleSource, g: Generated) -> Result<PreparedScheduleV1, 
         ("wID", cstr(&id.function_id)),
         ("wv", Cj::Integer(source.function.version.into())),
         ("evtID", cstr(source.internal_event_id)),
-        ("eventIDs", Cj::Array(vec![cstr(source.internal_event_id)])),
+        (
+            "eventIDs",
+            Cj::Array(
+                queue_event_ids
+                    .iter()
+                    .map(|event_id| cstr(event_id))
+                    .collect(),
+            ),
+        ),
         ("key", cstr(&logical)),
         ("aID", cstr(&id.account_id)),
         ("wsID", cstr(&id.env_id)),
@@ -863,6 +908,7 @@ fn build(original: &ScheduleSource, g: Generated) -> Result<PreparedScheduleV1, 
             .into_iter()
             .map(|v| String::from_utf8(v).map_err(invalid))
             .collect::<Result<_, _>>()?,
+        queue_event_ids: include_batch_event_ids.then_some(event_ids),
     };
     let bytes = serde_json::to_vec(&w).map_err(invalid)?;
     if bytes.len() > original.witness_limit() {
@@ -1149,5 +1195,86 @@ impl ScheduleClient {
             };
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod batch_event_id_tests {
+    use super::*;
+
+    #[test]
+    fn new_batch_ids_are_complete_and_old_witnesses_remain_loadable() {
+        let source = ScheduleSource::PublicV1(ScheduleSourceV1 {
+            v: 1,
+            identity: RunIdentity {
+                run_id: "01HF7YAT000000000000000001".into(),
+                function_id: "10000000-0000-4000-8000-000000000001".into(),
+                account_id: "10000000-0000-4000-8000-000000000002".into(),
+                env_id: "10000000-0000-4000-8000-000000000003".into(),
+                app_id: "10000000-0000-4000-8000-000000000004".into(),
+            },
+            internal_event_id: "01HF7YAT000000000000000002".into(),
+            function: ScheduleFunction {
+                version: 1,
+                name: "batch test".into(),
+                slug: "batch-test".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://localhost:3000/serve".into(),
+                retries: 0,
+                priority_factor: None,
+            },
+            event: ScheduleEvent {
+                id: "event-first".into(),
+                name: "test/schedule".into(),
+                data: serde_json::json!({"n": 1}),
+                ts: 1_700_000_000_000,
+                v: None,
+                user: serde_json::json!({}),
+                meta: None,
+            },
+            constraints: None,
+            received_at_ms: 1_700_000_000_000,
+            scheduled_at_ms: 1_700_000_000_100,
+            batch: Some(ScheduleBatch {
+                id: "01HF7YAT000000000000000003".into(),
+                events: vec![ScheduleBatchEvent {
+                    internal_event_id: "01HF7YAT000000000000000004".into(),
+                    event: ScheduleEvent {
+                        id: "event-second".into(),
+                        name: "test/schedule".into(),
+                        data: serde_json::json!({"n": 2}),
+                        ts: 1_700_000_000_000,
+                        v: None,
+                        user: serde_json::json!({}),
+                        meta: None,
+                    },
+                }],
+            }),
+        });
+        let generated = Generated {
+            group: "20000000-0000-4000-8000-000000000001".into(),
+            run_span: "0123456789abcdef".into(),
+            discovery_span: "fedcba9876543210".into(),
+            trace: "0123456789abcdef0123456789abcdef".into(),
+            prepared_at_ms: 1_700_000_000_100,
+        };
+
+        let old = build(&source, generated.clone(), false).unwrap();
+        assert!(old.witness.queue_event_ids.is_none());
+        let old_item: serde_json::Value = serde_json::from_str(old.queue_item()).unwrap();
+        assert_eq!(
+            old_item["data"]["identifier"]["eventIDs"],
+            serde_json::json!(["01HF7YAT000000000000000002"])
+        );
+        assert!(PreparedScheduleV1::from_bytes(old.as_bytes(), old.digest()).is_ok());
+
+        let current = build(&source, generated, true).unwrap();
+        let current_item: serde_json::Value = serde_json::from_str(current.queue_item()).unwrap();
+        assert_eq!(
+            current_item["data"]["identifier"]["eventIDs"],
+            serde_json::json!(["01HF7YAT000000000000000002", "01HF7YAT000000000000000004"])
+        );
+        assert!(PreparedScheduleV1::from_bytes(current.as_bytes(), current.digest()).is_ok());
     }
 }

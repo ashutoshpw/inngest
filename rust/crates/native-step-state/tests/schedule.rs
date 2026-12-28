@@ -1542,9 +1542,10 @@ fn residual_lineage_operation_result_obeys_b_literal_ranges() {
 #[test]
 fn a_batch_run_stores_every_event_and_is_keyed_by_its_batch() {
     let single = witness();
+    let batch_id = "01HF7YAT000000000000000003";
     let mut value: Value = serde_json::from_slice(&source().to_bytes().unwrap()).unwrap();
     value["batch"] = json!({
-        "id": "01HF7YAT000000000000000003",
+        "id": batch_id,
         "events": [{
             "internal_event_id": "01HF7YAT000000000000000004",
             "event": {"id": "second", "name": "test/schedule", "data": {"n": 2}, "ts": 1_700_000_000_000_i64, "user": {}}
@@ -1552,6 +1553,29 @@ fn a_batch_run_stores_every_event_and_is_keyed_by_its_batch() {
     });
     let parse = |value: &Value| ScheduleSourceV1::from_bytes(&serde_json::to_vec(value).unwrap());
     let batched = prepare(&parse(&value).unwrap(), 1_700_000_000_100).unwrap();
+
+    // The prepared queue item's stored ID must use the batch ID, matching
+    // Go's batch idempotency key and the direct schedule consumer's receipt.
+    let function_id = value["identity"]["functionId"].as_str().unwrap();
+    let logical_key = format!(
+        "{}-{}",
+        native_step_state::queue_item::hash_id(function_id),
+        native_step_state::queue_item::hash_id(batch_id)
+    );
+    let expected_item_id =
+        native_step_state::queue_item::hash_id(&format!("{function_id}:{logical_key}"));
+    assert_eq!(batched.item_id(), expected_item_id);
+    let queued: Value = serde_json::from_str(batched.queue_item()).unwrap();
+    assert_eq!(queued["id"], expected_item_id);
+    assert_eq!(
+        queued["data"]["identifier"]["eventIDs"],
+        json!([value["internal_event_id"], "01HF7YAT000000000000000004"])
+    );
+    let metadata_id: Value = serde_json::from_str(&batched.metadata()["id"]).unwrap();
+    assert_eq!(
+        metadata_id["eventIDs"],
+        queued["data"]["identifier"]["eventIDs"]
+    );
 
     let events: Vec<Value> = serde_json::from_str(batched.events()).unwrap();
     assert_eq!(events.len(), 2);

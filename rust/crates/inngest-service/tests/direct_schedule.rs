@@ -7,7 +7,10 @@ use native_step_state::{
     queue_item::{Edge, Item, KIND_START, PayloadEdge, hash_id},
     queue_store::{QueueKeys, QueueStore},
     run_state::{CreateState, Created, Identifier, RunStateKeys, RunStateStore},
-    schedule::{PreparedScheduleV1, ScheduleClient, ScheduleSource, ScheduleSourceV1},
+    schedule::{
+        PreparedScheduleV1, ScheduleBatch, ScheduleBatchEvent, ScheduleClient, ScheduleEvent,
+        ScheduleSource, ScheduleSourceV1,
+    },
 };
 use serde_json::{Value, value::RawValue};
 use support::{Database, Store};
@@ -176,6 +179,124 @@ async fn direct_schedule_creates_native_state_and_start_item_then_applies_outbox
             .await
             .unwrap();
     assert_eq!(outcome.as_deref(), Some("applied"));
+}
+
+#[tokio::test]
+async fn direct_schedule_uses_batch_id_for_prepared_queue_identity() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = client.server_time_ms().await.unwrap();
+    let mut source = support::source(now);
+    let batch_id = "01JQDAE4RQF8MBCR55T5AK4KXW";
+    let extra_internal_id = "01JQDAE4RQF8MBCR55T5AK4KXX";
+    let extra_event = ScheduleEvent {
+        id: "event-second".into(),
+        name: source.event.name.clone(),
+        data: serde_json::json!({"idx": 2}),
+        ts: source.event.ts,
+        v: None,
+        user: serde_json::json!({}),
+        meta: None,
+    };
+    source.batch = Some(ScheduleBatch {
+        id: batch_id.into(),
+        events: vec![ScheduleBatchEvent {
+            internal_event_id: extra_internal_id.into(),
+            event: extra_event,
+        }],
+    });
+    let run_id = support::ulid(&source.identity.run_id);
+    let first_event_id = support::ulid(&source.internal_event_id);
+    let batch_id_bytes = support::ulid(batch_id);
+    sqlx::query(
+        "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id,batch_id)
+         VALUES (?,?,?,?,?,?)",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(i64::from(source.function.version))
+    .bind(first_event_id.as_slice())
+    .bind(&source.identity.env_id)
+    .bind(batch_id_bytes.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+         VALUES (?,?,?,'queued')",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(first_event_id.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (internal_id, event) in [
+        (source.internal_event_id.as_str(), &source.event),
+        (
+            extra_internal_id,
+            &source.batch.as_ref().unwrap().events[0].event,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts)
+             VALUES (?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0,'unixepoch'))",
+        )
+        .bind(support::ulid(internal_id).as_slice())
+        .bind(&event.id)
+        .bind(&event.name)
+        .bind(event.data.to_string())
+        .bind(event.user.to_string())
+        .bind(&event.v)
+        .bind(event.ts)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let outbox_id = sqlx::query(
+        "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+         VALUES (?,?,?,'schedule_run',?)",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(format!("schedule:{}", source.identity.run_id))
+    .bind(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+    );
+    let run = state.load_state(&source.identity.run_id).await.unwrap();
+    assert_eq!(run.events.len(), 2);
+    let jobs = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let logical_key = format!(
+        "{}-{}",
+        hash_id(&source.identity.function_id),
+        hash_id(batch_id)
+    );
+    let expected_job = format!("{}:{logical_key}", source.identity.function_id);
+    assert_eq!(jobs[0].id, hash_id(&expected_job));
+    assert_eq!(
+        jobs[0].data.identifier.event_ids,
+        vec![source.internal_event_id, extra_internal_id.into()]
+    );
 }
 
 #[tokio::test]
