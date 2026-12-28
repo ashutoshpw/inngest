@@ -1,5 +1,5 @@
 use crate::config::ValkeyConfig;
-use redis::AsyncConnectionConfig;
+use native_step_state::redis_connection::RedisConnectionTarget;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
@@ -15,18 +15,18 @@ pub struct ValkeyProbe {
 
 impl ValkeyProbe {
     pub async fn connect(config: &ValkeyConfig) -> Result<Self, String> {
-        let info = config.connection_info()?;
-        let client = redis::Client::open(info)
-            .map_err(|_| "unable to configure Valkey client".to_owned())?;
-        // The connection deadline covers DNS, TCP and authentication, including a
-        // peer that accepts TCP but never answers AUTH.
-        let settings = AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(config.connect_timeout))
-            .set_response_timeout(Some(config.command_timeout));
+        let target = config.connection_target()?;
         let mut connection = None;
-        check(&client, &settings, config.command_timeout, &mut connection).await?;
+        check(
+            &target,
+            config.connect_timeout,
+            config.command_timeout,
+            &mut connection,
+        )
+        .await?;
 
         let (requests, mut incoming) = mpsc::channel::<oneshot::Sender<Result<(), String>>>(1);
+        let connect_timeout = config.connect_timeout;
         let command_timeout = config.command_timeout;
         let worker = tokio::spawn(async move {
             while let Some(mut reply) = incoming.recv().await {
@@ -36,7 +36,7 @@ impl ValkeyProbe {
                         connection.take();
                         continue;
                     }
-                    result = check(&client, &settings, command_timeout, &mut connection) => result,
+                    result = check(&target, connect_timeout, command_timeout, &mut connection) => result,
                 };
                 let _ = reply.send(result);
             }
@@ -94,18 +94,22 @@ impl Drop for ValkeyProbe {
 }
 
 async fn check(
-    client: &redis::Client,
-    settings: &AsyncConnectionConfig,
+    target: &RedisConnectionTarget,
+    connect_timeout: Duration,
     command_timeout: Duration,
     connection: &mut Option<redis::aio::MultiplexedConnection>,
 ) -> Result<(), String> {
     if connection.is_none() {
-        *connection = Some(
-            client
-                .get_multiplexed_async_connection_with_config(settings)
-                .await
-                .map_err(|_| "Valkey connection or authentication failed".to_owned())?,
-        );
+        *connection = Some(open_primary(target, connect_timeout, command_timeout).await?);
+    } else if RedisConnectionTarget::verify_standalone_primary(
+        connection.as_mut().expect("connection exists above"),
+        command_timeout,
+    )
+    .await
+    .is_err()
+    {
+        connection.take();
+        return Err("Valkey endpoint is no longer a writable standalone primary".to_owned());
     }
     let result = tokio::time::timeout(
         command_timeout,
@@ -121,18 +125,26 @@ async fn check(
     }
 }
 
+async fn open_primary(
+    target: &RedisConnectionTarget,
+    connect_timeout: Duration,
+    command_timeout: Duration,
+) -> Result<redis::aio::MultiplexedConnection, String> {
+    let mut connection = target
+        .connect(connect_timeout, command_timeout)
+        .await
+        .map_err(|_| "Valkey connection or authentication failed".to_owned())?;
+    RedisConnectionTarget::verify_standalone_primary(&mut connection, command_timeout)
+        .await
+        .map_err(|_| "Valkey endpoint is not a writable standalone primary".to_owned())?;
+    Ok(connection)
+}
+
 /// A fresh authenticated connection for reading queue data (the probe's own
 /// connection only answers PING).
 pub(crate) async fn data_connection(
     config: &ValkeyConfig,
 ) -> Result<redis::aio::MultiplexedConnection, String> {
-    let info = config.connection_info()?;
-    let client = redis::Client::open(info).map_err(|error| format!("valkey client: {error}"))?;
-    let settings = AsyncConnectionConfig::new()
-        .set_connection_timeout(Some(config.connect_timeout))
-        .set_response_timeout(Some(config.command_timeout));
-    client
-        .get_multiplexed_async_connection_with_config(&settings)
-        .await
-        .map_err(|error| format!("valkey connect: {error}"))
+    let target = config.connection_target()?;
+    open_primary(&target, config.connect_timeout, config.command_timeout).await
 }

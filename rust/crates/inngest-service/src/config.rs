@@ -1,4 +1,5 @@
 use crate::{auth, redis_uri};
+use native_step_state::redis_connection::RedisConnectionTarget;
 use redis::{
     ConnectionInfo, IntoConnectionInfo, ProtocolVersion, RedisConnectionInfo, RedisResult,
 };
@@ -51,16 +52,19 @@ pub struct ValkeyConfig {
     pub connect_timeout: Duration,
     pub command_timeout: Duration,
     /// `INGEST_REDIS_URI` (Go `--redis-uri`), parsed. It replaces the host,
-    /// port and login above, and may be remote, TLS or without a password.
-    pub uri: Option<ConnectionInfo>,
+    /// port and login above, and may be remote, standalone TLS or Sentinel.
+    /// Sentinel over TLS is rejected until the URI contract can provide
+    /// separate Sentinel TLS settings without exposing primary credentials.
+    pub uri: Option<RedisConnectionTarget>,
 }
 
 impl ValkeyConfig {
-    pub(crate) fn connection_info(&self) -> Result<ConnectionInfo, String> {
-        if let Some(uri) = &self.uri {
-            return Ok(uri.clone());
+    pub(crate) fn connection_target(&self) -> Result<RedisConnectionTarget, String> {
+        if let Some(target) = &self.uri {
+            return Ok(target.clone());
         }
         self.discrete_connection_info()
+            .map(RedisConnectionTarget::Standalone)
             .map_err(|_| "invalid Valkey host or port".to_owned())
     }
 
@@ -224,7 +228,7 @@ impl Config {
         valkey.command_timeout = timeout(&values, "INGEST_VALKEY_COMMAND_TIMEOUT_MS", 1_000)?;
         if let Some(uri) = uri {
             valkey.connect_timeout = uri.connect_timeout.unwrap_or(valkey.connect_timeout);
-            valkey.uri = Some(uri.info);
+            valkey.uri = Some(uri.target);
         }
 
         Ok(Self {
@@ -314,6 +318,7 @@ fn timeout(
 #[cfg(test)]
 mod tests {
     use super::{Config, ServerKind, queue_workers_from_value};
+    use native_step_state::redis_connection::RedisConnectionTarget;
     use std::collections::HashMap;
 
     fn valid() -> HashMap<&'static str, &'static str> {
@@ -411,7 +416,10 @@ mod tests {
             "rediss://app:secret@cache.example.com:6380/2",
         );
         let valkey = Config::from_pairs(values.clone()).unwrap().valkey;
-        let info = valkey.connection_info().unwrap();
+        let info = match valkey.connection_target().unwrap() {
+            RedisConnectionTarget::Standalone(info) => info,
+            RedisConnectionTarget::Sentinel { .. } => panic!("expected standalone target"),
+        };
         assert!(matches!(
             info.addr(),
             redis::ConnectionAddr::TcpTls { host, port: 6380, insecure: false, .. }

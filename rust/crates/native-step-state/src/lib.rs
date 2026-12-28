@@ -15,6 +15,7 @@ pub mod queue_consumer;
 pub mod queue_item;
 pub mod queue_partition;
 pub mod queue_store;
+pub mod redis_connection;
 pub mod retry;
 pub mod run_state;
 pub mod schedule;

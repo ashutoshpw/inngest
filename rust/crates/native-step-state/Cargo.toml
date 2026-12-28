@@ -9,7 +9,7 @@ publish = false
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 rand = "0.9"
-redis = { version = "=1.8.0", default-features = false, features = ["script", "tokio-comp"] }
+redis = { version = "=1.8.0", default-features = false, features = ["script", "sentinel", "tokio-comp"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 stacker = "=0.1.25"

@@ -46,8 +46,8 @@
 //! due (`cancel_wake.lua`). Every pause of a run is removed when it ends.
 use crate::expression::{Expression, interpolate};
 use native_step_state::{
-    pause_store::PauseKeys, queue_store::QueueKeys, run_state::RunStateKeys,
-    schedule::ScheduleStoreConfig,
+    pause_store::PauseKeys, queue_store::QueueKeys, redis_connection::RedisConnectionTarget,
+    run_state::RunStateKeys, schedule::ScheduleStoreConfig,
 };
 use redis::aio::MultiplexedConnection;
 use serde_json::Value;
@@ -1475,17 +1475,17 @@ fn current_timeout_ms(config: &Value, name: &str) -> Option<i64> {
 }
 
 async fn connect(config: &ScheduleStoreConfig) -> Result<MultiplexedConnection, String> {
-    let info = config
-        .connection_info()
+    let target = config
+        .connection_target()
         .map_err(|error| format!("pause valkey address: {error}"))?;
-    let client = redis::Client::open(info).map_err(|error| format!("pause valkey: {error}"))?;
-    let settings = redis::AsyncConnectionConfig::new()
-        .set_response_timeout(Some(Duration::from_secs(2)))
-        .set_connection_timeout(Some(Duration::from_secs(2)));
-    client
-        .get_multiplexed_async_connection_with_config(&settings)
+    let mut connection = target
+        .connect(Duration::from_secs(2), Duration::from_secs(2))
         .await
-        .map_err(|error| format!("pause valkey connect: {error}"))
+        .map_err(|error| format!("pause valkey connect: {error}"))?;
+    RedisConnectionTarget::verify_standalone_primary(&mut connection, Duration::from_secs(2))
+        .await
+        .map_err(|error| format!("pause valkey topology: {error}"))?;
+    Ok(connection)
 }
 
 #[cfg(test)]

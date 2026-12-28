@@ -5,6 +5,7 @@ use crate::{
     Layout, RunIdentity, StateConfig,
     cjson::Value as Cj,
     enqueue::{self, EnqueueRequest, QueueConfig, QueueMode, StartConfig},
+    redis_connection::RedisConnectionTarget,
 };
 use redis::IntoConnectionInfo;
 use serde::{Deserialize, Serialize};
@@ -1018,23 +1019,22 @@ pub trait BlockingPolicy: Send {
         reason: UnknownReason,
     ) -> impl std::future::Future<Output = Result<(), ScheduleError>> + Send;
 }
-/// Standalone, noncluster only: either an authenticated loopback address, or
-/// the parsed `--redis-uri`, which may be remote, use TLS or omit the password.
-/// Connect/auth and each command have total deadlines (2s / 1s).
-/// No failover, transport retries, or worker activation here.
+/// A standalone endpoint or a Sentinel master set. Cluster stays unsupported
+/// because the schedule Lua operation spans multiple Redis slots.
+/// Connect/auth and topology commands have bounded deadlines (2s / 1s).
 #[derive(Clone)]
 pub struct ScheduleStoreConfig {
     pub address: SocketAddr,
     pub username: Option<String>,
     pub password: String,
     /// Overrides the three fields above when set.
-    pub uri: Option<redis::ConnectionInfo>,
+    pub uri: Option<RedisConnectionTarget>,
 }
 impl ScheduleStoreConfig {
-    /// What to open: the URI's settings, else the loopback address and login.
-    pub fn connection_info(&self) -> redis::RedisResult<redis::ConnectionInfo> {
-        if let Some(uri) = &self.uri {
-            return Ok(uri.clone());
+    /// What to open: the URI topology, else the loopback address and login.
+    pub fn connection_target(&self) -> redis::RedisResult<RedisConnectionTarget> {
+        if let Some(target) = &self.uri {
+            return Ok(target.clone());
         }
         let mut settings = redis::RedisConnectionInfo::default()
             .set_password(&self.password)
@@ -1043,9 +1043,11 @@ impl ScheduleStoreConfig {
         if let Some(username) = &self.username {
             settings = settings.set_username(username);
         }
-        Ok((self.address.ip().to_string(), self.address.port())
-            .into_connection_info()?
-            .set_redis_settings(settings))
+        Ok(RedisConnectionTarget::Standalone(
+            (self.address.ip().to_string(), self.address.port())
+                .into_connection_info()?
+                .set_redis_settings(settings),
+        ))
     }
 }
 pub struct ScheduleClient {
@@ -1060,46 +1062,19 @@ impl ScheduleClient {
         {
             return Err(ScheduleError::InvalidTopology);
         }
-        let info = config
-            .connection_info()
+        let target = config
+            .connection_target()
             .map_err(|_| ScheduleError::InvalidTopology)?;
-        let client = redis::Client::open(info).map_err(|_| ScheduleError::InvalidTopology)?;
-        let settings = redis::AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(Duration::from_secs(2)))
-            .set_response_timeout(Some(Duration::from_secs(1)));
-        let mut connection = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.get_multiplexed_async_connection_with_config(&settings),
-        )
-        .await
-        .map_err(|_| ScheduleError::Transport)?
-        .map_err(|_| ScheduleError::Transport)?;
+        let mut connection = target
+            .connect(Duration::from_secs(2), Duration::from_secs(1))
+            .await
+            .map_err(|_| ScheduleError::Transport)?;
         // Read-only topology admission precedes any EVAL. Unsupported/denied INFO
-        // is a refusal, never a reason to guess standalone. No Sentinel/replica.
-        let info: String = tokio::time::timeout(
-            Duration::from_secs(1),
-            redis::cmd("INFO")
-                .arg("cluster")
-                .query_async(&mut connection),
-        )
-        .await
-        .map_err(|_| ScheduleError::InvalidTopology)?
-        .map_err(|_| ScheduleError::InvalidTopology)?;
-        if !info.lines().any(|line| line.trim() == "cluster_enabled:0") {
-            return Err(ScheduleError::InvalidTopology);
-        }
-        let role: Vec<redis::Value> = tokio::time::timeout(
-            Duration::from_secs(1),
-            redis::cmd("ROLE").query_async(&mut connection),
-        )
-        .await
-        .map_err(|_| ScheduleError::InvalidTopology)?
-        .map_err(|_| ScheduleError::InvalidTopology)?;
-        if role
-            .first()
-            .and_then(|v| redis::from_redis_value::<String>(v.clone()).ok())
-            .as_deref()
-            != Some("master")
+        // is a refusal, never a reason to guess standalone. Sentinel resolution
+        // and the independent ROLE check both reject demoted/replica endpoints.
+        if RedisConnectionTarget::verify_standalone_primary(&mut connection, Duration::from_secs(1))
+            .await
+            .is_err()
         {
             return Err(ScheduleError::InvalidTopology);
         }
