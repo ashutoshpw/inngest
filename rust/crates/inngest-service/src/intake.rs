@@ -404,10 +404,12 @@ pub(crate) async fn invoke(
                 vec![schedule],
                 &internal_id,
                 &event,
-                now_ms,
-                schedule_now_ms,
-                idempotency_now_ms,
-                RunOrigin::Invoke,
+                ScheduleRunTiming {
+                    now_ms,
+                    schedule_now_ms,
+                    idempotency_now_ms,
+                    origin: RunOrigin::Invoke,
+                },
             )
             .await
             {
@@ -607,6 +609,14 @@ enum RunOrigin<'a> {
     Batch(&'a BatchRun),
 }
 
+#[derive(Clone, Copy)]
+struct ScheduleRunTiming<'a> {
+    now_ms: i64,
+    schedule_now_ms: i64,
+    idempotency_now_ms: i64,
+    origin: RunOrigin<'a>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ScheduleOutcome {
     rate_limited: bool,
@@ -731,11 +741,14 @@ async fn schedule_runs(
     schedules: Vec<FunctionSchedule>,
     internal_id: &[u8; 16],
     event: &EventInput,
-    now_ms: i64,
-    schedule_now_ms: i64,
-    idempotency_now_ms: i64,
-    origin: RunOrigin<'_>,
+    timing: ScheduleRunTiming<'_>,
 ) -> Result<ScheduleOutcome, IntakeError> {
+    let ScheduleRunTiming {
+        now_ms,
+        schedule_now_ms,
+        idempotency_now_ms,
+        origin,
+    } = timing;
     // An outbox becomes eligible at receipt time. The immutable source keeps
     // future scheduling separately, so state can exist before its queue is due.
     let available_at = sqlite_timestamp(now_ms);
@@ -1073,10 +1086,12 @@ pub(crate) async fn schedule_cron(
         vec![schedule],
         &internal_id,
         &event,
-        now_ms,
-        now_ms,
-        now_ms,
-        RunOrigin::Cron(tick.expression),
+        ScheduleRunTiming {
+            now_ms,
+            schedule_now_ms: now_ms,
+            idempotency_now_ms: now_ms,
+            origin: RunOrigin::Cron(tick.expression),
+        },
     )
     .await?;
     // Go publishes the timer event, so triggers on it run too.
@@ -1130,10 +1145,12 @@ pub(crate) async fn schedule_debounced(
         vec![schedule],
         internal_id,
         &event,
-        now_ms,
-        now_ms,
-        now_ms,
-        RunOrigin::Debounced,
+        ScheduleRunTiming {
+            now_ms,
+            schedule_now_ms: now_ms,
+            idempotency_now_ms: now_ms,
+            origin: RunOrigin::Debounced,
+        },
     )
     .await
     .map(|_| ())
@@ -1191,10 +1208,12 @@ async fn schedule_published(
         direct,
         internal_id,
         event,
-        now_ms,
-        schedule_now_ms,
-        idempotency_now_ms,
-        RunOrigin::Event,
+        ScheduleRunTiming {
+            now_ms,
+            schedule_now_ms,
+            idempotency_now_ms,
+            origin: RunOrigin::Event,
+        },
     )
     .await?;
     for (schedule, batch) in started {
@@ -1243,10 +1262,12 @@ async fn schedule_batch(
         vec![schedule],
         &first.internal_id,
         &event,
-        now_ms,
-        schedule_now_ms,
-        now_ms,
-        RunOrigin::Batch(&run),
+        ScheduleRunTiming {
+            now_ms,
+            schedule_now_ms,
+            idempotency_now_ms: now_ms,
+            origin: RunOrigin::Batch(&run),
+        },
     )
     .await
     .map(|_| ())
@@ -1425,10 +1446,12 @@ pub(crate) async fn publish_invoke(
                 vec![schedule],
                 &internal_id,
                 &event,
-                now_ms,
-                schedule_now_ms,
-                now_ms,
-                RunOrigin::Invoke,
+                ScheduleRunTiming {
+                    now_ms,
+                    schedule_now_ms,
+                    idempotency_now_ms: now_ms,
+                    origin: RunOrigin::Invoke,
+                },
             )
             .await
             {
@@ -1649,6 +1672,30 @@ pub(crate) async fn publish_direct_step_invoke(
             .await
             .map_err(|_| error(500, "could not finish direct invoke receipt lookup"))?;
         return Ok(InvokePublishOutcome::AlreadyPublished);
+    }
+
+    // The parent cancellation and this publication serialize on the same
+    // `BEGIN IMMEDIATE` transaction. Existing receipts above remain replayable;
+    // only a new child publication is blocked by a consumed, tenant-matching
+    // cancellation.
+    let consumed_cancel: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM native_pauses p
+            WHERE p.run_id = ? AND p.function_id = ? AND p.account_id = ?
+              AND p.cancel = 1 AND p.state = 'consumed'
+        )",
+    )
+    .bind(&publication.run_id)
+    .bind(&publication.function_id)
+    .bind(&publication.account_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| error(500, "could not validate direct invoke parent cancellation"))?;
+    if consumed_cancel {
+        return Err(error(
+            409,
+            "direct invoke parent run has a consumed cancellation",
+        ));
     }
 
     insert_direct_event(
@@ -3238,6 +3285,29 @@ mod tests {
         .unwrap();
     }
 
+    async fn seed_consumed_parent_cancel(
+        pool: &SqlitePool,
+        publication: &InvokePublication,
+        account_id: &str,
+        step_id: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO native_pauses
+             (run_id, step_id, function_id, account_id, event_name, trigger_event,
+              created_at_ms, expires_at_ms, state, cancel)
+             VALUES (?, ?, ?, ?, NULL, '{}', ?, ?, 'consumed', 1)",
+        )
+        .bind(&publication.run_id)
+        .bind(step_id)
+        .bind(&publication.function_id)
+        .bind(account_id)
+        .bind(publication.receipt_at_ms)
+        .bind(publication.receipt_at_ms)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     /// Go `pkg/event_trigger_patterns/patterns_test.go`.
     #[test]
     fn matching_patterns_are_the_name_and_its_wildcards() {
@@ -3436,6 +3506,85 @@ mod tests {
             | ((parent_id[4] as u64) << 8)
             | parent_id[5] as u64;
         assert!(internal_timestamp > parent_timestamp);
+    }
+
+    #[tokio::test]
+    async fn direct_invoke_rejects_new_child_after_consumed_parent_cancel() {
+        let (_directory, pool) = migrated_pool().await;
+        seed_invoked_function(&pool, None, None, vec![]).await;
+        let request = publication();
+        seed_parent_source(&pool, &request).await;
+        seed_consumed_parent_cancel(&pool, &request, &request.account_id, "timeout:finish").await;
+
+        let failure = publish_direct_step_invoke(&pool, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.status, 409);
+        assert!(failure.message.contains("consumed cancellation"));
+
+        let invoked_events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_name = ?")
+                .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let child_runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let child_outbox: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM native_outbox
+             WHERE kind = 'schedule_run'
+               AND json_extract(payload, '$.identity.functionId') = ?",
+        )
+        .bind("10000000-0000-4000-8000-000000000005")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((invoked_events, child_runs, child_outbox), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn direct_invoke_cancel_guard_is_tenant_bound_and_preserves_receipt_replay() {
+        let (_directory, pool) = migrated_pool().await;
+        seed_invoked_function(&pool, None, None, vec![]).await;
+        let request = publication();
+        seed_parent_source(&pool, &request).await;
+
+        seed_consumed_parent_cancel(
+            &pool,
+            &request,
+            "10000000-0000-4000-8000-000000000099",
+            "timeout:finish:other-tenant",
+        )
+        .await;
+        assert_eq!(
+            publish_direct_step_invoke(&pool, &request).await.unwrap(),
+            InvokePublishOutcome::Published
+        );
+
+        seed_consumed_parent_cancel(&pool, &request, &request.account_id, "timeout:finish").await;
+        assert_eq!(
+            publish_direct_step_invoke(&pool, &request).await.unwrap(),
+            InvokePublishOutcome::AlreadyPublished
+        );
+
+        let invoked_events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE event_name = ?")
+                .bind(native_step_state::schedule::INVOKE_EVENT_NAME)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let child_outbox: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM native_outbox
+             WHERE kind = 'schedule_run'
+               AND json_extract(payload, '$.identity.functionId') = ?",
+        )
+        .bind("10000000-0000-4000-8000-000000000005")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((invoked_events, child_outbox), (1, 1));
     }
 
     #[tokio::test]

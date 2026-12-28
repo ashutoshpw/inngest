@@ -34,6 +34,15 @@ struct CancellationAuthority {
     target: DirectFenceTarget,
 }
 
+struct CancellationRunIdentity {
+    status: String,
+    event_internal_id: Vec<u8>,
+    function_version: i64,
+    run_event_id: Vec<u8>,
+    workspace_id: String,
+    app_id: String,
+}
+
 /// Installs barriers for one already-consumed direct cancellation. `false`
 /// means there is no consumed cancellation row for this run. A mismatch or
 /// incomplete retained source is an error so callers fail closed.
@@ -282,9 +291,9 @@ async fn load_cancellation_authority(
 
     let run = Ulid::from_string(run_id)
         .map_err(|_| "consumed cancellation run ID is invalid".to_owned())?;
-    let status: Option<(String, Vec<u8>, i64, Vec<u8>, String, String)> = sqlx::query_as(
-        "SELECT n.status, n.event_internal_id, fr.function_version, fr.event_id,
-                fr.workspace_id, f.app_id
+    let status_row = sqlx::query(
+        "SELECT n.status, n.event_internal_id, fr.function_version,
+                fr.event_id AS run_event_id, fr.workspace_id, f.app_id
          FROM native_run_status n
          JOIN function_runs fr ON fr.run_id = n.run_id AND fr.function_id = n.function_id
          JOIN functions f ON f.id = n.function_id
@@ -295,21 +304,40 @@ async fn load_cancellation_authority(
     .fetch_optional(pool)
     .await
     .map_err(|error| format!("load direct cancellation run identity: {error}"))?;
-    let Some((status, status_event_id, function_version, run_event_id, workspace, app_id)) = status
-    else {
+    let Some(status_row) = status_row else {
         return Err("consumed cancellation has no matching direct run status".into());
     };
-    if !matches!(status.as_str(), "queued" | "running") {
+    let status = CancellationRunIdentity {
+        status: status_row
+            .try_get("status")
+            .map_err(|error| format!("read direct cancellation status: {error}"))?,
+        event_internal_id: status_row
+            .try_get("event_internal_id")
+            .map_err(|error| format!("read direct cancellation event: {error}"))?,
+        function_version: status_row
+            .try_get("function_version")
+            .map_err(|error| format!("read direct cancellation function version: {error}"))?,
+        run_event_id: status_row
+            .try_get("run_event_id")
+            .map_err(|error| format!("read direct run event: {error}"))?,
+        workspace_id: status_row
+            .try_get("workspace_id")
+            .map_err(|error| format!("read direct run workspace: {error}"))?,
+        app_id: status_row
+            .try_get("app_id")
+            .map_err(|error| format!("read direct run app: {error}"))?,
+    };
+    if !matches!(status.status.as_str(), "queued" | "running") {
         return Err("consumed cancellation run is not active".into());
     }
     let source_event_id = Ulid::from_string(source.internal_event_id())
         .map_err(|_| "direct cancellation source event ID is invalid".to_owned())?
         .to_bytes();
-    if function_version != i64::from(source.function().version)
-        || status_event_id != source_event_id
-        || run_event_id != source_event_id
-        || workspace != target.workspace_id
-        || app_id != target.app_id
+    if status.function_version != i64::from(source.function().version)
+        || status.event_internal_id != source_event_id
+        || status.run_event_id != source_event_id
+        || status.workspace_id != target.workspace_id
+        || status.app_id != target.app_id
     {
         return Err("consumed cancellation run status does not match its retained source".into());
     }
