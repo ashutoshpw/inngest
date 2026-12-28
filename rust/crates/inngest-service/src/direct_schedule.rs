@@ -9,11 +9,11 @@
 use crate::schedule_store::{self, Claim, OutcomeEvidence, PreparedWitness};
 use native_step_state::{
     pause_store::PauseKeys,
-    queue_item::{Item, QueueItem, hash_id},
+    queue_item::{Item, PayloadEdge, QueueItem, hash_id},
     queue_store::{QueueError, QueueKeys, QueueStore},
     run_state::{
-        CreateState, Created, Identifier, RUN_STATUS_SCHEDULED, RunState, RunStateError,
-        RunStateKeys, RunStateStore,
+        CreateState, Created, Identifier, MemoizedStep, RUN_STATUS_SCHEDULED, RunState,
+        RunStateError, RunStateKeys, RunStateStore,
     },
     schedule::{PreparedScheduleV1, ScheduleSource},
 };
@@ -361,12 +361,19 @@ where
             Created::Exists {
                 state: Some(state), ..
             } => {
-                if verify_run_state(&state, &create).is_err() {
+                let inputs = self
+                    .state
+                    .load_step_inputs(&source.identity().function_id, &source.identity().run_id)
+                    .await
+                    .map_err(DirectScheduleError::RunState)?;
+                if verify_run_state(&state, &create).is_err()
+                    || !run_state_step_inputs_match(&inputs, &create)?
+                {
                     return self
                         .halt_invariant(&claim, "direct_schedule_existing_state_mismatch")
                         .await;
                 }
-                (false, progressed(&state))
+                (false, progressed(&state, &create))
             }
             Created::Tombstone { run_id } if run_id == source.identity().run_id => {
                 return self.settle(&claim, &source, &witness, false).await;
@@ -762,14 +769,33 @@ fn build_direct_inputs(
     if events.is_empty() {
         return Err(DirectScheduleError::InvalidWitness);
     }
+    let rerun_from_step = source.rerun_from_step();
+    let steps = rerun_from_step.map_or_else(Vec::new, |from_step| {
+        from_step
+            .steps
+            .iter()
+            .map(|step| MemoizedStep {
+                id: step.id.clone(),
+                data: step.data.clone(),
+            })
+            .collect()
+    });
+    let step_inputs = rerun_from_step
+        .and_then(|from_step| from_step.input.as_ref().map(|input| (from_step, input)))
+        .map_or_else(Vec::new, |(from_step, input)| {
+            vec![MemoizedStep {
+                id: from_step.step_id.clone(),
+                data: input.clone(),
+            }]
+        });
     let create = CreateState {
         identifier: identifier.clone(),
         events: events
             .iter()
             .map(|event| event.get().as_bytes().to_vec())
             .collect(),
-        steps: Vec::new(),
-        step_inputs: Vec::new(),
+        steps,
+        step_inputs,
         request_version,
         context: Some(context),
         span_id,
@@ -777,6 +803,20 @@ fn build_direct_inputs(
     };
     let queue_item: QueueItem = serde_json::from_str(witness.queue_item())
         .map_err(|_| DirectScheduleError::InvalidWitness)?;
+    let expected_outgoing = rerun_from_step
+        .and_then(|from_step| from_step.steps.last())
+        .map_or("", |step| step.id.as_str());
+    let expected_generator =
+        rerun_from_step.and_then(|from_step| match from_step.step_op.as_deref() {
+            None | Some("Step") | Some("StepRun") => Some(from_step.step_id.as_str()),
+            Some(_) => None,
+        });
+    let payload: PayloadEdge = queue_item
+        .data
+        .payload
+        .as_deref()
+        .and_then(|payload| serde_json::from_str(payload.get()).ok())
+        .ok_or(DirectScheduleError::InvalidWitness)?;
     let effective_event_id = source
         .effective_event_id()
         .map_err(|_| DirectScheduleError::InvalidSource)?;
@@ -803,6 +843,9 @@ fn build_direct_inputs(
         || identifier.event_id != *source.internal_event_id()
         || queue_item.data.identifier != queue_identifier
         || queue_item.data.kind != native_step_state::queue_item::KIND_START
+        || payload.edge.incoming != "$trigger"
+        || payload.edge.outgoing != expected_outgoing
+        || payload.edge.generator_step.as_str() != expected_generator.unwrap_or("")
         || queue_item.function_id != source.identity().function_id
         || queue_item.env_id != source.identity().env_id
     {
@@ -826,16 +869,57 @@ fn verify_run_state(state: &RunState, expected: &CreateState) -> Result<(), Dire
         || state.metadata.request_version != expected.request_version
         || state.metadata.scheduled_at_ms != expected.scheduled_at_ms
         || !events_match
+        || !run_state_steps_match(state, expected)?
     {
         return Err(DirectScheduleError::Invariant);
     }
     Ok(())
 }
 
-fn progressed(state: &RunState) -> bool {
+fn progressed(state: &RunState, expected: &CreateState) -> bool {
     state.metadata.status != RUN_STATUS_SCHEDULED
         || !state.metadata.stack.is_empty()
-        || !state.steps.is_empty()
+        || !run_state_steps_match(state, expected).unwrap_or(false)
+}
+
+fn run_state_steps_match(
+    state: &RunState,
+    expected: &CreateState,
+) -> Result<bool, DirectScheduleError> {
+    if state.steps.len() != expected.steps.len() {
+        return Ok(false);
+    }
+    for step in &expected.steps {
+        let Some(stored) = state.steps.get(&step.id) else {
+            return Ok(false);
+        };
+        let encoded = native_step_state::go_json::go_json(&step.data)
+            .map_err(|_| DirectScheduleError::Invariant)?;
+        if stored.as_slice() != encoded.as_bytes() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn run_state_step_inputs_match(
+    stored: &std::collections::BTreeMap<String, Vec<u8>>,
+    expected: &CreateState,
+) -> Result<bool, DirectScheduleError> {
+    if stored.len() != expected.step_inputs.len() {
+        return Ok(false);
+    }
+    for step in &expected.step_inputs {
+        let Some(stored) = stored.get(&step.id) else {
+            return Ok(false);
+        };
+        let encoded = native_step_state::go_json::go_json(&step.data)
+            .map_err(|_| DirectScheduleError::Invariant)?;
+        if stored.as_slice() != encoded.as_bytes() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn queue_item_matches(

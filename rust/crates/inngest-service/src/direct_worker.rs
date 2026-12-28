@@ -421,6 +421,19 @@ where
         if run.metadata.request_version == -1 && events.is_empty() {
             return Err(invariant("scheduled run has no trigger event"));
         }
+        let initial_steps = if run.metadata.request_version == -1
+            && run.metadata.state_size > run.metadata.event_size
+        {
+            self.executor
+                .state
+                .load_steps(&source.identity().function_id, &source.identity().run_id)
+                .await
+                .map_err(|error| {
+                    retry_always(format!("could not load prepopulated run steps: {error}"))
+                })?
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let replay_state = if run.metadata.request_version == -1 {
             None
         } else {
@@ -451,21 +464,27 @@ where
                 .ok_or(sdk_transport::sdk_http::SdkHttpError::RequestFailed)?;
                 let request_payload = if run.metadata.request_version == -1 {
                     let first_event = &events[0];
-                    sdk_transport::sdk_request::initial_request_body(InitialRequest {
-                        account_id: &source.identity().account_id,
-                        function_id: &source.identity().function_id,
-                        run_id: &source.identity().run_id,
-                        environment: GO_HTTP_DRIVER_ENV,
-                        step_id: &source.function().step_id,
-                        attempt,
-                        max_attempts: configured_attempts,
-                        queue_item_id: &queue_item_id,
-                        job_id: Some(&info.job_id),
-                        request_id: Some(&request_id),
-                        generation_id: Some(generation),
-                        event_json: first_event,
-                        later_events_json: &events[1..],
-                    })
+                    sdk_transport::sdk_request::initial_request_body_with_state(
+                        InitialRequest {
+                            account_id: &source.identity().account_id,
+                            function_id: &source.identity().function_id,
+                            run_id: &source.identity().run_id,
+                            environment: GO_HTTP_DRIVER_ENV,
+                            step_id: &source.function().step_id,
+                            attempt,
+                            max_attempts: configured_attempts,
+                            queue_item_id: &queue_item_id,
+                            job_id: Some(&info.job_id),
+                            request_id: Some(&request_id),
+                            generation_id: Some(generation),
+                            event_json: first_event,
+                            later_events_json: &events[1..],
+                        },
+                        &initial_steps,
+                        &run.metadata.stack,
+                        usize::try_from(run.metadata.state_size)
+                            .map_err(|_| sdk_transport::sdk_http::SdkHttpError::InvalidRequest)?,
+                    )
                 } else {
                     let (steps, state_size) = replay_state
                         .as_ref()
@@ -523,33 +542,71 @@ where
                     .map_err(DirectSdkCallError::Connect)
             } else if run.metadata.request_version == -1 {
                 let first_event = &events[0];
-                client
-                    .execute_initial(
-                        InitialSdkCall {
-                            url: &source.function().step_uri,
-                            signing_key: &self.signing_key,
-                            edge_step_id,
-                            request: InitialRequest {
-                                account_id: &source.identity().account_id,
-                                function_id: &source.identity().function_id,
-                                run_id: &source.identity().run_id,
-                                environment: GO_HTTP_DRIVER_ENV,
-                                step_id: &source.function().step_id,
-                                attempt,
-                                max_attempts: configured_attempts,
-                                queue_item_id: &queue_item_id,
-                                job_id: Some(&info.job_id),
-                                request_id: Some(&request_id),
-                                generation_id: Some(generation),
-                                event_json: first_event,
-                                later_events_json: &events[1..],
+                if !initial_steps.is_empty() || !run.metadata.stack.is_empty() {
+                    let state_size = usize::try_from(run.metadata.state_size)
+                        .map_err(|_| sdk_transport::sdk_http::SdkHttpError::InvalidRequest)?;
+                    client
+                        .execute_replay(
+                            ReplaySdkCall {
+                                url: &source.function().step_uri,
+                                signing_key: &self.signing_key,
+                                edge_step_id,
+                                request: ReplayRequest {
+                                    account_id: &source.identity().account_id,
+                                    function_id: &source.identity().function_id,
+                                    run_id: &source.identity().run_id,
+                                    environment: GO_HTTP_DRIVER_ENV,
+                                    step_id: &source.function().step_id,
+                                    max_attempts: configured_attempts,
+                                    queue_item_id: &queue_item_id,
+                                    job_id: Some(&info.job_id),
+                                    request_id: Some(&request_id),
+                                    generation_id: Some(generation),
+                                    events_json: &events,
+                                    steps_json: &initial_steps,
+                                    stack: &run.metadata.stack,
+                                    stack_index: 0,
+                                    attempt,
+                                    request_version: -1,
+                                    disable_immediate_execution: false,
+                                    state_size,
+                                    defers: &BTreeMap::new(),
+                                },
                             },
-                        },
-                        budget,
-                        std::future::pending::<()>(),
-                    )
-                    .await
-                    .map_err(DirectSdkCallError::Transport)
+                            budget,
+                            std::future::pending::<()>(),
+                        )
+                        .await
+                        .map_err(DirectSdkCallError::Transport)
+                } else {
+                    client
+                        .execute_initial(
+                            InitialSdkCall {
+                                url: &source.function().step_uri,
+                                signing_key: &self.signing_key,
+                                edge_step_id,
+                                request: InitialRequest {
+                                    account_id: &source.identity().account_id,
+                                    function_id: &source.identity().function_id,
+                                    run_id: &source.identity().run_id,
+                                    environment: GO_HTTP_DRIVER_ENV,
+                                    step_id: &source.function().step_id,
+                                    attempt,
+                                    max_attempts: configured_attempts,
+                                    queue_item_id: &queue_item_id,
+                                    job_id: Some(&info.job_id),
+                                    request_id: Some(&request_id),
+                                    generation_id: Some(generation),
+                                    event_json: first_event,
+                                    later_events_json: &events[1..],
+                                },
+                            },
+                            budget,
+                            std::future::pending::<()>(),
+                        )
+                        .await
+                        .map_err(DirectSdkCallError::Transport)
+                }
             } else {
                 let (steps, state_size) = replay_state
                     .as_ref()

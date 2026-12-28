@@ -98,6 +98,18 @@ struct FunctionStack {
 }
 
 pub fn initial_request_body(input: InitialRequest<'_>) -> Result<Vec<u8>, &'static str> {
+    initial_request_body_with_state(input, &BTreeMap::new(), &[], 0)
+}
+
+/// Marshal the first request while retaining state that was prepopulated by a
+/// fromStep rerun. Go's initial request still uses version -1, but includes
+/// memoized steps and stack entries created before the queue item was emitted.
+pub fn initial_request_body_with_state(
+    input: InitialRequest<'_>,
+    steps_json: &BTreeMap<String, Vec<u8>>,
+    stack: &[String],
+    state_size: usize,
+) -> Result<Vec<u8>, &'static str> {
     let events_json: Vec<Vec<u8>> = std::iter::once(input.event_json.to_vec())
         .chain(input.later_events_json.iter().cloned())
         .collect();
@@ -113,13 +125,13 @@ pub fn initial_request_body(input: InitialRequest<'_>) -> Result<Vec<u8>, &'stat
         request_id: input.request_id,
         generation_id: input.generation_id,
         events_json: &events_json,
-        steps_json: &BTreeMap::new(),
-        stack: &[],
+        steps_json,
+        stack,
         stack_index: 0,
         attempt: input.attempt,
         request_version: START_REQUEST_VERSION,
         disable_immediate_execution: false,
-        state_size: 0,
+        state_size,
         defers: &BTreeMap::new(),
     })
 }

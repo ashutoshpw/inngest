@@ -1858,3 +1858,41 @@ fn a_batched_initial_request_carries_every_event_with_the_first_as_event() {
     // Go sends numbers as float64: the data of every event is normalized alike.
     assert_eq!(body["events"][2]["data"]["n"], 3.0);
 }
+
+#[test]
+fn initial_request_can_include_prepopulated_from_step_state() {
+    let steps = BTreeMap::from([
+        (
+            "finished".to_owned(),
+            br#"{"data":{"value":"replayed"}}"#.to_vec(),
+        ),
+        (
+            "target".to_owned(),
+            br#"{"input":[{"override":true}]}"#.to_vec(),
+        ),
+    ]);
+    let stack = vec!["finished".to_owned()];
+    let request = sdk_transport::sdk_request::initial_request_body_with_state(
+        initial(br#"{"id":"a","name":"fixture/replay","data":{}}"#),
+        &steps,
+        &stack,
+        1024,
+    )
+    .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&request).unwrap();
+
+    assert_eq!(body["version"], -1);
+    assert_eq!(
+        body["ctx"]["stack"]["stack"],
+        serde_json::json!(["finished"])
+    );
+    assert_eq!(body["ctx"]["stack"]["current"], 0);
+    assert_eq!(
+        body["steps"]["finished"],
+        serde_json::json!({"data":{"value":"replayed"}})
+    );
+    assert_eq!(
+        body["steps"]["target"],
+        serde_json::json!({"input":[{"override":true}]})
+    );
+}

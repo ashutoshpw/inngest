@@ -79,6 +79,34 @@ async fn graph_rerun(addr: SocketAddr, run_id: &str) -> String {
         .to_owned()
 }
 
+async fn graph_rerun_from_step(
+    addr: SocketAddr,
+    run_id: &str,
+    step_id: &str,
+    input: Option<&str>,
+) -> Value {
+    let response = post(
+        addr,
+        "/v0/gql",
+        json!({
+            "query":"mutation Rerun($runID: ULID!, $fromStep: RerunFromStepInput) { rerun(runID: $runID, fromStep: $fromStep) }",
+            "variables":{
+                "runID":run_id,
+                "fromStep":{
+                    "stepID":step_id,
+                    "input":input,
+                }
+            }
+        }),
+    )
+    .await;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .expect("GraphQL response has HTTP headers");
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    serde_json::from_str(body).expect("GraphQL response is JSON")
+}
+
 #[tokio::test]
 async fn cancel_run_mutation_cancels_and_replays_a_sleeping_direct_run() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -410,6 +438,233 @@ async fn rerun_mutation_schedules_completed_direct_runs_and_preserves_chain_root
     assert_eq!(second_source["rerun"]["source_run_id"], first_rerun);
     assert_eq!(second_source["rerun"]["original_run_id"], completed);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), service)
+        .await
+        .expect("direct service should stop")
+        .unwrap();
+    sdk.abort();
+}
+
+#[tokio::test]
+async fn rerun_from_step_replays_prior_output_and_input_without_partial_missing_step_write() {
+    const FIRST_STEP: &str = r#"[{"op":"StepRun","id":"step-one","name":"duplicate step name","data":{"value":"replayed"}}]"#;
+    const SECOND_STEP: &str =
+        r#"[{"op":"StepRun","id":"step-two","name":"duplicate step name","data":{"done":true}}]"#;
+    const COMPLETE: &str = r#"[{"op":"RunComplete","data":{"done":true}}]"#;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let sdk_calls = calls.clone();
+    let sdk_requests = requests.clone();
+    let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sdk_addr = sdk_listener.local_addr().unwrap();
+    let sdk = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/serve",
+            axum_post(move |body: axum::body::Bytes| {
+                let sdk_calls = sdk_calls.clone();
+                let sdk_requests = sdk_requests.clone();
+                async move {
+                    sdk_requests
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(&body).unwrap());
+                    let call = sdk_calls.fetch_add(1, Ordering::SeqCst);
+                    let response_body = match call {
+                        0 => FIRST_STEP,
+                        1 => SECOND_STEP,
+                        _ => COMPLETE,
+                    };
+                    let mut response = (StatusCode::PARTIAL_CONTENT, response_body).into_response();
+                    response
+                        .headers_mut()
+                        .insert("x-inngest-sdk", "js:v3.0.0".parse().unwrap());
+                    response
+                        .headers_mut()
+                        .insert("x-inngest-req-version", "2".parse().unwrap());
+                    response
+                        .headers_mut()
+                        .insert("content-type", "application/json".parse().unwrap());
+                    response
+                }
+            }),
+        );
+        axum::serve(sdk_listener, app).await.unwrap();
+    });
+
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-rerun-from-step.sqlite");
+    let config = Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: inngest_service::ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut session = ServiceSession::new_direct(ShutdownContext::new());
+    assert!(
+        session
+            .initialize(&config, std::future::pending())
+            .await
+            .unwrap()
+    );
+    session.start_dispatcher();
+    session.set_queue_workers(5);
+    session
+        .start_worker(
+            &config,
+            sdk_transport::sdk_http::AddressPolicy::AllowLoopback,
+        )
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let service = tokio::spawn(async move {
+        session
+            .serve(listener, async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+    });
+
+    let sdk_url = format!("http://{sdk_addr}/serve");
+    let registered = post(
+        addr,
+        "/fn/register",
+        json!({
+            "v":"1",
+            "url":sdk_url,
+            "deployType":"ping",
+            "sdk":"js:v3.0.0",
+            "framework":"test",
+            "appName":"graphql-rerun-from-step-app",
+            "functions":[{
+                "id":"00000000-0000-4000-a000-000000000034",
+                "name":"GraphQL From Step Function",
+                "triggers":[{"event":"graphql/rerun-from-step"}],
+                "steps":{"step":{"id":"step-one", "name":"first step", "runtime":{"url":format!("http://{sdk_addr}/serve")}}}
+            }],
+            "headers":{},
+            "capabilities":{}
+        }),
+    )
+    .await;
+    assert!(registered.starts_with("HTTP/1.1 200"), "{registered}");
+    let accepted = post(
+        addr,
+        "/e/event-key",
+        json!({"id":"graphql-rerun-from-step-event", "name":"graphql/rerun-from-step", "data":{"x":1}}),
+    )
+    .await;
+    assert!(accepted.starts_with("HTTP/1.1 200"), "{accepted}");
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    let original = wait_completed_run(&pool, &calls, 3).await;
+    let before: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM function_runs),
+                (SELECT count(*) FROM native_outbox WHERE kind = 'schedule_run')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let missing = graph_rerun_from_step(addr, &original, "missing-step", None).await;
+    assert!(missing.get("errors").is_some(), "{missing}");
+    let after_missing: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM function_runs),
+                (SELECT count(*) FROM native_outbox WHERE kind = 'schedule_run')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after_missing, before, "missing step wrote a partial rerun");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "missing step reached the SDK"
+    );
+
+    let ambiguous = graph_rerun_from_step(addr, &original, "duplicate step name", None).await;
+    assert!(ambiguous.get("errors").is_some(), "{ambiguous}");
+    let after_ambiguous: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM function_runs),
+                (SELECT count(*) FROM native_outbox WHERE kind = 'schedule_run')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        after_ambiguous, before,
+        "ambiguous step name wrote a partial rerun"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "ambiguous step reached the SDK"
+    );
+
+    let input = r#"[{"override":"from-step"}]"#;
+    let rerun_response = graph_rerun_from_step(addr, &original, "step-two", Some(input)).await;
+    assert!(rerun_response.get("errors").is_none(), "{rerun_response}");
+    let rerun_id = rerun_response["data"]["rerun"]
+        .as_str()
+        .expect("fromStep rerun returns a new ULID")
+        .to_owned();
+    assert_ne!(rerun_id, original);
+    let completed_rerun = wait_completed_run(&pool, &calls, 4).await;
+    assert_eq!(completed_rerun, rerun_id);
+
+    let payload: String =
+        sqlx::query_scalar("SELECT payload FROM native_outbox WHERE dedupe_key = ?")
+            .bind(format!("schedule:{rerun_id}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let source: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(source["from_step"]["step_id"], "step-two");
+    assert_eq!(source["from_step"]["steps"][0]["id"], "step-one");
+    assert_eq!(
+        source["from_step"]["steps"][0]["data"],
+        json!({"data":{"value":"replayed"}})
+    );
+    assert_eq!(
+        source["from_step"]["input"],
+        json!([{"override":"from-step"}])
+    );
+
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    let rerun_request = &captured[3];
+    assert_eq!(rerun_request["ctx"]["run_id"], rerun_id);
+    assert_eq!(rerun_request["ctx"]["step_id"], "step-one");
+    assert_eq!(rerun_request["ctx"]["stack"]["stack"], json!(["step-one"]));
+    assert_eq!(
+        rerun_request["steps"]["step-one"],
+        json!({"data":{"value":"replayed"}})
+    );
+    assert_eq!(
+        rerun_request["steps"]["step-two"],
+        json!({"input":[{"override":"from-step"}]})
+    );
+    drop(captured);
 
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), service)

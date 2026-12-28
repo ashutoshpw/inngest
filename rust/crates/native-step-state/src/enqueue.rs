@@ -205,6 +205,10 @@ pub(crate) struct StartConfig<'a> {
     pub scheduled_at_ms: i64,
     pub max_attempts: u32,
     pub original_run_id: Option<&'a str>,
+    /// Optional edge projection for a validated fromStep rerun. Ordinary
+    /// starts leave these empty and retain the standard source edge.
+    pub outgoing: &'a str,
+    pub generator_step: Option<&'a str>,
     /// Go Function.RunPriorityFactor, in seconds.
     pub priority_factor: i64,
 }
@@ -316,8 +320,8 @@ impl EnqueueRequest {
                 payload: Payload {
                     edge: Edge {
                         incoming: "$trigger",
-                        outgoing: "",
-                        generator: None,
+                        outgoing: d.outgoing,
+                        generator: d.generator_step,
                     },
                 },
                 metadata: BTreeMap::from([("user-otel-ctx", d.carrier)]),

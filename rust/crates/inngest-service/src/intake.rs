@@ -619,6 +619,7 @@ enum RunOrigin<'a> {
 struct RerunRun {
     provenance: RerunProvenanceV1,
     run_id: [u8; 16],
+    from_step: Option<native_step_state::schedule::RerunFromStepV1>,
 }
 
 #[derive(Clone, Copy)]
@@ -751,6 +752,7 @@ fn schedule_payload(
             v: 3,
             schedule: source,
             rerun: rerun.provenance.clone(),
+            from_step: rerun.from_step.clone(),
         }),
         _ => ScheduleSource::PublicV1(source),
     };
@@ -1221,6 +1223,7 @@ pub(crate) async fn schedule_rerun(
     function_id: &str,
     internal_id: &[u8; 16],
     event: &EventInput,
+    from_step: Option<native_step_state::schedule::RerunFromStepV1>,
     provenance: RerunProvenanceV1,
     now_ms: i64,
 ) -> Result<String, IntakeError> {
@@ -1234,7 +1237,11 @@ pub(crate) async fn schedule_rerun(
     };
     let run_id = random_ulid(now_ms)?;
     let run_id_text = ulid_string(&run_id);
-    let rerun = RerunRun { provenance, run_id };
+    let rerun = RerunRun {
+        provenance,
+        run_id,
+        from_step,
+    };
     schedule_runs(
         transaction,
         vec![schedule],

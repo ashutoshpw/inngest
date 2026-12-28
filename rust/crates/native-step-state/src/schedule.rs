@@ -163,6 +163,32 @@ pub struct ScheduleSourceRerunV3 {
     pub v: u32,
     pub schedule: ScheduleSourceV1,
     pub rerun: RerunProvenanceV1,
+    /// Optional, validated `rerun(fromStep:)` replay facts. This was added as
+    /// an omitempty V3 extension so old V3 payloads keep their exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_step: Option<RerunFromStepV1>,
+}
+
+/// A prevalidated projection of the original trace needed to restart from one
+/// step. The service builds this only after resolving the requested ID/name
+/// against the root run's retained spans; dispatch never reinterprets a user
+/// selector or consults mutable trace data.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RerunFromStepV1 {
+    pub step_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_op: Option<String>,
+    pub steps: Vec<RerunMemoizedStepV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RerunMemoizedStepV1 {
+    pub id: String,
+    pub data: Value,
 }
 /// Immutable per-run concurrency and throttle facts. Keys are already
 /// evaluated against the accepted trigger event, like Go's scheduled cck and
@@ -301,6 +327,9 @@ impl ScheduleSource {
             _ => None,
         }
     }
+    pub fn rerun_from_step(&self) -> Option<&RerunFromStepV1> {
+        self.rerun().and_then(|source| source.from_step.as_ref())
+    }
     /// Go's default run idempotency event key. Reruns use their newly allocated
     /// run ID so each dispatch is independent while retaining the source event.
     pub fn effective_event_id(&self) -> Result<String, ScheduleError> {
@@ -423,11 +452,51 @@ impl ScheduleSourceRerunV3 {
                 .as_deref()
                 .is_some_and(|digest| !sha256_hex(digest))
             || self.schedule.validate().is_err()
+            || self
+                .from_step
+                .as_ref()
+                .is_some_and(|from_step| !valid_rerun_from_step(from_step))
         {
             return Err(ScheduleError::InvalidSource);
         }
         Ok(())
     }
+}
+
+fn valid_rerun_from_step(from_step: &RerunFromStepV1) -> bool {
+    if from_step.step_id.is_empty()
+        || from_step.step_id.len() > 1024
+        || from_step
+            .step_op
+            .as_ref()
+            .is_some_and(|op| op.is_empty() || op.len() > 64)
+        || from_step.steps.len() > crate::MAX_STEP_COUNT
+        || from_step
+            .input
+            .as_ref()
+            .is_some_and(|input| !input.is_array())
+    {
+        return false;
+    }
+    if from_step.input.as_ref().is_some_and(|input| {
+        !bounded_value(input, 0, &mut 32_768)
+            || serde_json::to_vec(input)
+                .map(|bytes| bytes.len() > crate::terminal::MAX_SCHEDULE_EVENT_BYTES)
+                .unwrap_or(true)
+    }) {
+        return false;
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    from_step.steps.iter().all(|step| {
+        !step.id.is_empty()
+            && step.id.len() <= 1024
+            && step.id != from_step.step_id
+            && ids.insert(step.id.as_str())
+            && bounded_value(&step.data, 0, &mut 32_768)
+            && serde_json::to_vec(&step.data)
+                .map(|bytes| bytes.len() <= crate::MAX_STEP_OUTPUT)
+                .unwrap_or(false)
+    })
 }
 
 fn sha256_hex(value: &str) -> bool {
@@ -974,6 +1043,14 @@ fn build(
         prefix: "queue".into(),
         mode: QueueMode::Partition,
     };
+    let rerun_from_step = original.rerun_from_step();
+    let outgoing = rerun_from_step
+        .and_then(|from_step| from_step.steps.last())
+        .map_or("", |step| step.id.as_str());
+    let generator_step = rerun_from_step.and_then(|from_step| match from_step.step_op.as_deref() {
+        None | Some("Step") | Some("StepRun") => Some(from_step.step_id.as_str()),
+        Some(_) => None,
+    });
     let request = EnqueueRequest::start_with_clock(
         &StartConfig {
             queue: &queue,
@@ -998,6 +1075,8 @@ fn build(
             scheduled_at_ms: source.scheduled_at_ms,
             max_attempts: 21,
             priority_factor: source.function.priority(),
+            outgoing,
+            generator_step,
         },
         &mut || Ok(Duration::from_millis(g.prepared_at_ms as u64)),
     )
@@ -1522,8 +1601,15 @@ mod batch_event_id_tests {
                 parent_source_sha256: sha(&parent_bytes),
                 parent_schedule_sha256: Some("f".repeat(64)),
             },
+            from_step: None,
         });
         let bytes = rerun.to_bytes().unwrap();
+        assert!(
+            serde_json::from_slice::<Value>(&bytes)
+                .unwrap()
+                .get("from_step")
+                .is_none()
+        );
         let decoded = ScheduleSource::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.to_bytes().unwrap(), bytes);
         assert_eq!(decoded.witness_version(), 3);
@@ -1555,6 +1641,33 @@ mod batch_event_id_tests {
         );
         assert_eq!(prepared.witness.v, 3);
         assert!(PreparedScheduleV1::from_bytes(prepared.as_bytes(), prepared.digest()).is_ok());
+
+        let ScheduleSource::RerunV3(mut from_step) = decoded else {
+            panic!("expected rerun source");
+        };
+        from_step.from_step = Some(RerunFromStepV1 {
+            step_id: "target-step".into(),
+            step_op: Some("StepRun".into()),
+            steps: vec![RerunMemoizedStepV1 {
+                id: "prior-step".into(),
+                data: serde_json::json!({"data":{"value":1}}),
+            }],
+            input: Some(serde_json::json!([{"override":true}])),
+        });
+        let from_step = ScheduleSource::RerunV3(from_step);
+        let prepared = prepare_source(&from_step, 1_700_000_000_200).unwrap();
+        let item: Value = serde_json::from_str(prepared.queue_item()).unwrap();
+        assert_eq!(item["data"]["payload"]["edge"]["incoming"], "$trigger");
+        assert_eq!(item["data"]["payload"]["edge"]["outgoing"], "prior-step");
+        assert_eq!(item["data"]["payload"]["edge"]["gen"], "target-step");
+        assert_eq!(
+            ScheduleSource::from_bytes(from_step.to_bytes().unwrap().as_slice())
+                .unwrap()
+                .rerun_from_step()
+                .unwrap()
+                .step_id,
+            "target-step"
+        );
     }
 
     #[test]
@@ -1609,6 +1722,7 @@ mod batch_event_id_tests {
                 parent_source_sha256: "a".repeat(64),
                 parent_schedule_sha256: None,
             },
+            from_step: None,
         };
         let mut same_run = valid.clone();
         same_run.schedule.identity.run_id = same_run.rerun.source_run_id.clone();

@@ -274,18 +274,24 @@ impl MutationRoot {
         if !runtime.direct_mode {
             return Err(Error::new("rerun is only supported for direct-worker runs"));
         }
-        if let Some(RerunFromStepInput { step_id, input }) = from_step {
-            let _ = (step_id, input);
-            return Err(Error::new("rerun fromStep is not supported yet"));
-        }
         if debug_session_id.is_some() || debug_run_id.is_some() {
             return Err(Error::new("debug rerun IDs are not supported yet"));
         }
         let run_id = Ulid::from_string(&run_id.0)
             .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
-        let new_run_id = crate::rerun::schedule(ctx.data::<SqlitePool>()?, &run_id.to_string())
-            .await
-            .map_err(|error| Error::new(error.message.into_owned()))?;
+        let from_step_request = from_step
+            .as_ref()
+            .map(|from_step| crate::rerun::FromStepRequest {
+                step_id: &from_step.step_id,
+                input: from_step.input.as_ref().map(|input| input.0.as_str()),
+            });
+        let new_run_id = crate::rerun::schedule(
+            ctx.data::<SqlitePool>()?,
+            &run_id.to_string(),
+            from_step_request,
+        )
+        .await
+        .map_err(|error| Error::new(error.message.into_owned()))?;
         Ok(GraphqlUlid(new_run_id))
     }
 

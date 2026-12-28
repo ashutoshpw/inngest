@@ -1,7 +1,10 @@
 //! Direct-worker GraphQL reruns. A caller supplies only the run ID; every event,
 //! function and tenant fact comes from the unique retained direct schedule.
 use crate::{intake, internal_source};
-use native_step_state::schedule::{PreparedScheduleV1, ScheduleEvent, ScheduleSource};
+use native_step_state::schedule::{
+    PreparedScheduleV1, RerunFromStepV1, RerunMemoizedStepV1, ScheduleEvent, ScheduleSource,
+};
+use serde_json::Value;
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::{
     borrow::Cow,
@@ -11,6 +14,13 @@ use ulid::Ulid;
 
 const DEV_ACCOUNT_ID: &str = "00000000-0000-4000-a000-000000000000";
 const DEV_WORKSPACE_ID: &str = "00000000-0000-4000-b000-000000000000";
+const MAX_TRACE_STEP_ROWS: usize = 100_000;
+
+#[derive(Clone, Copy)]
+pub(crate) struct FromStepRequest<'a> {
+    pub step_id: &'a str,
+    pub input: Option<&'a str>,
+}
 
 fn failure(status: u16, message: &'static str) -> intake::IntakeError {
     intake::IntakeError {
@@ -19,7 +29,11 @@ fn failure(status: u16, message: &'static str) -> intake::IntakeError {
     }
 }
 
-pub(crate) async fn schedule(db: &SqlitePool, run_id: &str) -> Result<String, intake::IntakeError> {
+pub(crate) async fn schedule(
+    db: &SqlitePool,
+    run_id: &str,
+    from_step: Option<FromStepRequest<'_>>,
+) -> Result<String, intake::IntakeError> {
     let parent_id = Ulid::from_string(run_id).map_err(|_| failure(400, "invalid run ID"))?;
     if parent_id.to_string() != run_id {
         return Err(failure(400, "invalid run ID"));
@@ -29,6 +43,13 @@ pub(crate) async fn schedule(db: &SqlitePool, run_id: &str) -> Result<String, in
         .ok()
         .and_then(|duration| i64::try_from(duration.as_millis()).ok())
         .ok_or_else(|| failure(500, "could not read system clock"))?;
+    let from_step_input = from_step
+        .and_then(|request| request.input)
+        .map(parse_from_step_input)
+        .transpose()?;
+    if from_step.is_some_and(|request| request.step_id.len() > 1024) {
+        return Err(failure(400, "rerun step ID is too long"));
+    }
 
     let mut connection = db
         .acquire()
@@ -57,6 +78,37 @@ pub(crate) async fn schedule(db: &SqlitePool, run_id: &str) -> Result<String, in
         .original_run_id()
         .unwrap_or(parent.source.identity().run_id.as_str())
         .to_owned();
+    let from_step_plan = match from_step.filter(|request| !request.step_id.is_empty()) {
+        None => None,
+        Some(request) => {
+            let root = if root_run_id == run_id {
+                None
+            } else {
+                let root_id = Ulid::from_string(&root_run_id)
+                    .map_err(|_| failure(500, "invalid original run ID"))?;
+                Some(load_parent(&mut transaction, &root_run_id, root_id).await?)
+            };
+            let root_source = root.as_ref().map_or(&parent.source, |root| &root.source);
+            if root_source.identity().function_id != parent.source.identity().function_id
+                || root_source.identity().account_id != parent.source.identity().account_id
+                || root_source.identity().env_id != parent.source.identity().env_id
+                || root_source.internal_event_id() != parent.source.internal_event_id()
+                || root_source.event().ok() != parent.source.event().ok()
+            {
+                return Err(failure(500, "original run does not match rerun source"));
+            }
+            Some(
+                reconstruct_from_step(
+                    &mut transaction,
+                    &root_run_id,
+                    root_source.identity(),
+                    request.step_id,
+                    from_step_input,
+                )
+                .await?,
+            )
+        }
+    };
     let provenance = native_step_state::schedule::RerunProvenanceV1 {
         source_run_id: run_id.to_owned(),
         original_run_id: root_run_id,
@@ -70,6 +122,7 @@ pub(crate) async fn schedule(db: &SqlitePool, run_id: &str) -> Result<String, in
         &parent.event_id,
         &event,
         provenance,
+        from_step_plan,
         now_ms,
     )
     .await?;
@@ -78,6 +131,226 @@ pub(crate) async fn schedule(db: &SqlitePool, run_id: &str) -> Result<String, in
         .await
         .map_err(|_| failure(500, "could not commit rerun"))?;
     Ok(rerun_id)
+}
+
+fn parse_from_step_input(raw: &str) -> Result<Value, intake::IntakeError> {
+    if raw.as_bytes().first() != Some(&b'[')
+        || raw.len() > native_step_state::terminal::MAX_SCHEDULE_EVENT_BYTES
+    {
+        return Err(failure(400, "input is not a valid JSON array"));
+    }
+    let mut input: Value =
+        serde_json::from_str(raw).map_err(|_| failure(400, "input is not a valid JSON array"))?;
+    if !input.is_array() {
+        return Err(failure(400, "input is not a valid JSON array"));
+    }
+    intake::normalize_go_numbers(&mut input);
+    Ok(input)
+}
+
+#[derive(Clone)]
+struct TraceStep {
+    id: String,
+    name: Option<String>,
+    op: Option<String>,
+    attempt: u32,
+    started_at: String,
+    span_id: String,
+    status: Option<String>,
+    output: Option<String>,
+    timed_out: bool,
+}
+
+async fn reconstruct_from_step(
+    connection: &mut SqliteConnection,
+    root_run_id: &str,
+    identity: &native_step_state::RunIdentity,
+    requested: &str,
+    input: Option<Value>,
+) -> Result<RerunFromStepV1, intake::IntakeError> {
+    let trace_id = crate::run_trace::trace_id(root_run_id);
+    let rows = sqlx::query(
+        "SELECT span_id, start_time, status, output, attributes,
+                account_id, app_id, function_id, env_id, run_id
+         FROM spans WHERE run_id = ? AND trace_id = ? AND name = 'executor.step'
+         ORDER BY start_time ASC, span_id ASC LIMIT ?",
+    )
+    .bind(root_run_id)
+    .bind(trace_id)
+    .bind(i64::try_from(MAX_TRACE_STEP_ROWS + 1).unwrap_or(i64::MAX))
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|_| failure(500, "could not read original run steps"))?;
+    if rows.len() > MAX_TRACE_STEP_ROWS {
+        return Err(failure(
+            400,
+            "original run trace is too large to rerun from a step",
+        ));
+    }
+    let mut spans = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.try_get::<String, _>("account_id").ok().as_deref()
+            != Some(identity.account_id.as_str())
+            || row.try_get::<String, _>("app_id").ok().as_deref() != Some(identity.app_id.as_str())
+            || row.try_get::<String, _>("function_id").ok().as_deref()
+                != Some(identity.function_id.as_str())
+            || row.try_get::<String, _>("env_id").ok().as_deref() != Some(identity.env_id.as_str())
+            || row.try_get::<String, _>("run_id").ok().as_deref() != Some(root_run_id)
+        {
+            return Err(failure(500, "original run step has a mismatched identity"));
+        }
+        let Some(raw_attributes) = row
+            .try_get::<Option<String>, _>("attributes")
+            .map_err(|_| failure(500, "original run step attributes are invalid"))?
+        else {
+            continue;
+        };
+        let attributes: Value = serde_json::from_str(&raw_attributes)
+            .map_err(|_| failure(500, "original run step attributes are invalid"))?;
+        let Some(id) = attributes.get("step.id").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        if id.len() > 1024 {
+            return Err(failure(500, "original run step ID is invalid"));
+        }
+        let name = attributes
+            .get("step.name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let op = attributes
+            .get("step.op")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let attempt = match attributes.get("step.attempt") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .and_then(|attempt| u32::try_from(attempt).ok())
+                .ok_or_else(|| failure(500, "original run step attempt is invalid"))?,
+        };
+        let timed_out = match attributes.get("step.timed_out") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| failure(500, "original run step timeout flag is invalid"))?,
+        };
+        spans.push(TraceStep {
+            id: id.to_owned(),
+            name,
+            op,
+            attempt,
+            started_at: row
+                .try_get("start_time")
+                .map_err(|_| failure(500, "original run step time is invalid"))?,
+            span_id: row
+                .try_get("span_id")
+                .map_err(|_| failure(500, "original run step ID is invalid"))?,
+            status: row
+                .try_get("status")
+                .map_err(|_| failure(500, "original run step status is invalid"))?,
+            output: row
+                .try_get("output")
+                .map_err(|_| failure(500, "original run step output is invalid"))?,
+            timed_out,
+        });
+    }
+    let step_id = resolve_step_id(&spans, requested)?;
+    let mut latest = std::collections::BTreeMap::<String, TraceStep>::new();
+    for span in spans {
+        let replace = latest
+            .get(&span.id)
+            .is_none_or(|current| trace_step_preferred(current, &span));
+        if replace {
+            latest.insert(span.id.clone(), span);
+        }
+    }
+    let mut ordered = latest.into_values().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| trace_step_order(left, right));
+    let target_index = ordered
+        .iter()
+        .position(|step| step.id == step_id)
+        .ok_or_else(|| failure(400, "rerun step not found"))?;
+    let target_op = ordered[target_index].op.clone();
+    let mut memoized = Vec::with_capacity(target_index);
+    for step in ordered.into_iter().take(target_index) {
+        let data = match step.output {
+            None if is_no_output_step(&step) => Value::Null,
+            None => return Err(failure(400, "step output not found in original run")),
+            Some(output) => {
+                if output.len() > native_step_state::MAX_STEP_OUTPUT {
+                    return Err(failure(400, "original step output is too large"));
+                }
+                let mut value: Value = serde_json::from_str(&output)
+                    .map_err(|_| failure(500, "original step output is invalid"))?;
+                intake::normalize_go_numbers(&mut value);
+                if matches!(step.status.as_deref(), Some("Errored" | "Failed")) {
+                    let error = value.get("error").cloned().unwrap_or(value);
+                    serde_json::json!({"error": error})
+                } else {
+                    serde_json::json!({"data": value})
+                }
+            }
+        };
+        memoized.push(RerunMemoizedStepV1 { id: step.id, data });
+    }
+    let plan = RerunFromStepV1 {
+        step_id,
+        step_op: target_op,
+        steps: memoized,
+        input,
+    };
+    let encoded = serde_json::to_vec(&plan)
+        .map_err(|_| failure(500, "could not encode fromStep replay facts"))?;
+    if encoded.len() > native_step_state::terminal::MAX_INTERNAL_SOURCE_BYTES / 2 {
+        return Err(failure(
+            400,
+            "fromStep replay facts exceed the source limit",
+        ));
+    }
+    Ok(plan)
+}
+
+fn resolve_step_id(spans: &[TraceStep], requested: &str) -> Result<String, intake::IntakeError> {
+    if spans.iter().any(|span| span.id == requested) {
+        return Ok(requested.to_owned());
+    }
+    let mut matching = std::collections::BTreeSet::new();
+    for span in spans {
+        if span.name.as_deref() == Some(requested) {
+            matching.insert(span.id.as_str());
+        }
+    }
+    match matching.len() {
+        0 => Err(failure(400, "rerun step not found")),
+        1 => Ok(matching.into_iter().next().unwrap().to_owned()),
+        _ => Err(failure(400, "rerun step name is ambiguous")),
+    }
+}
+
+fn trace_step_preferred(current: &TraceStep, next: &TraceStep) -> bool {
+    next.attempt > current.attempt
+        || (next.attempt == current.attempt
+            && (next.started_at > current.started_at
+                || (next.started_at == current.started_at && next.span_id > current.span_id)))
+}
+
+fn trace_step_order(left: &TraceStep, right: &TraceStep) -> std::cmp::Ordering {
+    left.started_at
+        .cmp(&right.started_at)
+        .then(left.attempt.cmp(&right.attempt))
+        .then(left.span_id.cmp(&right.span_id))
+        .then(left.id.cmp(&right.id))
+}
+
+fn is_no_output_step(step: &TraceStep) -> bool {
+    match step.op.as_deref() {
+        Some("Sleep") => true,
+        Some("WaitForEvent" | "WaitForSignal") => step.timed_out,
+        _ => false,
+    }
 }
 
 /// Revalidate a rerun's immutable parent binding before native state or queue
@@ -492,4 +765,69 @@ fn ulid_bytes(value: &str) -> Result<Vec<u8>, intake::IntakeError> {
     Ulid::from_string(value)
         .map(|id| id.to_bytes().to_vec())
         .map_err(|_| failure(500, "retained source has invalid ULID"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TraceStep, resolve_step_id, trace_step_preferred};
+
+    fn span(id: &str, name: Option<&str>, attempt: u32, at: &str, span_id: &str) -> TraceStep {
+        TraceStep {
+            id: id.to_owned(),
+            name: name.map(str::to_owned),
+            op: Some("StepRun".to_owned()),
+            attempt,
+            started_at: at.to_owned(),
+            span_id: span_id.to_owned(),
+            status: Some("Completed".to_owned()),
+            output: Some(r#"{"value":true}"#.to_owned()),
+            timed_out: false,
+        }
+    }
+
+    #[test]
+    fn from_step_resolution_prefers_exact_id_over_another_steps_name() {
+        let spans = [
+            span("target", Some("first"), 0, "2026-01-01T00:00:00Z", "a"),
+            span("other", Some("target"), 0, "2026-01-01T00:00:01Z", "b"),
+        ];
+
+        assert_eq!(resolve_step_id(&spans, "target").unwrap(), "target");
+    }
+
+    #[test]
+    fn from_step_resolution_rejects_ambiguous_display_names() {
+        let spans = [
+            span("first", Some("duplicate"), 0, "2026-01-01T00:00:00Z", "a"),
+            span("second", Some("duplicate"), 0, "2026-01-01T00:00:01Z", "b"),
+        ];
+
+        let error = resolve_step_id(&spans, "duplicate").unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.message, "rerun step name is ambiguous");
+    }
+
+    #[test]
+    fn from_step_resolution_rejects_missing_steps() {
+        let spans = [span(
+            "existing",
+            Some("existing display name"),
+            0,
+            "2026-01-01T00:00:00Z",
+            "a",
+        )];
+
+        let error = resolve_step_id(&spans, "missing").unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.message, "rerun step not found");
+    }
+
+    #[test]
+    fn from_step_latest_attempt_wins_before_memoization_ordering() {
+        let earlier = span("step", Some("step"), 0, "2026-01-01T00:00:00Z", "a");
+        let retry = span("step", Some("step"), 1, "2026-01-01T00:00:01Z", "b");
+
+        assert!(trace_step_preferred(&earlier, &retry));
+        assert!(!trace_step_preferred(&retry, &earlier));
+    }
 }
