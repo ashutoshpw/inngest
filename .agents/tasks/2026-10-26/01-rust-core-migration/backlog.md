@@ -201,7 +201,7 @@ storage rewrite.
 
 ## O. Packaging and release files
 
-- [ ] R107 **Release builds**. `.goreleaser.yml` equivalents for the Rust binary (linux/darwin/windows, amd64/arm64), version/hash stamping, tzdata, same archive names. Accept: local snapshot build for host and one cross target. No publishing.
+- [x] R107 **Release builds**. `.goreleaser.yml` equivalents for the Rust binary (linux/darwin/windows, amd64/arm64), version/hash stamping, tzdata, same archive names. Accept: local snapshot build for host and one cross target. No publishing.
 - [ ] R108 **Docker images and install paths**. `Dockerfile`, `Dockerfile.goreleaser`, `npm/postinstall.ts`, `install.sh`, homebrew cask. Accept: image builds and serves; npm installer test against a local archive.
 - [ ] R109 **CI workflows**. Rust fmt/clippy/test/e2e jobs and release workflow edits beside the Go ones; plan 004 changelog contract. Accept: actionlint passes; steps run locally.
 - [ ] R110 **Parity audit**. Compare route table, CLI flags, env vars, `pkg/*` list with Rust; append missed items here; update plan and roadmap. Remove `rust/scripts/*.go` helpers once fixtures are recorded. Accept: audit table in status.md.

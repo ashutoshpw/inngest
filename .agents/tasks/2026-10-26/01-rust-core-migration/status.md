@@ -1058,3 +1058,45 @@ only and make no performance claim. Sanitized per-trial metrics and exact
 binary hashes are in
 `references/r118-direct-wake-ab-2026-12-28.json`, with the summary in the
 adjacent Markdown file.
+
+## 2026-12-28: R107/R109 Rust package and CI baseline
+
+Added `rust/scripts/release/package-rust.sh` for the six GoReleaser OS/arch
+name combinations, deterministic tar/zip contents (`inngest` and `LICENSE.md`),
+SHA-256 manifests, and `VERSION-HASH` CLI stamping. Two local previews were
+built from source revision `e7620af`: the amd64 GNU archive
+`inngest_0.1.0-snapshot_linux_amd64.tar.gz` (SHA-256
+`495ab3c044787bf74a6db84e85afd70bcf69f04a2c987f66c3055b54fbebae11`) and the
+ARM64 GNU archive `inngest_0.1.0-snapshot_linux_arm64.tar.gz` (SHA-256
+`515188df4c26fbd1ab342fcdbf6ac915356a53ec36e867fac3cda593e811ae87`). Both
+checksums verified. The extracted host binary reported
+`0.1.0-snapshot-e7620af` via both version commands and passed
+`m1_live_smoke.py`: health 200, ready before and after restart, registration
+readback after restart, unknown event key 401, and unchanged database counts.
+The cross-built ARM artifact is an AArch64 ELF; its required glibc symbol
+versions top out at 2.17. Native ARM execution and macOS/Windows package builds
+remain to be checked on their corresponding hosted runners/toolchains.
+
+Added `rust/scripts/ci/build-valkey.sh`, pinning Valkey 8.0.11 to commit
+`4bf1df6441949d70b38e748ffe39daaca9f6f89c`, plus `.github/workflows/rust.yml`
+for fmt, strict all-target/all-feature Clippy, serialized workspace tests,
+host package/live health smoke, and both standard and direct-worker TypeScript
+SDK e2e runs. `.github/workflows/rust-package-preview.yml` is workflow-dispatch
+only; it builds amd64 and ARM64 Linux packages and uploads seven-day workflow
+artifacts without creating public releases or publishing images. Rust is pinned
+to 1.94.0, GitHub actions use full commit SHAs, and Ubuntu 22.04 protobuf
+compiler package versions are pinned by architecture. `actionlint` 1.7.12
+passed on both new workflows, and both shell scripts passed `bash -n`.
+
+R107's host and one-cross-target acceptance evidence is complete. R109 has
+workflow/static-validation evidence; keep it open until the workflow's full
+Rust test and SDK gates have run against this source snapshot. Darwin and
+Windows archives are implemented in the packager but not part of this Linux
+preview matrix; they require matching link toolchains as noted in the release
+README.
+
+The Rust format check passes on the current shared tree. Runtime also reports
+that strict all-target/all-feature workspace Clippy passed; the serialized
+native-step-state package test is running before the remaining CI test/e2e
+checks. Timezone lookup comes from the compiled `chrono-tz` database, so no
+runtime tzdata file is required.

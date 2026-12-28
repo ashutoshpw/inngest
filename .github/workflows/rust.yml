@@ -1,0 +1,94 @@
+name: Rust
+
+on:
+  pull_request:
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+      - ".github/workflows/rust-package-preview.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+      - ".github/workflows/rust-package-preview.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Rust checks and SDK smoke
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: true
+
+      - name: Set up Node for the TypeScript SDK smoke
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.14.0
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential protobuf-compiler=3.12.4-1ubuntu7.22.04.6 file
+          protoc --version
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal --component clippy --component rustfmt
+          rustc +1.94.0 --version
+
+      - name: Build pinned Valkey for integration tests
+        run: |
+          valkey_bin="$(rust/scripts/ci/build-valkey.sh "$RUNNER_TEMP/valkey")"
+          echo "NATIVE_SCHEDULE_VALKEY=$valkey_bin" >> "$GITHUB_ENV"
+
+      - name: Check formatting
+        run: cargo +1.94.0 fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Run strict Clippy
+        run: cargo +1.94.0 clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets --all-features --jobs 1 -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo +1.94.0 test --manifest-path rust/Cargo.toml --locked --workspace --all-features --jobs 1 -- --test-threads=1
+
+      - name: Build and verify the host package
+        env:
+          INNGEST_BUILD_HASH: ${{ github.sha }}
+        run: |
+          version=0.1.0-snapshot
+          package_dir="$RUNNER_TEMP/rust-package"
+          archive="$(rust/scripts/release/package-rust.sh "$version" x86_64-unknown-linux-gnu "$package_dir")"
+          (cd "$package_dir" && sha256sum --check checksums.txt)
+          mkdir "$RUNNER_TEMP/rust-package-extracted"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/rust-package-extracted"
+          binary="$RUNNER_TEMP/rust-package-extracted/inngest"
+          test "$("$binary" version)" = "$version-${GITHUB_SHA:0:7}"
+          test "$("$binary" --version | awk '{print $2}')" = "$version-${GITHUB_SHA:0:7}"
+          python3 rust/scripts/m1_live_smoke.py \
+            --valkey-server "$NATIVE_SCHEDULE_VALKEY" \
+            --service-bin "$binary"
+
+      - name: Run TypeScript SDK end-to-end smoke
+        run: |
+          python3 rust/scripts/ts_sdk_e2e/run.py \
+            --valkey-server "$NATIVE_SCHEDULE_VALKEY" \
+            --service-bin rust/target/x86_64-unknown-linux-gnu/release/inngest \
+            --with-retry
+
+      - name: Run direct-worker TypeScript SDK end-to-end smoke
+        run: |
+          python3 rust/scripts/ts_sdk_e2e/run.py \
+            --valkey-server "$NATIVE_SCHEDULE_VALKEY" \
+            --service-bin rust/target/x86_64-unknown-linux-gnu/release/inngest \
+            --direct-worker

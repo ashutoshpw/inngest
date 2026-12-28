@@ -1,0 +1,66 @@
+name: Rust package preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Package version without the leading v
+        required: true
+        default: 0.1.0-snapshot
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.target }} package preview
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            protoc_package: 3.12.4-1ubuntu7.22.04.6
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            protoc_package: 3.12.4-1ubuntu7
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install package build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential file protobuf-compiler=${{ matrix.protoc_package }}
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.94.0 --profile minimal
+
+      - name: Build and inspect package
+        env:
+          INNGEST_BUILD_HASH: ${{ github.sha }}
+          PACKAGE_VERSION: ${{ inputs.version }}
+        run: |
+          package_dir="$RUNNER_TEMP/rust-package"
+          archive="$(rust/scripts/release/package-rust.sh "$PACKAGE_VERSION" '${{ matrix.target }}' "$package_dir")"
+          (cd "$package_dir" && sha256sum --check checksums.txt)
+          case '${{ matrix.target }}' in
+            x86_64-unknown-linux-gnu) expected_arch=x86-64 ;;
+            aarch64-unknown-linux-gnu) expected_arch=aarch64 ;;
+            *) echo "unexpected package target" >&2; exit 1 ;;
+          esac
+          mkdir "$RUNNER_TEMP/package-unpacked"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/package-unpacked"
+          file "$RUNNER_TEMP/package-unpacked/inngest" | grep -i -F "$expected_arch"
+          test "$("$RUNNER_TEMP/package-unpacked/inngest" version)" = "$PACKAGE_VERSION-${GITHUB_SHA:0:7}"
+
+      - name: Upload short-lived package artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: inngest-${{ inputs.version }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/rust-package/
+          if-no-files-found: error
+          retention-days: 7

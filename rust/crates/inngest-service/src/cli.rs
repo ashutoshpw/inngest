@@ -9,7 +9,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: &str = "dev-";
+const VERSION: &str = concat!(
+    env!("INNGEST_BUILD_VERSION"),
+    "-",
+    env!("INNGEST_BUILD_HASH")
+);
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: i64 = 8288;
 const DEFAULT_POLL_INTERVAL: i64 = 5;
