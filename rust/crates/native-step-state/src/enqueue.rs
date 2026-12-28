@@ -112,6 +112,8 @@ struct Identifier<'a> {
     env: &'a str,
     #[serde(rename = "appID")]
     app: &'a str,
+    #[serde(rename = "oRunID", skip_serializing_if = "Option::is_none")]
+    original_run: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pf: Option<i64>,
 }
@@ -202,6 +204,7 @@ pub(crate) struct StartConfig<'a> {
     pub carrier: &'a str,
     pub scheduled_at_ms: i64,
     pub max_attempts: u32,
+    pub original_run_id: Option<&'a str>,
     /// Go Function.RunPriorityFactor, in seconds.
     pub priority_factor: i64,
 }
@@ -307,6 +310,7 @@ impl EnqueueRequest {
                     account: &id.account_id,
                     env: &id.env_id,
                     app: &id.app_id,
+                    original_run: d.original_run_id,
                     pf: Some(d.priority_factor),
                 },
                 payload: Payload {
@@ -578,6 +582,7 @@ impl EnqueueRequest {
                     account: &id.account_id,
                     env: &id.env_id,
                     app: &id.app_id,
+                    original_run: None,
                     pf: d.identifier_priority_factor,
                 },
                 payload: Payload {

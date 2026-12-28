@@ -1676,8 +1676,13 @@ where
                     o.prepared_payload, o.prepared_sha256,
                     (SELECT count(*) FROM native_outbox candidate
                      WHERE candidate.kind = 'schedule_run'
-                       AND CASE WHEN json_valid(candidate.payload)
-                                THEN json_extract(candidate.payload, '$.identity.runId') END = ?) AS source_count
+                       AND CASE WHEN json_valid(candidate.payload) THEN
+                           CASE json_extract(candidate.payload, '$.v')
+                               WHEN 1 THEN json_extract(candidate.payload, '$.identity.runId')
+                               WHEN 2 THEN json_extract(candidate.payload, '$.identity.runId')
+                               WHEN 3 THEN json_extract(candidate.payload, '$.schedule.identity.runId')
+                           END
+                           END = ?) AS source_count
              FROM native_run_owners ro
              JOIN native_outbox o ON o.id = ro.outbox_id
              WHERE ro.run_id = ? AND ro.owner = 'direct'
@@ -1723,6 +1728,7 @@ where
             || identity.account_id != item.identifier.account_id
             || identity.env_id != item.identifier.env_id
             || identity.app_id != item.identifier.app_id
+            || item.identifier.original_run_id.as_deref() != source.original_run_id()
             || i64::from(source.function().version) != item.identifier.function_version
             || item.env_id != identity.env_id
             || account_id != identity.account_id

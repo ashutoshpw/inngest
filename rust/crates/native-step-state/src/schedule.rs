@@ -138,6 +138,32 @@ pub struct ScheduleSourceV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<ScheduleBatch>,
 }
+
+/// Provenance for a new run scheduled from an existing run. This data does not
+/// grant authority by itself: the service must bind the outbox row, source and
+/// prepared witness before accepting a rerun.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RerunProvenanceV1 {
+    pub source_run_id: String,
+    pub original_run_id: String,
+    pub parent_outbox_id: i64,
+    pub parent_source_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_schedule_sha256: Option<String>,
+}
+
+/// New source format for reruns. The embedded V1 schedule retains the exact
+/// event/function fields Go schedules while the outer envelope binds the
+/// immediate source and the root of the rerun chain. Public V1 bytes remain
+/// unchanged.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleSourceRerunV3 {
+    pub v: u32,
+    pub schedule: ScheduleSourceV1,
+    pub rerun: RerunProvenanceV1,
+}
 /// Immutable per-run concurrency and throttle facts. Keys are already
 /// evaluated against the accepted trigger event, like Go's scheduled cck and
 /// throttle fields.
@@ -192,6 +218,7 @@ pub struct ScheduleBatchEvent {
 pub enum ScheduleSource {
     PublicV1(ScheduleSourceV1),
     InternalV2(crate::terminal::InternalSourceV2),
+    RerunV3(ScheduleSourceRerunV3),
 }
 impl ScheduleSource {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScheduleError> {
@@ -204,6 +231,7 @@ impl ScheduleSource {
             Some(2) => crate::terminal::InternalSourceV2::from_bytes(bytes, &sha(bytes))
                 .map(Self::InternalV2)
                 .map_err(invalid),
+            Some(3) => ScheduleSourceRerunV3::from_bytes(bytes).map(Self::RerunV3),
             _ => Err(ScheduleError::InvalidSource),
         }
     }
@@ -216,48 +244,83 @@ impl ScheduleSource {
                 }
                 s.to_bytes().map_err(invalid)
             }
+            Self::RerunV3(s) => s.to_bytes(),
         }
     }
     pub fn identity(&self) -> &RunIdentity {
         match self {
             Self::PublicV1(s) => &s.identity,
             Self::InternalV2(s) => &s.identity,
+            Self::RerunV3(s) => &s.schedule.identity,
         }
     }
     pub fn function(&self) -> &ScheduleFunction {
         match self {
             Self::PublicV1(s) => &s.function,
             Self::InternalV2(s) => &s.function,
+            Self::RerunV3(s) => &s.schedule.function,
         }
     }
     pub fn constraints(&self) -> Option<&ScheduleConstraintsV1> {
         match self {
             Self::PublicV1(s) => s.constraints.as_ref(),
             Self::InternalV2(_) => None,
+            Self::RerunV3(s) => s.schedule.constraints.as_ref(),
         }
     }
     pub fn internal_event_id(&self) -> &String {
         match self {
             Self::PublicV1(s) => &s.internal_event_id,
             Self::InternalV2(s) => &s.internal_event_id,
+            Self::RerunV3(s) => &s.schedule.internal_event_id,
         }
     }
     pub fn received_at_ms(&self) -> i64 {
         match self {
             Self::PublicV1(s) => s.received_at_ms,
             Self::InternalV2(s) => s.received_at_ms,
+            Self::RerunV3(s) => s.schedule.received_at_ms,
         }
     }
     pub fn scheduled_at_ms(&self) -> i64 {
         match self {
             Self::PublicV1(s) => s.scheduled_at_ms,
             Self::InternalV2(s) => s.scheduled_at_ms,
+            Self::RerunV3(s) => s.schedule.scheduled_at_ms,
         }
     }
     pub fn internal(&self) -> Option<&crate::terminal::InternalSourceV2> {
         match self {
             Self::InternalV2(s) => Some(s),
             _ => None,
+        }
+    }
+    pub fn rerun(&self) -> Option<&ScheduleSourceRerunV3> {
+        match self {
+            Self::RerunV3(source) => Some(source),
+            _ => None,
+        }
+    }
+    /// Go's default run idempotency event key. Reruns use their newly allocated
+    /// run ID so each dispatch is independent while retaining the source event.
+    pub fn effective_event_id(&self) -> Result<String, ScheduleError> {
+        match self {
+            Self::PublicV1(source) => Ok(source
+                .batch
+                .as_ref()
+                .map_or_else(|| source.event.id.clone(), |batch| batch.id.clone())),
+            Self::InternalV2(_) => Ok(self.event()?.id),
+            Self::RerunV3(source) => Ok(source.schedule.identity.run_id.clone()),
+        }
+    }
+    pub fn original_run_id(&self) -> Option<&str> {
+        self.rerun()
+            .map(|source| source.rerun.original_run_id.as_str())
+    }
+    pub fn batch_id(&self) -> Option<&str> {
+        match self {
+            Self::PublicV1(source) => source.batch.as_ref().map(|batch| batch.id.as_str()),
+            Self::InternalV2(_) | Self::RerunV3(_) => None,
         }
     }
     pub fn event(&self) -> Result<ScheduleEvent, ScheduleError> {
@@ -282,6 +345,7 @@ impl ScheduleSource {
                     meta: None,
                 })
             }
+            Self::RerunV3(s) => Ok(s.schedule.event.clone()),
         }
     }
     fn view(&self) -> Result<SourceView<'_>, ScheduleError> {
@@ -294,21 +358,83 @@ impl ScheduleSource {
             batch: match self {
                 Self::PublicV1(s) => s.batch.as_ref(),
                 Self::InternalV2(_) => None,
+                Self::RerunV3(_) => None,
             },
             received_at_ms: self.received_at_ms(),
             scheduled_at_ms: self.scheduled_at_ms(),
+            idempotency_event_id: self
+                .rerun()
+                .map(|source| source.schedule.identity.run_id.as_str()),
         })
     }
     fn witness_version(&self) -> u32 {
-        if self.internal().is_some() { 2 } else { 1 }
+        if self.rerun().is_some() {
+            3
+        } else if self.internal().is_some() {
+            2
+        } else {
+            1
+        }
     }
     fn witness_limit(&self) -> usize {
-        if self.internal().is_some() {
+        if self.internal().is_some() || self.rerun().is_some() {
             crate::terminal::MAX_INTERNAL_WITNESS_BYTES
         } else {
             MAX_WITNESS_BYTES
         }
     }
+}
+
+impl ScheduleSourceRerunV3 {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScheduleError> {
+        if bytes.len() > crate::terminal::MAX_INTERNAL_SOURCE_BYTES {
+            return Err(ScheduleError::InvalidSource);
+        }
+        let source: Self = serde_json::from_slice(bytes).map_err(invalid)?;
+        source.validate()?;
+        if source.to_bytes()?.as_slice() != bytes {
+            return Err(ScheduleError::InvalidSource);
+        }
+        Ok(source)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(invalid)?;
+        if bytes.len() > crate::terminal::MAX_INTERNAL_SOURCE_BYTES {
+            return Err(ScheduleError::InvalidSource);
+        }
+        Ok(bytes)
+    }
+
+    fn validate(&self) -> Result<(), ScheduleError> {
+        let provenance = &self.rerun;
+        if self.v != 3
+            || self.schedule.v != 1
+            || self.schedule.batch.is_some()
+            || self.schedule.identity.run_id == provenance.source_run_id
+            || enqueue::ulid_time(&provenance.source_run_id).is_none()
+            || enqueue::ulid_time(&provenance.original_run_id).is_none()
+            || provenance.parent_outbox_id <= 0
+            || provenance.parent_outbox_id > MAX_MS
+            || !sha256_hex(&provenance.parent_source_sha256)
+            || provenance
+                .parent_schedule_sha256
+                .as_deref()
+                .is_some_and(|digest| !sha256_hex(digest))
+            || self.schedule.validate().is_err()
+        {
+            return Err(ScheduleError::InvalidSource);
+        }
+        Ok(())
+    }
+}
+
+fn sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 struct SourceView<'a> {
     identity: &'a RunIdentity,
@@ -318,6 +444,7 @@ struct SourceView<'a> {
     batch: Option<&'a ScheduleBatch>,
     received_at_ms: i64,
     scheduled_at_ms: i64,
+    idempotency_event_id: Option<&'a str>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleError {
@@ -542,6 +669,7 @@ impl ScheduleSourceV1 {
             batch: self.batch.as_ref(),
             received_at_ms: self.received_at_ms,
             scheduled_at_ms: self.scheduled_at_ms,
+            idempotency_event_id: None,
         }
         .context(run_span, trace)
     }
@@ -555,6 +683,7 @@ impl ScheduleSourceV1 {
             batch: self.batch.as_ref(),
             received_at_ms: self.received_at_ms,
             scheduled_at_ms: self.scheduled_at_ms,
+            idempotency_event_id: None,
         }
         .events()
     }
@@ -569,7 +698,10 @@ impl SourceView<'_> {
             "{}-{}",
             enqueue::hash_id(&self.identity.function_id),
             // Go: a batch's key is `<function>-<batch ID>`.
-            enqueue::hash_id(self.batch.map_or(self.event.id.as_str(), |b| b.id.as_str()))
+            enqueue::hash_id(self.idempotency_event_id.unwrap_or_else(|| {
+                self.batch
+                    .map_or(self.event.id.as_str(), |batch| batch.id.as_str())
+            }))
         )
     }
     // Same encoder for admission and effects: Go event-map keys are escaped
@@ -848,10 +980,13 @@ fn build(
             identity: id,
             event_id: source.internal_event_id,
             event_ids: &queue_event_ids,
+            original_run_id: original.original_run_id(),
             effective_event_id: if include_batch_event_ids {
-                source
-                    .batch
-                    .map_or(source.event.id.as_str(), |batch| batch.id.as_str())
+                source.idempotency_event_id.unwrap_or_else(|| {
+                    source
+                        .batch
+                        .map_or(source.event.id.as_str(), |batch| batch.id.as_str())
+                })
             } else {
                 // Old prepared witnesses used the external first event ID for
                 // both their queue identity and first-run idempotency hash.
@@ -869,7 +1004,7 @@ fn build(
     .map_err(invalid)?;
     let events = source.events()?;
     let cstr = |s: &str| Cj::string(s);
-    let ident = Cj::object(vec![
+    let mut ident_fields = vec![
         ("runID", cstr(&id.run_id)),
         ("wID", cstr(&id.function_id)),
         ("wv", Cj::Integer(source.function.version.into())),
@@ -887,8 +1022,12 @@ fn build(
         ("aID", cstr(&id.account_id)),
         ("wsID", cstr(&id.env_id)),
         ("appID", cstr(&id.app_id)),
-        ("pf", Cj::Integer(source.function.priority())),
-    ]);
+    ];
+    if let Some(original_run_id) = original.original_run_id() {
+        ident_fields.push(("oRunID", cstr(original_run_id)));
+    }
+    ident_fields.push(("pf", Cj::Integer(source.function.priority())));
+    let ident = Cj::object(ident_fields);
     let ctx = source.context(&g.run_span, &g.trace)?;
     let metadata: BTreeMap<String, String> = BTreeMap::from([
         ("id".into(), ident.encode()),
@@ -1299,6 +1438,7 @@ mod batch_event_id_tests {
             old_item["data"]["identifier"]["eventIDs"],
             serde_json::json!(["01HF7YAT000000000000000002"])
         );
+        assert!(old_item["data"]["identifier"].get("oRunID").is_none());
         assert!(PreparedScheduleV1::from_bytes(old.as_bytes(), old.digest()).is_ok());
 
         let current = build(&source, generated, true).unwrap();
@@ -1327,5 +1467,162 @@ mod batch_event_id_tests {
             parts[1],
             crate::trace::run_trace_id(&source.identity().run_id).unwrap()
         );
+    }
+
+    #[test]
+    fn rerun_v3_binds_parent_chain_and_uses_new_run_id_for_queue_identity() {
+        let parent = ScheduleSourceV1 {
+            v: 1,
+            identity: RunIdentity {
+                run_id: "01HF7YAT000000000000000001".into(),
+                function_id: "10000000-0000-4000-8000-000000000001".into(),
+                account_id: "10000000-0000-4000-8000-000000000002".into(),
+                env_id: "10000000-0000-4000-8000-000000000003".into(),
+                app_id: "10000000-0000-4000-8000-000000000004".into(),
+            },
+            internal_event_id: "01HF7YAT000000000000000002".into(),
+            function: ScheduleFunction {
+                version: 1,
+                name: "rerun test".into(),
+                slug: "rerun-test".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://localhost:3000/serve".into(),
+                retries: 1,
+                priority_factor: None,
+            },
+            event: ScheduleEvent {
+                id: "event-original".into(),
+                name: "test/rerun".into(),
+                data: serde_json::json!({"value": 7}),
+                ts: 1_700_000_000_000,
+                v: None,
+                user: serde_json::json!({}),
+                meta: None,
+            },
+            constraints: None,
+            received_at_ms: 1_700_000_000_000,
+            scheduled_at_ms: 1_700_000_000_100,
+            batch: None,
+        };
+        let parent_bytes = parent.to_bytes().unwrap();
+        let rerun = ScheduleSource::RerunV3(ScheduleSourceRerunV3 {
+            v: 3,
+            schedule: ScheduleSourceV1 {
+                identity: RunIdentity {
+                    run_id: "01HF7YAT000000000000000005".into(),
+                    ..parent.identity.clone()
+                },
+                ..parent.clone()
+            },
+            rerun: RerunProvenanceV1 {
+                source_run_id: parent.identity.run_id.clone(),
+                original_run_id: parent.identity.run_id,
+                parent_outbox_id: 47,
+                parent_source_sha256: sha(&parent_bytes),
+                parent_schedule_sha256: Some("f".repeat(64)),
+            },
+        });
+        let bytes = rerun.to_bytes().unwrap();
+        let decoded = ScheduleSource::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.to_bytes().unwrap(), bytes);
+        assert_eq!(decoded.witness_version(), 3);
+        assert_eq!(
+            decoded.original_run_id(),
+            Some("01HF7YAT000000000000000001")
+        );
+        assert_eq!(
+            decoded.effective_event_id().unwrap(),
+            "01HF7YAT000000000000000005"
+        );
+
+        let prepared = prepare_source(&decoded, 1_700_000_000_200).unwrap();
+        let item: serde_json::Value = serde_json::from_str(prepared.queue_item()).unwrap();
+        assert_eq!(
+            item["data"]["identifier"]["oRunID"],
+            "01HF7YAT000000000000000001"
+        );
+        assert!(item["data"]["identifier"].get("key").is_none());
+        let run_identifier: serde_json::Value =
+            serde_json::from_str(&prepared.metadata()["id"]).unwrap();
+        assert_eq!(
+            run_identifier["key"],
+            format!(
+                "{}-{}",
+                enqueue::hash_id(&parent.identity.function_id),
+                enqueue::hash_id("01HF7YAT000000000000000005")
+            )
+        );
+        assert_eq!(prepared.witness.v, 3);
+        assert!(PreparedScheduleV1::from_bytes(prepared.as_bytes(), prepared.digest()).is_ok());
+    }
+
+    #[test]
+    fn rerun_v3_rejects_malformed_or_ambiguous_provenance() {
+        let parent = ScheduleSourceV1 {
+            v: 1,
+            identity: RunIdentity {
+                run_id: "01HF7YAT000000000000000001".into(),
+                function_id: "10000000-0000-4000-8000-000000000001".into(),
+                account_id: "10000000-0000-4000-8000-000000000002".into(),
+                env_id: "10000000-0000-4000-8000-000000000003".into(),
+                app_id: "10000000-0000-4000-8000-000000000004".into(),
+            },
+            internal_event_id: "01HF7YAT000000000000000002".into(),
+            function: ScheduleFunction {
+                version: 1,
+                name: "rerun test".into(),
+                slug: "rerun-test".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://localhost:3000/serve".into(),
+                retries: 1,
+                priority_factor: None,
+            },
+            event: ScheduleEvent {
+                id: "event-original".into(),
+                name: "test/rerun".into(),
+                data: serde_json::json!({"value": 7}),
+                ts: 1_700_000_000_000,
+                v: None,
+                user: serde_json::json!({}),
+                meta: None,
+            },
+            constraints: None,
+            received_at_ms: 1_700_000_000_000,
+            scheduled_at_ms: 1_700_000_000_100,
+            batch: None,
+        };
+        let valid = ScheduleSourceRerunV3 {
+            v: 3,
+            schedule: ScheduleSourceV1 {
+                identity: RunIdentity {
+                    run_id: "01HF7YAT000000000000000005".into(),
+                    ..parent.identity.clone()
+                },
+                ..parent.clone()
+            },
+            rerun: RerunProvenanceV1 {
+                source_run_id: parent.identity.run_id.clone(),
+                original_run_id: parent.identity.run_id,
+                parent_outbox_id: 47,
+                parent_source_sha256: "a".repeat(64),
+                parent_schedule_sha256: None,
+            },
+        };
+        let mut same_run = valid.clone();
+        same_run.schedule.identity.run_id = same_run.rerun.source_run_id.clone();
+        assert_eq!(same_run.to_bytes(), Err(ScheduleError::InvalidSource));
+
+        let mut bad_digest = valid.clone();
+        bad_digest.rerun.parent_source_sha256 = "z".repeat(64);
+        assert_eq!(bad_digest.to_bytes(), Err(ScheduleError::InvalidSource));
+
+        let mut batch = valid.clone();
+        batch.schedule.batch = Some(ScheduleBatch {
+            id: "01HF7YAT000000000000000003".into(),
+            events: Vec::new(),
+        });
+        assert_eq!(batch.to_bytes(), Err(ScheduleError::InvalidSource));
     }
 }

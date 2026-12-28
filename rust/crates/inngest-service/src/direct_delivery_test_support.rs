@@ -7,7 +7,10 @@ use native_step_state::{
     pause_store::{Pause, PauseIdentifier, PauseKeys, PauseStore},
     queue_store::{QueueKeys, QueueStore},
     run_state::{CreateState, Identifier, RunStateKeys, RunStateStore},
-    schedule::{ScheduleEvent, ScheduleFunction, ScheduleSourceV1},
+    schedule::{
+        RerunProvenanceV1, ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceRerunV3,
+        ScheduleSourceV1,
+    },
 };
 use redis::aio::MultiplexedConnection;
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
@@ -114,6 +117,14 @@ pub struct Fixture {
 
 impl Fixture {
     pub async fn new() -> Self {
+        Self::new_with_rerun_source(false).await
+    }
+
+    pub async fn new_rerun_v3() -> Self {
+        Self::new_with_rerun_source(true).await
+    }
+
+    async fn new_with_rerun_source(rerun_v3: bool) -> Self {
         let valkey = Valkey::start().await;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -126,7 +137,7 @@ impl Fixture {
         let run_id = Ulid::from_parts((now_ms - 1000) as u64, 0).to_string();
         let event_internal_id = Ulid::from_parts(now_ms as u64, 0).to_bytes();
         let event_id = Ulid::from_bytes(event_internal_id).to_string();
-        let source = ScheduleSourceV1 {
+        let schedule = ScheduleSourceV1 {
             v: 1,
             identity: RunIdentity {
                 run_id: run_id.clone(),
@@ -159,6 +170,23 @@ impl Fixture {
             received_at_ms: now_ms,
             scheduled_at_ms: now_ms.saturating_add(1),
             batch: None,
+        };
+        let source = if rerun_v3 {
+            let parent_run_id =
+                Ulid::from_parts(now_ms.saturating_sub(2_000) as u64, 0).to_string();
+            ScheduleSource::RerunV3(ScheduleSourceRerunV3 {
+                v: 3,
+                schedule,
+                rerun: RerunProvenanceV1 {
+                    source_run_id: parent_run_id.clone(),
+                    original_run_id: parent_run_id,
+                    parent_outbox_id: 1,
+                    parent_source_sha256: "a".repeat(64),
+                    parent_schedule_sha256: Some("b".repeat(64)),
+                },
+            })
+        } else {
+            ScheduleSource::PublicV1(schedule)
         };
         sqlx::query(
             "INSERT INTO functions (id, app_id, name, slug, config)

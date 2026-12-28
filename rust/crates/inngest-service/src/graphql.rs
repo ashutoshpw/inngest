@@ -261,6 +261,34 @@ impl MutationRoot {
         }
     }
 
+    #[graphql(name = "rerun")]
+    async fn rerun(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "runID")] run_id: GraphqlUlid,
+        from_step: Option<RerunFromStepInput>,
+        #[graphql(name = "debugSessionID")] debug_session_id: Option<GraphqlUlid>,
+        #[graphql(name = "debugRunID")] debug_run_id: Option<GraphqlUlid>,
+    ) -> async_graphql::Result<GraphqlUlid> {
+        let runtime = ctx.data::<GraphqlRuntimeContext>()?;
+        if !runtime.direct_mode {
+            return Err(Error::new("rerun is only supported for direct-worker runs"));
+        }
+        if let Some(RerunFromStepInput { step_id, input }) = from_step {
+            let _ = (step_id, input);
+            return Err(Error::new("rerun fromStep is not supported yet"));
+        }
+        if debug_session_id.is_some() || debug_run_id.is_some() {
+            return Err(Error::new("debug rerun IDs are not supported yet"));
+        }
+        let run_id = Ulid::from_string(&run_id.0)
+            .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
+        let new_run_id = crate::rerun::schedule(ctx.data::<SqlitePool>()?, &run_id.to_string())
+            .await
+            .map_err(|error| Error::new(error.message.into_owned()))?;
+        Ok(GraphqlUlid(new_run_id))
+    }
+
     #[graphql(name = "updateApp")]
     async fn update_app(
         &self,
@@ -319,6 +347,14 @@ struct CreateAppInput {
 struct UpdateAppInput {
     id: String,
     url: String,
+}
+
+#[derive(InputObject)]
+#[graphql(name = "RerunFromStepInput")]
+struct RerunFromStepInput {
+    #[graphql(name = "stepID")]
+    step_id: String,
+    input: Option<GraphqlBytes>,
 }
 
 #[Object(name = "Query")]
@@ -5712,6 +5748,7 @@ mod tests {
                     "createApp",
                     "invokeFunction",
                     "cancelRun",
+                    "rerun",
                     "updateApp",
                     "deleteApp",
                     "deleteAppByName",
@@ -5748,6 +5785,7 @@ mod tests {
             ),
             ("enum", "AppMethod", &["SERVE", "CONNECT", "API"][..]),
             ("input", "CreateAppInput", &["url"][..]),
+            ("input", "RerunFromStepInput", &["stepID", "input"][..]),
             ("input", "AppsFilterV1", &["method"][..]),
             (
                 "input",

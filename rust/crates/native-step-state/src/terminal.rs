@@ -178,6 +178,8 @@ struct Identifier {
     env_id: String,
     #[serde(rename = "appID")]
     app_id: String,
+    #[serde(rename = "oRunID", default)]
+    original_run_id: Option<String>,
     pf: i64,
 }
 impl TerminalBinding {
@@ -195,55 +197,89 @@ impl TerminalBinding {
         }
         let v: Value = serde_json::from_str(&facts.source_payload)
             .map_err(|_| TerminalError::InvalidSource)?;
-        let (identity, internal, function, event, scheduled_at_ms, batch_id, expected_event_ids) =
-            match v.get("v").and_then(Value::as_u64) {
-                Some(1) => {
-                    let s = ScheduleSourceV1::from_bytes(facts.source_payload.as_bytes())
-                        .map_err(|_| TerminalError::InvalidSource)?;
-                    if s.to_bytes().map_err(|_| TerminalError::InvalidSource)?
-                        != facts.source_payload.as_bytes()
-                    {
-                        return Err(TerminalError::NonCanonical);
-                    }
-                    let e = ProjectionEventV1::from_json(
-                        &serde_json::to_string(&s.event)
-                            .map_err(|_| TerminalError::InvalidSource)?,
-                    )?;
-                    (
-                        s.identity,
-                        s.internal_event_id.clone(),
-                        s.function,
-                        e,
-                        s.scheduled_at_ms,
-                        s.batch.as_ref().map(|batch| batch.id.clone()),
-                        crate::schedule::source_internal_event_ids(
-                            &s.internal_event_id,
-                            s.batch.as_ref(),
-                        ),
-                    )
+        let (
+            identity,
+            internal,
+            function,
+            event,
+            scheduled_at_ms,
+            expected_event_ids,
+            original_run_id,
+            effective_event_id,
+        ) = match v.get("v").and_then(Value::as_u64) {
+            Some(1) => {
+                let s = ScheduleSourceV1::from_bytes(facts.source_payload.as_bytes())
+                    .map_err(|_| TerminalError::InvalidSource)?;
+                if s.to_bytes().map_err(|_| TerminalError::InvalidSource)?
+                    != facts.source_payload.as_bytes()
+                {
+                    return Err(TerminalError::NonCanonical);
                 }
-                Some(2) => {
-                    let s = InternalSourceV2::from_bytes(
-                        facts.source_payload.as_bytes(),
-                        &facts.source_sha256,
-                    )?;
-                    let e = ProjectionEventV1::from_json(&s.event_json)?;
-                    (
-                        s.identity,
-                        s.internal_event_id.clone(),
-                        s.function,
-                        e,
-                        s.scheduled_at_ms,
-                        None,
-                        vec![s.internal_event_id.clone()],
-                    )
-                }
-                _ => return Err(TerminalError::InvalidSource),
-            };
+                let e = ProjectionEventV1::from_json(
+                    &serde_json::to_string(&s.event).map_err(|_| TerminalError::InvalidSource)?,
+                )?;
+                (
+                    s.identity,
+                    s.internal_event_id.clone(),
+                    s.function,
+                    e,
+                    s.scheduled_at_ms,
+                    crate::schedule::source_internal_event_ids(
+                        &s.internal_event_id,
+                        s.batch.as_ref(),
+                    ),
+                    None,
+                    s.batch
+                        .as_ref()
+                        .map_or_else(|| s.event.id.clone(), |batch| batch.id.clone()),
+                )
+            }
+            Some(2) => {
+                let s = InternalSourceV2::from_bytes(
+                    facts.source_payload.as_bytes(),
+                    &facts.source_sha256,
+                )?;
+                let e = ProjectionEventV1::from_json(&s.event_json)?;
+                let effective_event_id = e.id.clone();
+                (
+                    s.identity,
+                    s.internal_event_id.clone(),
+                    s.function,
+                    e,
+                    s.scheduled_at_ms,
+                    vec![s.internal_event_id.clone()],
+                    None,
+                    effective_event_id,
+                )
+            }
+            Some(3) => {
+                let s = crate::schedule::ScheduleSourceRerunV3::from_bytes(
+                    facts.source_payload.as_bytes(),
+                )
+                .map_err(|_| TerminalError::InvalidSource)?;
+                let schedule = s.schedule;
+                let e = ProjectionEventV1::from_json(
+                    &serde_json::to_string(&schedule.event)
+                        .map_err(|_| TerminalError::InvalidSource)?,
+                )?;
+                let effective_event_id = schedule.identity.run_id.clone();
+                (
+                    schedule.identity,
+                    schedule.internal_event_id.clone(),
+                    schedule.function,
+                    e,
+                    schedule.scheduled_at_ms,
+                    vec![schedule.internal_event_id],
+                    Some(s.rerun.original_run_id),
+                    effective_event_id,
+                )
+            }
+            _ => return Err(TerminalError::InvalidSource),
+        };
         if operation::run_bytes(&identity.run_id) != Some(facts.run_id) {
             return Err(TerminalError::InvalidSource);
         }
-        let id: Identifier = serde_json::from_str(&metadata_identifier)
+        let id = serde_json::from_str::<Identifier>(&metadata_identifier)
             .map_err(|_| TerminalError::InvalidIdentity)?;
         let legacy_single_event_ids = vec![internal.clone()];
         if id.run_id != identity.run_id
@@ -257,13 +293,13 @@ impl TerminalBinding {
             || id.account_id != identity.account_id
             || id.env_id != identity.env_id
             || id.app_id != identity.app_id
+            || id.original_run_id != original_run_id
             || id.pf != function.priority()
             || id.key
                 != format!(
                     "{}-{}",
                     crate::enqueue::hash_id(&identity.function_id),
-                    // A batched run's key is its batch's.
-                    crate::enqueue::hash_id(batch_id.as_deref().unwrap_or(&event.id))
+                    crate::enqueue::hash_id(&effective_event_id)
                 )
         {
             return Err(TerminalError::InvalidIdentity);

@@ -8,11 +8,12 @@ use native_step_state::{
     queue_store::{QueueKeys, QueueStore},
     run_state::{CreateState, Created, Identifier, RunStateKeys, RunStateStore},
     schedule::{
-        PreparedScheduleV1, ScheduleBatch, ScheduleBatchEvent, ScheduleClient, ScheduleEvent,
-        ScheduleSource, ScheduleSourceV1,
+        PreparedScheduleV1, RerunProvenanceV1, ScheduleBatch, ScheduleBatchEvent, ScheduleClient,
+        ScheduleEvent, ScheduleSource, ScheduleSourceRerunV3, ScheduleSourceV1,
     },
 };
 use serde_json::{Value, value::RawValue};
+use sha2::{Digest, Sha256};
 use support::{Database, Store};
 
 fn direct_inputs(source: &ScheduleSourceV1, witness: &PreparedScheduleV1) -> CreateState {
@@ -606,4 +607,208 @@ async fn direct_schedule_preserves_preexisting_unprogressed_state_on_foreign_que
         inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
     );
     assert!(state.exists(&source.identity.run_id).await.unwrap());
+}
+
+#[tokio::test]
+async fn consumed_cancel_batch_terminalizes_before_ordered_normal_schedule_claim() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let cancelled_id = db.seed(&store, "direct-cancel-batch").await;
+    let cancelled_source = source_for(&db, cancelled_id).await;
+    sqlx::query("UPDATE native_run_owners SET owner = 'direct' WHERE outbox_id = ?")
+        .bind(cancelled_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO native_pauses
+           (run_id, step_id, function_id, account_id, event_name, trigger_event,
+            created_at_ms, expires_at_ms, state, opcode, cancel)
+         VALUES (?, 'cancel:0', ?, ?, NULL, '{}', ?, ?, 'consumed', 'WaitForEvent', 1)",
+    )
+    .bind(&cancelled_source.identity.run_id)
+    .bind(&cancelled_source.identity.function_id)
+    .bind(&cancelled_source.identity.account_id)
+    .bind(cancelled_source.scheduled_at_ms)
+    .bind(cancelled_source.scheduled_at_ms + 60_000)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO functions (id, app_id, name, slug, config)
+         VALUES (?, ?, 'dispatch', 'dispatch', '{}')",
+    )
+    .bind(&cancelled_source.identity.function_id)
+    .bind(&cancelled_source.identity.app_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let normal_id = db.seed(&store, "unrelated").await;
+    let normal_source = source_for(&db, normal_id).await;
+
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+
+    assert_eq!(
+        consumer.dispatch_cancelled_batch().await.unwrap(),
+        vec![
+            inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
+                outbox_id: cancelled_id,
+            }
+        ]
+    );
+    let terminal: String =
+        sqlx::query_scalar("SELECT status FROM function_finishes WHERE run_id = ?")
+            .bind(support::ulid(&cancelled_source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(terminal, "Cancelled");
+    assert!(
+        !state
+            .exists(&cancelled_source.identity.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        queue
+            .run_jobs(
+                &cancelled_source.identity.run_id,
+                &cancelled_source.identity.env_id
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
+            outbox_id: normal_id,
+        }
+    );
+    assert!(state.exists(&normal_source.identity.run_id).await.unwrap());
+}
+
+#[tokio::test]
+async fn direct_schedule_rejects_rerun_with_changed_parent_before_native_effects() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let parent_id = db.seed(&store, "rerun-parent").await;
+    let parent = source_for(&db, parent_id).await;
+    let parent_payload: String =
+        sqlx::query_scalar("SELECT payload FROM native_outbox WHERE id = ?")
+            .bind(parent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let mut parent_source_sha256 = format!("{:x}", Sha256::digest(parent_payload.as_bytes()));
+    let mut digest_bytes = parent_source_sha256.into_bytes();
+    digest_bytes[0] = if digest_bytes[0] == b'0' { b'1' } else { b'0' };
+    parent_source_sha256 = String::from_utf8(digest_bytes).unwrap();
+    sqlx::query("UPDATE native_run_owners SET owner = 'direct' WHERE outbox_id = ?")
+        .bind(parent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE native_outbox SET available_at = '2100-01-01' WHERE id = ?")
+        .bind(parent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let child_run_id = "01JQDAE4RQF8MBCR55T5AK4KXW";
+    let mut child_schedule = parent.clone();
+    child_schedule.identity.run_id = child_run_id.into();
+    let child = ScheduleSource::RerunV3(ScheduleSourceRerunV3 {
+        v: 3,
+        schedule: child_schedule,
+        rerun: RerunProvenanceV1 {
+            source_run_id: parent.identity.run_id.clone(),
+            original_run_id: parent.identity.run_id.clone(),
+            parent_outbox_id: parent_id,
+            // Keep the digest syntactically valid but bind it to different
+            // source bytes, so dispatch must reject the parent chain.
+            parent_source_sha256,
+            parent_schedule_sha256: None,
+        },
+    });
+    let child_payload = String::from_utf8(child.to_bytes().unwrap()).unwrap();
+    let child_run = support::ulid(child_run_id);
+    let parent_run = support::ulid(&parent.identity.run_id);
+    let event_id = support::ulid(&parent.internal_event_id);
+    sqlx::query(
+        "INSERT INTO function_runs
+         (run_id, function_id, function_version, trigger_type, event_id,
+          original_run_id, workspace_id)
+         VALUES (?, ?, ?, 'event', ?, ?, ?)",
+    )
+    .bind(child_run.as_slice())
+    .bind(&parent.identity.function_id)
+    .bind(i64::from(parent.function.version))
+    .bind(event_id.as_slice())
+    .bind(parent_run.as_slice())
+    .bind(&parent.identity.env_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_run_status(run_id, function_id, event_internal_id, status)
+         VALUES (?, ?, ?, 'queued')",
+    )
+    .bind(child_run.as_slice())
+    .bind(&parent.identity.function_id)
+    .bind(event_id.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let child_outbox_id = sqlx::query(
+        "INSERT INTO native_outbox(account_id, workspace_id, dedupe_key, kind, payload)
+         VALUES (?, ?, ?, 'schedule_run', ?)",
+    )
+    .bind(&parent.identity.account_id)
+    .bind(&parent.identity.env_id)
+    .bind(format!("schedule:{child_run_id}"))
+    .bind(child_payload)
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+
+    assert!(matches!(
+        consumer.dispatch_next().await,
+        Err(inngest_service::schedule_dispatch::direct::DirectScheduleError::Invariant)
+    ));
+    assert!(matches!(
+        state.load_state(child_run_id).await,
+        Err(native_step_state::run_state::RunStateError::RunNotFound)
+    ));
+    assert!(
+        queue
+            .run_jobs(child_run_id, &parent.identity.env_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (halt, outcome): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT recovery_halt, outcome FROM native_outbox WHERE id = ?")
+            .bind(child_outbox_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(halt.as_deref(), Some("rerun_parent_binding_mismatch"));
+    assert_eq!(outcome, None);
 }

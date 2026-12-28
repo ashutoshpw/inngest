@@ -273,15 +273,15 @@ impl DirectSignalDelivery {
                    AND n.blocked_reason IS NULL AND fr.workspace_id = ?
                    AND json_valid(o.payload)
                    AND CASE WHEN json_valid(o.payload)
-                            THEN json_extract(o.payload, '$.identity.runId') END = ro.run_id
+                            THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.runId') WHEN 2 THEN json_extract(o.payload, '$.identity.runId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.runId') END END = ro.run_id
                    AND CASE WHEN json_valid(o.payload)
-                            THEN json_extract(o.payload, '$.identity.functionId') END = n.function_id
+                            THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.functionId') WHEN 2 THEN json_extract(o.payload, '$.identity.functionId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.functionId') END END = n.function_id
                    AND CASE WHEN json_valid(o.payload)
-                            THEN json_extract(o.payload, '$.identity.accountId') END = o.account_id
+                            THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.accountId') WHEN 2 THEN json_extract(o.payload, '$.identity.accountId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.accountId') END END = o.account_id
                    AND CASE WHEN json_valid(o.payload)
-                            THEN json_extract(o.payload, '$.identity.envId') END = o.workspace_id
+                            THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.envId') WHEN 2 THEN json_extract(o.payload, '$.identity.envId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.envId') END END = o.workspace_id
                    AND CASE WHEN json_valid(o.payload)
-                            THEN json_extract(o.payload, '$.identity.appId') END = f.app_id
+                            THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.appId') WHEN 2 THEN json_extract(o.payload, '$.identity.appId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.appId') END END = f.app_id
                    AND NOT EXISTS (SELECT 1 FROM native_finalizations t WHERE t.run_id = n.run_id)
                    AND NOT EXISTS (SELECT 1 FROM function_finishes f WHERE f.run_id = n.run_id)
              )",
@@ -728,7 +728,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_signal_resume_before_lost_ack_replays_saved_receipt_once() {
-        let fixture = test_support::Fixture::new().await;
+        let fixture = test_support::Fixture::new_rerun_v3().await;
         let signal_id = "direct/test.signal";
         let pause = fixture.add_signal_pause("signal-pause", signal_id).await;
         let large = "x".repeat(70_000);

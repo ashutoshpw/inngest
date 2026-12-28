@@ -4,7 +4,10 @@ use base64::{
 };
 use native_step_state::{
     RunIdentity,
-    schedule::{ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceV1},
+    schedule::{
+        RerunProvenanceV1, ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceRerunV3,
+        ScheduleSourceV1,
+    },
 };
 use serde::Serialize;
 use serde_json::{Map, Number, Value, json};
@@ -609,6 +612,13 @@ enum RunOrigin<'a> {
     /// A batch that started (Go RetrieveAndScheduleBatch: PreventRateLimit and
     /// a `<function>-<batch ID>` idempotency key instead of the event ID's).
     Batch(&'a BatchRun),
+    /// An explicit rerun of an existing function run.
+    Rerun(&'a RerunRun),
+}
+
+struct RerunRun {
+    provenance: RerunProvenanceV1,
+    run_id: [u8; 16],
 }
 
 #[derive(Clone, Copy)]
@@ -625,9 +635,19 @@ struct ScheduleOutcome {
 }
 
 impl RunOrigin<'_> {
-    /// Go PreventRateLimit (and PreventDebounce): the run was already admitted.
-    fn skips_flow_control(&self) -> bool {
+    /// Go PreventRateLimit: the user explicitly asked to rerun this event.
+    fn skips_rate_limit(&self) -> bool {
+        matches!(self, Self::Debounced | Self::Batch(_) | Self::Rerun(_))
+    }
+
+    /// Go PreventDebounce: only a previously-fired debounce and a started
+    /// batch bypass the current debounce configuration.
+    fn skips_debounce(&self) -> bool {
         matches!(self, Self::Debounced | Self::Batch(_))
+    }
+
+    fn skips_event_dedupe(&self) -> bool {
+        matches!(self, Self::Batch(_) | Self::Rerun(_))
     }
 }
 
@@ -726,6 +746,14 @@ fn schedule_payload(
             _ => None,
         },
     };
+    let source = match origin {
+        RunOrigin::Rerun(rerun) => ScheduleSource::RerunV3(ScheduleSourceRerunV3 {
+            v: 3,
+            schedule: source,
+            rerun: rerun.provenance.clone(),
+        }),
+        _ => ScheduleSource::PublicV1(source),
+    };
     String::from_utf8(source.to_bytes().map_err(|_| {
         error(
             501,
@@ -773,7 +801,10 @@ async fn schedule_runs(
             );
             continue;
         }
-        let run_id = random_ulid(schedule_now_ms)?;
+        let run_id = match origin {
+            RunOrigin::Rerun(rerun) => rerun.run_id,
+            _ => random_ulid(schedule_now_ms)?,
+        };
         let run_id_text = ulid_string(&run_id);
         // Admit before any flow control holds the event: a debounce is deleted
         // when it fires, so it must not hold an event no run can start with.
@@ -790,10 +821,11 @@ async fn schedule_runs(
         // updates its debounce (after the rate limit, which judges every
         // event). The run is scheduled when the debounce fires (`debounced`:
         // Go PreventDebounce and PreventRateLimit).
-        if !origin.skips_flow_control()
+        if !origin.skips_debounce()
             && let Some(debounce) = &schedule.debounce
         {
-            if let Some(rate_limit) = &schedule.rate_limit
+            if !origin.skips_rate_limit()
+                && let Some(rate_limit) = &schedule.rate_limit
                 && !crate::flow::rate_limit_admits(
                     &mut *transaction,
                     &schedule.function_id,
@@ -823,7 +855,7 @@ async fn schedule_runs(
         // the unique key then mirrors Go's function-scoped 24-hour idempotency.
         // A batch's events were not judged by the event-ID key; the batch is
         // the unit (its ID is the run's idempotency key).
-        let claimed = if matches!(origin, RunOrigin::Batch(_)) {
+        let claimed = if origin.skips_event_dedupe() {
             1
         } else {
             sqlx::query(
@@ -853,7 +885,7 @@ async fn schedule_runs(
         }
         // Go executor.schedule: a rate-limited event starts no run. The
         // dedupe row is released so a later send of the event is judged anew.
-        if !origin.skips_flow_control()
+        if !origin.skips_rate_limit()
             && let Some(rate_limit) = &schedule.rate_limit
             && !crate::flow::rate_limit_admits(
                 &mut *transaction,
@@ -865,8 +897,14 @@ async fn schedule_runs(
             .await
             .map_err(|_| error(500, "could not check the function rate limit"))?
         {
-            release_function_event_key(&mut *transaction, &schedule.function_id, function_event_id)
+            if !origin.skips_event_dedupe() {
+                release_function_event_key(
+                    &mut *transaction,
+                    &schedule.function_id,
+                    function_event_id,
+                )
                 .await?;
+            }
             rate_limited = true;
             continue;
         }
@@ -887,8 +925,14 @@ async fn schedule_runs(
             .map_err(|_| error(500, "could not check the function singleton"))?
                 == crate::singleton::Admission::Skip
         {
-            release_function_event_key(&mut *transaction, &schedule.function_id, function_event_id)
+            if !origin.skips_event_dedupe() {
+                release_function_event_key(
+                    &mut *transaction,
+                    &schedule.function_id,
+                    function_event_id,
+                )
                 .await?;
+            }
             continue;
         }
         let batch_id = match origin {
@@ -900,16 +944,26 @@ async fn schedule_runs(
             ),
             _ => None,
         };
+        let original_run_id = match origin {
+            RunOrigin::Rerun(rerun) => Some(
+                ulid::Ulid::from_string(&rerun.provenance.original_run_id)
+                    .expect("rerun source validates original run ULID")
+                    .to_bytes()
+                    .to_vec(),
+            ),
+            _ => None,
+        };
         sqlx::query(
             "INSERT INTO function_runs
-             (run_id, function_id, function_version, trigger_type, event_id, batch_id, workspace_id, cron)
-             VALUES (?, ?, ?, 'event', ?, ?, ?, ?)",
+             (run_id, function_id, function_version, trigger_type, event_id, batch_id, original_run_id, workspace_id, cron)
+             VALUES (?, ?, ?, 'event', ?, ?, ?, ?, ?)",
         )
         .bind(run_id.as_slice())
         .bind(&schedule.function_id)
         .bind(schedule.function_version)
         .bind(internal_id.as_slice())
         .bind(batch_id.as_deref())
+        .bind(original_run_id.as_deref())
         .bind(WORKSPACE_ID)
         .bind(match origin {
             RunOrigin::Cron(expression) => Some(expression),
@@ -1101,7 +1155,7 @@ pub(crate) async fn schedule_cron(
 }
 
 /// The `EventInput` of a stored `Event.Map()`.
-fn event_from_map(event: &Value, now_ms: i64) -> EventInput {
+pub(crate) fn event_from_map(event: &Value, now_ms: i64) -> EventInput {
     EventInput {
         external_id: event
             .get("id")
@@ -1156,6 +1210,45 @@ pub(crate) async fn schedule_debounced(
     )
     .await
     .map(|_| ())
+}
+
+/// Schedules one direct rerun after its caller has authenticated the retained
+/// parent source, event and owner inside the same immediate transaction.
+/// Function registration is resolved now, matching Go's rerun lookup; run and
+/// outbox persistence remain atomic with that validation transaction.
+pub(crate) async fn schedule_rerun(
+    transaction: &mut SqliteConnection,
+    function_id: &str,
+    internal_id: &[u8; 16],
+    event: &EventInput,
+    provenance: RerunProvenanceV1,
+    now_ms: i64,
+) -> Result<String, IntakeError> {
+    let schedule = match current_schedule(&mut *transaction, function_id)
+        .await
+        .map_err(|_| error(500, "could not read the active function registration"))?
+    {
+        None => return Err(error(404, "function is not actively registered")),
+        Some(Ok(schedule)) => schedule,
+        Some(Err(failed)) => return Err(failed),
+    };
+    let run_id = random_ulid(now_ms)?;
+    let run_id_text = ulid_string(&run_id);
+    let rerun = RerunRun { provenance, run_id };
+    schedule_runs(
+        transaction,
+        vec![schedule],
+        internal_id,
+        event,
+        ScheduleRunTiming {
+            now_ms,
+            schedule_now_ms: now_ms,
+            idempotency_now_ms: now_ms,
+            origin: RunOrigin::Rerun(&rerun),
+        },
+    )
+    .await?;
+    Ok(run_id_text)
 }
 
 /// Go `runner.handleEvent`: appends the event to the batch of each batching

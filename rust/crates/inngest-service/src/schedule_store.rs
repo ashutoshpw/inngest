@@ -9,6 +9,10 @@ use sqlx::{Connection, Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 pub const CLAIM_WINDOW_MS: i64 = 30_000;
+/// Bound the number of already-cancelled direct schedules claimed in one
+/// SQLite transaction. Normal schedules continue to use the ordered single
+/// claim path below.
+pub(crate) const DIRECT_CANCEL_CLAIM_BATCH: usize = 8;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -144,6 +148,147 @@ pub(crate) async fn claim_next_direct(
     sampled_valkey_time_ms: i64,
 ) -> Result<Option<Claim>, StoreError> {
     claim_next_kind(pool, sampled_valkey_time_ms, true, ClaimOwner::Direct).await
+}
+
+/// Claim only due direct-owned schedules with an exact, consumed cancellation
+/// pause bound to the outbox account and the schedule source identity. This
+/// lets terminal cancellation drain in a small parallel batch without moving
+/// ordinary schedules ahead of their existing ordered single-claim path.
+pub(crate) async fn claim_direct_cancelled_batch(
+    pool: &SqlitePool,
+    sampled_valkey_time_ms: i64,
+    limit: usize,
+) -> Result<Vec<Claim>, StoreError> {
+    validate_time(sampled_valkey_time_ms)?;
+    let limit = limit.min(DIRECT_CANCEL_CLAIM_BATCH);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = i64::try_from(limit).map_err(|_| StoreError::InvalidTime)?;
+    let mut connection = pool.acquire().await?;
+    let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+    let candidates: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT o.id, ro.run_id, ro.owner
+         FROM native_outbox o
+         JOIN native_run_owners ro ON ro.outbox_id = o.id
+         WHERE o.kind = 'schedule_run' AND o.outcome IS NULL AND o.completed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
+           AND o.recovery_halt IS NULL
+           AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)
+           AND julianday(o.available_at) <= julianday(? / 1000.0, 'unixepoch')
+           AND (o.claim_until_ms IS NULL OR o.claim_until_ms <= ?)
+           AND (ro.owner = 'direct' OR
+                (ro.owner = 'legacy' AND o.attempts = 0 AND o.claim_token IS NULL
+                 AND o.claim_until_ms IS NULL AND o.prepared_payload IS NULL
+                 AND o.prepared_sha256 IS NULL))
+           AND o.dedupe_key = 'schedule:' || ro.run_id
+           AND ro.run_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.runId') WHEN 2 THEN json_extract(o.payload, '$.identity.runId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.runId') END END
+           AND EXISTS (
+               SELECT 1 FROM native_pauses p
+               WHERE p.run_id = ro.run_id AND p.state = 'consumed' AND p.cancel = 1
+                 AND p.account_id = o.account_id
+                 AND p.function_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.functionId') WHEN 2 THEN json_extract(o.payload, '$.identity.functionId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.functionId') END END
+                 AND p.account_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.accountId') WHEN 2 THEN json_extract(o.payload, '$.identity.accountId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.accountId') END END
+                 AND o.workspace_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.envId') WHEN 2 THEN json_extract(o.payload, '$.identity.envId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.envId') END END
+           )
+         ORDER BY CASE WHEN ro.owner = 'direct' THEN 0 ELSE 1 END,
+                  o.available_at, o.id
+         LIMIT ?",
+    )
+    .bind(sampled_valkey_time_ms)
+    .bind(sampled_valkey_time_ms)
+    .bind(limit)
+    .fetch_all(&mut *transaction)
+    .await?;
+
+    let mut claims = Vec::with_capacity(candidates.len());
+    for (candidate_id, run_id, candidate_owner) in candidates {
+        if candidate_owner == "legacy" {
+            let adopted = sqlx::query(
+                "UPDATE native_run_owners SET owner = 'direct'
+                 WHERE outbox_id = ? AND run_id = ? AND owner = 'legacy'
+                   AND EXISTS (
+                       SELECT 1 FROM native_outbox o
+                       WHERE o.id = native_run_owners.outbox_id
+                         AND o.kind = 'schedule_run' AND o.outcome IS NULL
+                         AND o.completed_at IS NULL AND o.attempts = 0
+                         AND o.claim_token IS NULL AND o.claim_until_ms IS NULL
+                         AND o.prepared_payload IS NULL AND o.prepared_sha256 IS NULL
+                         AND o.recovery_halt IS NULL
+                   )",
+            )
+            .bind(candidate_id)
+            .bind(&run_id)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+            if adopted != 1 {
+                continue;
+            }
+        }
+        let token = Uuid::new_v4().to_string();
+        let deadline_ms = sampled_valkey_time_ms + CLAIM_WINDOW_MS;
+        let row = sqlx::query(
+            "UPDATE native_outbox
+             SET claim_token = ?, claim_until_ms = ?, attempts = attempts + 1,
+                 had_unknown = CASE WHEN prepared_payload IS NULL THEN 0 ELSE had_unknown END
+             WHERE id = ? AND kind = 'schedule_run' AND outcome IS NULL AND completed_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
+               AND recovery_halt IS NULL
+               AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)
+               AND (claim_until_ms IS NULL OR claim_until_ms <= ?)
+               AND EXISTS (
+                   SELECT 1 FROM native_run_owners ro
+                   WHERE ro.outbox_id = native_outbox.id AND ro.run_id = ? AND ro.owner = 'direct'
+               )
+               AND dedupe_key = 'schedule:' || ?
+               AND ? = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.runId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.runId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.runId') END END
+               AND EXISTS (
+                   SELECT 1 FROM native_pauses p
+                   WHERE p.run_id = ? AND p.state = 'consumed' AND p.cancel = 1
+                     AND p.account_id = native_outbox.account_id
+                     AND p.function_id = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.functionId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.functionId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.functionId') END END
+                     AND p.account_id = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.accountId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.accountId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.accountId') END END
+                     AND native_outbox.workspace_id = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.envId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.envId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.envId') END END
+               )
+             RETURNING id, account_id, workspace_id, payload, attempts,
+                       prepared_payload, prepared_sha256",
+        )
+        .bind(&token)
+        .bind(deadline_ms)
+        .bind(candidate_id)
+        .bind(sampled_valkey_time_ms)
+        .bind(&run_id)
+        .bind(&run_id)
+        .bind(&run_id)
+        .bind(&run_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(row) = row else {
+            continue;
+        };
+        let payload: Option<String> = row.try_get("prepared_payload")?;
+        let hash: Option<String> = row.try_get("prepared_sha256")?;
+        let prepared = match (payload, hash) {
+            (None, None) => None,
+            (Some(payload), Some(hash)) => Some(PreparedWitness::from_stored(payload, hash)?),
+            _ => return Err(StoreError::InvalidWitness),
+        };
+        claims.push(Claim {
+            id: row.try_get("id")?,
+            run_id,
+            account_id: row.try_get("account_id")?,
+            workspace_id: row.try_get("workspace_id")?,
+            source_payload: row.try_get("payload")?,
+            attempts: row.try_get("attempts")?,
+            token,
+            deadline_ms,
+            prepared,
+            owner: ClaimOwner::Direct,
+        });
+    }
+    transaction.commit().await?;
+    Ok(claims)
 }
 
 pub(crate) async fn claim_next_unprepared(
@@ -821,6 +966,66 @@ mod tests {
         .execute(pool).await.unwrap().last_insert_rowid()
     }
 
+    async fn insert_bound_schedule(
+        pool: &SqlitePool,
+        run_id: &str,
+        function_id: &str,
+        due: i64,
+        direct: bool,
+        cancelled: bool,
+    ) -> i64 {
+        let payload = serde_json::json!({
+            "v": 1,
+            "identity": {
+                "runId": run_id,
+                "functionId": function_id,
+                "accountId": "account",
+                "envId": "workspace"
+            }
+        })
+        .to_string();
+        let id = sqlx::query(
+            "INSERT INTO native_outbox
+               (account_id, workspace_id, dedupe_key, kind, payload, available_at)
+             VALUES ('account', 'workspace', ?, 'schedule_run', ?,
+                     strftime('%Y-%m-%d %H:%M:%f', ? / 1000.0, 'unixepoch'))",
+        )
+        .bind(format!("schedule:{run_id}"))
+        .bind(payload)
+        .bind(due)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        if direct {
+            let rows =
+                sqlx::query("UPDATE native_run_owners SET owner = 'direct' WHERE outbox_id = ?")
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .unwrap()
+                    .rows_affected();
+            assert_eq!(rows, 1);
+        }
+        if cancelled {
+            sqlx::query(
+                "INSERT INTO native_pauses
+                   (run_id, step_id, function_id, account_id, event_name, trigger_event,
+                    created_at_ms, expires_at_ms, state, cancel)
+                 VALUES (?, 'cancel:0', ?, 'account', 'test/cancel', '{}',
+                         ?, ?, 'consumed', 1)",
+            )
+            .bind(run_id)
+            .bind(function_id)
+            .bind(due)
+            .bind(due + 60_000)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        id
+    }
+
     async fn owner(pool: &SqlitePool, outbox_id: i64) -> String {
         sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE outbox_id = ?")
             .bind(outbox_id)
@@ -1409,6 +1614,85 @@ mod tests {
         assert_eq!(replay.id, id);
         assert_eq!(replay.attempts, 2);
         assert_eq!(owner(&pool, id).await, "direct");
+    }
+
+    #[tokio::test]
+    async fn direct_cancel_batch_claims_only_exact_direct_cancels_with_a_fixed_bound() {
+        let (_dir, pool) = database().await;
+        let mut cancelled_ids = Vec::new();
+        for _ in 0..(DIRECT_CANCEL_CLAIM_BATCH + 2) {
+            let run_id = ulid::Ulid::new().to_string();
+            let function_id = Uuid::new_v4().to_string();
+            cancelled_ids
+                .push(insert_bound_schedule(&pool, &run_id, &function_id, NOW, true, true).await);
+        }
+        let normal_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW,
+            true,
+            false,
+        )
+        .await;
+        let adopted_legacy_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW,
+            false,
+            true,
+        )
+        .await;
+        let attempted_legacy_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW,
+            false,
+            true,
+        )
+        .await;
+        sqlx::query("UPDATE native_outbox SET attempts = 1 WHERE id = ?")
+            .bind(attempted_legacy_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let first = claim_direct_cancelled_batch(&pool, NOW, DIRECT_CANCEL_CLAIM_BATCH)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), DIRECT_CANCEL_CLAIM_BATCH);
+        assert_eq!(
+            first.iter().map(|claim| claim.id).collect::<Vec<_>>(),
+            cancelled_ids[..DIRECT_CANCEL_CLAIM_BATCH]
+        );
+        assert!(first.iter().all(|claim| claim.attempts == 1));
+
+        let second = claim_direct_cancelled_batch(&pool, NOW, DIRECT_CANCEL_CLAIM_BATCH)
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 3);
+        assert_eq!(
+            second.iter().map(|claim| claim.id).collect::<Vec<_>>(),
+            [
+                cancelled_ids[DIRECT_CANCEL_CLAIM_BATCH..].to_vec(),
+                vec![adopted_legacy_id]
+            ]
+            .concat()
+        );
+
+        let normal = claim_next_direct(&pool, NOW).await.unwrap().unwrap();
+        assert_eq!(normal.id, normal_id);
+        assert_eq!(normal.attempts, 1);
+        assert_eq!(owner(&pool, adopted_legacy_id).await, "direct");
+        assert_eq!(owner(&pool, attempted_legacy_id).await, "legacy");
+        let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM native_outbox WHERE id = ?")
+            .bind(attempted_legacy_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attempts, 1);
     }
 
     #[tokio::test]

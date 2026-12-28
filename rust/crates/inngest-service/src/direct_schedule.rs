@@ -22,6 +22,7 @@ use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqlitePool};
 use std::{future::Future, time::Duration};
+use tokio::task::JoinSet;
 use ulid::Ulid;
 
 const SQL_DEADLINE: Duration = Duration::from_secs(2);
@@ -109,7 +110,7 @@ pub struct DirectScheduleConsumer<C> {
 
 impl<C> DirectScheduleConsumer<C>
 where
-    C: ConnectionLike + Clone + Send + Sync,
+    C: ConnectionLike + Clone + Send + Sync + 'static,
 {
     pub fn new(pool: SqlitePool, connection: C) -> Self {
         Self::new_with_keys(
@@ -164,12 +165,38 @@ where
             Some(claim) => claim,
             None => return Ok(DirectScheduleOutcome::Idle),
         };
-        self.dispatch_claim(claim).await
+        self.dispatch_claim(claim, false).await
+    }
+
+    /// Claims and terminalizes a small ordered batch of exact consumed direct
+    /// cancellations. A JoinSet owns every finalizer task; the service shutdown
+    /// path waits for the dispatcher work to drain or drops the set at its
+    /// existing bounded deadline, which cancels remaining children.
+    pub async fn dispatch_cancelled_batch(
+        &self,
+    ) -> Result<Vec<DirectScheduleOutcome>, DirectScheduleError> {
+        let now = self.server_time_ms().await?;
+        let claims = sql(schedule_store::claim_direct_cancelled_batch(
+            &self.pool,
+            now,
+            schedule_store::DIRECT_CANCEL_CLAIM_BATCH,
+        ))
+        .await?;
+        if claims.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tasks = JoinSet::new();
+        for claim in claims {
+            let consumer = self.clone();
+            tasks.spawn(async move { consumer.dispatch_claim(claim, true).await });
+        }
+        join_cancel_dispatches(tasks).await
     }
 
     async fn dispatch_claim(
         &self,
         claim: Claim,
+        cancel_only: bool,
     ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
         let source = match ScheduleSource::from_bytes(claim.source_payload.as_bytes()) {
             Ok(source) => source,
@@ -258,7 +285,26 @@ where
                     .await;
             }
         };
-        if self.has_pending_direct_cancellation(&source).await? {
+        if source.rerun().is_some()
+            && !sql(async {
+                crate::rerun::validate_dispatch_parent(&self.pool, &source)
+                    .await
+                    .map_err(schedule_store::StoreError::from)
+            })
+            .await?
+        {
+            return self
+                .halt_invariant(&claim, "rerun_parent_binding_mismatch")
+                .await;
+        }
+        let cancel_pending = self.has_pending_direct_cancellation(&source).await?;
+        if cancel_only && !cancel_pending {
+            // A candidate changed after the SQL claim. Keep it out of the
+            // ordinary enqueue path; another owner or recovery pass can settle
+            // the exact receipt without this consumer creating run state.
+            return Ok(DirectScheduleOutcome::LostClaim);
+        }
+        if cancel_pending {
             let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer::new_with_keyspaces(
                 self.pool.clone(),
                 self.clock.clone(),
@@ -273,7 +319,11 @@ where
                 .await
                 .map_err(DirectScheduleError::Terminal)?
             {
-                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalUnstarted::NotCancelled => {}
+                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalUnstarted::NotCancelled => {
+                    if cancel_only {
+                        return Ok(DirectScheduleOutcome::LostClaim);
+                    }
+                }
                 crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalUnstarted::NeedsClaim => {
                     return Ok(DirectScheduleOutcome::NeedsClaim {
                         outbox_id: claim.id,
@@ -429,7 +479,7 @@ where
                     &fact,
                 )
                 .await
-                .map_err(DirectScheduleError::History)?;
+                .map_err(|error| DirectScheduleError::History(error.to_string()))?;
             }
             if result == schedule_store::CasResult::Written {
                 tx.commit()
@@ -617,6 +667,32 @@ where
     }
 }
 
+async fn join_cancel_dispatches(
+    mut tasks: JoinSet<Result<DirectScheduleOutcome, DirectScheduleError>>,
+) -> Result<Vec<DirectScheduleOutcome>, DirectScheduleError> {
+    let mut outcomes = Vec::with_capacity(tasks.len());
+    let mut first_error = None;
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(outcome)) => outcomes.push(outcome),
+            Ok(Err(error)) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            Err(_) => {
+                if first_error.is_none() {
+                    first_error = Some(DirectScheduleError::Invariant);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(outcomes),
+    }
+}
+
 async fn sql<T>(
     operation: impl Future<Output = Result<T, schedule_store::StoreError>>,
 ) -> Result<T, DirectScheduleError> {
@@ -701,18 +777,9 @@ fn build_direct_inputs(
     };
     let queue_item: QueueItem = serde_json::from_str(witness.queue_item())
         .map_err(|_| DirectScheduleError::InvalidWitness)?;
-    let effective_event_id = match source {
-        ScheduleSource::PublicV1(public) => public
-            .batch
-            .as_ref()
-            .map_or_else(|| public.event.id.clone(), |batch| batch.id.clone()),
-        ScheduleSource::InternalV2(_) => {
-            source
-                .event()
-                .map_err(|_| DirectScheduleError::InvalidSource)?
-                .id
-        }
-    };
+    let effective_event_id = source
+        .effective_event_id()
+        .map_err(|_| DirectScheduleError::InvalidSource)?;
     let logical = format!(
         "{}-{}",
         hash_id(&source.identity().function_id),
@@ -731,6 +798,7 @@ fn build_direct_inputs(
         || identifier.account_id != source.identity().account_id
         || identifier.env_id != source.identity().env_id
         || identifier.app_id != source.identity().app_id
+        || identifier.original_run_id.as_deref() != source.original_run_id()
         || identifier.function_version != i64::from(source.function().version)
         || identifier.event_id != *source.internal_event_id()
         || queue_item.data.identifier != queue_identifier
@@ -795,6 +863,27 @@ mod tests {
         operation_store::StoreError,
         schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalError,
     };
+
+    #[tokio::test]
+    async fn cancellation_batch_joins_siblings_after_one_finalizer_errors() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let sibling_finished = Arc::new(AtomicBool::new(false));
+        let sibling_signal = sibling_finished.clone();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async { Err(DirectScheduleError::Invariant) });
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            sibling_signal.store(true, Ordering::SeqCst);
+            Ok(DirectScheduleOutcome::Applied { outbox_id: 7 })
+        });
+
+        assert!(join_cancel_dispatches(tasks).await.is_err());
+        assert!(sibling_finished.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn terminal_schedule_errors_show_safe_reasons() {

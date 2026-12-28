@@ -39,6 +39,7 @@ mod postgres_history;
 mod realtime_api;
 mod redis_uri;
 mod registration;
+mod rerun;
 mod rest_api;
 mod run_limit_api;
 mod run_limits;
