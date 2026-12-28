@@ -3334,10 +3334,14 @@ fn build_span(
                 == Some(true)
         });
     let first_child_name = child_rows.first().map(|child| child.name.clone());
-    let mut children_spans = child_rows
-        .into_iter()
-        .map(|child| build_span(child, all, run_id))
-        .collect::<async_graphql::Result<Vec<_>>>()?;
+    let mut children_spans = if span.parent_span_id.is_none() {
+        build_root_child_spans(&child_rows, all, run_id)?
+    } else {
+        child_rows
+            .into_iter()
+            .map(|child| build_span(child, all, run_id))
+            .collect::<async_graphql::Result<Vec<_>>>()?
+    };
     if span.parent_span_id.is_none() {
         let mut saw_finalization = false;
         children_spans.retain(|child| {
@@ -3454,6 +3458,204 @@ fn is_wait_step_span(span: &StoredSpan) -> bool {
             .and_then(serde_json::Value::as_str),
         Some("WaitForEvent" | "WaitForSignal")
     )
+}
+
+fn step_retry_group_key(span: &StoredSpan) -> Option<String> {
+    if !matches!(
+        span.attributes
+            .get("step.op")
+            .and_then(serde_json::Value::as_str),
+        Some("StepRun" | "StepError" | "StepFailed")
+    ) {
+        return None;
+    }
+    let group_id = span
+        .attributes
+        .get("sys.step.group.id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    Some(group_id.to_owned())
+}
+
+fn should_group_step_retry_spans(spans: &[&StoredSpan]) -> bool {
+    if spans.len() != 1 {
+        return true;
+    }
+    let span = spans[0];
+    let is_successful_step_run = matches!(
+        span.attributes
+            .get("step.op")
+            .and_then(serde_json::Value::as_str),
+        Some("StepRun" | "Step")
+    ) && matches!(
+        span.attributes
+            .get("dynamic.status")
+            .and_then(serde_json::Value::as_str)
+            .or(span.status.as_deref()),
+        Some("Completed")
+    );
+    !is_successful_step_run
+}
+
+fn build_root_child_spans(
+    rows: &[&StoredSpan],
+    all: &[StoredSpan],
+    run_id: &str,
+) -> async_graphql::Result<Vec<RunTraceSpan>> {
+    let mut groups = HashMap::<String, Vec<&StoredSpan>>::new();
+    for row in rows {
+        if let Some(key) = step_retry_group_key(row) {
+            groups.entry(key).or_default().push(row);
+        }
+    }
+    let retry_groups = groups
+        .into_iter()
+        .filter(|(_, group)| should_group_step_retry_spans(group))
+        .collect::<HashMap<_, _>>();
+    let mut emitted = HashSet::new();
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(key) = step_retry_group_key(row) else {
+            result.push(build_span(row, all, run_id)?);
+            continue;
+        };
+        let Some(group) = retry_groups.get(&key) else {
+            result.push(build_span(row, all, run_id)?);
+            continue;
+        };
+        if emitted.insert(key.clone()) {
+            result.push(build_step_retry_group(group, all, run_id, &key)?);
+        }
+    }
+    Ok(result)
+}
+
+fn build_step_retry_group(
+    rows: &[&StoredSpan],
+    all: &[StoredSpan],
+    run_id: &str,
+    group_id: &str,
+) -> async_graphql::Result<RunTraceSpan> {
+    let mut ordered = rows.to_vec();
+    ordered.sort_by(|left, right| {
+        left.start_time
+            .cmp(&right.start_time)
+            .then_with(|| left.span_id.cmp(&right.span_id))
+    });
+    let mut children = ordered
+        .iter()
+        .map(|span| build_span(span, all, run_id))
+        .collect::<async_graphql::Result<Vec<_>>>()?;
+    let first = children
+        .first()
+        .ok_or_else(|| Error::new("step retry group has no attempts"))?;
+    let last = children
+        .last()
+        .ok_or_else(|| Error::new("step retry group has no final attempt"))?;
+    let first_queued_at = first.queued_at.clone();
+    let started_at = first
+        .started_at
+        .clone()
+        .unwrap_or_else(|| first_queued_at.clone());
+    let queued_at = first_queued_at.clone();
+    let retrying = ordered.last().is_some_and(|row| {
+        row.attributes
+            .get("step.op")
+            .and_then(serde_json::Value::as_str)
+            == Some("StepError")
+    });
+    let ended_at = if retrying {
+        None
+    } else {
+        last.ended_at.clone()
+    };
+    let trace_id = last.trace_id.clone();
+    let name = last.name.clone();
+    let status = last.status;
+    let output_id = if retrying {
+        None
+    } else {
+        last.output_id.clone()
+    };
+    let step_op = last.step_op;
+    let step_id = last.step_id.clone();
+    let parent_span_id = last.parent_span_id.clone();
+    let final_row = ordered
+        .last()
+        .ok_or_else(|| Error::new("step retry group has no final row"))?;
+    let step_type = final_row
+        .attributes
+        .get("step.type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let duration = ended_at.as_ref().map(|end| {
+        end.0
+            .signed_duration_since(started_at.0)
+            .num_milliseconds()
+            .clamp(0, i64::from(i32::MAX)) as i32
+    });
+    let mut last_queue_time = first_queued_at;
+    for (index, child) in children.iter_mut().enumerate() {
+        child.name = format!("Attempt {index}");
+        child.attempts = i32::try_from(index).ok();
+        if index > 0 {
+            child.queued_at = last_queue_time.clone();
+        }
+        if let Some(end) = &child.ended_at {
+            last_queue_time = end.clone();
+        }
+    }
+    if retrying {
+        let last_attempt = children
+            .last()
+            .ok_or_else(|| Error::new("retrying step group has no failed attempt"))?;
+        let last_attempt_trace_id = last_attempt.trace_id.clone();
+        let last_attempt_end = last_attempt.ended_at.clone();
+        let last_attempt_step_op = last_attempt.step_op;
+        let last_attempt_step_id = last_attempt.step_id.clone();
+        let last_attempt_span_id = last_attempt.span_id.clone();
+        let next_attempt = i32::try_from(children.len()).ok();
+        let next_queued_at = last_attempt_end.unwrap_or_else(|| GraphqlTime(Utc::now()));
+        children.push(RunTraceSpan {
+            run_id: GraphqlUlid(run_id.to_owned()),
+            span_id: "queued".to_owned(),
+            trace_id: last_attempt_trace_id,
+            name: format!("Attempt {}", children.len()),
+            status: RunTraceSpanStatus::Queued,
+            attempts: next_attempt,
+            duration: None,
+            output_id: None,
+            queued_at: next_queued_at,
+            started_at: None,
+            ended_at: None,
+            step_op: last_attempt_step_op,
+            step_info: None,
+            step_id: last_attempt_step_id,
+            parent_span_id: Some(last_attempt_span_id),
+            is_root: false,
+            children_spans: Vec::new(),
+        });
+    }
+    let attempts = i32::try_from(ordered.len().saturating_sub(1)).ok();
+    Ok(RunTraceSpan {
+        run_id: GraphqlUlid(run_id.to_owned()),
+        span_id: format!("steprun-{group_id}"),
+        trace_id,
+        name,
+        status,
+        attempts,
+        duration,
+        output_id,
+        queued_at,
+        started_at: Some(started_at),
+        ended_at,
+        step_op,
+        step_info: Some(TraceStepInfo::Run(RunStepInfo { step_type })),
+        step_id,
+        parent_span_id,
+        is_root: false,
+        children_spans: children,
+    })
 }
 
 /// Go consumes execution-scope spans while building a wait group. The direct
@@ -3837,6 +4039,311 @@ mod tests {
         assert_eq!(discovery_group.children_spans.len(), 1);
         assert_eq!(discovery_group.children_spans[0].name, "Attempt 0");
         assert_eq!(discovery_group.children_spans[0].output_id, None);
+    }
+
+    #[test]
+    fn step_groups_follow_go_group_ids_and_preserve_distinct_step_ids() {
+        let run_id = ulid::Ulid::new().to_string();
+        let root = StoredSpan {
+            span_id: "root".into(),
+            trace_id: "trace-id".into(),
+            parent_span_id: None,
+            name: "executor.run".into(),
+            start_time: crate::run_trace::sqlite_timestamp(1_000),
+            end_time: crate::run_trace::sqlite_timestamp(9_000),
+            attributes: serde_json::json!({"dynamic.status":"Completed"}),
+            status: Some("Completed".into()),
+        };
+        let make_step = |span_id: &str,
+                         step_id: &str,
+                         group_id: &str,
+                         op: &str,
+                         attempt: i64,
+                         status: &str,
+                         start_ms: i64,
+                         end_ms: i64,
+                         output_id: Option<&str>| {
+            let mut attributes = serde_json::json!({
+                "dynamic.status": status,
+                "step.id": step_id,
+                "step.name": "same display name",
+                "step.op": op,
+                "step.attempt": attempt,
+                "sys.step.group.id": group_id
+            });
+            if let Some(output_id) = output_id {
+                attributes["output.id"] = serde_json::Value::String(output_id.into());
+            }
+            StoredSpan {
+                span_id: span_id.into(),
+                trace_id: "trace-id".into(),
+                parent_span_id: Some("root".into()),
+                name: "executor.step".into(),
+                start_time: crate::run_trace::sqlite_timestamp(start_ms),
+                end_time: crate::run_trace::sqlite_timestamp(end_ms),
+                attributes,
+                status: Some(status.into()),
+            }
+        };
+        let first = make_step(
+            "step-a-error-0",
+            "step-a",
+            "group-a",
+            "StepError",
+            0,
+            "Errored",
+            2_000,
+            2_100,
+            Some("step-a-error-output"),
+        );
+        let second = make_step(
+            "step-a-complete",
+            "step-a",
+            "group-a",
+            "StepRun",
+            2,
+            "Completed",
+            2_400,
+            2_500,
+            Some("step-a-final-output"),
+        );
+        let middle = make_step(
+            "step-a-error-1",
+            "step-a",
+            "group-a",
+            "StepError",
+            1,
+            "Errored",
+            2_200,
+            2_300,
+            Some("step-a-error-output-1"),
+        );
+        let other_first = make_step(
+            "step-b-error-0",
+            "step-b",
+            "group-b",
+            "StepError",
+            0,
+            "Errored",
+            3_000,
+            3_100,
+            Some("step-b-error-output"),
+        );
+        let other_final = make_step(
+            "step-b-complete",
+            "step-b",
+            "group-b",
+            "StepRun",
+            1,
+            "Completed",
+            3_200,
+            3_300,
+            Some("step-b-final-output"),
+        );
+        let shared_first = make_step(
+            "shared-step-c",
+            "step-c",
+            "group-shared",
+            "StepRun",
+            0,
+            "Completed",
+            5_000,
+            5_100,
+            Some("shared-output-c"),
+        );
+        let shared_last = make_step(
+            "shared-step-d",
+            "step-d",
+            "group-shared",
+            "StepRun",
+            0,
+            "Completed",
+            5_200,
+            5_300,
+            Some("shared-output-d"),
+        );
+        let empty_error = make_step(
+            "empty-step-error",
+            "",
+            "group-empty-step-id",
+            "StepError",
+            0,
+            "Errored",
+            6_000,
+            6_100,
+            Some("empty-step-error-output"),
+        );
+        let empty_final = make_step(
+            "empty-step-complete",
+            "",
+            "group-empty-step-id",
+            "StepRun",
+            1,
+            "Completed",
+            6_200,
+            6_300,
+            Some("empty-step-final-output"),
+        );
+        let no_retry = make_step(
+            "step-single",
+            "step-single",
+            "group-single",
+            "StepRun",
+            0,
+            "Completed",
+            4_000,
+            4_100,
+            Some("step-single-output"),
+        );
+        let terminal_failure = make_step(
+            "step-terminal-failure",
+            "step-terminal-failure",
+            "group-terminal-failure",
+            "StepFailed",
+            0,
+            "Failed",
+            7_000,
+            7_100,
+            Some("step-terminal-failure-output"),
+        );
+        let retrying_failure = make_step(
+            "step-retrying-failure",
+            "step-retrying-failure",
+            "group-retrying-failure",
+            "StepError",
+            0,
+            "Errored",
+            8_000,
+            8_100,
+            Some("step-retrying-failure-output"),
+        );
+        let spans = vec![
+            root.clone(),
+            first,
+            middle,
+            second,
+            other_first,
+            other_final,
+            shared_first,
+            shared_last,
+            empty_error,
+            empty_final,
+            no_retry,
+            terminal_failure,
+            retrying_failure,
+        ];
+
+        let run = build_span(&root, &spans, &run_id).unwrap();
+        assert_eq!(run.children_spans.len(), 7);
+        let first_group = &run.children_spans[0];
+        assert_eq!(first_group.span_id, "steprun-group-a");
+        assert_eq!(first_group.name, "same display name");
+        assert_eq!(first_group.step_id.as_deref(), Some("step-a"));
+        assert_eq!(first_group.attempts, Some(2));
+        assert_eq!(
+            first_group.output_id.as_deref(),
+            Some("step-a-final-output")
+        );
+        assert!(matches!(
+            first_group.status,
+            super::RunTraceSpanStatus::Completed
+        ));
+        assert_eq!(first_group.children_spans.len(), 3);
+        assert_eq!(first_group.children_spans[0].name, "Attempt 0");
+        assert!(matches!(
+            first_group.children_spans[0].status,
+            super::RunTraceSpanStatus::Failed
+        ));
+        assert_eq!(first_group.children_spans[1].name, "Attempt 1");
+        assert!(matches!(
+            first_group.children_spans[1].status,
+            super::RunTraceSpanStatus::Failed
+        ));
+        assert_eq!(first_group.children_spans[2].name, "Attempt 2");
+        assert!(matches!(
+            first_group.children_spans[2].status,
+            super::RunTraceSpanStatus::Completed
+        ));
+
+        let second_group = &run.children_spans[1];
+        assert_eq!(second_group.span_id, "steprun-group-b");
+        assert_eq!(second_group.step_id.as_deref(), Some("step-b"));
+        assert_eq!(second_group.children_spans.len(), 2);
+        assert_eq!(
+            second_group.output_id.as_deref(),
+            Some("step-b-final-output")
+        );
+
+        let shared_group = &run.children_spans[2];
+        assert_eq!(shared_group.span_id, "steprun-group-shared");
+        assert_eq!(shared_group.children_spans.len(), 2);
+        assert_eq!(
+            shared_group.children_spans[0].step_id.as_deref(),
+            Some("step-c")
+        );
+        assert_eq!(
+            shared_group.children_spans[1].step_id.as_deref(),
+            Some("step-d")
+        );
+
+        let empty_group = &run.children_spans[3];
+        assert_eq!(empty_group.span_id, "steprun-group-empty-step-id");
+        assert_eq!(empty_group.step_id.as_deref(), Some(""));
+        assert_eq!(empty_group.children_spans.len(), 2);
+        assert!(
+            empty_group
+                .children_spans
+                .iter()
+                .all(|child| child.step_id.as_deref() == Some(""))
+        );
+
+        let single = &run.children_spans[4];
+        assert_eq!(single.span_id, "step-single");
+        assert_eq!(single.children_spans.len(), 0);
+        assert_eq!(single.output_id.as_deref(), Some("step-single-output"));
+
+        let terminal_failure = &run.children_spans[5];
+        assert_eq!(terminal_failure.span_id, "steprun-group-terminal-failure");
+        assert!(matches!(
+            terminal_failure.status,
+            super::RunTraceSpanStatus::Failed
+        ));
+        assert_eq!(terminal_failure.attempts, Some(0));
+        assert_eq!(terminal_failure.children_spans.len(), 1);
+        assert_eq!(terminal_failure.children_spans[0].name, "Attempt 0");
+        assert_eq!(
+            terminal_failure.output_id.as_deref(),
+            Some("step-terminal-failure-output")
+        );
+
+        let retrying_failure = &run.children_spans[6];
+        assert_eq!(retrying_failure.span_id, "steprun-group-retrying-failure");
+        assert!(matches!(
+            retrying_failure.status,
+            super::RunTraceSpanStatus::Failed
+        ));
+        assert_eq!(retrying_failure.attempts, Some(0));
+        assert_eq!(retrying_failure.output_id, None);
+        assert!(retrying_failure.ended_at.is_none());
+        assert_eq!(retrying_failure.children_spans.len(), 2);
+        assert_eq!(retrying_failure.children_spans[0].name, "Attempt 0");
+        assert!(matches!(
+            retrying_failure.children_spans[0].status,
+            super::RunTraceSpanStatus::Failed
+        ));
+        let queued_attempt = &retrying_failure.children_spans[1];
+        assert_eq!(queued_attempt.span_id, "queued");
+        assert_eq!(queued_attempt.name, "Attempt 1");
+        assert_eq!(queued_attempt.attempts, Some(1));
+        assert!(matches!(
+            queued_attempt.status,
+            super::RunTraceSpanStatus::Queued
+        ));
+        assert_eq!(
+            queued_attempt.parent_span_id.as_deref(),
+            Some("step-retrying-failure")
+        );
+        assert_eq!(queued_attempt.queued_at.0.timestamp_millis(), 8_100);
     }
 
     #[test]

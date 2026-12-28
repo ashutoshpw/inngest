@@ -374,6 +374,7 @@ pub(crate) async fn async_steps(
                         if let Err(error) = crate::run_trace::enqueue_step_run_trace_receipt(
                             &state.db,
                             &trace_identity,
+                            None,
                             &op.id,
                             step_name(&op),
                             "StepRun",

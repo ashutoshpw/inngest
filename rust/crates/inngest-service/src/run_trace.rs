@@ -328,6 +328,7 @@ impl StepErrorStatus {
 pub(crate) async fn enqueue_step_run_trace_receipt(
     db: &SqlitePool,
     identity: &RunIdentity,
+    group_id: Option<&str>,
     step_id: &str,
     step_name: &str,
     step_op: &str,
@@ -341,6 +342,7 @@ pub(crate) async fn enqueue_step_run_trace_receipt(
         db,
         step_trace_receipt(
             identity,
+            group_id,
             step_id,
             step_name,
             step_op,
@@ -362,6 +364,7 @@ pub(crate) async fn enqueue_step_run_trace_receipt(
 pub(crate) async fn enqueue_step_error_trace_receipt(
     db: &SqlitePool,
     identity: &RunIdentity,
+    group_id: Option<&str>,
     step_id: &str,
     step_name: &str,
     step_op: &str,
@@ -375,6 +378,7 @@ pub(crate) async fn enqueue_step_error_trace_receipt(
         db,
         step_trace_receipt(
             identity,
+            group_id,
             step_id,
             step_name,
             step_op,
@@ -615,6 +619,7 @@ fn execution_parent_span_id(run_id: &str, carrier: &str) -> Result<String, sqlx:
 #[allow(clippy::too_many_arguments)]
 fn step_trace_receipt(
     identity: &RunIdentity,
+    group_id: Option<&str>,
     step_id: &str,
     step_name: &str,
     step_op: &str,
@@ -632,7 +637,7 @@ fn step_trace_receipt(
         _ => step_span_id(step_id, 0, false),
     };
     let output_id = output.map(|_| span_output_id(&identity.run_id, &trace_id, &span_id));
-    let attributes = serde_json::json!({
+    let mut attributes = serde_json::json!({
         "dynamic.status": status,
         "run.id": identity.run_id,
         "function.id": identity.function_id,
@@ -646,8 +651,16 @@ fn step_trace_receipt(
         "started_at": started_at_ms,
         "ended_at": ended_at_ms,
         "output.id": output_id
-    })
-    .to_string();
+    });
+    if let Some(group_id) = group_id.filter(|group_id| !group_id.is_empty()) {
+        attributes
+            .as_object_mut()
+            .expect("step trace attributes are an object")
+            .insert(
+                "sys.step.group.id".to_owned(),
+                serde_json::Value::String(group_id.to_owned()),
+            );
+    }
     TraceProjectionReceipt {
         kind: "step".to_owned(),
         receipt_key: span_id.clone(),
@@ -658,11 +671,13 @@ fn step_trace_receipt(
         name: "executor.step".to_owned(),
         start_time_ms: started_at_ms,
         end_time_ms: ended_at_ms,
-        attributes,
+        attributes: attributes.to_string(),
         output: output.map(str::to_owned),
         input: input.map(str::to_owned),
         status: status.to_owned(),
-        group_id: None,
+        group_id: group_id
+            .filter(|group_id| !group_id.is_empty())
+            .map(str::to_owned),
         user_otel_ctx: None,
     }
 }
@@ -850,6 +865,16 @@ async fn validate_trace_receipt(
         .and_then(serde_json::Value::as_u64)
         .and_then(|attempt| u32::try_from(attempt).ok())
         .ok_or_else(|| sqlx::Error::Protocol("trace receipt attempt is invalid".into()))?;
+    let group_id = receipt.group_id.as_deref();
+    if attributes
+        .get("sys.step.group.id")
+        .and_then(serde_json::Value::as_str)
+        != group_id
+    {
+        return Err(sqlx::Error::Protocol(
+            "trace receipt group ID does not match its step attributes".into(),
+        ));
+    }
     let status_matches_op = matches!(
         (receipt.status.as_str(), step_op),
         ("Completed", "Step" | "StepRun") | ("Errored", "StepError") | ("Failed", "StepFailed")
@@ -862,6 +887,7 @@ async fn validate_trace_receipt(
 
     let expected = step_trace_receipt(
         &receipt.identity,
+        group_id,
         step_id,
         step_name,
         step_op,
@@ -2829,6 +2855,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grouped_step_retry_receipt_replay_keeps_one_attempt_and_shared_group_id() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        let group_id = "test-step-group";
+        start_run(&db, &identity, started_at - 10, started_at)
+            .await
+            .unwrap();
+
+        for attempt in [0, 0, 1] {
+            let started = started_at + i64::from(attempt) * 2 + 1;
+            enqueue_step_error_trace_receipt(
+                &db,
+                &identity,
+                Some(group_id),
+                "retry-step",
+                "retry step",
+                "StepError",
+                attempt,
+                started,
+                started + 1,
+                StepErrorStatus::Errored,
+                r#"{"error":{"name":"Error","message":"retry"}}"#,
+            )
+            .await
+            .unwrap();
+        }
+        enqueue_step_run_trace_receipt(
+            &db,
+            &identity,
+            Some(group_id),
+            "retry-step",
+            "retry step",
+            "StepRun",
+            2,
+            started_at + 5,
+            started_at + 6,
+            Some(r#"{"answer":"done"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            project_pending_trace_receipts(&db, &run_id).await.unwrap(),
+            3
+        );
+
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            r#"SELECT span_id, status,
+                      json_extract(attributes, '$."step.id"'),
+                      json_extract(attributes, '$."sys.step.group.id"')
+               FROM spans WHERE run_id = ? AND parent_span_id IS NOT NULL
+               ORDER BY start_time, span_id"#,
+        )
+        .bind(&run_id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 3, "replay keeps one row per attempt");
+        assert_eq!(rows[0].1, "Errored");
+        assert_eq!(rows[1].1, "Errored");
+        assert_eq!(rows[2].1, "Completed");
+        assert!(rows.iter().all(|row| row.2 == "retry-step"));
+        assert!(rows.iter().all(|row| row.3 == group_id));
+    }
+
+    #[tokio::test]
     async fn trace_receipt_survives_projection_failure_and_replays_idempotently() {
         let db = SqlitePoolOptions::new()
             .max_connections(1)
@@ -2852,6 +2956,7 @@ mod tests {
             enqueue_step_run_trace_receipt(
                 &db,
                 &identity,
+                None,
                 "durable-step",
                 "durable step",
                 "StepRun",
@@ -2879,6 +2984,7 @@ mod tests {
         enqueue_step_run_trace_receipt(
             &db,
             &other_identity,
+            None,
             "other-step",
             "other step",
             "StepRun",
@@ -3009,6 +3115,7 @@ mod tests {
         enqueue_step_run_trace_receipt(
             &db,
             &identity,
+            None,
             &metadata_op.id,
             metadata_op
                 .display_name
@@ -3070,6 +3177,7 @@ mod tests {
         enqueue_step_run_trace_receipt(
             &db,
             &identity,
+            None,
             &max_output_op.id,
             &max_output_op.name,
             &max_output_op.op,
@@ -3128,6 +3236,7 @@ mod tests {
         enqueue_step_error_trace_receipt(
             &db,
             &identity,
+            None,
             &max_error_op.id,
             &max_error_op.name,
             &max_error_op.op,
@@ -3197,6 +3306,7 @@ mod tests {
         enqueue_step_run_trace_receipt(
             &db,
             &identity,
+            None,
             "receipt-step",
             "receipt step",
             "StepRun",

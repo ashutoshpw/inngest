@@ -645,6 +645,7 @@ where
                 if let Err(trace_error) = record_response_trace(
                     &self.pool,
                     &trace_identity,
+                    &run.item.group_id,
                     &ops,
                     attempt,
                     request_started_at_ms,
@@ -673,6 +674,7 @@ where
                                 crate::run_trace::enqueue_step_error_trace_receipt(
                                     &self.pool,
                                     &trace_identity,
+                                    Some(&run.item.group_id),
                                     &opcode.id,
                                     opcode.display_name.as_deref().unwrap_or(&opcode.name),
                                     effective_op,
@@ -733,6 +735,7 @@ where
             Handled::Continued => match record_response_trace(
                 &self.pool,
                 &trace_identity,
+                &run.item.group_id,
                 &ops,
                 attempt,
                 request_started_at_ms,
@@ -1559,6 +1562,7 @@ fn function_standard_error_trace_output(
 async fn record_response_trace(
     pool: &SqlitePool,
     identity: &crate::run_trace::RunIdentity,
+    group_id: &str,
     ops: &[GeneratorOpcode],
     attempt: u32,
     started_at_ms: i64,
@@ -1576,6 +1580,7 @@ async fn record_response_trace(
                 crate::run_trace::enqueue_step_run_trace_receipt(
                     pool,
                     identity,
+                    Some(group_id),
                     &opcode.id,
                     opcode.display_name.as_deref().unwrap_or(&opcode.name),
                     &opcode.op,
@@ -1621,6 +1626,7 @@ async fn record_response_trace(
                 crate::run_trace::enqueue_step_error_trace_receipt(
                     pool,
                     identity,
+                    Some(group_id),
                     &opcode.id,
                     opcode.display_name.as_deref().unwrap_or(&opcode.name),
                     effective_op,
