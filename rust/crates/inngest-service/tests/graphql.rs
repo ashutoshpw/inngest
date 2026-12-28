@@ -1,4 +1,5 @@
 use axum::{body::Body, http::Request};
+use base64::Engine as _;
 use inngest_service::{AppState, Config, ServerKind, ValkeyConfig};
 use native_step_state::queue_store::QueueKeys;
 use serde_json::{Value, json};
@@ -625,6 +626,876 @@ async fn event_graphql_queries_match_go_filter_pagination_and_run_associations()
     assert!(event.get("errors").is_none(), "{event}");
     assert_eq!(event["data"]["eventV2"]["id"], second_event.to_string());
 
+    state.close().await;
+}
+
+#[tokio::test]
+async fn runs_list_filters_cel_and_paginates_without_collapsing_batch_runs() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-runs.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+
+    let batch_function_id = "00000000-0000-4000-8000-000000000007";
+    let account_id = "00000000-0000-4000-a000-000000000000";
+    let workspace_id = "00000000-0000-4000-b000-000000000000";
+    let events = [
+        (
+            Ulid::from_parts(1_704_067_201_000, 1),
+            "runs/event",
+            json!({"flag": true, "nullable": null, "idx": 1, "label": "literal output.num"}),
+        ),
+        (
+            Ulid::from_parts(1_704_067_202_000, 2),
+            "runs/event",
+            json!({"flag": false, "idx": 2}),
+        ),
+        (
+            Ulid::from_parts(1_704_067_203_000, 3),
+            "runs/batch",
+            json!({"idx": 0}),
+        ),
+        (
+            Ulid::from_parts(1_704_067_204_000, 4),
+            "runs/batch",
+            json!({"idx": 1}),
+        ),
+        (
+            Ulid::from_parts(1_704_067_205_000, 5),
+            "runs/batch",
+            json!({"idx": 2}),
+        ),
+        (
+            Ulid::from_parts(1_704_067_206_000, 6),
+            "runs/batch",
+            json!({"idx": 3}),
+        ),
+    ];
+    for (index, (id, name, data)) in events.iter().enumerate() {
+        let event_id = format!("external-{index}");
+        let event_ts = format!("2024-01-01 00:00:{:02}.000", index + 1);
+        sqlx::query(
+            "INSERT INTO events
+             (internal_id, event_id, event_name, event_data, event_ts)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_bytes().as_slice())
+        .bind(event_id)
+        .bind(name)
+        .bind(data.to_string())
+        .bind(event_ts)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    // Internal IDs can collide across tenants. The run is bound to the dev
+    // tenant, so this conflicting row must not replace its legacy nullable
+    // event payload during batched CEL prefetch.
+    sqlx::query(
+        "INSERT INTO events
+         (internal_id, account_id, workspace_id, event_id, event_name, event_data, event_ts)
+         VALUES (?, '11111111-1111-4111-a111-111111111111',
+                 '22222222-2222-4222-a222-222222222222', 'other-tenant-event',
+                 'runs/unrelated', '{\"foreign\":true}', '2024-01-01 00:00:01.000')",
+    )
+    .bind(events[0].0.to_bytes().as_slice())
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let batch_one = Ulid::from_parts(1_704_067_207_000, 7);
+    let batch_two = Ulid::from_parts(1_704_067_208_000, 8);
+    let runs = [
+        (
+            Ulid::from_parts(1_704_067_210_000, 10),
+            FUNCTION_ID,
+            vec![events[0].0],
+            Some(r#"{"num":12}"#),
+            300,
+            1_704_067_210_000_i64,
+            None,
+        ),
+        (
+            Ulid::from_parts(1_704_067_220_000, 11),
+            FUNCTION_ID,
+            vec![events[1].0],
+            // This is the raw SDK response body. Go wraps it under `error`
+            // when projecting the finalization span, which the CEL resolver
+            // then reads from spans.output.
+            Some(r#"{"message":"fail"}"#),
+            400,
+            1_704_067_220_000_i64,
+            None,
+        ),
+        (
+            batch_one,
+            batch_function_id,
+            vec![events[2].0, events[3].0],
+            Some(r#"{"eventCount":2}"#),
+            300,
+            1_704_067_230_000_i64,
+            Some(batch_one),
+        ),
+        (
+            batch_two,
+            batch_function_id,
+            vec![events[4].0, events[5].0],
+            Some(r#"{"eventCount":2}"#),
+            300,
+            1_704_067_230_000_i64,
+            Some(batch_two),
+        ),
+    ];
+    for (index, (run_id, function_id, event_ids, output, status, queued_at, batch_id)) in
+        runs.iter().enumerate()
+    {
+        let trigger_ids = event_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let trace_id = format!("trace-{index}");
+        sqlx::query(
+            "INSERT INTO trace_runs
+             (run_id, account_id, workspace_id, app_id, function_id, trace_id,
+              queued_at, started_at, ended_at, status, source_id, trigger_ids,
+              output, is_debounce, batch_id, cron_schedule, has_ai)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 0, ?, NULL, 0)",
+        )
+        .bind(run_id.to_string())
+        .bind(account_id)
+        .bind(workspace_id)
+        .bind(APP_ID)
+        .bind(*function_id)
+        .bind(trace_id.as_bytes())
+        .bind(*queued_at)
+        .bind(*queued_at + 100)
+        .bind(*queued_at + 200)
+        .bind(*status)
+        .bind(trigger_ids.as_bytes())
+        .bind(output.map(|value| value.as_bytes()))
+        .bind(batch_id.map(|id| id.to_bytes().to_vec()))
+        .execute(&db)
+        .await
+        .unwrap();
+        let span_id = format!("root-span-{index}");
+        let span_status = if *status == 400 {
+            "Failed"
+        } else {
+            "Completed"
+        };
+        let event_id_values = event_ids
+            .iter()
+            .map(|id| serde_json::Value::String(id.to_string()))
+            .collect::<Vec<_>>();
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id, trace_id, parent_span_id, name, start_time, end_time,
+              attributes, links, dynamic_span_id, account_id, app_id, function_id,
+              run_id, env_id, output, status, input, event_ids)
+             VALUES (?, ?, NULL, 'executor.run', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        )
+        .bind(&span_id)
+        .bind(trace_id.as_bytes())
+        .bind(*queued_at + 100)
+        .bind(*queued_at + 200)
+        .bind(json!({"_inngest.is.function.output": false}).to_string())
+        .bind(&span_id)
+        .bind(account_id)
+        .bind(APP_ID)
+        .bind(*function_id)
+        .bind(run_id.to_string())
+        .bind(workspace_id)
+        .bind(r#"{"data":{"num":0}}"#)
+        .bind(span_status)
+        .bind(serde_json::Value::Array(event_id_values).to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let output_value = output
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let span_output = if *status == 400 {
+            json!({"error": output_value})
+        } else {
+            json!({"data": output_value})
+        };
+        let output_span_id = format!("output-span-{index}");
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id, trace_id, parent_span_id, name, start_time, end_time,
+              attributes, links, dynamic_span_id, account_id, app_id, function_id,
+              run_id, env_id, output, status, input, event_ids)
+             VALUES (?, ?, ?, 'Finalization', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+        )
+        .bind(&output_span_id)
+        .bind(trace_id.as_bytes())
+        .bind(&span_id)
+        .bind(*queued_at + 150)
+        .bind(*queued_at + 200)
+        .bind(json!({"is.function.output": true}).to_string())
+        .bind(&output_span_id)
+        .bind(account_id)
+        .bind(APP_ID)
+        .bind(*function_id)
+        .bind(run_id.to_string())
+        .bind(workspace_id)
+        .bind(span_output.to_string())
+        .bind(span_status)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    // The span reader preserves sub-millisecond root timestamps. Keep two
+    // runs in the same millisecond so paging proves the cursor uses span time
+    // instead of the millisecond trace_runs projection.
+    sqlx::query("UPDATE spans SET start_time = ? WHERE span_id = ?")
+        .bind("2024-01-01 00:00:10.100500 +0000 UTC")
+        .bind("root-span-0")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE spans SET start_time = ? WHERE span_id = ?")
+        .bind("2024-01-01 00:00:10.100700 +0000 UTC")
+        .bind("root-span-1")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE spans SET end_time = ? WHERE span_id = ?")
+        .bind("2024-01-01 00:00:10.200500 +0000 UTC")
+        .bind("root-span-0")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE spans SET end_time = ? WHERE span_id = ?")
+        .bind("2024-01-01 00:00:10.200700 +0000 UTC")
+        .bind("root-span-1")
+        .execute(&db)
+        .await
+        .unwrap();
+    // Both table timestamps tie. The CEL span path must use MAX(span.end_time)
+    // for ordering and its cursor rather than the millisecond projection.
+    sqlx::query("UPDATE trace_runs SET ended_at = ? WHERE run_id IN (?, ?)")
+        .bind(1_704_067_210_200_i64)
+        .bind(runs[0].0.to_string())
+        .bind(runs[1].0.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+
+    let router = state.router();
+    let page_query = r#"query Runs($from: Time!, $until: Time!, $first: Int!, $after: String, $functions: [UUID!]) {
+        runs(first: $first, after: $after,
+             orderBy: [{field: QUEUED_AT, direction: DESC}],
+             filter: {from: $from, until: $until, functionIDs: $functions}) {
+            edges { cursor node { id status traceID queuedAt startedAt endedAt } }
+            pageInfo { startCursor endCursor hasNextPage }
+            totalCount
+        }
+    }"#;
+    let variables = |after: Option<String>, first: i32, functions: Option<Vec<&str>>| {
+        json!({
+            "from": "2024-01-01T00:00:00Z",
+            "until": "2024-01-02T00:00:00Z",
+            "first": first,
+            "after": after,
+            "functions": functions,
+        })
+    };
+    let first_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({"query":page_query,"variables":variables(None, 2, None)}),
+        ))
+        .await
+        .unwrap();
+    let first_page = response_json(first_response).await;
+    assert!(first_page.get("errors").is_none(), "{first_page}");
+    let connection = &first_page["data"]["runs"];
+    assert_eq!(connection["totalCount"], 4);
+    assert_eq!(connection["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(connection["pageInfo"]["hasNextPage"], true);
+    for edge in connection["edges"].as_array().unwrap() {
+        assert_eq!(edge["node"]["queuedAt"], edge["node"]["startedAt"]);
+    }
+    assert_eq!(
+        connection["pageInfo"]["startCursor"],
+        connection["edges"][0]["cursor"]
+    );
+    let after = connection["pageInfo"]["endCursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let second_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({"query":page_query,"variables":variables(Some(after), 2, None)}),
+        ))
+        .await
+        .unwrap();
+    let second_page = response_json(second_response).await;
+    assert!(second_page.get("errors").is_none(), "{second_page}");
+    let connection = &second_page["data"]["runs"];
+    assert_eq!(connection["totalCount"], 4);
+    assert_eq!(connection["edges"].as_array().unwrap().len(), 2);
+    // The Go resolver sets hasNextPage when the current result count exactly
+    // fills the requested page, so an exact final page still reports true.
+    assert_eq!(connection["pageInfo"]["hasNextPage"], true);
+    let after = connection["pageInfo"]["endCursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let empty_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({"query":page_query,"variables":variables(Some(after), 2, None)}),
+        ))
+        .await
+        .unwrap();
+    let empty_page = response_json(empty_response).await;
+    assert!(empty_page.get("errors").is_none(), "{empty_page}");
+    assert_eq!(empty_page["data"]["runs"]["totalCount"], 4);
+    assert_eq!(
+        empty_page["data"]["runs"]["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(empty_page["data"]["runs"]["pageInfo"]["hasNextPage"], false);
+
+    let go_cursor = base64::engine::general_purpose::STANDARD.encode(
+        json!({
+            "id": runs[1].0.to_string(),
+            "c": {
+                "start_time": {
+                    "f": "start_time",
+                    "v": 1_704_067_210_100_i64 * 1_000 + 700
+                }
+            }
+        })
+        .to_string(),
+    );
+    let go_cursor_page = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({"query":page_query,"variables":variables(Some(go_cursor), 20, None)}),
+        ))
+        .await
+        .unwrap();
+    let go_cursor_page = response_json(go_cursor_page).await;
+    assert!(go_cursor_page.get("errors").is_none(), "{go_cursor_page}");
+    assert_eq!(go_cursor_page["data"]["runs"]["totalCount"], 4);
+    assert_eq!(
+        go_cursor_page["data"]["runs"]["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        go_cursor_page["data"]["runs"]["edges"][0]["node"]["id"],
+        runs[0].0.to_string()
+    );
+
+    let status_filter = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query Runs($from: Time!, $until: Time!, $app: [UUID!], $function: [UUID!]) { runs(first: 20, orderBy: [{field: QUEUED_AT, direction: DESC}], filter: {from: $from, until: $until, appIDs: $app, functionIDs: $function, status: [COMPLETED]}) { edges { node { id status } } totalCount } }",
+                "variables":{
+                    "from":"2024-01-01T00:00:00Z",
+                    "until":"2024-01-02T00:00:00Z",
+                    "app":[APP_ID],
+                    "function":[FUNCTION_ID]
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let status_filter = response_json(status_filter).await;
+    assert!(status_filter.get("errors").is_none(), "{status_filter}");
+    assert_eq!(status_filter["data"]["runs"]["totalCount"], 1);
+    assert_eq!(
+        status_filter["data"]["runs"]["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let span_until = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query Runs($from: Time!, $until: Time!) { runs(first: 20, orderBy: [{field: QUEUED_AT, direction: DESC}], filter: {from: $from, until: $until}) { edges { node { id } } totalCount } }",
+                "variables":{
+                    "from":"2024-01-01T00:00:10.100Z",
+                    "until":"2024-01-01T00:00:10.100Z"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let span_until = response_json(span_until).await;
+    assert!(span_until.get("errors").is_none(), "{span_until}");
+    // The Go root-span route applies inclusive start_time bounds to the exact
+    // executor.run timestamp, including when CEL forces the span query path.
+    assert_eq!(span_until["data"]["runs"]["totalCount"], 0);
+
+    let span_until_exact = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query Runs($from: Time!, $until: Time!) { runs(first: 20, orderBy: [{field: QUEUED_AT, direction: DESC}], filter: {from: $from, until: $until}) { edges { node { id } } totalCount } }",
+                "variables":{
+                    "from":"2024-01-01T00:00:10.100Z",
+                    "until":"2024-01-01T00:00:10.100500Z"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let span_until_exact = response_json(span_until_exact).await;
+    assert!(
+        span_until_exact.get("errors").is_none(),
+        "{span_until_exact}"
+    );
+    assert_eq!(span_until_exact["data"]["runs"]["totalCount"], 1);
+    assert_eq!(
+        span_until_exact["data"]["runs"]["edges"][0]["node"]["id"],
+        runs[0].0.to_string()
+    );
+
+    let precise_page_query = r#"query Runs($from: Time!, $until: Time!, $after: String, $first: Int!, $functions: [UUID!]) {
+        runs(first: $first, after: $after,
+             orderBy: [{field: QUEUED_AT, direction: DESC}],
+             filter: {from: $from, until: $until, functionIDs: $functions}) {
+            edges { cursor node { id queuedAt startedAt } }
+            totalCount
+        }
+    }"#;
+    let precise_page = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":precise_page_query,
+                "variables":{
+                    "from":"2024-01-01T00:00:10.100Z",
+                    "until":"2024-01-01T00:00:10.101Z",
+                    "after":null,
+                    "first":1,
+                    "functions":[FUNCTION_ID]
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let precise_page = response_json(precise_page).await;
+    assert!(precise_page.get("errors").is_none(), "{precise_page}");
+    assert_eq!(precise_page["data"]["runs"]["totalCount"], 2);
+    assert_eq!(
+        precise_page["data"]["runs"]["edges"][0]["node"]["id"],
+        runs[1].0.to_string()
+    );
+    let precise_queued_at = chrono::DateTime::parse_from_rfc3339(
+        precise_page["data"]["runs"]["edges"][0]["node"]["queuedAt"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        precise_queued_at.timestamp_nanos_opt(),
+        Some(1_704_067_210_100_700_000)
+    );
+    let precise_after = precise_page["data"]["runs"]["edges"][0]["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let precise_second_page = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":precise_page_query,
+                "variables":{
+                    "from":"2024-01-01T00:00:10.100Z",
+                    "until":"2024-01-01T00:00:10.101Z",
+                    "after":precise_after,
+                    "first":1,
+                    "functions":[FUNCTION_ID]
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let precise_second_page = response_json(precise_second_page).await;
+    assert!(
+        precise_second_page.get("errors").is_none(),
+        "{precise_second_page}"
+    );
+    assert_eq!(
+        precise_second_page["data"]["runs"]["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        precise_second_page["data"]["runs"]["edges"][0]["node"]["id"],
+        runs[0].0.to_string()
+    );
+
+    let duplicate_order = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query Runs($from: Time!, $until: Time!) { runs(first: 1, orderBy: [{field: QUEUED_AT, direction: ASC}, {field: QUEUED_AT, direction: DESC}], filter: {from: $from, until: $until}) { edges { node { id } } totalCount } }",
+                "variables":{
+                    "from":"2024-01-01T00:00:00Z",
+                    "until":"2024-01-02T00:00:00Z"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let duplicate_order = response_json(duplicate_order).await;
+    assert!(duplicate_order.get("errors").is_none(), "{duplicate_order}");
+    assert_eq!(
+        duplicate_order["data"]["runs"]["edges"][0]["node"]["id"],
+        batch_one.to_string()
+    );
+
+    let table_until = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query Runs($from: Time!, $until: Time!) { runs(first: 20, orderBy: [{field: ENDED_AT, direction: DESC}], filter: {from: $from, until: $until, timeField: ENDED_AT}) { edges { node { id } } totalCount } }",
+                "variables":{
+                    "from":"2024-01-01T00:00:00Z",
+                    "until":"2024-01-01T00:00:10.200Z"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let table_until = response_json(table_until).await;
+    assert!(table_until.get("errors").is_none(), "{table_until}");
+    assert_eq!(table_until["data"]["runs"]["totalCount"], 0);
+    assert_eq!(
+        table_until["data"]["runs"]["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let ended_span_until = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"query Runs($from: Time!, $until: Time!, $cel: String!) { runs(first: 20, orderBy: [{field: ENDED_AT, direction: DESC}], filter: {from: $from, until: $until, timeField: ENDED_AT, query: $cel}) { edges { node { id } } totalCount } }",
+                "variables":{
+                    "from":"2024-01-01T00:00:10.200Z",
+                    "until":"2024-01-01T00:00:10.201Z",
+                    "cel":"event.name == 'runs/event'"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let ended_span_until = response_json(ended_span_until).await;
+    assert!(
+        ended_span_until.get("errors").is_none(),
+        "{ended_span_until}"
+    );
+    assert_eq!(ended_span_until["data"]["runs"]["totalCount"], 2);
+    assert_eq!(
+        ended_span_until["data"]["runs"]["edges"][0]["node"]["id"],
+        runs[1].0.to_string()
+    );
+
+    let ended_cursor_query = r#"query Runs($from: Time!, $until: Time!, $after: String) {
+        runs(first: 1, after: $after,
+             orderBy: [{field: ENDED_AT, direction: DESC}],
+             filter: {from: $from, until: $until, timeField: ENDED_AT, query: "event.name == 'runs/event'"}) {
+            edges { cursor node { id endedAt } }
+            totalCount
+        }
+    }"#;
+    let ended_cursor_page = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":ended_cursor_query,
+                "variables":{
+                    "from":"2024-01-01T00:00:10.200Z",
+                    "until":"2024-01-01T00:00:10.201Z",
+                    "after":null
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let ended_cursor_page = response_json(ended_cursor_page).await;
+    assert!(
+        ended_cursor_page.get("errors").is_none(),
+        "{ended_cursor_page}"
+    );
+    assert_eq!(ended_cursor_page["data"]["runs"]["totalCount"], 2);
+    assert_eq!(
+        ended_cursor_page["data"]["runs"]["edges"][0]["node"]["id"],
+        runs[1].0.to_string()
+    );
+    let ended_cursor = ended_cursor_page["data"]["runs"]["edges"][0]["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ended_second_page = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":ended_cursor_query,
+                "variables":{
+                    "from":"2024-01-01T00:00:10.200Z",
+                    "until":"2024-01-01T00:00:10.201Z",
+                    "after":ended_cursor
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let ended_second_page = response_json(ended_second_page).await;
+    assert!(
+        ended_second_page.get("errors").is_none(),
+        "{ended_second_page}"
+    );
+    assert_eq!(
+        ended_second_page["data"]["runs"]["edges"][0]["node"]["id"],
+        runs[0].0.to_string()
+    );
+
+    let cel_query = r#"query Runs($from: Time!, $until: Time!, $cel: String!, $functions: [UUID!]) {
+        runs(first: 20, orderBy: [{field: QUEUED_AT, direction: DESC}],
+             filter: {from: $from, until: $until, functionIDs: $functions, query: $cel}) {
+            edges { node { id isBatch } }
+            totalCount
+        }
+    }"#;
+    let mixed = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":cel_query,
+                "variables":{
+                    "from":"2024-01-01T00:00:00Z",
+                    "until":"2024-01-02T00:00:00Z",
+                    "functions":[FUNCTION_ID],
+                    "cel":"event.name == 'runs/event'\nevent.data.flag == true\noutput.num > 10"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let mixed = response_json(mixed).await;
+    assert!(mixed.get("errors").is_none(), "{mixed}");
+    assert_eq!(mixed["data"]["runs"]["totalCount"], 1);
+    assert_eq!(mixed["data"]["runs"]["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        mixed["data"]["runs"]["edges"][0]["node"]["id"],
+        runs[0].0.to_string()
+    );
+
+    let combined = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":cel_query,
+                "variables":{
+                    "from":"2024-01-01T00:00:00Z",
+                    "until":"2024-01-02T00:00:00Z",
+                    "functions":[FUNCTION_ID],
+                    "cel":"event.name == 'runs/event' && output.num > 10"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let combined = response_json(combined).await;
+    assert!(combined.get("errors").is_none(), "{combined}");
+    assert_eq!(combined["data"]["runs"]["totalCount"], 1);
+    assert_eq!(
+        combined["data"]["runs"]["edges"].as_array().unwrap().len(),
+        1
+    );
+
+    let batch = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":cel_query,
+                "variables":{
+                    "from":"2024-01-01T00:00:00Z",
+                    "until":"2024-01-02T00:00:00Z",
+                    "functions":[batch_function_id],
+                    "cel":"event.name == 'runs/batch'\nevent.data.idx >= 0"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let batch = response_json(batch).await;
+    assert!(batch.get("errors").is_none(), "{batch}");
+    assert_eq!(batch["data"]["runs"]["totalCount"], 2);
+    assert_eq!(batch["data"]["runs"]["edges"].as_array().unwrap().len(), 2);
+    assert!(
+        batch["data"]["runs"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edge| edge["node"]["isBatch"] == true)
+    );
+
+    let null_query = r#"query Runs($from: Time!, $until: Time!, $cel: String!, $functions: [UUID!]) {
+        runs(first: 20, orderBy: [{field: QUEUED_AT, direction: DESC}],
+             filter: {from: $from, until: $until, functionIDs: $functions, query: $cel}) {
+            edges { node { id } }
+            totalCount
+        }
+    }"#;
+    for (expression, expected) in [
+        ("event.data.nullable == null", 1),
+        ("event.data.missing == null", 0),
+        ("error.message == 'fail'", 1),
+        ("event.data.label == 'literal output.num'", 1),
+        // A colliding internal ID from another tenant must not satisfy CEL
+        // for the dev run that retained this ID as its trigger.
+        ("event.data.foreign == true", 0),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v0/gql",
+                Some(SIGNING_KEY),
+                json!({
+                    "query":null_query,
+                    "variables":{
+                        "from":"2024-01-01T00:00:00Z",
+                        "until":"2024-01-02T00:00:00Z",
+                        "functions":[FUNCTION_ID],
+                        "cel":expression
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        let result = response_json(response).await;
+        assert!(result.get("errors").is_none(), "{result}");
+        assert_eq!(
+            result["data"]["runs"]["totalCount"], expected,
+            "{expression}"
+        );
+        assert_eq!(
+            result["data"]["runs"]["edges"].as_array().unwrap().len(),
+            expected as usize,
+            "{expression}"
+        );
+    }
+    let unsupported_cel = router
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":null_query,
+                "variables":{
+                    "from":"2024-01-01T00:00:00Z",
+                    "until":"2024-01-02T00:00:00Z",
+                    "functions":[FUNCTION_ID],
+                    "cel":"true"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(response_json(unsupported_cel).await["errors"].is_array());
     state.close().await;
 }
 

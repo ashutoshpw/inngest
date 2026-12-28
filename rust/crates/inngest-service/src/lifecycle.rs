@@ -1763,11 +1763,16 @@ fn terminal_failure(
                     .map(TerminalOutputV1::RawJson),
                 ParsedOutput::Text(text) => Some(TerminalOutputV1::Text(text.clone())),
             });
-            (
-                "Error",
-                format!("SDK response: {:?}", failure.error),
-                output,
-            )
+            let (name, message, error) = sdk_failure_error_fields(failure);
+            let error_json = serde_json::to_string(&std::collections::BTreeMap::from([
+                ("error", error.as_str()),
+                ("message", message.as_str()),
+                ("name", name.as_str()),
+            ]))
+            .unwrap_or_else(|_| {
+                "{\"error\":\"Function execution error\",\"message\":\"Function execution error\",\"name\":\"Error\"}".into()
+            });
+            return (output.unwrap_or(TerminalOutputV1::Absent), error_json);
         }
         crate::direct_worker::DirectRunFailure::Early { name, message } => (
             *name,
@@ -1786,6 +1791,66 @@ fn terminal_failure(
     ]))
     .unwrap_or_else(|_| "{\"message\":\"Function execution error\",\"name\":\"Error\"}".into());
     (output.unwrap_or(TerminalOutputV1::Absent), error_json)
+}
+
+fn sdk_failure_error_fields(
+    failure: &sdk_transport::sdk_response::SdkResponseFailure,
+) -> (String, String, String) {
+    use sdk_transport::sdk_response::{ParsedOutput, SdkResponseError};
+
+    let fallback = format!("SDK response: {:?}", failure.error);
+    let default_error = match &failure.error {
+        SdkResponseError::HttpStatus(status) => format!("invalid status code: {status}"),
+        _ => fallback.clone(),
+    };
+    let parsed = failure.output.as_ref().and_then(|output| match output {
+        ParsedOutput::Object(bytes) | ParsedOutput::RawJson(bytes) => {
+            serde_json::from_slice::<serde_json::Value>(bytes).ok()
+        }
+        ParsedOutput::Text(text) => Some(serde_json::json!({"message": text})),
+        ParsedOutput::Empty => None,
+    });
+    let fields = parsed.as_ref().and_then(|value| {
+        let object = value.as_object()?;
+        for key in ["error", "body"] {
+            match object.get(key) {
+                Some(serde_json::Value::Object(inner)) => {
+                    return Some(serde_json::Value::Object(inner.clone()));
+                }
+                Some(serde_json::Value::String(raw)) if raw.len() <= 32 * 1024 => {
+                    if let Ok(serde_json::Value::Object(inner)) =
+                        serde_json::from_str::<serde_json::Value>(raw)
+                    {
+                        return Some(serde_json::Value::Object(inner));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(value.clone())
+    });
+    let name = fields
+        .as_ref()
+        .and_then(|value| value.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Error")
+        .to_owned();
+    let error = fields
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&default_error)
+        .to_owned();
+    let message = fields
+        .as_ref()
+        .and_then(|value| value.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&default_error)
+        .to_owned();
+    (name, message, error)
 }
 
 pub(crate) fn direct_executor(
@@ -2509,7 +2574,7 @@ mod tests {
     use super::{
         DIRECT_DISPATCH_DRAIN_BATCH, DIRECT_IDLE_RECOVERY_INTERVAL, DirectDrainAction,
         DirectDrainBudget, DirectKeyspace, DirectRecoveryCadence, SessionLease, SessionMode,
-        retry_at_with_jitter,
+        retry_at_with_jitter, terminal_failure,
     };
     use sqlx::sqlite::SqlitePoolOptions;
     use std::time::{Duration, Instant};
@@ -2529,6 +2594,76 @@ mod tests {
         );
         assert_ne!(first.queue.prefix, other.queue.prefix);
         assert!(DirectKeyspace::from_store_id("not-a-uuid".into()).is_err());
+    }
+
+    #[test]
+    fn terminal_failure_uses_sdk_body_message_and_preserves_raw_output() {
+        use crate::direct_worker::DirectRunFailure;
+        use native_step_state::terminal::TerminalOutputV1;
+        use sdk_transport::{
+            sdk_http::SdkHttpResponse,
+            sdk_response::{ParsedOutput, SdkResponseError, SdkResponseFailure},
+        };
+
+        let raw_output = br#"{"message":"nope!"}"#.to_vec();
+        let failure = DirectRunFailure::Sdk(SdkResponseFailure {
+            source: Box::new(SdkHttpResponse {
+                status: 500,
+                body: raw_output.clone(),
+                sdk_version: None,
+                request_version: -1,
+                is_sdk: true,
+                no_retry: false,
+                retry_after: None,
+                retry_at_ms: None,
+                content_type: Some("application/json".into()),
+            }),
+            error: SdkResponseError::HttpStatus(500),
+            output: Some(ParsedOutput::Object(raw_output.clone())),
+        });
+
+        let (output, error_json) = terminal_failure(&failure);
+        assert_eq!(
+            output,
+            TerminalOutputV1::Object(String::from_utf8(raw_output).unwrap())
+        );
+        let error: serde_json::Value = serde_json::from_str(&error_json).unwrap();
+        assert_eq!(error["error"], "invalid status code: 500");
+        assert_eq!(error["message"], "nope!");
+        assert_eq!(error["name"], "Error");
+    }
+
+    #[test]
+    fn terminal_failure_uses_transport_fallback_without_sdk_output() {
+        use crate::direct_worker::DirectRunFailure;
+        use native_step_state::terminal::TerminalOutputV1;
+        use sdk_transport::{
+            sdk_http::SdkHttpResponse,
+            sdk_response::{SdkResponseError, SdkResponseFailure},
+        };
+
+        let failure = DirectRunFailure::Sdk(SdkResponseFailure {
+            source: Box::new(SdkHttpResponse {
+                status: 500,
+                body: Vec::new(),
+                sdk_version: None,
+                request_version: -1,
+                is_sdk: true,
+                no_retry: false,
+                retry_after: None,
+                retry_at_ms: None,
+                content_type: None,
+            }),
+            error: SdkResponseError::HttpStatus(500),
+            output: None,
+        });
+
+        let (output, error_json) = terminal_failure(&failure);
+        assert_eq!(output, TerminalOutputV1::Absent);
+        let error: serde_json::Value = serde_json::from_str(&error_json).unwrap();
+        assert_eq!(error["error"], "invalid status code: 500");
+        assert_eq!(error["message"], "invalid status code: 500");
+        assert_eq!(error["name"], "Error");
     }
 
     #[tokio::test]

@@ -11,11 +11,15 @@ use axum::{
     response::{Html, IntoResponse, Response as HttpResponse},
 };
 use base64::Engine as _;
+use cel::{Context as CelContext, Program as CelProgram, Value as CelValue};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use native_step_state::queue_store::QueueKeys;
 use redis::aio::MultiplexedConnection;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 use ulid::Ulid;
 use uuid::Uuid;
 
@@ -205,6 +209,17 @@ impl QueryRoot {
             },
             total_count: i32::try_from(total_count).unwrap_or(i32::MAX),
         })
+    }
+
+    async fn runs(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(default = 100)] first: i32,
+        after: Option<String>,
+        order_by: Vec<RunsV2OrderBy>,
+        filter: RunsFilterV2,
+    ) -> async_graphql::Result<RunsV2Connection> {
+        load_runs_page(ctx.data::<SqlitePool>()?, first, after, order_by, filter).await
     }
 
     async fn apps(
@@ -807,6 +822,7 @@ fn decode_stored_span_output(
 
 struct FunctionRunV2 {
     id: GraphqlUlid,
+    app_id: Uuid,
     trace_id: String,
     function_id: String,
     queued_at: GraphqlTime,
@@ -823,6 +839,17 @@ struct FunctionRunV2 {
 impl FunctionRunV2 {
     async fn id(&self) -> GraphqlUlid {
         self.id.clone()
+    }
+
+    #[graphql(name = "appID")]
+    async fn app_id(&self) -> Uuid {
+        self.app_id
+    }
+
+    #[graphql(name = "functionID")]
+    async fn function_id(&self) -> async_graphql::Result<Uuid> {
+        Uuid::parse_str(&self.function_id)
+            .map_err(|error| Error::new(format!("invalid run function ID: {error}")))
     }
 
     #[graphql(name = "traceID")]
@@ -866,6 +893,88 @@ impl FunctionRunV2 {
 
     async fn trace(&self) -> Option<&RunTraceSpan> {
         self.trace.as_ref()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+#[allow(clippy::enum_variant_names)]
+enum RunsV2OrderByField {
+    #[graphql(name = "QUEUED_AT")]
+    QueuedAt,
+    #[graphql(name = "STARTED_AT")]
+    StartedAt,
+    #[graphql(name = "ENDED_AT")]
+    EndedAt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum RunsOrderByDirection {
+    #[graphql(name = "ASC")]
+    Asc,
+    #[graphql(name = "DESC")]
+    Desc,
+}
+
+#[derive(Clone, InputObject)]
+#[graphql(name = "RunsV2OrderBy")]
+struct RunsV2OrderBy {
+    field: RunsV2OrderByField,
+    direction: RunsOrderByDirection,
+}
+
+#[derive(Clone, InputObject)]
+#[graphql(name = "RunsFilterV2")]
+struct RunsFilterV2 {
+    from: GraphqlTime,
+    until: Option<GraphqlTime>,
+    #[graphql(default_with = "default_runs_time_field()")]
+    time_field: RunsV2OrderByField,
+    status: Option<Vec<FunctionRunStatus>>,
+    #[graphql(name = "functionIDs")]
+    function_ids: Option<Vec<Uuid>>,
+    #[graphql(name = "appIDs")]
+    app_ids: Option<Vec<Uuid>>,
+    #[graphql(name = "isDeferred")]
+    is_deferred: Option<bool>,
+    query: Option<String>,
+}
+
+struct RunsV2Connection {
+    edges: Vec<FunctionRunV2Edge>,
+    page_info: EventsPageInfo,
+    total_count: i32,
+}
+
+#[Object(name = "RunsV2Connection")]
+impl RunsV2Connection {
+    async fn edges(&self) -> &[FunctionRunV2Edge] {
+        &self.edges
+    }
+
+    #[graphql(name = "pageInfo")]
+    async fn page_info(&self) -> &EventsPageInfo {
+        &self.page_info
+    }
+
+    #[graphql(name = "totalCount")]
+    async fn total_count(&self) -> i32 {
+        self.total_count
+    }
+}
+
+struct FunctionRunV2Edge {
+    node: FunctionRunV2,
+    cursor: String,
+}
+
+#[Object(name = "FunctionRunV2Edge")]
+impl FunctionRunV2Edge {
+    async fn node(&self) -> &FunctionRunV2 {
+        &self.node
+    }
+
+    async fn cursor(&self) -> &str {
+        &self.cursor
     }
 }
 
@@ -1373,7 +1482,7 @@ async fn load_run(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Option
     let parsed = Ulid::from_string(run_id)
         .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
     let row = sqlx::query(
-        "SELECT run_id, trace_id, function_id, queued_at, started_at, ended_at, status,
+        "SELECT run_id, trace_id, app_id, function_id, queued_at, started_at, ended_at, status,
                 batch_id, cron_schedule
          FROM trace_runs WHERE run_id = ? LIMIT 1",
     )
@@ -1387,6 +1496,7 @@ async fn load_run(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Option
     let stored_status: i64 = row.try_get("status")?;
     let status = trace_run_status(stored_status)?;
     let run_id: String = row.try_get("run_id")?;
+    let app_id: String = row.try_get("app_id")?;
     let function_id: String = row.try_get("function_id")?;
     let trace_id: Vec<u8> = row.try_get("trace_id")?;
     let trace_id =
@@ -1423,6 +1533,8 @@ async fn load_run(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Option
 
     Ok(Some(FunctionRunV2 {
         id: GraphqlUlid(run_id),
+        app_id: Uuid::parse_str(&app_id)
+            .map_err(|error| Error::new(format!("invalid run app ID: {error}")))?,
         trace_id,
         function_id,
         queued_at,
@@ -1434,6 +1546,1082 @@ async fn load_run(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Option
         cron_schedule,
         trace,
     }))
+}
+
+const RUN_LIST_DEFAULT_PAGE_SIZE: i32 = 40;
+const RUN_LIST_MAX_PAGE_SIZE: i32 = 400;
+const RUN_LIST_SCAN_BATCH_SIZE: i64 = 128;
+const DEV_ACCOUNT_ID: &str = "00000000-0000-4000-a000-000000000000";
+const DEV_WORKSPACE_ID: &str = "00000000-0000-4000-b000-000000000000";
+
+// Go's preview run route orders and filters queued/started runs using the
+// executor.run span's exact timestamp. Spans are stored as either Rust's
+// millisecond DATETIME integer or Go's UTC time string, so normalize both to
+// epoch nanoseconds inside SQLite before applying keyset predicates.
+
+fn default_runs_time_field() -> RunsV2OrderByField {
+    RunsV2OrderByField::QueuedAt
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+struct RunsCursor {
+    #[serde(default)]
+    id: String,
+    #[serde(default, rename = "c")]
+    values: BTreeMap<String, RunsCursorValue>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+struct RunsCursorValue {
+    #[serde(rename = "f")]
+    field: String,
+    #[serde(rename = "v")]
+    value: i64,
+    #[serde(default, rename = "ns", skip_serializing_if = "is_zero_i64")]
+    nanosecond_remainder: i64,
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
+#[derive(Clone)]
+struct RunListRow {
+    run_id: String,
+    account_id: String,
+    workspace_id: String,
+    app_id: String,
+    function_id: String,
+    trace_id: Vec<u8>,
+    queued_at_ms: i64,
+    started_at_ms: i64,
+    root_started_at_ns: Option<i64>,
+    ended_at_ms: i64,
+    root_ended_at_ns: Option<i64>,
+    status: i64,
+    trigger_ids: Vec<u8>,
+    batch_id: Option<Vec<u8>>,
+    cron_schedule: Option<String>,
+    has_ai: bool,
+}
+
+impl RunListRow {
+    fn from_row(row: SqliteRow) -> async_graphql::Result<Self> {
+        Ok(Self {
+            run_id: row.try_get("run_id")?,
+            account_id: row.try_get("account_id")?,
+            workspace_id: row.try_get("workspace_id")?,
+            app_id: row.try_get("app_id")?,
+            function_id: row.try_get("function_id")?,
+            trace_id: row.try_get("trace_id")?,
+            queued_at_ms: row.try_get("queued_at")?,
+            started_at_ms: row.try_get("started_at")?,
+            root_started_at_ns: row.try_get("root_started_at_ns")?,
+            ended_at_ms: row.try_get("ended_at")?,
+            root_ended_at_ns: row.try_get("root_ended_at_ns")?,
+            status: row.try_get("status")?,
+            trigger_ids: row.try_get("trigger_ids")?,
+            batch_id: row.try_get("batch_id")?,
+            cron_schedule: row.try_get("cron_schedule")?,
+            has_ai: row.try_get("has_ai")?,
+        })
+    }
+
+    fn time(&self, field: RunsV2OrderByField, table_path: bool) -> i64 {
+        match (field, table_path) {
+            (RunsV2OrderByField::QueuedAt, true) => self.queued_at_ms,
+            // Go's preview span reader derives both timestamps from the
+            // executor.run root span's start_time.
+            (RunsV2OrderByField::QueuedAt, false) => self.started_at_ms,
+            (RunsV2OrderByField::StartedAt, _) => self.started_at_ms,
+            (RunsV2OrderByField::EndedAt, _) => self.ended_at_ms,
+        }
+    }
+
+    fn cursor(&self, order: &[RunsV2OrderBy], table_path: bool) -> async_graphql::Result<String> {
+        let payload = self.cursor_payload(order, table_path);
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|error| Error::new(format!("could not encode run cursor: {error}")))?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    fn cursor_payload(&self, order: &[RunsV2OrderBy], table_path: bool) -> RunsCursor {
+        let mut values = BTreeMap::new();
+        for item in order {
+            let field = run_cursor_field(item.field, table_path);
+            values
+                .entry(field.to_owned())
+                .or_insert_with(|| RunsCursorValue {
+                    field: field.to_owned(),
+                    value: if table_path {
+                        self.time(item.field, table_path)
+                    } else {
+                        let nanos = self.cursor_time_ns(item.field);
+                        i64::try_from(nanos.div_euclid(1_000)).unwrap_or_else(|_| {
+                            if nanos.is_negative() {
+                                i64::MIN
+                            } else {
+                                i64::MAX
+                            }
+                        })
+                    },
+                    nanosecond_remainder: if table_path {
+                        0
+                    } else {
+                        i64::try_from(self.cursor_time_ns(item.field).rem_euclid(1_000))
+                            .unwrap_or(0)
+                    },
+                });
+        }
+        RunsCursor {
+            id: self.run_id.clone(),
+            values,
+        }
+    }
+
+    fn after_cursor(&self, cursor: &RunsCursor, order: &[RunsV2OrderBy], table_path: bool) -> bool {
+        if cursor.values.is_empty() {
+            return true;
+        }
+        let mut compared = false;
+        for item in order {
+            let field = run_cursor_field(item.field, table_path);
+            let Some(cursor_value) = cursor.values.get(field) else {
+                continue;
+            };
+            compared = true;
+            let (current, cursor_time) = if table_path {
+                (
+                    i128::from(self.time(item.field, table_path)),
+                    i128::from(cursor_value.value),
+                )
+            } else {
+                let nanosecond_remainder =
+                    if (0..1_000).contains(&cursor_value.nanosecond_remainder) {
+                        cursor_value.nanosecond_remainder
+                    } else {
+                        0
+                    };
+                (
+                    self.cursor_time_ns(item.field),
+                    i128::from(cursor_value.value) * 1_000 + i128::from(nanosecond_remainder),
+                )
+            };
+            if current != cursor_time {
+                return match item.direction {
+                    RunsOrderByDirection::Asc => current > cursor_time,
+                    RunsOrderByDirection::Desc => current < cursor_time,
+                };
+            }
+        }
+        !compared || self.run_id > cursor.id
+    }
+
+    fn cursor_time_ns(&self, field: RunsV2OrderByField) -> i128 {
+        match field {
+            RunsV2OrderByField::QueuedAt | RunsV2OrderByField::StartedAt => self
+                .root_started_at_ns
+                .map(i128::from)
+                .unwrap_or_else(|| i128::from(self.started_at_ms) * 1_000_000),
+            RunsV2OrderByField::EndedAt => self
+                .root_ended_at_ns
+                .map(i128::from)
+                .unwrap_or_else(|| i128::from(self.ended_at_ms) * 1_000_000),
+        }
+    }
+
+    fn root_started_at(&self) -> Option<DateTime<Utc>> {
+        let timestamp_ns = self.root_started_at_ns?;
+        DateTime::from_timestamp(
+            timestamp_ns.div_euclid(1_000_000_000),
+            u32::try_from(timestamp_ns.rem_euclid(1_000_000_000)).ok()?,
+        )
+    }
+
+    fn root_ended_at(&self) -> Option<DateTime<Utc>> {
+        let timestamp_ns = self.root_ended_at_ns?;
+        DateTime::from_timestamp(
+            timestamp_ns.div_euclid(1_000_000_000),
+            u32::try_from(timestamp_ns.rem_euclid(1_000_000_000)).ok()?,
+        )
+    }
+
+    fn into_function_run(self, table_path: bool) -> async_graphql::Result<FunctionRunV2> {
+        let run_id = Ulid::from_string(&self.run_id)
+            .map_err(|error| Error::new(format!("invalid trace run ID: {error}")))?;
+        let app_id = Uuid::parse_str(&self.app_id)
+            .map_err(|error| Error::new(format!("invalid trace run app ID: {error}")))?;
+        let status = trace_run_status(self.status)?;
+        let root_started_at = self.root_started_at();
+        let root_ended_at = self.root_ended_at();
+        let trace_id = String::from_utf8(self.trace_id)
+            .map_err(|_| Error::new("run trace ID is not valid UTF-8"))?;
+        let batch_id = self
+            .batch_id
+            .map(|bytes| {
+                <[u8; 16]>::try_from(bytes.as_slice())
+                    .map(Ulid::from_bytes)
+                    .map_err(|_| Error::new("run batch ID is not a valid ULID"))
+            })
+            .transpose()?;
+        let batch_created_at = batch_id.and_then(|id| {
+            i64::try_from(id.timestamp_ms())
+                .ok()
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+                .map(GraphqlTime)
+        });
+        let queued_at = GraphqlTime(if table_path {
+            time_from_ms(self.queued_at_ms)?
+        } else {
+            root_started_at.unwrap_or(time_from_ms(self.started_at_ms)?)
+        });
+        let started_at = if table_path {
+            (self.started_at_ms > 0)
+                .then(|| time_from_ms(self.started_at_ms).map(GraphqlTime))
+                .transpose()?
+        } else {
+            Some(GraphqlTime(
+                root_started_at.unwrap_or(time_from_ms(self.started_at_ms)?),
+            ))
+        };
+        let ended_at = if table_path {
+            (self.ended_at_ms > 0)
+                .then(|| time_from_ms(self.ended_at_ms).map(GraphqlTime))
+                .transpose()?
+        } else {
+            root_ended_at
+                .or_else(|| time_from_ms(self.ended_at_ms).ok())
+                .map(GraphqlTime)
+        };
+        let _tenant = (self.account_id, self.workspace_id);
+        let _has_ai = self.has_ai;
+        Ok(FunctionRunV2 {
+            id: GraphqlUlid(run_id.to_string()),
+            app_id,
+            trace_id,
+            function_id: self.function_id,
+            queued_at,
+            started_at,
+            ended_at,
+            status,
+            is_batch: batch_created_at.is_some(),
+            batch_created_at,
+            cron_schedule: self.cron_schedule,
+            trace: None,
+        })
+    }
+}
+
+struct RunCelFilter {
+    event: Vec<(String, Arc<CelProgram>)>,
+    output: Vec<(String, Arc<CelProgram>)>,
+    event_output: Vec<(String, Arc<CelProgram>)>,
+}
+
+impl RunCelFilter {
+    fn parse(source: Option<&str>) -> async_graphql::Result<Self> {
+        let mut filter = Self {
+            event: Vec::new(),
+            output: Vec::new(),
+            event_output: Vec::new(),
+        };
+        for expression in source.unwrap_or_default().lines().map(str::trim) {
+            if expression.is_empty() {
+                continue;
+            }
+            let program = Arc::new(CelProgram::compile(expression).map_err(|error| {
+                Error::new(format!("error parsing run CEL expression: {error}"))
+            })?);
+            let has_event = cel_references(expression, "event");
+            let has_output =
+                cel_references(expression, "output") || cel_references(expression, "error");
+            match (has_event, has_output) {
+                (true, true) => filter.event_output.push((expression.to_owned(), program)),
+                (true, false) => filter.event.push((expression.to_owned(), program)),
+                (false, true) => filter.output.push((expression.to_owned(), program)),
+                (false, false) => {
+                    return Err(Error::new(
+                        "error parsing run CEL expression: expression has no supported predicates",
+                    ));
+                }
+            }
+        }
+        if !source.unwrap_or_default().is_empty()
+            && filter.event.is_empty()
+            && filter.output.is_empty()
+            && filter.event_output.is_empty()
+        {
+            return Err(Error::new(
+                "error parsing run CEL expression: expression has no supported predicates",
+            ));
+        }
+        Ok(filter)
+    }
+
+    fn has_event(&self) -> bool {
+        !self.event.is_empty() || !self.event_output.is_empty()
+    }
+
+    fn has_output(&self) -> bool {
+        !self.output.is_empty() || !self.event_output.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.event.is_empty() && self.output.is_empty() && self.event_output.is_empty()
+    }
+
+    fn event_matches(&self, event: serde_json::Value, output: Option<&serde_json::Value>) -> bool {
+        self.event
+            .iter()
+            .all(|(_, program)| run_cel_matches(program, "event", event.clone()))
+            && self.event_output.iter().all(|(expression, program)| {
+                run_cel_matches_event_output(program, expression, event.clone(), output)
+            })
+    }
+
+    fn output_matches(&self, output: Option<&serde_json::Value>) -> bool {
+        if self.output.is_empty() {
+            return true;
+        }
+        let Some(output) = output else {
+            return false;
+        };
+        self.output
+            .iter()
+            .all(|(expression, program)| run_cel_matches_output(program, expression, output))
+    }
+}
+
+fn run_cel_matches_output(
+    program: &CelProgram,
+    expression: &str,
+    output: &serde_json::Value,
+) -> bool {
+    let mut context = CelContext::default();
+    let data = output.get("data").cloned().unwrap_or_else(|| {
+        if output.get("error").is_some() {
+            serde_json::Value::Null
+        } else {
+            output.clone()
+        }
+    });
+    if cel_references(expression, "output") && context.add_variable("output", data).is_err() {
+        return false;
+    }
+    if cel_references(expression, "error") {
+        let error = output
+            .get("error")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if context.add_variable("error", error).is_err() {
+            return false;
+        }
+    }
+    matches!(program.execute(&context), Ok(CelValue::Bool(true)))
+}
+
+fn run_cel_matches_event_output(
+    program: &CelProgram,
+    expression: &str,
+    event: serde_json::Value,
+    output: Option<&serde_json::Value>,
+) -> bool {
+    let Some(output) = output else {
+        return false;
+    };
+    let mut context = CelContext::default();
+    if context.add_variable("event", event).is_err() {
+        return false;
+    }
+    let data = output.get("data").cloned().unwrap_or_else(|| {
+        if output.get("error").is_some() {
+            serde_json::Value::Null
+        } else {
+            output.clone()
+        }
+    });
+    if cel_references(expression, "output") && context.add_variable("output", data).is_err() {
+        return false;
+    }
+    if cel_references(expression, "error") {
+        let error = output
+            .get("error")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if context.add_variable("error", error).is_err() {
+            return false;
+        }
+    }
+    matches!(program.execute(&context), Ok(CelValue::Bool(true)))
+}
+
+fn cel_references(expression: &str, variable: &str) -> bool {
+    let bytes = expression.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' | b'"' => {
+                let quote = bytes[index];
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index = (index + 2).min(bytes.len());
+                    } else if bytes[index] == quote {
+                        index += 1;
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index;
+                index += 1;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                if &expression[start..index] == variable {
+                    let mut next = index;
+                    while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                        next += 1;
+                    }
+                    if bytes.get(next) == Some(&b'.') {
+                        return true;
+                    }
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+fn run_cel_matches(program: &CelProgram, variable: &str, value: serde_json::Value) -> bool {
+    let mut context = CelContext::default();
+    context
+        .add_variable(variable, value)
+        .is_ok_and(|()| matches!(program.execute(&context), Ok(CelValue::Bool(true))))
+}
+
+async fn load_runs_page(
+    db: &SqlitePool,
+    first: i32,
+    after: Option<String>,
+    mut order: Vec<RunsV2OrderBy>,
+    filter: RunsFilterV2,
+) -> async_graphql::Result<RunsV2Connection> {
+    let page_size = if first > 0 && first < RUN_LIST_MAX_PAGE_SIZE {
+        first
+    } else {
+        RUN_LIST_DEFAULT_PAGE_SIZE
+    };
+    let cursor = after
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RunsCursor>(&bytes).ok())
+        });
+    let cel = RunCelFilter::parse(filter.query.as_deref())?;
+    let time_field = filter.time_field;
+    let table_path = time_field == RunsV2OrderByField::EndedAt
+        && filter.query.as_deref().is_none_or(str::is_empty);
+    // Go retains the first position for a field while its map assignment lets
+    // the last duplicate direction win.
+    let mut normalized_order: Vec<RunsV2OrderBy> = Vec::with_capacity(order.len());
+    for item in order.drain(..) {
+        if let Some(existing) = normalized_order
+            .iter_mut()
+            .find(|existing| existing.field == item.field)
+        {
+            existing.direction = item.direction;
+        } else {
+            normalized_order.push(item);
+        }
+    }
+    order = normalized_order;
+    if order.is_empty() && !table_path {
+        order.push(RunsV2OrderBy {
+            field: RunsV2OrderByField::QueuedAt,
+            direction: RunsOrderByDirection::Desc,
+        });
+    }
+    let until = filter.until.as_ref().map_or_else(Utc::now, |value| value.0);
+
+    let sql_total = if cel.is_empty() {
+        Some(count_runs_without_cel(db, &filter, time_field, until, table_path).await?)
+    } else {
+        None
+    };
+    let mut edges = Vec::new();
+    if let Some(total_count) = sql_total {
+        let mut query = run_list_query(table_path);
+        append_run_list_filters(&mut query, &filter, time_field, until, table_path);
+        if let Some(cursor) = cursor.as_ref() {
+            append_run_cursor_predicate(&mut query, &order, cursor, table_path);
+        }
+        append_run_order(&mut query, &order, table_path);
+        query.push(" LIMIT ").push_bind(i64::from(page_size) + 1);
+        let rows = query.build().fetch_all(db).await?;
+        // Go's table reader stops after `items` raw rows, so a full page is
+        // reported as having a next page even when it happens to be final.
+        let has_next_page = rows.len() >= page_size as usize;
+        for row in rows {
+            let run = RunListRow::from_row(row)?;
+            if trace_run_status(run.status).is_err() {
+                continue;
+            }
+            let cursor_value = run.cursor(&order, table_path)?;
+            edges.push(FunctionRunV2Edge {
+                node: run.into_function_run(table_path)?,
+                cursor: cursor_value,
+            });
+            if edges.len() == page_size as usize {
+                break;
+            }
+        }
+        let start_cursor = edges.first().map(|edge| edge.cursor.clone());
+        let end_cursor = edges.last().map(|edge| edge.cursor.clone());
+        return Ok(RunsV2Connection {
+            page_info: EventsPageInfo {
+                has_next_page,
+                has_previous_page: false,
+                start_cursor,
+                end_cursor,
+            },
+            edges,
+            total_count: i32::try_from(total_count).unwrap_or(i32::MAX),
+        });
+    }
+
+    let mut total_count = 0i64;
+    let mut page_seen = 0i64;
+    let mut scan_cursor: Option<RunsCursor> = None;
+    loop {
+        let mut query = run_list_query(table_path);
+        append_run_list_filters(&mut query, &filter, time_field, until, table_path);
+        if let Some(cursor) = scan_cursor.as_ref() {
+            append_run_cursor_predicate(&mut query, &order, cursor, table_path);
+        }
+        append_run_order(&mut query, &order, table_path);
+        query.push(" LIMIT ").push_bind(RUN_LIST_SCAN_BATCH_SIZE);
+        let rows = query.build().fetch_all(db).await?;
+        if rows.is_empty() {
+            break;
+        }
+        let runs = rows
+            .into_iter()
+            .map(RunListRow::from_row)
+            .collect::<async_graphql::Result<Vec<_>>>()?;
+        let batch_cursor = runs
+            .last()
+            .map(|run| run.cursor_payload(&order, table_path));
+        let event_values = if cel.has_event() {
+            load_run_event_values(db, &runs).await?
+        } else {
+            HashMap::new()
+        };
+        let span_outputs = if cel.has_output() {
+            load_run_span_outputs(db, &runs).await?
+        } else {
+            HashMap::new()
+        };
+        for run in &runs {
+            let output = span_outputs.get(&run.run_id);
+            if trace_run_status(run.status).is_err()
+                || !cel.output_matches(output)
+                || (cel.has_event() && !run_matches_event_filter(run, &cel, &event_values, output))
+            {
+                continue;
+            }
+            total_count += 1;
+            if cursor
+                .as_ref()
+                .is_some_and(|cursor| !run.after_cursor(cursor, &order, table_path))
+            {
+                continue;
+            }
+            page_seen += 1;
+            if edges.len() < page_size as usize {
+                let cursor_value = run.cursor(&order, table_path)?;
+                edges.push(FunctionRunV2Edge {
+                    node: run.clone().into_function_run(table_path)?,
+                    cursor: cursor_value,
+                });
+            }
+        }
+        scan_cursor = batch_cursor;
+        if runs.len() < RUN_LIST_SCAN_BATCH_SIZE as usize {
+            break;
+        }
+    }
+
+    let start_cursor = edges.first().map(|edge| edge.cursor.clone());
+    let end_cursor = edges.last().map(|edge| edge.cursor.clone());
+    Ok(RunsV2Connection {
+        page_info: EventsPageInfo {
+            has_next_page: page_seen >= page_size as i64,
+            has_previous_page: false,
+            start_cursor,
+            end_cursor,
+        },
+        edges,
+        total_count: i32::try_from(total_count).unwrap_or(i32::MAX),
+    })
+}
+
+fn span_time_ns_expression(alias: &str, column: &str) -> String {
+    let timestamp = format!("{alias}.{column}");
+    let fraction = format!("substr({timestamp}, instr({timestamp}, '.') + 1)");
+    let fraction_digits = format!(
+        "CASE WHEN instr({fraction}, ' ') > 0 THEN substr({fraction}, 1, instr({fraction}, ' ') - 1) ELSE {fraction} END"
+    );
+    format!(
+        "CASE WHEN typeof({timestamp}) IN ('integer', 'real') THEN CAST({timestamp} AS INTEGER) * 1000000 ELSE CAST(strftime('%s', substr({timestamp}, 1, 19)) AS INTEGER) * 1000000000 + CASE WHEN instr({timestamp}, '.') > 0 THEN CAST(substr(({fraction_digits}) || '000000000', 1, 9) AS INTEGER) ELSE 0 END END"
+    )
+}
+
+fn root_span_identity_predicates(alias: &str) -> String {
+    format!(
+        "{alias}.run_id = trace_runs.run_id AND {alias}.name = 'executor.run' AND {alias}.debug_run_id IS NULL AND {alias}.account_id = trace_runs.account_id AND {alias}.env_id = trace_runs.workspace_id AND {alias}.app_id = trace_runs.app_id AND {alias}.function_id = trace_runs.function_id"
+    )
+}
+
+fn root_span_time_ns_expression(column: &str) -> String {
+    let timestamp = span_time_ns_expression("root_span", column);
+    let predicates = root_span_identity_predicates("root_span");
+    format!("(SELECT MIN({timestamp}) FROM spans AS root_span WHERE {predicates})")
+}
+
+fn root_span_aggregate_end_ns_expression() -> String {
+    let end_time = span_time_ns_expression("end_span", "end_time");
+    let root_predicates = root_span_identity_predicates("root_span");
+    format!(
+        "(SELECT MAX({end_time}) FROM spans AS end_span WHERE end_span.run_id = trace_runs.run_id AND end_span.dynamic_span_id = (SELECT root_span.dynamic_span_id FROM spans AS root_span WHERE {root_predicates} ORDER BY root_span.start_time ASC LIMIT 1) AND end_span.debug_run_id IS NULL AND end_span.account_id = trace_runs.account_id AND end_span.env_id = trace_runs.workspace_id AND end_span.app_id = trace_runs.app_id AND end_span.function_id = trace_runs.function_id)"
+    )
+}
+
+fn run_list_query(table_path: bool) -> QueryBuilder<Sqlite> {
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT run_id, account_id, workspace_id, app_id, function_id, trace_id,
+                queued_at, started_at, ended_at, status, trigger_ids,
+                batch_id, cron_schedule, has_ai, ",
+    );
+    if table_path {
+        query.push("NULL AS root_started_at_ns, NULL AS root_ended_at_ns");
+    } else {
+        let started_at_ns = root_span_time_ns_expression("start_time");
+        let ended_at_ns = root_span_aggregate_end_ns_expression();
+        query
+            .push(&started_at_ns)
+            .push(" AS root_started_at_ns, ")
+            .push(&ended_at_ns)
+            .push(" AS root_ended_at_ns");
+    }
+    query.push(" FROM trace_runs");
+    query
+}
+
+async fn count_runs_without_cel(
+    db: &SqlitePool,
+    filter: &RunsFilterV2,
+    time_field: RunsV2OrderByField,
+    until: DateTime<Utc>,
+    table_path: bool,
+) -> async_graphql::Result<i64> {
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM trace_runs");
+    append_run_list_filters(&mut query, filter, time_field, until, table_path);
+    let row = query.build().fetch_one(db).await?;
+    row.try_get(0).map_err(Into::into)
+}
+
+fn append_run_list_filters(
+    query: &mut QueryBuilder<Sqlite>,
+    filter: &RunsFilterV2,
+    time_field: RunsV2OrderByField,
+    until: DateTime<Utc>,
+    table_path: bool,
+) {
+    query
+        .push(" WHERE account_id = ")
+        .push_bind(DEV_ACCOUNT_ID)
+        .push(" AND workspace_id = ")
+        .push_bind(DEV_WORKSPACE_ID)
+        .push(" AND status <> 600");
+    if table_path {
+        query
+            .push(" AND ")
+            .push(run_time_column(time_field, table_path))
+            .push(" >= ")
+            .push_bind(filter.from.0.timestamp_millis())
+            .push(" AND ")
+            .push(run_time_column(time_field, table_path))
+            .push(" < ")
+            .push_bind(until.timestamp_millis());
+    } else {
+        // Go applies this root-span upper bound on every preview span route,
+        // including ended_at and CEL queries.
+        let started_at_ns = root_span_time_ns_expression("start_time");
+        query
+            .push(" AND ")
+            .push(&started_at_ns)
+            .push(" <= ")
+            .push_bind(datetime_unix_nanos(until));
+        if time_field == RunsV2OrderByField::EndedAt {
+            // The span aggregate applies an inclusive window to MAX(end_time),
+            // while queued/started use the inclusive root start window.
+            let ended_at_ns = root_span_aggregate_end_ns_expression();
+            query
+                .push(" AND ")
+                .push(&ended_at_ns)
+                .push(" >= ")
+                .push_bind(datetime_unix_nanos(filter.from.0))
+                .push(" AND ")
+                .push(&ended_at_ns)
+                .push(" <= ")
+                .push_bind(datetime_unix_nanos(until));
+        } else {
+            query
+                .push(" AND ")
+                .push(&started_at_ns)
+                .push(" >= ")
+                .push_bind(datetime_unix_nanos(filter.from.0));
+        }
+    }
+    if let Some(app_ids) = filter.app_ids.as_ref().filter(|ids| !ids.is_empty()) {
+        query.push(" AND app_id IN (");
+        let mut values = query.separated(", ");
+        for id in app_ids {
+            values.push_bind(id.to_string());
+        }
+        values.push_unseparated(")");
+    }
+    if let Some(function_ids) = filter.function_ids.as_ref().filter(|ids| !ids.is_empty()) {
+        query.push(" AND function_id IN (");
+        let mut values = query.separated(", ");
+        for id in function_ids {
+            values.push_bind(id.to_string());
+        }
+        values.push_unseparated(")");
+    }
+    if let Some(statuses) = filter.status.as_ref().filter(|values| !values.is_empty()) {
+        let statuses = statuses
+            .iter()
+            .filter_map(|status| function_run_status_code(*status))
+            .collect::<Vec<_>>();
+        if !statuses.is_empty() {
+            query.push(" AND status IN (");
+            let mut values = query.separated(", ");
+            for status in statuses {
+                values.push_bind(status);
+            }
+            values.push_unseparated(")");
+        }
+    }
+    if !table_path {
+        query.push(
+            " AND EXISTS(SELECT 1 FROM spans WHERE spans.run_id = trace_runs.run_id
+             AND spans.name = 'executor.run' AND spans.debug_run_id IS NULL
+             AND spans.account_id = trace_runs.account_id
+             AND spans.env_id = trace_runs.workspace_id
+             AND spans.app_id = trace_runs.app_id
+             AND spans.function_id = trace_runs.function_id",
+        );
+        if let Some(is_deferred) = filter.is_deferred {
+            query.push(if is_deferred {
+                " AND spans.is_deferred = 1"
+            } else {
+                " AND spans.is_deferred IS NULL"
+            });
+        }
+        query.push(")");
+    }
+}
+
+fn run_time_column(field: RunsV2OrderByField, table_path: bool) -> &'static str {
+    match (field, table_path) {
+        (RunsV2OrderByField::QueuedAt, true) => "queued_at",
+        (RunsV2OrderByField::QueuedAt, false) | (RunsV2OrderByField::StartedAt, _) => "started_at",
+        (RunsV2OrderByField::EndedAt, true) => "ended_at",
+        (RunsV2OrderByField::EndedAt, false) => "ended_at",
+    }
+}
+
+fn run_time_expression(field: RunsV2OrderByField, table_path: bool) -> String {
+    match (field, table_path) {
+        (RunsV2OrderByField::QueuedAt | RunsV2OrderByField::StartedAt, false) => {
+            root_span_time_ns_expression("start_time")
+        }
+        (RunsV2OrderByField::EndedAt, false) => root_span_aggregate_end_ns_expression(),
+        _ => run_time_column(field, table_path).to_owned(),
+    }
+}
+
+fn datetime_unix_nanos(value: DateTime<Utc>) -> i64 {
+    value
+        .timestamp()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(i64::from(value.timestamp_subsec_nanos()))
+}
+
+fn run_cursor_field(field: RunsV2OrderByField, table_path: bool) -> &'static str {
+    match (field, table_path) {
+        (RunsV2OrderByField::QueuedAt, true) => "queued_at",
+        (RunsV2OrderByField::StartedAt, true) => "started_at",
+        (RunsV2OrderByField::EndedAt, true) => "ended_at",
+        (RunsV2OrderByField::QueuedAt | RunsV2OrderByField::StartedAt, false) => "start_time",
+        (RunsV2OrderByField::EndedAt, false) => "end_time",
+    }
+}
+
+fn append_run_order(query: &mut QueryBuilder<Sqlite>, order: &[RunsV2OrderBy], table_path: bool) {
+    query.push(" ORDER BY ");
+    if order.is_empty() {
+        query.push("run_id ASC");
+        return;
+    }
+    let mut first = true;
+    for item in order {
+        if !first {
+            query.push(", ");
+        }
+        first = false;
+        let expression = run_time_expression(item.field, table_path);
+        query.push(&expression).push(match item.direction {
+            RunsOrderByDirection::Asc => " ASC",
+            RunsOrderByDirection::Desc => " DESC",
+        });
+    }
+    query.push(", run_id ASC");
+}
+
+fn append_run_cursor_predicate(
+    query: &mut QueryBuilder<Sqlite>,
+    order: &[RunsV2OrderBy],
+    cursor: &RunsCursor,
+    table_path: bool,
+) {
+    let mut seen = HashSet::new();
+    let entries = order
+        .iter()
+        .filter_map(|item| {
+            let field = run_cursor_field(item.field, table_path);
+            if !seen.insert(field) {
+                return None;
+            }
+            cursor.values.get(field).map(|value| {
+                let expression = run_time_expression(item.field, table_path);
+                let bound = if table_path {
+                    value.value
+                } else {
+                    let ns = if (0..1_000).contains(&value.nanosecond_remainder) {
+                        value.nanosecond_remainder
+                    } else {
+                        0
+                    };
+                    value.value.saturating_mul(1_000).saturating_add(ns)
+                };
+                (expression, item.direction, bound)
+            })
+        })
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        return;
+    }
+
+    query.push(" AND (");
+    for index in 0..entries.len() {
+        if index > 0 {
+            query.push(" OR ");
+        }
+        query.push("(");
+        for (expression, _, bound) in entries.iter().take(index) {
+            query
+                .push(expression)
+                .push(" = ")
+                .push_bind(*bound)
+                .push(" AND ");
+        }
+        let (expression, direction, bound) = &entries[index];
+        query
+            .push(expression)
+            .push(match direction {
+                RunsOrderByDirection::Asc => " > ",
+                RunsOrderByDirection::Desc => " < ",
+            })
+            .push_bind(*bound)
+            .push(")");
+    }
+    if !cursor.id.is_empty() {
+        if !entries.is_empty() {
+            query.push(" OR ");
+        }
+        query.push("(");
+        for (expression, _, bound) in &entries {
+            query
+                .push(expression)
+                .push(" = ")
+                .push_bind(*bound)
+                .push(" AND ");
+        }
+        query.push("run_id > ").push_bind(&cursor.id).push(")");
+    }
+    query.push(")");
+}
+
+fn function_run_status_code(status: FunctionRunStatus) -> Option<i64> {
+    match status {
+        FunctionRunStatus::Queued => Some(100),
+        FunctionRunStatus::Running => Some(200),
+        FunctionRunStatus::Completed => Some(300),
+        FunctionRunStatus::Failed => Some(400),
+        FunctionRunStatus::Cancelled => Some(500),
+        // Go ignores SKIPPED in this filter and its unfiltered root query
+        // still excludes skipped runs.
+        FunctionRunStatus::Skipped => None,
+    }
+}
+
+async fn load_run_event_values(
+    db: &SqlitePool,
+    runs: &[RunListRow],
+) -> async_graphql::Result<HashMap<String, Vec<serde_json::Value>>> {
+    let mut ids = HashSet::new();
+    for run in runs {
+        let raw = String::from_utf8_lossy(&run.trigger_ids);
+        ids.extend(
+            raw.split(',')
+                .filter_map(|value| Ulid::from_string(value).ok()),
+        );
+    }
+    let ids = ids.into_iter().collect::<Vec<_>>();
+    let mut events: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    for chunk in ids.chunks(128) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT internal_id, event_id, event_name, event_data, event_user, event_v, event_ts
+             FROM events WHERE ((account_id IS NULL AND workspace_id IS NULL)
+               OR (account_id = ",
+        );
+        query
+            .push_bind(DEV_ACCOUNT_ID)
+            .push(" AND workspace_id = ")
+            .push_bind(DEV_WORKSPACE_ID)
+            .push(")) AND internal_id IN (");
+        let mut values = query.separated(", ");
+        for id in chunk {
+            values.push_bind(id.to_bytes().to_vec());
+        }
+        values.push_unseparated(")");
+        let rows = query.build().fetch_all(db).await?;
+        for row in rows {
+            let internal_id: Vec<u8> = row.try_get("internal_id")?;
+            let Ok(bytes) = <[u8; 16]>::try_from(internal_id.as_slice()) else {
+                continue;
+            };
+            let internal_id = Ulid::from_bytes(bytes).to_string();
+            let event_id: String = row.try_get("event_id")?;
+            let event_name: String = row.try_get("event_name")?;
+            let event_data: String = row.try_get("event_data")?;
+            let event_user: Option<String> = row.try_get("event_user")?;
+            let event_v: Option<String> = row.try_get("event_v")?;
+            let event_ts: String = row.try_get("event_ts")?;
+            let Ok(data) = serde_json::from_str::<serde_json::Value>(&event_data) else {
+                continue;
+            };
+            let user = event_user
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let timestamp = parse_event_time(&event_ts)
+                .map(|time| time.timestamp_millis())
+                .unwrap_or_default();
+            let mut event = serde_json::json!({
+                "id": event_id,
+                "name": event_name,
+                "data": data,
+                "ts": timestamp,
+            });
+            if let Some(version) = event_v.filter(|value| !value.is_empty()) {
+                event["v"] = version.into();
+            }
+            if user.as_object().is_some_and(|value| !value.is_empty()) {
+                event["user"] = user;
+            }
+            events.entry(internal_id).or_default().push(event);
+        }
+    }
+    Ok(events)
+}
+
+async fn load_run_span_outputs(
+    db: &SqlitePool,
+    runs: &[RunListRow],
+) -> async_graphql::Result<HashMap<String, serde_json::Value>> {
+    let mut outputs = HashMap::new();
+    for chunk in runs.chunks(128) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT run_id, output FROM spans
+             WHERE debug_run_id IS NULL AND output IS NOT NULL
+               AND account_id = ",
+        );
+        query
+            .push_bind(DEV_ACCOUNT_ID)
+            .push(" AND env_id = ")
+            .push_bind(DEV_WORKSPACE_ID)
+            .push(" AND run_id IN (");
+        let mut values = query.separated(", ");
+        for run in chunk {
+            values.push_bind(&run.run_id);
+        }
+        values.push_unseparated(
+            ") ORDER BY run_id ASC,
+               CASE WHEN COALESCE(
+                 CAST(json_extract(attributes, '$.\"_inngest.is.function.output\"') AS TEXT),
+                 CAST(json_extract(attributes, '$.\"is.function.output\"') AS TEXT),
+                 '') IN ('true', '1')
+                 THEN 0 ELSE 1 END ASC,
+               end_time DESC",
+        );
+        let rows = query.build().fetch_all(db).await?;
+        for row in rows {
+            let run_id: String = row.try_get("run_id")?;
+            if outputs.contains_key(&run_id) {
+                continue;
+            }
+            let raw: String = row.try_get("output")?;
+            let value =
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap_or(serde_json::Value::Null);
+            outputs.insert(run_id, value);
+        }
+    }
+    Ok(outputs)
+}
+
+fn run_matches_event_filter(
+    run: &RunListRow,
+    cel: &RunCelFilter,
+    event_values: &HashMap<String, Vec<serde_json::Value>>,
+    output: Option<&serde_json::Value>,
+) -> bool {
+    let raw = String::from_utf8_lossy(&run.trigger_ids);
+    raw.split(',')
+        .filter_map(|value| Ulid::from_string(value).ok())
+        .any(|id| {
+            event_values.get(&id.to_string()).is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|event| cel.event_matches(event.clone(), output))
+            })
+        })
 }
 
 #[derive(serde::Deserialize)]
@@ -2064,7 +3252,28 @@ fn build_span(
                 _ => None,
             }
         }
-        Some(TraceStepOp::Invoke) => None,
+        Some(TraceStepOp::Invoke) => {
+            let function_id = span_string_attribute(&span.attributes, "step.invoke.function.id")?;
+            let triggering_event_id =
+                span_ulid_attribute(&span.attributes, "step.invoke.trigger.event.id")?;
+            let timeout = span_time_attribute(&span.attributes, "step.wait.expiry")?;
+            match (function_id, triggering_event_id, timeout) {
+                (Some(function_id), Some(triggering_event_id), Some(timeout)) => {
+                    Some(TraceStepInfo::Invoke(InvokeStepInfo {
+                        triggering_event_id,
+                        function_id: function_id.to_owned(),
+                        timeout: GraphqlTime(timeout),
+                        return_event_id: span_ulid_attribute(
+                            &span.attributes,
+                            "step.invoke.finish.event.id",
+                        )?,
+                        run_id: span_ulid_attribute(&span.attributes, "step.invoke.run.id")?,
+                        timed_out: span_bool_attribute(&span.attributes, "step.wait.expired")?,
+                    }))
+                }
+                _ => None,
+            }
+        }
         Some(TraceStepOp::AiGateway) | None => None,
     };
     let children_spans = all
@@ -2124,6 +3333,83 @@ fn build_span(
         is_root: span.parent_span_id.is_none(),
         children_spans,
     })
+}
+
+fn span_attribute<'a>(
+    attributes: &'a serde_json::Value,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    let legacy_key = format!("_inngest.{key}");
+    attributes.get(key).or_else(|| attributes.get(&legacy_key))
+}
+
+fn span_string_attribute<'a>(
+    attributes: &'a serde_json::Value,
+    key: &str,
+) -> async_graphql::Result<Option<&'a str>> {
+    match span_attribute(attributes, key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(Error::new(format!(
+            "run span attribute {key} is not a string"
+        ))),
+    }
+}
+
+fn span_ulid_attribute(
+    attributes: &serde_json::Value,
+    key: &str,
+) -> async_graphql::Result<Option<GraphqlUlid>> {
+    span_string_attribute(attributes, key)?
+        .map(|value| {
+            Ulid::from_string(value)
+                .map(|_| GraphqlUlid(value.to_owned()))
+                .map_err(|error| {
+                    Error::new(format!("run span attribute {key} is not a ULID: {error}"))
+                })
+        })
+        .transpose()
+}
+
+fn span_time_attribute(
+    attributes: &serde_json::Value,
+    key: &str,
+) -> async_graphql::Result<Option<DateTime<Utc>>> {
+    let Some(value) = span_attribute(attributes, key) else {
+        return Ok(None);
+    };
+    let milliseconds = match value {
+        serde_json::Value::Number(value) => value.as_i64(),
+        serde_json::Value::String(value) => value.parse::<i64>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        Error::new(format!(
+            "run span attribute {key} is not a millisecond timestamp"
+        ))
+    })?;
+    DateTime::<Utc>::from_timestamp_millis(milliseconds)
+        .map(Some)
+        .ok_or_else(|| Error::new(format!("run span attribute {key} is out of range")))
+}
+
+fn span_bool_attribute(
+    attributes: &serde_json::Value,
+    key: &str,
+) -> async_graphql::Result<Option<bool>> {
+    let Some(value) = span_attribute(attributes, key) else {
+        return Ok(None);
+    };
+    match value {
+        serde_json::Value::Bool(value) => Ok(Some(*value)),
+        serde_json::Value::String(value) => value
+            .parse::<bool>()
+            .map(Some)
+            .map_err(|_| Error::new(format!("run span attribute {key} is not a boolean"))),
+        _ => Err(Error::new(format!(
+            "run span attribute {key} is not a boolean"
+        ))),
+    }
 }
 
 fn trace_run_status(status: i64) -> async_graphql::Result<FunctionRunStatus> {
@@ -2318,6 +3604,7 @@ mod tests {
                     "functions",
                     "functionBySlug",
                     "functionRun",
+                    "runs",
                     "run",
                     "runTrigger",
                     "runTraceSpanOutputByID",
@@ -2446,6 +3733,8 @@ mod tests {
                 "FunctionRunV2",
                 &[
                     "id",
+                    "appID",
+                    "functionID",
                     "function",
                     "traceID",
                     "queuedAt",
@@ -2458,6 +3747,33 @@ mod tests {
                     "trace",
                 ][..],
             ),
+            (
+                "type",
+                "RunsV2Connection",
+                &["edges", "pageInfo", "totalCount"][..],
+            ),
+            ("type", "FunctionRunV2Edge", &["node", "cursor"][..]),
+            (
+                "input",
+                "RunsFilterV2",
+                &[
+                    "from",
+                    "until",
+                    "timeField",
+                    "status",
+                    "functionIDs",
+                    "appIDs",
+                    "isDeferred",
+                    "query",
+                ][..],
+            ),
+            ("input", "RunsV2OrderBy", &["field", "direction"][..]),
+            (
+                "enum",
+                "RunsV2OrderByField",
+                &["QUEUED_AT", "STARTED_AT", "ENDED_AT"][..],
+            ),
+            ("enum", "RunsOrderByDirection", &["ASC", "DESC"][..]),
             (
                 "type",
                 "RunTraceSpan",
@@ -2853,6 +4169,73 @@ mod tests {
         .await
         .unwrap();
         drop(connection);
+
+        let invoke_span_id = "invoke-span";
+        let invoke_function_id = "target-function";
+        let invoke_trigger_event_id = ulid::Ulid::new().to_string();
+        let invoke_return_event_id = ulid::Ulid::new().to_string();
+        let invoke_run_id = ulid::Ulid::new().to_string();
+        let invoke_timeout_ms = started_at + 10_000;
+        let invoke_attributes = serde_json::json!({
+            "dynamic.status": "Completed",
+            "step.op": "InvokeFunction",
+            "step.id": "invoke-step",
+            "_inngest.step.invoke.function.id": invoke_function_id,
+            "_inngest.step.invoke.trigger.event.id": invoke_trigger_event_id,
+            "_inngest.step.invoke.finish.event.id": invoke_return_event_id,
+            "_inngest.step.invoke.run.id": invoke_run_id,
+            "_inngest.step.wait.expiry": invoke_timeout_ms.to_string(),
+            "_inngest.step.wait.expired": "false",
+        });
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id, trace_id, parent_span_id, name, start_time, end_time,
+              attributes, links, dynamic_span_id, account_id, app_id, function_id,
+              run_id, env_id, output, status, input, event_ids)
+             VALUES (?, ?, ?, 'executor.step', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'Completed', NULL, NULL)",
+        )
+        .bind(invoke_span_id)
+        .bind(crate::run_trace::trace_id(&run_id))
+        .bind(crate::run_trace::root_span_id(&run_id))
+        .bind(crate::run_trace::sqlite_timestamp(started_at + 50))
+        .bind(crate::run_trace::sqlite_timestamp(started_at + 60))
+        .bind(invoke_attributes.to_string())
+        .bind(invoke_span_id)
+        .bind(&identity.account_id)
+        .bind(&identity.app_id)
+        .bind(&identity.function_id)
+        .bind(&run_id)
+        .bind(&identity.workspace_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let incomplete_invoke_attributes = serde_json::json!({
+            "dynamic.status": "Invoking",
+            "step.op": "InvokeFunction",
+            "step.id": "invoke-incomplete",
+        });
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id, trace_id, parent_span_id, name, start_time, end_time,
+              attributes, links, dynamic_span_id, account_id, app_id, function_id,
+              run_id, env_id, output, status, input, event_ids)
+             VALUES (?, ?, ?, 'executor.step', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'Invoking', NULL, NULL)",
+        )
+        .bind("invoke-incomplete-span")
+        .bind(crate::run_trace::trace_id(&run_id))
+        .bind(crate::run_trace::root_span_id(&run_id))
+        .bind(crate::run_trace::sqlite_timestamp(started_at + 70))
+        .bind(crate::run_trace::sqlite_timestamp(started_at + 70))
+        .bind(incomplete_invoke_attributes.to_string())
+        .bind("invoke-incomplete-span")
+        .bind(&identity.account_id)
+        .bind(&identity.app_id)
+        .bind(&identity.function_id)
+        .bind(&run_id)
+        .bind(&identity.workspace_id)
+        .execute(&db)
+        .await
+        .unwrap();
         crate::run_trace::finish_run(
             &db,
             &run_id,
@@ -2868,13 +4251,14 @@ mod tests {
             .execute(format!(
                 "{{
                     run(runID: \"{run_id}\") {{
-                        status traceID isBatch batchCreatedAt cronSchedule endedAt
+                        status traceID isBatch batchCreatedAt cronSchedule queuedAt startedAt endedAt
                         trace {{
                             name runID status attempts isRoot parentSpanID spanID stepID
                             startedAt endedAt duration outputID stepOp
                             stepInfo {{
                                 __typename
                                 ... on RunStepInfo {{ type }}
+                                ... on InvokeStepInfo {{ triggeringEventID functionID timeout returnEventID runID timedOut }}
                                 ... on SleepStepInfo {{ sleepUntil }}
                                 ... on WaitForEventStepInfo {{ eventName expression timeout foundEventID timedOut }}
                             }}
@@ -2884,6 +4268,7 @@ mod tests {
                                 stepInfo {{
                                     __typename
                                     ... on RunStepInfo {{ type }}
+                                    ... on InvokeStepInfo {{ triggeringEventID functionID timeout returnEventID runID timedOut }}
                                     ... on SleepStepInfo {{ sleepUntil }}
                                     ... on WaitForEventStepInfo {{ eventName expression timeout foundEventID timedOut }}
                                 }}
@@ -2898,6 +4283,12 @@ mod tests {
         let value = response.data.into_json().unwrap();
         assert_eq!(value["run"]["status"], "CANCELLED");
         assert_eq!(value["run"]["traceID"], crate::run_trace::trace_id(&run_id));
+        assert_eq!(
+            value["run"]["queuedAt"],
+            super::time_from_ms(started_at - 100)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        );
         assert_ne!(value["run"]["endedAt"], serde_json::Value::Null);
         assert_eq!(value["run"]["trace"]["name"], "executor.run");
         assert_eq!(value["run"]["trace"]["status"], "CANCELLED");
@@ -2929,6 +4320,26 @@ mod tests {
         assert_eq!(wait["stepInfo"]["expression"], "async.data.ready == true");
         assert_eq!(wait["stepInfo"]["foundEventID"], found_event_id);
         assert_eq!(wait["stepInfo"]["timedOut"], false);
+        let invoke = &value["run"]["trace"]["childrenSpans"][3];
+        assert_eq!(invoke["stepOp"], "INVOKE");
+        assert_eq!(invoke["stepInfo"]["__typename"], "InvokeStepInfo");
+        assert_eq!(
+            invoke["stepInfo"]["triggeringEventID"],
+            invoke_trigger_event_id
+        );
+        assert_eq!(invoke["stepInfo"]["functionID"], invoke_function_id);
+        assert_eq!(
+            invoke["stepInfo"]["timeout"],
+            super::time_from_ms(invoke_timeout_ms)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        );
+        assert_eq!(invoke["stepInfo"]["returnEventID"], invoke_return_event_id);
+        assert_eq!(invoke["stepInfo"]["runID"], invoke_run_id);
+        assert_eq!(invoke["stepInfo"]["timedOut"], false);
+        let incomplete_invoke = &value["run"]["trace"]["childrenSpans"][4];
+        assert_eq!(incomplete_invoke["stepOp"], "INVOKE");
+        assert_eq!(incomplete_invoke["stepInfo"], serde_json::Value::Null);
         assert!(child["childrenSpans"].as_array().unwrap().is_empty());
 
         let root_output_id = value["run"]["trace"]["outputID"].as_str().unwrap();
