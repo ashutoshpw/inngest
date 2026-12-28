@@ -3,6 +3,7 @@ use axum::{
     body::{Body, Bytes},
     extract::State,
     http::{Request, Response, StatusCode, header},
+    response::IntoResponse,
     routing::post,
 };
 use base64::Engine as _;
@@ -564,6 +565,81 @@ async fn serve_live_history_sdk(app: Router) -> (SocketAddr, tokio::task::JoinHa
         axum::serve(listener, app).await.unwrap();
     });
     (address, server)
+}
+
+#[derive(Clone)]
+struct CreateAppSdkState {
+    registration_router: Router,
+    observed: Arc<Mutex<Vec<CreateAppPingRequest>>>,
+}
+
+#[derive(Clone, Debug)]
+struct CreateAppPingRequest {
+    method: String,
+    uri: String,
+    body: String,
+    signature: Option<String>,
+    server_kind: Option<String>,
+}
+
+async fn create_app_sdk_ping(
+    State(state): State<CreateAppSdkState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    let body_text = String::from_utf8(body.to_vec()).unwrap_or_default();
+    let observed_request = CreateAppPingRequest {
+        method: method.to_string(),
+        uri: uri.to_string(),
+        body: body_text.clone(),
+        signature: headers
+            .get("x-inngest-signature")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+        server_kind: headers
+            .get("x-inngest-server-kind")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    };
+    state.observed.lock().unwrap().push(observed_request);
+
+    let Ok(payload) = serde_json::from_str::<Value>(&body_text) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(url) = payload.get("url").and_then(Value::as_str) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let registration = json!({
+        "v":"1",
+        "url":url,
+        "deployType":"ping",
+        "sdk":"js:v3.0.0",
+        "framework":"test",
+        "appName":"created-by-create-app",
+        "functions":[{
+            "id":"created-by-create-app-function",
+            "name":"Created By Create App",
+            "triggers":[{"event":"create-app/event"}],
+            "steps":{"step":{"id":"step", "name":"Step", "runtime":{"url":url}}}
+        }],
+        "headers":{},
+        "capabilities":{}
+    });
+    let response = state
+        .registration_router
+        .oneshot(request(
+            "POST",
+            "/fn/register",
+            Some(SIGNING_KEY),
+            registration,
+        ))
+        .await;
+    match response {
+        Ok(response) => response.status().into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[tokio::test]
@@ -2556,6 +2632,155 @@ async fn app_update_mutation_matches_url_only_returning_contract() {
     let body = response_json(absent).await;
     assert!(body.get("errors").is_some(), "{body}");
     assert!(body["data"]["updateApp"].is_null());
+    state.close().await;
+}
+
+#[tokio::test]
+async fn create_app_signs_discovery_ping_and_returns_registered_app() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-create-app.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let registration_router = state.router();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let sdk = Router::new()
+        .fallback(create_app_sdk_ping)
+        .with_state(CreateAppSdkState {
+            registration_router,
+            observed: observed.clone(),
+        });
+    let sdk_server = tokio::spawn(async move { axum::serve(listener, sdk).await.unwrap() });
+
+    let response = state
+        .router()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation CreateApp($input: CreateAppInput!) { createApp(input: $input) { id externalID name functions { slug } } }",
+                "variables":{"input":{"url":format!("{address}/api/inngest")}}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(response).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["createApp"]["name"], "created-by-create-app");
+    assert_eq!(
+        body["data"]["createApp"]["externalID"],
+        "created-by-create-app"
+    );
+    assert_eq!(
+        body["data"]["createApp"]["functions"][0]["slug"],
+        "created-by-create-app-function"
+    );
+
+    let requests = observed.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let ping = &requests[0];
+    assert_eq!(ping.method, "PUT");
+    assert_eq!(ping.uri, "/api/inngest");
+    assert_eq!(ping.server_kind.as_deref(), Some("cloud"));
+    let expected_ping_url = format!("http://localhost:{}/api/inngest", address.port());
+    assert_eq!(
+        serde_json::from_str::<Value>(&ping.body).unwrap()["url"],
+        expected_ping_url
+    );
+    let signature = ping.signature.as_deref().expect("signed discovery ping");
+    assert!(signature.starts_with("t="));
+    assert!(!signature.contains(SIGNING_KEY));
+    assert!(!ping.body.contains(SIGNING_KEY));
+    assert!(!ping.uri.contains(SIGNING_KEY));
+    drop(requests);
+
+    sdk_server.abort();
+    state.close().await;
+}
+
+#[tokio::test]
+async fn create_app_ping_failure_leaves_an_unreachable_placeholder() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-create-app-failure.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let sdk = Router::new().fallback(|_: axum::extract::Request| async {
+        (StatusCode::UNAUTHORIZED, "").into_response()
+    });
+    let sdk_server = tokio::spawn(async move { axum::serve(listener, sdk).await.unwrap() });
+
+    let response = state
+        .router()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation CreateApp($input: CreateAppInput!) { createApp(input: $input) { id } }",
+                "variables":{"input":{"url":format!("http://{address}/api/inngest")}}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(response).await;
+    assert_eq!(body["errors"][0]["message"], "unauthorized");
+    assert!(body["data"]["createApp"].is_null());
+
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    let normalized_url = format!("http://localhost:{}/api/inngest", address.port());
+    let (name, error): (String, Option<String>) =
+        sqlx::query_as("SELECT name, error FROM apps WHERE url = ? AND archived_at IS NULL")
+            .bind(normalized_url)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(name, "");
+    assert_eq!(error.as_deref(), Some("unreachable"));
+
+    db.close().await;
+    sdk_server.abort();
     state.close().await;
 }
 

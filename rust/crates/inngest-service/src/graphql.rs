@@ -81,6 +81,8 @@ pub(crate) async fn handle(
                 queue_keys,
                 state.direct_keyspace.is_some(),
                 state.direct_keyspace.is_some(),
+                state.server_kind(),
+                state.signing_key(),
             ));
             axum::Json(state.graphql.execute(graphql_request).await).into_response()
         }
@@ -120,6 +122,24 @@ pub(crate) struct MutationRoot;
 
 #[Object(name = "Mutation")]
 impl MutationRoot {
+    #[graphql(name = "createApp")]
+    async fn create_app(
+        &self,
+        ctx: &Context<'_>,
+        input: CreateAppInput,
+    ) -> async_graphql::Result<App> {
+        let runtime = ctx.data::<GraphqlRuntimeContext>()?;
+        let (id, name) = crate::discovery::create_app(
+            ctx.data::<SqlitePool>()?,
+            &input.url,
+            runtime.server_kind,
+            runtime.signing_key.as_str(),
+        )
+        .await
+        .map_err(Error::new)?;
+        Ok(App { id, name })
+    }
+
     #[graphql(name = "invokeFunction")]
     async fn invoke_function(
         &self,
@@ -288,6 +308,11 @@ impl MutationRoot {
             .await?;
         Ok(true)
     }
+}
+
+#[derive(InputObject)]
+struct CreateAppInput {
+    url: String,
 }
 
 #[derive(InputObject)]
@@ -617,6 +642,8 @@ struct GraphqlRuntimeContext {
     queue_keys: QueueKeys,
     allow_connect: bool,
     direct_mode: bool,
+    server_kind: crate::ServerKind,
+    signing_key: Arc<String>,
     connection: Arc<tokio::sync::OnceCell<Option<MultiplexedConnection>>>,
 }
 
@@ -626,12 +653,16 @@ impl GraphqlRuntimeContext {
         queue_keys: QueueKeys,
         allow_connect: bool,
         direct_mode: bool,
+        server_kind: crate::ServerKind,
+        signing_key: Arc<String>,
     ) -> Self {
         Self {
             valkey_config,
             queue_keys,
             allow_connect,
             direct_mode,
+            server_kind,
+            signing_key,
             connection: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
@@ -4961,6 +4992,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     const GO_QUERY_SDL: &str = include_str!("../../../../pkg/coreapi/gql.query.graphql");
+    const GO_MUTATIONS_SDL: &str = include_str!("../../../../pkg/coreapi/gql.mutations.graphql");
     const GO_SCHEMA_SDL: &str = include_str!("../../../../pkg/coreapi/gql.schema.graphql");
 
     #[test]
@@ -5670,9 +5702,21 @@ mod tests {
             .unwrap();
         let schema = schema(db);
         let actual = schema.sdl();
-        let go = format!("{GO_QUERY_SDL}\n{GO_SCHEMA_SDL}");
+        let go = format!("{GO_QUERY_SDL}\n{GO_MUTATIONS_SDL}\n{GO_SCHEMA_SDL}");
 
         for (kind, name, implemented) in [
+            (
+                "type",
+                "Mutation",
+                &[
+                    "createApp",
+                    "invokeFunction",
+                    "cancelRun",
+                    "updateApp",
+                    "deleteApp",
+                    "deleteAppByName",
+                ][..],
+            ),
             (
                 "type",
                 "Query",
@@ -5703,6 +5747,7 @@ mod tests {
                 &["id", "name", "slug", "appID", "app"][..],
             ),
             ("enum", "AppMethod", &["SERVE", "CONNECT", "API"][..]),
+            ("input", "CreateAppInput", &["url"][..]),
             ("input", "AppsFilterV1", &["method"][..]),
             (
                 "input",

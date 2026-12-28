@@ -132,7 +132,12 @@ impl Pinger {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("x-inngest-server-kind", self.server_kind.as_str())
                 .body(body.clone());
-            if let Some(signature) = &signature {
+            // A redirect may point at a different server. Never forward the
+            // signed request there; the key stays local and signatures stay
+            // scoped to the origin that the caller selected.
+            if target.origin() == original.origin()
+                && let Some(signature) = &signature
+            {
                 request = request.header("x-inngest-signature", signature);
             }
             let response = request.send().await.map_err(|error| send_error(&error))?;
@@ -306,6 +311,41 @@ async fn run_discovery(
 /// The ID of an app known only by URL: Go `inngest.DeterministicAppUUID`.
 fn url_app_id(url: &str) -> String {
     Uuid::new_v5(&Uuid::NAMESPACE_OID, url.as_bytes()).to_string()
+}
+
+/// Go GraphQL `CreateApp`: leave an unreachable placeholder visible before
+/// pinging, then return the app registered by the SDK's discovery callback.
+/// Errors are bounded by the existing ten-second ping timeout and response
+/// body cap. Neither the signing key nor request URL is included in logs.
+pub(crate) async fn create_app(
+    db: &SqlitePool,
+    input_url: &str,
+    server_kind: ServerKind,
+    signing_key: &str,
+) -> Result<(String, String), String> {
+    let url = if input_url.contains("://") {
+        input_url.to_owned()
+    } else {
+        format!("http://{input_url}")
+    };
+    let url = normalize_app_url(&url);
+    upsert_placeholder(db, &url, UNREACHABLE)
+        .await
+        .map_err(|error| format!("could not create app placeholder: {error}"))?;
+
+    let pinger = Pinger::new(server_kind, signing_key)?;
+    pinger.ping(&url).await.map_err(|error| error.message)?;
+    // Go waits briefly for the ping-triggered out-of-band /fn/register call.
+    sleep(Duration::from_millis(100)).await;
+
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT id, name FROM apps WHERE url = ? AND archived_at IS NULL ORDER BY id LIMIT 1",
+    )
+    .bind(url)
+    .fetch_optional(db)
+    .await
+    .map_err(|error| format!("could not load synced app: {error}"))?
+    .ok_or_else(|| "There was an error creating your app".to_owned())
 }
 
 /// Go `UpsertApp` with an empty name (keyed by ID). A named, active row keeps

@@ -459,3 +459,53 @@ async fn pings_are_signed_and_follow_redirects_as_go() {
         assert_eq!(digest, expected);
     }
 }
+
+#[tokio::test]
+async fn signed_ping_does_not_forward_signature_to_another_origin() {
+    let redirected: Arc<Mutex<Vec<(Method, String, Option<String>)>>> = Arc::default();
+    let destination = {
+        let redirected = redirected.clone();
+        serve(move |method, uri: Uri, headers, _| {
+            let redirected = redirected.clone();
+            async move {
+                redirected.lock().unwrap().push((
+                    method,
+                    uri.to_string(),
+                    headers
+                        .get("x-inngest-signature")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned),
+                ));
+                StatusCode::OK.into_response()
+            }
+        })
+        .await
+    };
+    let destination_url = format!("{destination}/redirected");
+    let source = {
+        let destination_url = destination_url.clone();
+        serve(move |_, _, _, _| {
+            let destination_url = destination_url.clone();
+            async move {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, destination_url)],
+                )
+                    .into_response()
+            }
+        })
+        .await
+    };
+
+    Pinger::new(ServerKind::Cloud, SIGNING_KEY)
+        .unwrap()
+        .ping(&source)
+        .await
+        .unwrap();
+
+    let requests = redirected.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, Method::GET);
+    assert_eq!(requests[0].1, "/redirected");
+    assert_eq!(requests[0].2, None);
+}

@@ -186,6 +186,14 @@ pub struct ServiceSession {
 }
 
 impl AppState {
+    pub(crate) fn server_kind(&self) -> ServerKind {
+        self.server_kind
+    }
+
+    pub(crate) fn signing_key(&self) -> Arc<String> {
+        self.signing_key.clone()
+    }
+
     /// Attach the optional Connect worker API dependencies before serving.
     /// Endpoints stay absent unless a caller provides an authenticator and a
     /// real gateway registry, so Start cannot return an unusable gateway URL.
