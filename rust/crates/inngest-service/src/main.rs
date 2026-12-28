@@ -101,6 +101,7 @@ async fn run(
     context: ShutdownContext,
     invocation: &CliInvocation,
 ) -> Result<(), String> {
+    validate_startup(invocation)?;
     let config = &invocation.config;
     let mut shutdown = Box::pin(shutdown_signal(context.clone())?);
     if !session.initialize(config, &mut shutdown).await? {
@@ -139,6 +140,14 @@ async fn run(
     serving.map_err(|error| format!("HTTP service stopped with an error: {error}"))
 }
 
+fn validate_startup(invocation: &CliInvocation) -> Result<(), String> {
+    if invocation.direct_worker {
+        native_step_state::queue_consumer::validate_worker_count(invocation.queue_workers)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn shutdown_signal(
     context: ShutdownContext,
 ) -> Result<impl std::future::Future<Output = Result<(), String>> + Send + 'static, String> {
@@ -169,4 +178,62 @@ fn shutdown_signal(
         context.begin_stop();
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inngest_service::{Config, PollOptions, ServerKind, ValkeyConfig};
+    use std::{net::SocketAddr, time::Duration};
+
+    #[tokio::test]
+    async fn invalid_direct_worker_count_does_not_persist_direct_store_identity() {
+        let sqlite_path = std::env::temp_dir().join(format!(
+            "inngest-invalid-direct-worker-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let config = Config {
+            listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            sqlite_path: sqlite_path.clone(),
+            server_kind: ServerKind::Dev,
+            signing_key: String::new(),
+            event_keys: Vec::new(),
+            valkey: ValkeyConfig {
+                host: "127.0.0.1".into(),
+                port: 6379,
+                username: None,
+                password: String::new(),
+                connect_timeout: Duration::from_secs(1),
+                command_timeout: Duration::from_secs(1),
+                uri: None,
+            },
+        };
+        let invocation = CliInvocation {
+            config,
+            polling: PollOptions {
+                urls: Vec::new(),
+                poll: false,
+                interval: Duration::from_secs(5),
+                autodiscover: false,
+                ports: Vec::new(),
+            },
+            queue_workers: 4,
+            tick_millis: 150,
+            retry_interval_seconds: 0,
+            cleanup_sqlite: None,
+            direct_worker: true,
+        };
+        let shutdown = ShutdownContext::new();
+        let mut session = ServiceSession::new_direct(shutdown.clone());
+
+        let error = run(&mut session, shutdown, &invocation)
+            .await
+            .expect_err("direct startup must reject fewer than five queue workers");
+
+        assert!(error.contains("at least 5 workers"), "{error}");
+        assert!(
+            !sqlite_path.exists(),
+            "invalid direct CLI configuration must fail before initializing SQLite ownership"
+        );
+    }
 }
