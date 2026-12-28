@@ -4,7 +4,7 @@ use crate::internal_source::{EventSnapshot, FinishSnapshot, MatchEvidenceV1, Run
 use native_step_state::{
     finalizing::{TerminalReceiptBinding, TerminalReceiptBindingV1},
     operation_inspect::OperationProof as NativeProof,
-    terminal::{TerminalBinding, TerminalPayload},
+    terminal::{TerminalBinding, TerminalPayload, TerminalStatus},
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -330,7 +330,7 @@ pub(crate) async fn commit_t2(
     {
         return Err(StoreError::InvalidSnapshot);
     }
-    project_terminal_in(&mut tx, &terminal, transaction_now_ms).await?;
+    project_terminal_in(&mut tx, &terminal, transaction_now_ms, false).await?;
     prove_in(&mut tx, original, proof).await?;
     crate::terminal_retention::validate_storage(&mut tx)
         .await
@@ -402,7 +402,13 @@ pub(crate) async fn project_direct(
     } else {
         let transaction_now_ms =
             crate::intake::now_millis().ok_or(StoreError::InvariantConflict)?;
-        project_terminal_in(&mut tx, terminal, transaction_now_ms).await?;
+        project_terminal_in(
+            &mut tx,
+            terminal,
+            transaction_now_ms,
+            terminal.payload().status == TerminalStatus::Cancelled,
+        )
+        .await?;
         receipt_in(&mut tx, terminal).await?
     };
     // The existing-receipt branch performs reads only after the initial global
@@ -425,6 +431,7 @@ async fn project_terminal_in(
     tx: &mut SqliteConnection,
     terminal: &TerminalPayload,
     transaction_now_ms: i64,
+    allow_blocked_cancel: bool,
 ) -> Result<(), StoreError> {
     let t = terminal.payload();
     let run = t.source.run_id;
@@ -432,7 +439,15 @@ async fn project_terminal_in(
     if retained.facts != t.source {
         return Err(StoreError::InvalidSource);
     }
-    let active:i64=sqlx::query_scalar("SELECT count(*) FROM native_run_status WHERE run_id=? AND status IN ('queued','running') AND blocked_reason IS NULL").bind(run.as_slice()).fetch_one(&mut *tx).await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_run_status
+         WHERE run_id = ? AND status IN ('queued', 'running')
+           AND (blocked_reason IS NULL OR ?)",
+    )
+    .bind(run.as_slice())
+    .bind(allow_blocked_cancel)
+    .fetch_one(&mut *tx)
+    .await?;
     if active != 1 {
         return Err(StoreError::InvalidSource);
     }
@@ -461,7 +476,19 @@ async fn project_terminal_in(
     )?;
     let finishrow=sqlx::query("INSERT INTO function_finishes(run_id,status,completed_step_count,created_at,output) VALUES(?,?,0,?,?)").bind(run.as_slice()).bind(t.status.as_str()).bind(&t.finished_at).bind(&t.finish_output).execute(&mut *tx).await?;
     one(finishrow.rows_affected())?;
-    one(sqlx::query("UPDATE native_run_status SET status=? WHERE run_id=? AND status IN ('queued','running') AND blocked_reason IS NULL").bind(t.status.native_status()).bind(run.as_slice()).execute(&mut *tx).await?.rows_affected())?;
+    one(sqlx::query(
+        "UPDATE native_run_status
+             SET status = ?, blocked_reason = CASE WHEN ? THEN NULL ELSE blocked_reason END
+             WHERE run_id = ? AND status IN ('queued', 'running')
+               AND (blocked_reason IS NULL OR ?)",
+    )
+    .bind(t.status.native_status())
+    .bind(allow_blocked_cancel)
+    .bind(run.as_slice())
+    .bind(allow_blocked_cancel)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected())?;
     let trace_status = match t.status {
         native_step_state::terminal::TerminalStatus::Completed => crate::run_trace::RUN_COMPLETED,
         native_step_state::terminal::TerminalStatus::Failed => crate::run_trace::RUN_FAILED,

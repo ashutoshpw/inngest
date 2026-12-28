@@ -3977,3 +3977,4 @@ pub(crate) mod tests {
         );
     }
 }
+mod direct_fence;

@@ -134,6 +134,88 @@ async fn schedule_one_with_uri_and_retries(
     (source, queue)
 }
 
+async fn mark_cancel_fence(store: &Store, run_id: &str) {
+    QueueStore::new_direct(store.connection().await, QueueKeys::default())
+        .mark_run_fenced(run_id, Duration::from_secs(60))
+        .await
+        .unwrap();
+}
+
+async fn mark_all_cancel_fences(
+    store: &Store,
+    source: &native_step_state::schedule::ScheduleSourceV1,
+) {
+    mark_all_cancel_fences_on_connection(store.connection().await, source).await;
+}
+
+async fn mark_all_cancel_fences_on_connection(
+    connection: MultiplexedConnection,
+    source: &native_step_state::schedule::ScheduleSourceV1,
+) {
+    let identifier = native_step_state::run_state::Identifier {
+        run_id: source.identity.run_id.clone(),
+        function_id: source.identity.function_id.clone(),
+        account_id: source.identity.account_id.clone(),
+        ..Default::default()
+    };
+    RunStateStore::new_direct(connection.clone(), RunStateKeys::default())
+        .mark_run_fenced(&identifier, Duration::from_secs(60))
+        .await
+        .unwrap();
+    PauseStore::new_direct(connection.clone(), PauseKeys::default())
+        .mark_run_fenced(&source.identity.run_id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    QueueStore::new_direct(connection, QueueKeys::default())
+        .mark_run_fenced(&source.identity.run_id, Duration::from_secs(60))
+        .await
+        .unwrap();
+}
+
+async fn prepare_cancel_fence(
+    store: &Store,
+    db: &Database,
+    source: &native_step_state::schedule::ScheduleSourceV1,
+) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO apps(id,name,sdk_language,sdk_version,status,checksum,url)
+         VALUES(?,'direct-terminal-test','js','3.0.0','ok','direct-terminal-test',?)",
+    )
+    .bind(&source.identity.app_id)
+    .bind(&source.function.step_uri)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO functions(id,app_id,name,slug,config)
+         VALUES(?,?,'direct-terminal-test','direct-terminal-test','{}')",
+    )
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.app_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    sqlx::query(
+        "INSERT OR IGNORE INTO native_pauses
+         (run_id, step_id, function_id, account_id, event_name, expression, trigger_event,
+          created_at_ms, expires_at_ms, state, cancel)
+         VALUES (?, 'cancel:0', ?, ?, NULL, NULL, '{}', ?, ?, 'consumed', 1)",
+    )
+    .bind(&source.identity.run_id)
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.account_id)
+    .bind(now)
+    .bind(now)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    mark_all_cancel_fences(store, source).await;
+}
+
 async fn register_timeout_config(
     db: &Database,
     source: &native_step_state::schedule::ScheduleSourceV1,
@@ -971,6 +1053,7 @@ async fn direct_start_records_finish_clock_and_cancel_during_http_wins_response(
     let db = Database::open(&store).await;
     let (source, queue) =
         schedule_one_with_uri(&store, &db, Some(format!("http://{address}/serve"))).await;
+    mark_cancel_fence(&store, &source.identity.run_id).await;
     register_timeout_config(&db, &source, "87600h", "30s").await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -997,6 +1080,8 @@ async fn direct_start_records_finish_clock_and_cancel_during_http_wins_response(
         b"direct-terminal-test-key",
     );
     let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
+    let fence_connection = store.connection().await;
+    let fence_source = source.clone();
     let (done_tx, done_rx) =
         oneshot::channel::<Result<native_step_state::terminal::TerminalStatus, String>>();
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
@@ -1004,14 +1089,19 @@ async fn direct_start_records_finish_clock_and_cancel_during_http_wins_response(
                     item: native_step_state::queue_item::Item| {
         let adapter = adapter.clone();
         let finalizer = finalizer.clone();
+        let fence_connection = fence_connection.clone();
+        let fence_source = fence_source.clone();
         let done_tx = done_tx.clone();
         async move {
             let result = match adapter.handle(info.clone(), item.clone()).await? {
-                DirectRunOutcome::Cancelled => finalizer
-                    .finish_claimed(&info, &item, DirectTerminalEnd::Cancelled)
-                    .await
-                    .map(|result| result.terminal)
-                    .map_err(|error| RunError::new(Retry::Always, error.to_string())),
+                DirectRunOutcome::Cancelled => {
+                    mark_all_cancel_fences_on_connection(fence_connection, &fence_source).await;
+                    finalizer
+                        .finish_claimed(&info, &item, DirectTerminalEnd::Cancelled)
+                        .await
+                        .map(|result| result.terminal)
+                        .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+                }
                 other => Err(RunError::new(
                     Retry::Never,
                     format!("expected a consumed cancellation, got {other:?}"),
@@ -1064,6 +1154,7 @@ async fn direct_start_records_finish_clock_and_cancel_during_http_wins_response(
     .execute(&db.pool)
     .await
     .unwrap();
+    mark_all_cancel_fences(&store, &source).await;
     release.notify_one();
 
     assert_eq!(
@@ -1100,6 +1191,7 @@ async fn direct_start_timeout_cancels_before_sdk_request() {
     let db = Database::open(&store).await;
     let (source, queue) =
         schedule_one_with_uri(&store, &db, Some(format!("http://{address}/serve"))).await;
+    mark_cancel_fence(&store, &source.identity.run_id).await;
     register_timeout_config(&db, &source, "1h", "30s").await;
     sqlx::query(
         "INSERT INTO native_run_timeouts
@@ -1119,20 +1211,27 @@ async fn direct_start_timeout_cancels_before_sdk_request() {
         b"direct-terminal-test-key",
     );
     let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
+    let fence_connection = store.connection().await;
+    let fence_source = source.clone();
     let (done_tx, done_rx) = oneshot::channel();
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
     let run = move |info: native_step_state::queue_consumer::RunInfo,
                     item: native_step_state::queue_item::Item| {
         let adapter = adapter.clone();
         let finalizer = finalizer.clone();
+        let fence_connection = fence_connection.clone();
+        let fence_source = fence_source.clone();
         let done_tx = done_tx.clone();
         async move {
             let result = match adapter.handle(info.clone(), item.clone()).await? {
-                DirectRunOutcome::Cancelled => finalizer
-                    .finish_claimed(&info, &item, DirectTerminalEnd::Cancelled)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| RunError::new(Retry::Always, error.to_string())),
+                DirectRunOutcome::Cancelled => {
+                    mark_all_cancel_fences_on_connection(fence_connection, &fence_source).await;
+                    finalizer
+                        .finish_claimed(&info, &item, DirectTerminalEnd::Cancelled)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+                }
                 other => Err(RunError::new(
                     Retry::Never,
                     format!("expected start timeout cancellation, got {other:?}"),
@@ -1210,6 +1309,7 @@ async fn cancel_parent_with_generated_child() -> (
     .await
     .unwrap();
     let (source, queue) = schedule_one(&store, &db).await;
+    prepare_cancel_fence(&store, &db, &source).await;
     let parent_outbox_id: i64 =
         sqlx::query_scalar("SELECT outbox_id FROM native_run_owners WHERE run_id = ?")
             .bind(&source.identity.run_id)
@@ -1473,10 +1573,252 @@ async fn generated_child_rejects_tampered_parent_event_before_native_effects() {
 }
 
 #[tokio::test]
+async fn consumed_cancel_finalizes_a_blocked_active_direct_run() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let (source, queue) = schedule_one(&store, &db).await;
+    sqlx::query(
+        "UPDATE native_run_status SET blocked_reason = 'direct continuation pending'
+         WHERE run_id = ?",
+    )
+    .bind(ulid(&source.identity.run_id).as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    prepare_cancel_fence(&store, &db, &source).await;
+    let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
+    let (done_tx, done_rx) = oneshot::channel();
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let run = move |info, item| {
+        let finalizer = finalizer.clone();
+        let done_tx = done_tx.clone();
+        async move {
+            let result = finalizer
+                .finish_claimed(&info, &item, DirectTerminalEnd::Cancelled)
+                .await
+                .map(|result| result.terminal.payload().status)
+                .map_err(|error| error.to_string());
+            if let Some(sender) = done_tx.lock().unwrap().take() {
+                let _ = sender.send(result);
+            }
+            Ok(())
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let consumer = tokio::spawn(consume(queue, consumer_options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), done_rx)
+            .await
+            .expect("blocked run did not reach cancellation finalizer")
+            .unwrap()
+            .unwrap(),
+        native_step_state::terminal::TerminalStatus::Cancelled
+    );
+    let status: (String, Option<String>) =
+        sqlx::query_as("SELECT status, blocked_reason FROM native_run_status WHERE run_id = ?")
+            .bind(ulid(&source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, ("cancelled".into(), None));
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn consumed_cancel_before_start_projects_terminal_without_creating_queue_state() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let mut schedule = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = schedule.server_time_ms().await.unwrap();
+    let source = source(now);
+    let run_id = ulid(&source.identity.run_id);
+    let event_id = ulid(&source.internal_event_id);
+    sqlx::query(
+        "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(i64::from(source.function.version))
+    .bind(event_id.as_slice())
+    .bind(&source.identity.env_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+         VALUES (?, ?, ?, 'queued')",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(event_id.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts)
+         VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0,'unixepoch'))",
+    )
+    .bind(event_id.as_slice())
+    .bind(&source.event.id)
+    .bind(&source.event.name)
+    .bind(source.event.data.to_string())
+    .bind(source.event.user.to_string())
+    .bind(&source.event.v)
+    .bind(source.event.ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let outbox_id = sqlx::query(
+        "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+         VALUES (?, ?, ?, 'schedule_run', ?)",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(format!("schedule:{}", source.identity.run_id))
+    .bind(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    prepare_cancel_fence(&store, &db, &source).await;
+
+    let scheduler = DirectScheduleConsumer::new(db.pool.clone(), store.connection().await);
+    assert_eq!(
+        scheduler.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+    );
+
+    let state = RunStateStore::new_direct(store.connection().await, RunStateKeys::default());
+    assert!(matches!(
+        state.load_state(&source.identity.run_id).await,
+        Err(native_step_state::run_state::RunStateError::RunNotFound)
+    ));
+    let queue = QueueStore::new_direct(store.connection().await, QueueKeys::default());
+    assert!(
+        queue
+            .run_jobs(&source.identity.run_id, &source.identity.env_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (status, finishes, payload) = terminal_counts(&db, &run_id, "cancelled", "Cancelled").await;
+    assert_eq!((status, finishes), (1, 1));
+    assert_eq!(
+        serde_json::from_str::<Value>(payload.as_deref().unwrap()).unwrap()["status"],
+        "Cancelled"
+    );
+}
+
+#[tokio::test]
+async fn start_item_wins_race_with_unstarted_cancel_terminalization() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let mut schedule = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = schedule.server_time_ms().await.unwrap();
+    let source = source(now);
+    let run_id = ulid(&source.identity.run_id);
+    let event_id = ulid(&source.internal_event_id);
+    sqlx::query(
+        "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(i64::from(source.function.version))
+    .bind(event_id.as_slice())
+    .bind(&source.identity.env_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+         VALUES (?, ?, ?, 'queued')",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(event_id.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts)
+         VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0,'unixepoch'))",
+    )
+    .bind(event_id.as_slice())
+    .bind(&source.event.id)
+    .bind(&source.event.name)
+    .bind(source.event.data.to_string())
+    .bind(source.event.user.to_string())
+    .bind(&source.event.v)
+    .bind(source.event.ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let outbox_id = sqlx::query(
+        "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+         VALUES (?, ?, ?, 'schedule_run', ?)",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(format!("schedule:{}", source.identity.run_id))
+    .bind(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+
+    let queue = QueueStore::new_direct(store.connection().await, QueueKeys::default());
+    let item = native_step_state::queue_item::Item {
+        env_id: source.identity.env_id.clone(),
+        kind: native_step_state::queue_item::KIND_START.into(),
+        identifier: native_step_state::run_state::Identifier {
+            run_id: source.identity.run_id.clone(),
+            function_id: source.identity.function_id.clone(),
+            function_version: i64::from(source.function.version),
+            event_id: source.internal_event_id.clone(),
+            account_id: source.identity.account_id.clone(),
+            env_id: source.identity.env_id.clone(),
+            app_id: source.identity.app_id.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    queue.enqueue(item, now, now, None).await.unwrap();
+    prepare_cancel_fence(&store, &db, &source).await;
+
+    let scheduler = DirectScheduleConsumer::new(db.pool.clone(), store.connection().await);
+    assert_eq!(
+        scheduler.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::NeedsClaim { outbox_id }
+    );
+    assert!(
+        queue
+            .run_jobs(&source.identity.run_id, &source.identity.env_id)
+            .await
+            .unwrap()
+            .len()
+            == 1
+    );
+    assert_eq!(
+        terminal_counts(&db, &run_id, "queued", "Cancelled").await.1,
+        0
+    );
+}
+
+#[tokio::test]
 async fn leased_run_item_projects_one_immutable_terminal_and_recovers_exact_replay() {
     let store = Store::start().await;
     let db = Database::open(&store).await;
     let (source, queue) = schedule_one(&store, &db).await;
+    prepare_cancel_fence(&store, &db, &source).await;
     let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
     let callback_finalizer = finalizer.clone();
     let (done_tx, done_rx) = oneshot::channel();

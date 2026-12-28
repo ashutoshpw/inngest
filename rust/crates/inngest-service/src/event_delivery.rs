@@ -1110,9 +1110,15 @@ mod tests {
             password: String::new(),
             uri: None,
         };
+        let direct_prefix = fixture.queue.keys().prefix.strip_suffix(":queue").unwrap();
         let mut resumer = crate::pause::Resumer::new_direct(
             fixture.pool.clone(),
             config,
+            native_step_state::run_state::RunStateKeys {
+                prefix: format!("{direct_prefix}:estate"),
+                sharded: true,
+            },
+            native_step_state::pause_store::PauseKeys::new(format!("{direct_prefix}:state")),
             fixture.queue.keys().clone(),
         );
         resumer.settle_due().await.unwrap();

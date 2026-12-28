@@ -8,6 +8,7 @@
 
 use crate::schedule_store::{self, Claim, OutcomeEvidence, PreparedWitness};
 use native_step_state::{
+    pause_store::PauseKeys,
     queue_item::{Item, QueueItem, hash_id},
     queue_store::{QueueError, QueueKeys, QueueStore},
     run_state::{
@@ -21,6 +22,7 @@ use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqlitePool};
 use std::{future::Future, time::Duration};
+use ulid::Ulid;
 
 const SQL_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -30,6 +32,7 @@ pub enum DirectScheduleError {
     Redis(redis::RedisError),
     RunState(RunStateError),
     Queue(QueueError),
+    Terminal(crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalError),
     SqlDeadline,
     InvalidSource,
     InvalidWitness,
@@ -42,6 +45,9 @@ impl std::fmt::Display for DirectScheduleError {
             Self::Redis(_) => formatter.write_str("direct schedule Valkey time is unavailable"),
             Self::RunState(_) => formatter.write_str("direct schedule run-state operation failed"),
             Self::Queue(_) => formatter.write_str("direct schedule queue operation failed"),
+            Self::Terminal(_) => {
+                formatter.write_str("direct schedule cancellation terminalization failed")
+            }
             Self::SqlDeadline => formatter.write_str("direct schedule SQL deadline exceeded"),
             Self::InvalidSource => formatter.write_str("direct schedule source is invalid"),
             Self::InvalidWitness => formatter.write_str("direct schedule witness is invalid"),
@@ -55,6 +61,7 @@ impl std::error::Error for DirectScheduleError {}
 pub enum DirectScheduleOutcome {
     Idle,
     LostClaim,
+    NeedsClaim { outbox_id: i64 },
     UnsupportedSource,
     Blocked { outbox_id: i64 },
     Applied { outbox_id: i64 },
@@ -71,6 +78,8 @@ pub struct DirectScheduleConsumer<C> {
     clock: C,
     state: RunStateStore<C>,
     queue: QueueStore<C>,
+    state_keys: RunStateKeys,
+    pause_keys: PauseKeys,
 }
 
 impl<C> DirectScheduleConsumer<C>
@@ -95,11 +104,30 @@ where
         state_keys: RunStateKeys,
         queue_keys: QueueKeys,
     ) -> Self {
+        Self::new_with_all_keys(
+            pool,
+            connection,
+            state_keys,
+            PauseKeys::default(),
+            queue_keys,
+        )
+    }
+
+    /// Constructs a direct scheduler in all explicitly isolated keyspaces.
+    pub fn new_with_all_keys(
+        pool: SqlitePool,
+        connection: C,
+        state_keys: RunStateKeys,
+        pause_keys: PauseKeys,
+        queue_keys: QueueKeys,
+    ) -> Self {
         Self {
             pool,
             clock: connection.clone(),
-            state: RunStateStore::new(connection.clone(), state_keys),
-            queue: QueueStore::new(connection, queue_keys),
+            state: RunStateStore::new_direct(connection.clone(), state_keys.clone()),
+            queue: QueueStore::new_direct(connection, queue_keys),
+            state_keys,
+            pause_keys,
         }
     }
 
@@ -205,6 +233,32 @@ where
                     .await;
             }
         };
+        if self.has_pending_direct_cancellation(&source).await? {
+            let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer::new_with_keyspaces(
+                self.pool.clone(),
+                self.clock.clone(),
+                self.queue.keys().clone(),
+                self.state_keys.clone(),
+                self.pause_keys.clone(),
+            );
+            let mut witnessed_claim = claim.clone();
+            witnessed_claim.prepared = Some(stored.clone());
+            match finalizer
+                .finish_unstarted(&witnessed_claim, &source, &witness)
+                .await
+                .map_err(DirectScheduleError::Terminal)?
+            {
+                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalUnstarted::NotCancelled => {}
+                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalUnstarted::NeedsClaim => {
+                    return Ok(DirectScheduleOutcome::NeedsClaim {
+                        outbox_id: claim.id,
+                    });
+                }
+                crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalUnstarted::Finished(_) => {
+                    return self.settle(&claim, &source, &witness, false).await;
+                }
+            }
+        }
         let created = self
             .state
             .create(create.clone())
@@ -408,6 +462,57 @@ where
             .checked_mul(1000)
             .and_then(|millis| millis.checked_add(micros / 1000))
             .ok_or(DirectScheduleError::Invariant)
+    }
+
+    async fn has_pending_direct_cancellation(
+        &self,
+        source: &ScheduleSource,
+    ) -> Result<bool, DirectScheduleError> {
+        let run = Ulid::from_string(&source.identity().run_id)
+            .map_err(|_| DirectScheduleError::InvalidSource)?
+            .to_bytes();
+        let present: i64 = sql(async {
+            sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM native_pauses p
+                    JOIN native_run_owners ro
+                      ON ro.run_id = p.run_id AND ro.owner = 'direct'
+                    JOIN native_outbox o ON o.id = ro.outbox_id
+                    WHERE p.run_id = ? AND p.function_id = ? AND p.account_id = ?
+                      AND p.cancel = 1 AND p.state = 'consumed'
+                      AND o.kind = 'schedule_run'
+                      AND o.dedupe_key = 'schedule:' || ro.run_id
+                      AND o.account_id = ? AND o.workspace_id = ?
+                    UNION ALL
+                    SELECT 1 FROM native_run_status n
+                    JOIN native_run_owners ro ON ro.run_id = ? AND ro.owner = 'direct'
+                    JOIN native_outbox o ON o.id = ro.outbox_id
+                    JOIN function_runs fr
+                      ON fr.run_id = n.run_id AND fr.function_id = n.function_id
+                    WHERE n.run_id = ? AND n.function_id = ? AND n.status = 'cancelled'
+                      AND fr.workspace_id = ?
+                      AND o.kind = 'schedule_run'
+                      AND o.dedupe_key = 'schedule:' || ro.run_id
+                      AND o.account_id = ? AND o.workspace_id = ?
+                )",
+            )
+            .bind(&source.identity().run_id)
+            .bind(&source.identity().function_id)
+            .bind(&source.identity().account_id)
+            .bind(&source.identity().account_id)
+            .bind(&source.identity().env_id)
+            .bind(&source.identity().run_id)
+            .bind(run.as_slice())
+            .bind(&source.identity().function_id)
+            .bind(&source.identity().env_id)
+            .bind(&source.identity().account_id)
+            .bind(&source.identity().env_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(schedule_store::StoreError::from)
+        })
+        .await?;
+        Ok(present != 0)
     }
 
     async fn verify_internal_source(

@@ -442,11 +442,11 @@ where
         if self.current_claim_bounded(info).await?.is_none() {
             return Ok(DirectRunOutcome::NoRequest);
         }
-        if !self.run_is_active(&item).await? {
-            return Ok(DirectRunOutcome::NoRequest);
-        }
         if self.direct_cancel_requested(&source).await? {
             return Ok(DirectRunOutcome::Cancelled);
+        }
+        if !self.run_is_active(&item).await? {
+            return Ok(DirectRunOutcome::NoRequest);
         }
 
         let response = match response {
@@ -543,11 +543,11 @@ where
         if self.current_claim_bounded(info).await?.is_none() {
             return Ok(DirectRunOutcome::NoRequest);
         }
-        if !self.run_is_active(&item).await? {
-            return Ok(DirectRunOutcome::NoRequest);
-        }
         if self.direct_cancel_requested(&source).await? {
             return Ok(DirectRunOutcome::Cancelled);
+        }
+        if !self.run_is_active(&item).await? {
+            return Ok(DirectRunOutcome::NoRequest);
         }
         let sdk_response::DecodedSdkResponse {
             source: response,
@@ -1145,7 +1145,7 @@ where
                 JOIN function_runs f ON f.run_id = n.run_id AND f.function_id = n.function_id
                 WHERE p.run_id = ? AND p.function_id = ? AND p.account_id = ?
                   AND p.cancel = 1 AND p.state = 'consumed'
-                  AND n.status IN ('queued', 'running') AND n.blocked_reason IS NULL
+                  AND n.status IN ('queued', 'running')
                   AND f.workspace_id = ?
                   AND o.kind = 'schedule_run' AND o.dedupe_key = ?
                   AND o.account_id = ? AND o.workspace_id = ?

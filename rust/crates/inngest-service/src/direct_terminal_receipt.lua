@@ -22,7 +22,8 @@ if item.id ~= ARGV[2] or item.genID ~= tonumber(ARGV[8])
     or ident.aID ~= ARGV[5] or ident.wsID ~= ARGV[6]
     or ident.appID ~= ARGV[11]
     or (data.kind ~= 'start' and data.kind ~= 'edge'
-        and data.kind ~= 'edge-error' and data.kind ~= 'sleep') then
+        and data.kind ~= 'edge-error' and data.kind ~= 'sleep'
+        and data.kind ~= 'pause') then
   return {'LOST', ''}
 end
 local score = redis.call('ZSCORE', KEYS[2], ARGV[2])

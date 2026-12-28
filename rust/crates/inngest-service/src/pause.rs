@@ -45,7 +45,10 @@
 //! queue items (`cancellation_requested`), whose held items the Resumer makes
 //! due (`cancel_wake.lua`). Every pause of a run is removed when it ends.
 use crate::expression::{Expression, interpolate};
-use native_step_state::{queue_store::QueueKeys, schedule::ScheduleStoreConfig};
+use native_step_state::{
+    pause_store::PauseKeys, queue_store::QueueKeys, run_state::RunStateKeys,
+    schedule::ScheduleStoreConfig,
+};
 use redis::aio::MultiplexedConnection;
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection, SqlitePool};
@@ -473,7 +476,7 @@ pub(crate) async fn match_direct_cancellations(
                    AND o.kind = 'schedule_run' AND o.account_id = ? AND o.workspace_id = ?
                    AND o.dedupe_key = 'schedule:' || ro.run_id
                    AND n.function_id = ? AND n.status IN ('queued', 'running')
-                   AND n.blocked_reason IS NULL AND fr.workspace_id = ?
+                   AND fr.workspace_id = ?
                    AND json_valid(o.payload)
                    AND CASE WHEN json_valid(o.payload)
                             THEN json_extract(o.payload, '$.identity.runId') END = ro.run_id
@@ -531,7 +534,7 @@ pub(crate) async fn match_direct_cancellations(
                      AND o.dedupe_key = 'schedule:' || ro.run_id
                      AND o.account_id = native_pauses.account_id AND o.account_id = ?
                      AND o.workspace_id = ? AND n.function_id = native_pauses.function_id
-                     AND n.status IN ('queued', 'running') AND n.blocked_reason IS NULL
+                     AND n.status IN ('queued', 'running')
                      AND fr.workspace_id = ?
                      AND json_valid(o.payload)
                      AND CASE WHEN json_valid(o.payload)
@@ -818,7 +821,7 @@ pub(crate) struct Resumer {
     pool: SqlitePool,
     config: ScheduleStoreConfig,
     connection: Option<MultiplexedConnection>,
-    direct_queue_keys: Option<QueueKeys>,
+    direct_keys: Option<(RunStateKeys, PauseKeys, QueueKeys)>,
     direct_timeout_after: Option<String>,
 }
 
@@ -892,7 +895,7 @@ impl Resumer {
             pool,
             config,
             connection: None,
-            direct_queue_keys: None,
+            direct_keys: None,
             direct_timeout_after: None,
         }
     }
@@ -902,13 +905,15 @@ impl Resumer {
     pub(crate) fn new_direct(
         pool: SqlitePool,
         config: ScheduleStoreConfig,
+        state_keys: RunStateKeys,
+        pause_keys: PauseKeys,
         queue_keys: QueueKeys,
     ) -> Self {
         Self {
             pool,
             config,
             connection: None,
-            direct_queue_keys: Some(queue_keys),
+            direct_keys: Some((state_keys, pause_keys, queue_keys)),
             direct_timeout_after: None,
         }
     }
@@ -919,8 +924,9 @@ impl Resumer {
     /// then consumed ones are applied while no item of theirs is leased.
     pub(crate) async fn settle_due(&mut self) -> Result<(), String> {
         let settled_at = now_ms();
-        if let Some(queue_keys) = self.direct_queue_keys.clone() {
-            self.settle_due_direct(&queue_keys, settled_at).await?;
+        if let Some((state_keys, pause_keys, queue_keys)) = self.direct_keys.clone() {
+            self.settle_due_direct(&state_keys, &pause_keys, &queue_keys, settled_at)
+                .await?;
             return Ok(());
         }
         let due = settled_at;
@@ -951,6 +957,8 @@ impl Resumer {
 
     async fn settle_due_direct(
         &mut self,
+        state_keys: &RunStateKeys,
+        pause_keys: &PauseKeys,
         queue_keys: &QueueKeys,
         settled_at_ms: i64,
     ) -> Result<(), String> {
@@ -976,21 +984,22 @@ impl Resumer {
         .await?;
         self.direct_timeout_after = sweep.more.then_some(sweep.last_run_id);
 
-        let cancelled: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT p.run_id, p.function_id, p.account_id, o.workspace_id
+        let cancelled: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT p.run_id, p.function_id, p.account_id, o.workspace_id, f.app_id
              FROM native_pauses p
              JOIN native_run_owners ro ON ro.run_id = p.run_id AND ro.owner = 'direct'
              JOIN native_outbox o ON o.id = ro.outbox_id
+             JOIN functions f ON f.id = p.function_id
              WHERE p.cancel = 1 AND p.state = 'consumed'
                AND o.kind = 'schedule_run' AND o.account_id = p.account_id
                AND o.dedupe_key = 'schedule:' || ro.run_id
-             GROUP BY p.run_id, p.function_id, p.account_id, o.workspace_id
+             GROUP BY p.run_id, p.function_id, p.account_id, o.workspace_id, f.app_id
              ORDER BY min(p.created_at_ms) LIMIT 64",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(|error| format!("read direct cancelled runs: {error}"))?;
-        for (run_id, function_id, account_id, workspace_id) in cancelled {
+        for (run_id, function_id, account_id, workspace_id, app_id) in cancelled {
             let Some(run_bytes) = crate::run_status::ulid_bytes(&run_id) else {
                 continue;
             };
@@ -1007,7 +1016,7 @@ impl Resumer {
                        AND o.account_id = ? AND o.workspace_id = ?
                        AND n.function_id = ?
                        AND n.status IN ('queued', 'running')
-                       AND n.blocked_reason IS NULL AND fr.workspace_id = ?
+                       AND fr.workspace_id = ?
                        AND json_valid(o.payload)
                        AND CASE WHEN json_valid(o.payload)
                                 THEN json_extract(o.payload, '$.identity.runId') END = ro.run_id
@@ -1037,6 +1046,22 @@ impl Resumer {
             .await
             .map_err(|error| format!("check direct cancellation status: {error}"))?;
             if active == 0 {
+                continue;
+            }
+            let target = crate::direct_fence::DirectFenceTarget {
+                run_id: run_id.clone(),
+                function_id: function_id.clone(),
+                account_id: account_id.clone(),
+                workspace_id: workspace_id.clone(),
+                app_id,
+            };
+            let pool = self.pool.clone();
+            let connection = self.connection().await?;
+            if !crate::direct_fence::ensure_consumed_cancel_fenced(
+                &pool, connection, state_keys, pause_keys, queue_keys, &target,
+            )
+            .await?
+            {
                 continue;
             }
             let connection = self.connection().await?;

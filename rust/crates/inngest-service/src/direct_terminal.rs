@@ -6,9 +6,11 @@
 //! the bounded recovery index after the SQL receipt has been confirmed.
 
 use native_step_state::{
+    pause_store::PauseKeys,
     queue_consumer::RunInfo,
-    queue_item::{Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_SLEEP, KIND_START, QueueItem},
+    queue_item::{Item, KIND_EDGE, KIND_EDGE_ERROR, KIND_PAUSE, KIND_SLEEP, KIND_START, QueueItem},
     queue_store::QueueKeys,
+    run_state::{Identifier, RunStateKeys},
     schedule::PreparedScheduleV1,
     terminal::{
         PinnedEventIdentityV1, TerminalBinding, TerminalInputV1, TerminalOutputV1, TerminalPayload,
@@ -16,7 +18,8 @@ use native_step_state::{
     },
 };
 use redis::{Script, aio::ConnectionLike};
-use sqlx::SqlitePool;
+use sha2::Digest;
+use sqlx::{Connection, Row, SqlitePool};
 use std::{
     sync::{
         Arc, LazyLock,
@@ -33,6 +36,8 @@ const MAX_QUEUE_ITEM_BYTES: usize = native_step_state::DEFAULT_MAX_STATE + 1024 
 
 static WRITE_RECEIPT: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("direct_terminal_receipt.lua")));
+static WRITE_UNSTARTED_RECEIPT: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("direct_terminal_unstarted.lua")));
 static MARK_PROJECTED: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("direct_terminal_projected.lua")));
 
@@ -122,6 +127,18 @@ pub struct DirectTerminalResult {
     pub replayed: bool,
 }
 
+#[derive(Debug)]
+pub enum DirectTerminalUnstarted {
+    /// No consumed cancellation was present, so normal schedule admission may
+    /// proceed.
+    NotCancelled,
+    /// A queue item already exists (or is being leased), so its live claim
+    /// owns terminalization instead of the schedule dispatcher.
+    NeedsClaim,
+    /// The unstarted cancellation receipt was persisted and projected.
+    Finished(DirectTerminalResult),
+}
+
 /// A constructed, inactive finalizer. It starts no consumer and does not
 /// change the service's current owner. The supplied connection uses only
 /// queue-slot keys for receipt persistence and recovery.
@@ -130,6 +147,8 @@ pub struct DirectTerminalFinalizer<C> {
     pool: SqlitePool,
     connection: C,
     queue_keys: QueueKeys,
+    state_keys: RunStateKeys,
+    pause_keys: PauseKeys,
     identity: Arc<dyn DirectTerminalIdentitySource>,
     faults: DirectTerminalFaults,
 }
@@ -147,10 +166,29 @@ where
     /// the default constructor retains the compatibility queue for existing
     /// direct integration tests and callers.
     pub fn new_with_queue_keys(pool: SqlitePool, connection: C, queue_keys: QueueKeys) -> Self {
+        Self::new_with_keyspaces(
+            pool,
+            connection,
+            queue_keys,
+            RunStateKeys::default(),
+            PauseKeys::default(),
+        )
+    }
+
+    /// Constructs a finalizer using all three isolated native keyspaces.
+    pub fn new_with_keyspaces(
+        pool: SqlitePool,
+        connection: C,
+        queue_keys: QueueKeys,
+        state_keys: RunStateKeys,
+        pause_keys: PauseKeys,
+    ) -> Self {
         Self {
             pool,
             connection,
             queue_keys,
+            state_keys,
+            pause_keys,
             identity: Arc::new(SystemTerminalIdentitySource),
             faults: DirectTerminalFaults::default(),
         }
@@ -181,10 +219,11 @@ where
         verify_item_source(item, &retained.source)?;
         let binding = terminal_binding(&retained.facts, &retained.witness)?;
         require_direct_owner(&self.pool, &retained.facts).await?;
-        self.project_trace_receipts_best_effort(&item.identifier.run_id)
-            .await;
+        let cancelled = matches!(&end, DirectTerminalEnd::Cancelled);
 
         if let Some(terminal) = self.read_receipt(&run, &binding).await? {
+            self.project_trace_receipts_best_effort(&item.identifier.run_id)
+                .await;
             self.project_and_mark(&terminal).await?;
             return Ok(DirectTerminalResult {
                 terminal,
@@ -192,12 +231,424 @@ where
             });
         }
 
+        if cancelled {
+            self.require_consumed_cancel(&retained.source).await?;
+            self.require_cancel_fences(&item.identifier).await?;
+        }
+        self.project_trace_receipts_best_effort(&item.identifier.run_id)
+            .await;
+
         let proposed = build_terminal(&binding, &retained.source, end, self.identity.as_ref())?;
         let (terminal, replayed) = self
             .persist_receipt(info, item, &proposed, &binding)
             .await?;
         self.project_and_mark(&terminal).await?;
         Ok(DirectTerminalResult { terminal, replayed })
+    }
+
+    /// Finalizes a consumed cancellation that won before any start item was
+    /// inserted. The queue-slot Lua check serializes against enqueue: if any
+    /// run item or the exact witnessed start item exists, the live item path
+    /// owns cancellation instead.
+    pub async fn finish_unstarted(
+        &self,
+        claim: &crate::schedule_store::Claim,
+        source: &native_step_state::schedule::ScheduleSource,
+        witness: &PreparedScheduleV1,
+    ) -> Result<DirectTerminalUnstarted, DirectTerminalError> {
+        let run = run_bytes(&claim.run_id)?;
+        if claim.run_id != source.identity().run_id {
+            return Err(DirectTerminalError::Invalid(
+                "unstarted cancellation claim does not match retained run",
+            ));
+        }
+        let retained = crate::operation_store::retained_source(&self.pool, run)
+            .await
+            .map_err(DirectTerminalError::Sql)?;
+        verify_schedule_binding(claim, source, witness, &retained)?;
+        let binding = terminal_binding(&retained.facts, &retained.witness)?;
+        require_direct_owner(&self.pool, &retained.facts).await?;
+
+        if let Some(terminal) = self.read_receipt(&run, &binding).await? {
+            if terminal.payload().status != TerminalStatus::Cancelled {
+                return Err(DirectTerminalError::Invalid(
+                    "unstarted cancellation conflicts with another terminal outcome",
+                ));
+            }
+            self.project_and_mark(&terminal).await?;
+            return Ok(DirectTerminalUnstarted::Finished(DirectTerminalResult {
+                terminal,
+                replayed: true,
+            }));
+        }
+
+        // A projected SQL terminal remains authoritative after its bounded
+        // Valkey receipt is collected. Re-validate the sealed evidence against
+        // the retained source before allowing the scheduler to settle.
+        if let Some(terminal) = self.read_projected_terminal(&run, &binding).await? {
+            if terminal.payload().status != TerminalStatus::Cancelled {
+                return Err(DirectTerminalError::Invalid(
+                    "unstarted cancellation conflicts with another terminal outcome",
+                ));
+            }
+            return Ok(DirectTerminalUnstarted::Finished(DirectTerminalResult {
+                terminal,
+                replayed: true,
+            }));
+        }
+
+        if !self
+            .validate_unstarted_cancellation(claim, source, witness)
+            .await?
+        {
+            return Ok(DirectTerminalUnstarted::NotCancelled);
+        }
+        let identifier = witness_identifier(witness)?;
+        self.require_cancel_fences(&identifier).await?;
+
+        let proposed = build_terminal(
+            &binding,
+            &retained.source,
+            DirectTerminalEnd::Cancelled,
+            self.identity.as_ref(),
+        )?;
+        let keys = DirectTerminalKeys::new(&self.queue_keys);
+        let mut connection = self.connection.clone();
+        let reply: (String, Option<String>) = redis_deadline(
+            WRITE_UNSTARTED_RECEIPT
+                .key(&keys.queue_items)
+                .key(&self.queue_keys.run_index(&claim.run_id))
+                .key(&keys.receipts)
+                .key(&keys.pending)
+                .key(&self.queue_keys.run_cancel_wake(&claim.run_id))
+                .arg(&claim.run_id)
+                .arg(witness.item_id())
+                .arg(proposed.as_bytes())
+                .invoke_async(&mut connection),
+        )
+        .await?;
+        match reply.0.as_str() {
+            "NEEDS_CLAIM" => return Ok(DirectTerminalUnstarted::NeedsClaim),
+            "NOT_READY" => {
+                return Err(DirectTerminalError::Invalid(
+                    "direct cancellation fences are not installed",
+                ));
+            }
+            "WRITTEN" | "ALREADY" | "CONFLICT" => {
+                let raw = reply.1.ok_or(DirectTerminalError::Invalid(
+                    "unstarted terminal receipt reply omitted bytes",
+                ))?;
+                let terminal = parse_terminal(&raw, &binding)?;
+                if terminal.payload().status != TerminalStatus::Cancelled {
+                    return Err(DirectTerminalError::Invalid(
+                        "unstarted cancellation conflicts with another terminal outcome",
+                    ));
+                }
+                if self
+                    .faults
+                    .take(DirectTerminalFaultPoint::AfterReceiptWrite)
+                {
+                    return Err(DirectTerminalError::Injected(
+                        DirectTerminalFaultPoint::AfterReceiptWrite,
+                    ));
+                }
+                self.project_and_mark(&terminal).await?;
+                Ok(DirectTerminalUnstarted::Finished(DirectTerminalResult {
+                    replayed: reply.0 != "WRITTEN" || terminal.as_bytes() != proposed.as_bytes(),
+                    terminal,
+                }))
+            }
+            _ => Err(DirectTerminalError::Invalid(
+                "unknown unstarted terminal receipt reply",
+            )),
+        }
+    }
+
+    /// Cancellation is terminal only after the direct store fence workflow
+    /// has closed pause, run-state, and enqueue writes. Its final queue marker
+    /// is the terminal-ready signal consumed by the worker and this finalizer.
+    async fn require_consumed_cancel(
+        &self,
+        source: &native_step_state::schedule::ScheduleSource,
+    ) -> Result<(), DirectTerminalError> {
+        let identity = source.identity();
+        let run = run_bytes(&identity.run_id)?;
+        let consumed: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM native_pauses p
+                JOIN native_run_owners ro
+                  ON ro.run_id = p.run_id AND ro.owner = 'direct'
+                JOIN native_outbox o ON o.id = ro.outbox_id
+                JOIN native_run_status n
+                  ON n.run_id = ? AND n.function_id = p.function_id
+                JOIN function_runs fr
+                  ON fr.run_id = n.run_id AND fr.function_id = n.function_id
+                JOIN functions f ON f.id = n.function_id
+                WHERE p.run_id = ? AND p.function_id = ? AND p.account_id = ?
+                  AND p.cancel = 1 AND p.state = 'consumed'
+                  AND n.status IN ('queued', 'running')
+                  AND fr.workspace_id = ? AND f.app_id = ?
+                  AND o.kind = 'schedule_run' AND o.dedupe_key = ?
+                  AND o.account_id = ? AND o.workspace_id = ?
+            )",
+        )
+        .bind(run.as_slice())
+        .bind(&identity.run_id)
+        .bind(&identity.function_id)
+        .bind(&identity.account_id)
+        .bind(&identity.env_id)
+        .bind(&identity.app_id)
+        .bind(format!("schedule:{}", identity.run_id))
+        .bind(&identity.account_id)
+        .bind(&identity.env_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(crate::operation_store::StoreError::from)
+        .map_err(DirectTerminalError::Sql)?;
+        if consumed != 1 {
+            return Err(DirectTerminalError::Invalid(
+                "direct cancellation has no consumed pause for the retained run",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn require_cancel_fences(
+        &self,
+        identifier: &Identifier,
+    ) -> Result<(), DirectTerminalError> {
+        let run_id = &identifier.run_id;
+        let run_fence = self.state_keys.run_fence(run_id);
+        let idempotency_fence = self.state_keys.idempotency_fence(identifier);
+        let pause_fence = self.pause_keys.run_fence(run_id);
+        let queue_fence = self.queue_keys.run_cancel_wake(run_id);
+        for (key, message) in [
+            (
+                &pause_fence,
+                "direct cancellation pause fence is not installed",
+            ),
+            (
+                &run_fence,
+                "direct cancellation run-state fence is not installed",
+            ),
+            (
+                &idempotency_fence,
+                "direct cancellation idempotency fence is not installed",
+            ),
+            (
+                &queue_fence,
+                "direct cancellation queue fence is not installed",
+            ),
+        ] {
+            let mut connection = self.connection.clone();
+            let present: bool =
+                redis_deadline(redis::cmd("EXISTS").arg(key).query_async(&mut connection)).await?;
+            if !present {
+                return Err(DirectTerminalError::Invalid(message));
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_unstarted_cancellation(
+        &self,
+        claim: &crate::schedule_store::Claim,
+        source: &native_step_state::schedule::ScheduleSource,
+        witness: &PreparedScheduleV1,
+    ) -> Result<bool, DirectTerminalError> {
+        let now = self.server_time_ms().await?;
+        let run = run_bytes(&claim.run_id)?;
+        let source_bytes = source
+            .to_bytes()
+            .map_err(|_| DirectTerminalError::Invalid("unstarted source is invalid"))?;
+        if source_bytes.as_slice() != claim.source_payload.as_bytes()
+            || witness.run_id() != claim.run_id
+            || witness.source_digest() != format!("{:x}", sha2::Sha256::digest(&source_bytes))
+        {
+            return Err(DirectTerminalError::Invalid(
+                "unstarted cancellation source or witness binding changed",
+            ));
+        }
+        let Some(claim_witness) = claim.prepared.as_ref() else {
+            return Err(DirectTerminalError::Invalid(
+                "unstarted cancellation claim has no prepared witness",
+            ));
+        };
+        if claim_witness.payload().as_bytes() != witness.as_bytes()
+            || claim_witness.sha256() != witness.digest()
+        {
+            return Err(DirectTerminalError::Invalid(
+                "unstarted cancellation witness differs from the claimed witness",
+            ));
+        }
+
+        let mut connection = self.pool.acquire().await.map_err(|error| {
+            DirectTerminalError::Sql(crate::operation_store::StoreError::Sqlite(error))
+        })?;
+        let mut transaction = connection
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| {
+                DirectTerminalError::Sql(crate::operation_store::StoreError::Sqlite(error))
+            })?;
+        let claimed = sqlx::query(
+            "SELECT o.payload, o.prepared_payload, o.prepared_sha256
+             FROM native_outbox o
+             JOIN native_run_owners ro ON ro.outbox_id = o.id
+             WHERE o.id = ? AND ro.run_id = ? AND ro.owner = 'direct'
+               AND o.kind = 'schedule_run' AND o.dedupe_key = ?
+               AND o.account_id = ? AND o.workspace_id = ?
+               AND o.claim_token = ? AND o.claim_until_ms = ? AND o.claim_until_ms > ?
+               AND o.outcome IS NULL AND o.completed_at IS NULL
+               AND o.recovery_halt IS NULL
+               AND NOT EXISTS (SELECT 1 FROM native_recovery_blocks)
+               AND NOT EXISTS (SELECT 1 FROM native_outbox WHERE recovery_halt IS NOT NULL)",
+        )
+        .bind(claim.id)
+        .bind(&claim.run_id)
+        .bind(format!("schedule:{}", claim.run_id))
+        .bind(&claim.account_id)
+        .bind(&claim.workspace_id)
+        .bind(&claim.token)
+        .bind(claim.deadline_ms)
+        .bind(now)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| {
+            DirectTerminalError::Sql(crate::operation_store::StoreError::Sqlite(error))
+        })?;
+        let Some(claimed) = claimed else {
+            return Err(DirectTerminalError::LeaseLost);
+        };
+        let stored_source: String = claimed.try_get("payload").map_err(|error| {
+            DirectTerminalError::Sql(crate::operation_store::StoreError::Sqlite(error))
+        })?;
+        let stored_witness: Option<String> =
+            claimed.try_get("prepared_payload").map_err(|error| {
+                DirectTerminalError::Sql(crate::operation_store::StoreError::Sqlite(error))
+            })?;
+        let stored_digest: Option<String> =
+            claimed.try_get("prepared_sha256").map_err(|error| {
+                DirectTerminalError::Sql(crate::operation_store::StoreError::Sqlite(error))
+            })?;
+        if stored_source.as_bytes() != source_bytes.as_slice()
+            || stored_witness.as_deref()
+                != Some(
+                    std::str::from_utf8(witness.as_bytes()).map_err(|_| {
+                        DirectTerminalError::Invalid("unstarted witness is not UTF-8")
+                    })?,
+                )
+            || stored_digest.as_deref() != Some(witness.digest())
+        {
+            return Err(DirectTerminalError::Invalid(
+                "unstarted cancellation outbox claim changed",
+            ));
+        }
+
+        let source_event = Ulid::from_string(source.internal_event_id())
+            .map_err(|_| DirectTerminalError::Invalid("unstarted event ID is invalid"))?
+            .to_bytes();
+        let consumed: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM native_pauses p
+                JOIN native_run_status n
+                  ON n.run_id = ? AND n.function_id = p.function_id
+                JOIN function_runs fr
+                  ON fr.run_id = n.run_id AND fr.function_id = n.function_id
+                JOIN functions f ON f.id = n.function_id
+                WHERE p.run_id = ? AND p.function_id = ? AND p.account_id = ?
+                  AND p.cancel = 1 AND p.state = 'consumed'
+                  AND n.status IN ('queued', 'running')
+                  AND n.event_internal_id = ? AND fr.event_id = ?
+                  AND fr.function_version = ? AND fr.workspace_id = ?
+                  AND f.app_id = ?
+            )",
+        )
+        .bind(run.as_slice())
+        .bind(&claim.run_id)
+        .bind(&source.identity().function_id)
+        .bind(&source.identity().account_id)
+        .bind(source_event.as_slice())
+        .bind(source_event.as_slice())
+        .bind(i64::from(source.function().version))
+        .bind(&source.identity().env_id)
+        .bind(&source.identity().app_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|error| {
+            DirectTerminalError::Sql(crate::operation_store::StoreError::Sqlite(error))
+        })?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM native_run_status WHERE run_id = ?")
+                .bind(run.as_slice())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|error| {
+                    DirectTerminalError::Sql(crate::operation_store::StoreError::Sqlite(error))
+                })?;
+        transaction.commit().await.map_err(|error| {
+            DirectTerminalError::Sql(crate::operation_store::StoreError::Sqlite(error))
+        })?;
+        if consumed == 0
+            && status
+                .as_deref()
+                .is_some_and(|status| !matches!(status, "queued" | "running"))
+        {
+            return Err(DirectTerminalError::Invalid(
+                "terminal direct run has no confirmed terminal receipt",
+            ));
+        }
+        Ok(consumed == 1)
+    }
+
+    async fn read_projected_terminal(
+        &self,
+        run: &[u8; 16],
+        binding: &TerminalBinding,
+    ) -> Result<Option<TerminalPayload>, DirectTerminalError> {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT payload FROM native_finalizations WHERE run_id = ?")
+                .bind(run.as_slice())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(crate::operation_store::StoreError::from)
+                .map_err(DirectTerminalError::Sql)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let terminal = parse_terminal(&raw, binding)?;
+        let confirmed = tokio::time::timeout(
+            SQL_DEADLINE,
+            crate::operation_store::terminal_store::project_direct(&self.pool, &terminal),
+        )
+        .await
+        .map_err(|_| DirectTerminalError::SqlDeadline)?
+        .map_err(DirectTerminalError::Sql)?;
+        if confirmed.terminal().as_bytes() != terminal.as_bytes() {
+            return Err(DirectTerminalError::Invalid(
+                "SQL terminal evidence differs from its stored payload",
+            ));
+        }
+        Ok(Some(terminal))
+    }
+
+    async fn server_time_ms(&self) -> Result<i64, DirectTerminalError> {
+        let mut connection = self.connection.clone();
+        let (seconds, micros): (i64, i64) =
+            redis_deadline(redis::cmd("TIME").query_async(&mut connection)).await?;
+        if seconds < 0 || !(0..1_000_000).contains(&micros) {
+            return Err(DirectTerminalError::Invalid(
+                "unstarted cancellation clock is invalid",
+            ));
+        }
+        seconds
+            .checked_mul(1000)
+            .and_then(|millis| millis.checked_add(micros / 1000))
+            .ok_or(DirectTerminalError::Invalid(
+                "unstarted cancellation clock overflowed",
+            ))
     }
 
     /// Recover one exact receipt, including the case where the Redis write
@@ -510,7 +961,7 @@ fn verify_claim(
         || !same_data
         || !matches!(
             item.kind.as_str(),
-            KIND_START | KIND_EDGE | KIND_EDGE_ERROR | KIND_SLEEP
+            KIND_START | KIND_EDGE | KIND_EDGE_ERROR | KIND_SLEEP | KIND_PAUSE
         )
         || item.identifier.run_id.is_empty()
         || item.identifier.function_id.is_empty()
@@ -539,6 +990,61 @@ fn verify_item_source(
         ));
     }
     Ok(())
+}
+
+fn verify_schedule_binding(
+    claim: &crate::schedule_store::Claim,
+    source: &native_step_state::schedule::ScheduleSource,
+    witness: &PreparedScheduleV1,
+    retained: &crate::operation_store::RetainedSource,
+) -> Result<(), DirectTerminalError> {
+    let source_bytes = source
+        .to_bytes()
+        .map_err(|_| DirectTerminalError::Invalid("unstarted source is invalid"))?;
+    let source_outbox_id = match retained.facts.authority {
+        native_step_state::operation::SourceAuthority::Schedule { outbox_id } => outbox_id,
+        _ => {
+            return Err(DirectTerminalError::Invalid(
+                "unstarted cancellation source has no schedule outbox",
+            ));
+        }
+    };
+    let claim_witness = claim.prepared.as_ref().ok_or(DirectTerminalError::Invalid(
+        "unstarted cancellation claim has no prepared witness",
+    ))?;
+    if source_bytes.as_slice() != claim.source_payload.as_bytes()
+        || source_bytes.as_slice()
+            != retained
+                .source
+                .to_bytes()
+                .map_err(|_| DirectTerminalError::Invalid("retained unstarted source is invalid"))?
+        || claim.run_id != source.identity().run_id
+        || claim.account_id != source.identity().account_id
+        || claim.workspace_id != source.identity().env_id
+        || source_outbox_id != claim.id
+        || claim_witness.payload().as_bytes() != witness.as_bytes()
+        || claim_witness.sha256() != witness.digest()
+        || retained.witness.as_bytes() != witness.as_bytes()
+        || retained.witness.digest() != witness.digest()
+        || witness.run_id() != claim.run_id
+        || witness.source_digest() != format!("{:x}", sha2::Sha256::digest(&source_bytes))
+    {
+        return Err(DirectTerminalError::Invalid(
+            "unstarted cancellation source or witness binding changed",
+        ));
+    }
+    Ok(())
+}
+
+fn witness_identifier(witness: &PreparedScheduleV1) -> Result<Identifier, DirectTerminalError> {
+    let raw = witness
+        .metadata()
+        .get("id")
+        .ok_or(DirectTerminalError::Invalid(
+            "unstarted witness has no run identifier",
+        ))?;
+    serde_json::from_str(raw)
+        .map_err(|_| DirectTerminalError::Invalid("unstarted witness identifier is invalid"))
 }
 
 fn terminal_binding(

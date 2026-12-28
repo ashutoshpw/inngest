@@ -10,10 +10,12 @@ use native_step_state::{
 use redis::aio::MultiplexedConnection;
 use serde_json::{json, value::RawValue};
 use std::time::Duration;
+use ulid::Ulid;
 
 mod common;
 use common::valkey;
 
+const NIL: &str = "00000000-0000-0000-0000-000000000000";
 const RUN: &str = "01JAAAAAAAAAAAAAAAAAAAAAAA";
 const ACCOUNT: &str = "33333333-3333-4333-8333-333333333333";
 const FUNCTION: &str = "22222222-2222-4222-8222-222222222222";
@@ -191,6 +193,36 @@ async fn direct_fences_atomically_reject_mutations_and_preserve_cleanup_paths() 
         prefix: "direct-fence-queue-test".into(),
     };
     let queue = QueueStore::new_direct(valkey.connection.clone(), queue_keys.clone());
+
+    let nil_run = Ulid::nil().to_string();
+    let zero_index = Item {
+        job_id: Some("job-zero-index".into()),
+        env_id: NIL.into(),
+        queue_name: Some("system-q".into()),
+        kind: "pbf".into(),
+        identifier: Identifier {
+            run_id: nil_run.clone(),
+            function_id: NIL.into(),
+            account_id: NIL.into(),
+            env_id: NIL.into(),
+            ..Identifier::default()
+        },
+        ..Item::default()
+    };
+    queue
+        .enqueue(zero_index, 1_735_000_000_000, 1_735_000_000_000, None)
+        .await
+        .unwrap();
+    assert!(!queue.cancel_wake_requested(&nil_run).await.unwrap());
+    let nil_marker = queue_keys.run_cancel_wake(&nil_run);
+    let marker_type: String = redis::cmd("TYPE")
+        .arg(&nil_marker)
+        .query_async(&mut valkey.connection)
+        .await
+        .unwrap();
+    assert_eq!(marker_type, "none");
+    assert_eq!(pttl(&mut valkey.connection, nil_marker).await, -2);
+
     let queued = queue
         .enqueue(
             queue_item("job-before-fence"),
@@ -200,9 +232,49 @@ async fn direct_fences_atomically_reject_mutations_and_preserve_cleanup_paths() 
         )
         .await
         .unwrap();
+    assert!(!queue.cancel_wake_requested(RUN).await.unwrap());
+    let run_marker = queue_keys.run_cancel_wake(RUN);
+    let marker_type: String = redis::cmd("TYPE")
+        .arg(&run_marker)
+        .query_async(&mut valkey.connection)
+        .await
+        .unwrap();
+    assert_eq!(marker_type, "none");
+    assert_eq!(pttl(&mut valkey.connection, run_marker.clone()).await, -2);
+
+    let one_index = Item {
+        job_id: Some("job-one-index".into()),
+        kind: "pause".into(),
+        ..queue_item("job-one-index")
+    };
+    queue
+        .enqueue(one_index, 1_735_000_000_000, 1_735_000_000_000, None)
+        .await
+        .unwrap();
+    assert!(!queue.cancel_wake_requested(RUN).await.unwrap());
+    let marker_type: String = redis::cmd("TYPE")
+        .arg(&run_marker)
+        .query_async(&mut valkey.connection)
+        .await
+        .unwrap();
+    assert_eq!(marker_type, "none");
+    assert_eq!(pttl(&mut valkey.connection, run_marker.clone()).await, -2);
+
     queue.mark_run_fenced(RUN, TTL).await.unwrap();
     assert!(queue.cancel_wake_requested(RUN).await.unwrap());
-    assert!(pttl(&mut valkey.connection, queue_keys.run_cancel_wake(RUN)).await > 0);
+    assert!(pttl(&mut valkey.connection, run_marker.clone()).await > 0);
+    let marker_type: String = redis::cmd("TYPE")
+        .arg(&run_marker)
+        .query_async(&mut valkey.connection)
+        .await
+        .unwrap();
+    assert_eq!(marker_type, "string");
+    let marker_value: String = redis::cmd("GET")
+        .arg(&run_marker)
+        .query_async(&mut valkey.connection)
+        .await
+        .unwrap();
+    assert_eq!(marker_value, "1");
     assert!(matches!(
         queue
             .enqueue(

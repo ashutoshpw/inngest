@@ -348,10 +348,113 @@ impl Harness {
                 let run_bytes: [u8; 16] = run_bytes.try_into().unwrap();
                 return ulid::Ulid::from_bytes(run_bytes).to_string();
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "direct run {function_id} did not complete"
-            );
+            if tokio::time::Instant::now() >= deadline {
+                let statuses: Vec<(Vec<u8>, String, Option<String>)> = sqlx::query_as(
+                    "SELECT n.run_id, n.status, n.blocked_reason FROM native_run_status n
+                     WHERE n.function_id = ? ORDER BY n.rowid DESC",
+                )
+                .bind(function_id)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default();
+                let timeouts: Vec<(String, Option<i64>)> = sqlx::query_as(
+                    "SELECT run_id, started_at_ms FROM native_run_timeouts
+                     WHERE function_id = ? ORDER BY rowid DESC",
+                )
+                .bind(function_id)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default();
+                let pauses: Vec<(String, String, String, i64)> = sqlx::query_as(
+                    "SELECT run_id, step_id, state, cancel FROM native_pauses
+                     WHERE function_id = ? ORDER BY rowid DESC",
+                )
+                .bind(function_id)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default();
+                let (queue_items, spans, cancel_wake) =
+                    if let Some((run_bytes, _, _)) = statuses.first() {
+                        if let Ok(run_bytes) = <[u8; 16]>::try_from(run_bytes.as_slice()) {
+                            let run_id = ulid::Ulid::from_bytes(run_bytes).to_string();
+                            let spans: Vec<(String, String)> = sqlx::query_as(
+                            "SELECT status, attributes FROM spans WHERE run_id = ? ORDER BY rowid",
+                        )
+                        .bind(run_bytes.as_slice())
+                        .fetch_all(&self.pool)
+                        .await
+                        .unwrap_or_default();
+                            let store_id: Option<String> = sqlx::query_scalar(
+                                "SELECT store_id FROM native_direct_store WHERE singleton = 1",
+                            )
+                            .fetch_optional(&self.pool)
+                            .await
+                            .unwrap_or_default();
+                            if let Some(store_id) = store_id {
+                                let mut connection = redis::Client::open(format!(
+                                    "redis://:{}@127.0.0.1:{}/",
+                                    self._store.config.password,
+                                    self._store.config.address.port()
+                                ))
+                                .unwrap()
+                                .get_multiplexed_async_connection()
+                                .await
+                                .unwrap();
+                                let keys = native_step_state::queue_store::QueueKeys {
+                                    prefix: format!("rust-direct:{store_id}:queue"),
+                                };
+                                let queue = native_step_state::queue_store::QueueStore::new_direct(
+                                    connection.clone(),
+                                    keys.clone(),
+                                );
+                                let cancel_wake =
+                                    queue.cancel_wake_requested(&run_id).await.unwrap_or(false);
+                                let jobs = queue
+                                    .run_jobs(&run_id, WORKSPACE_ID)
+                                    .await
+                                    .unwrap_or_default();
+                                let mut queue_items = Vec::with_capacity(jobs.len());
+                                for job in jobs {
+                                    let partition = job
+                                        .queue_name
+                                        .as_deref()
+                                        .unwrap_or(&job.data.identifier.function_id);
+                                    let ready_score: Option<f64> = redis::cmd("ZSCORE")
+                                        .arg(keys.ready_queue(partition))
+                                        .arg(&job.id)
+                                        .query_async(&mut connection)
+                                        .await
+                                        .unwrap_or_default();
+                                    let lease_deadline_ms = job
+                                        .lease_id
+                                        .as_deref()
+                                        .and_then(|lease| ulid::Ulid::from_string(lease).ok())
+                                        .map(|lease| lease.timestamp_ms());
+                                    queue_items.push((
+                                        job.data.identifier.run_id,
+                                        job.id,
+                                        job.data.kind,
+                                        job.at_ms,
+                                        ready_score,
+                                        job.lease_id,
+                                        lease_deadline_ms,
+                                    ));
+                                }
+                                (queue_items, spans, cancel_wake)
+                            } else {
+                                (Vec::new(), spans, false)
+                            }
+                        } else {
+                            (Vec::new(), Vec::new(), false)
+                        }
+                    } else {
+                        (Vec::new(), Vec::new(), false)
+                    };
+                panic!(
+                    "direct run {function_id} did not complete; statuses={statuses:?}, timeouts={timeouts:?}, pauses={pauses:?}, queue={queue_items:?}, cancel_wake={cancel_wake}, spans={spans:?}, timeout SDK calls={}",
+                    self.timeout_calls.load(Ordering::SeqCst)
+                );
+            }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }

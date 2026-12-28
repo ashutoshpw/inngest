@@ -1062,20 +1062,37 @@ async fn direct_dispatch_loop(
                     continue;
                 }
             };
+            if let Err(error) = crate::direct_fence::reconcile_consumed_cancel_fences(
+                &pool,
+                &connection,
+                &keyspace.state,
+                &keyspace.pause,
+                &keyspace.queue,
+            )
+            .await
+            {
+                eprintln!("inngest-service: reconcile direct cancellation fences: {error}");
+                tokio::time::sleep(DISPATCH_POLL_INTERVAL).await;
+                continue;
+            }
             let executor = direct_executor(connection.clone(), &keyspace);
-            let scheduler = crate::schedule_dispatch::direct::DirectScheduleConsumer::new_with_keys(
-                pool.clone(),
-                connection.clone(),
-                keyspace.state.clone(),
-                keyspace.queue.clone(),
-            );
+            let scheduler =
+                crate::schedule_dispatch::direct::DirectScheduleConsumer::new_with_all_keys(
+                    pool.clone(),
+                    connection.clone(),
+                    keyspace.state.clone(),
+                    keyspace.pause.clone(),
+                    keyspace.queue.clone(),
+                );
             let events = crate::event_delivery::DirectEventDeliveryStore::new(pool.clone());
             let signals = crate::direct_signal::DirectSignalDelivery::new(pool.clone());
             let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
-                DirectTerminalFinalizer::new_with_queue_keys(
+                DirectTerminalFinalizer::new_with_keyspaces(
                     pool.clone(),
                     connection.clone(),
                     keyspace.queue.clone(),
+                    keyspace.state.clone(),
+                    keyspace.pause.clone(),
                 );
             let fn_concurrency = crate::direct_fn_concurrency::DirectFnConcurrency::new(
                 pool.clone(),
@@ -1085,6 +1102,8 @@ async fn direct_dispatch_loop(
             let mut resumer = Resumer::new_direct(
                 pool.clone(),
                 schedule_config.clone(),
+                keyspace.state.clone(),
+                keyspace.pause.clone(),
                 keyspace.queue.clone(),
             );
             let mut trace_receipt_after: Option<String> = None;
@@ -1112,6 +1131,11 @@ async fn direct_dispatch_loop(
                         ) => {
                             progressed = true;
                         }
+                        Ok(
+                            crate::schedule_dispatch::direct::DirectScheduleOutcome::NeedsClaim {
+                                ..
+                            },
+                        ) => {}
                         Ok(_) => {}
                         Err(error) => {
                             eprintln!("inngest-service: direct schedule dispatch: {error}");
@@ -1320,7 +1344,20 @@ async fn direct_worker_loop(
                     continue;
                 }
             };
-            let queue = native_step_state::queue_store::QueueStore::new(
+            if let Err(error) = crate::direct_fence::reconcile_consumed_cancel_fences(
+                &pool,
+                &connection,
+                &keyspace.state,
+                &keyspace.pause,
+                &keyspace.queue,
+            )
+            .await
+            {
+                eprintln!("inngest-service: reconcile direct cancellation fences: {error}");
+                tokio::time::sleep(tick_interval).await;
+                continue;
+            }
+            let queue = native_step_state::queue_store::QueueStore::new_direct(
                 connection.clone(),
                 keyspace.queue.clone(),
             );
@@ -1333,10 +1370,12 @@ async fn direct_worker_loop(
             )
             .with_run_limits(run_limits.clone());
             let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
-                DirectTerminalFinalizer::new_with_queue_keys(
+                DirectTerminalFinalizer::new_with_keyspaces(
                     pool.clone(),
                     connection.clone(),
                     keyspace.queue.clone(),
+                    keyspace.state.clone(),
+                    keyspace.pause.clone(),
                 );
             let fn_concurrency = crate::direct_fn_concurrency::DirectFnConcurrency::new(
                 pool.clone(),
@@ -1452,6 +1491,26 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
                 return Err(error);
             }
             crate::executor::direct_cancel::DirectCancelOutcome::Requested { .. } => {
+                let target = crate::direct_fence::DirectFenceTarget {
+                    run_id: cancellation.target_id.clone(),
+                    function_id: cancellation.function_id.clone(),
+                    account_id: cancellation.account_id.clone(),
+                    workspace_id: cancellation.workspace_id.clone(),
+                    app_id: cancellation.app_id.clone(),
+                };
+                let fenced = crate::direct_fence::ensure_consumed_cancel_fenced(
+                    pool,
+                    connection,
+                    &keyspace.state,
+                    &keyspace.pause,
+                    &keyspace.queue,
+                    &target,
+                )
+                .await
+                .map_err(|error| RunError::new(Retry::Always, error))?;
+                if !fenced {
+                    return Ok(());
+                }
                 crate::executor::direct_cancel::wake_native_cancel(
                     connection,
                     &keyspace.queue,
@@ -1467,28 +1526,55 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
     }
 
     // Cancel finalization is authorized by a consumed pause on a leased run
-    // item. KIND_PAUSE carries the timeout itself and must reach the adapter's
-    // timeout handler; direct_cancel::finalize_claimed deliberately rejects it.
-    if matches!(
+    // item. KIND_PAUSE is checked for consumed cancellation first; without that
+    // SQL authority the finalizer returns None and the timeout reaches adapter.
+    let is_run_item = matches!(
         item.kind.as_str(),
         native_step_state::queue_item::KIND_START
             | native_step_state::queue_item::KIND_EDGE
             | native_step_state::queue_item::KIND_EDGE_ERROR
             | native_step_state::queue_item::KIND_SLEEP
-    ) && let Some(result) =
-        crate::executor::direct_cancel::finalize_claimed(pool, finalizer, &info, &item)
-            .await
-            .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
-    {
-        admission
-            .release_claimed(&info, &item)
-            .await
-            .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
-        fn_concurrency
-            .release_after_terminal(&result.terminal)
-            .await
-            .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
-        return Ok(());
+            | native_step_state::queue_item::KIND_PAUSE
+    );
+    if is_run_item {
+        let target = crate::direct_fence::DirectFenceTarget {
+            run_id: item.identifier.run_id.clone(),
+            function_id: item.identifier.function_id.clone(),
+            account_id: item.identifier.account_id.clone(),
+            workspace_id: item.env_id.clone(),
+            app_id: item.identifier.app_id.clone(),
+        };
+        let consumed_cancel = crate::direct_fence::ensure_consumed_cancel_fenced(
+            pool,
+            connection,
+            &keyspace.state,
+            &keyspace.pause,
+            &keyspace.queue,
+            &target,
+        )
+        .await
+        .map_err(|error| RunError::new(Retry::Always, error))?;
+        if let Some(result) =
+            crate::executor::direct_cancel::finalize_claimed(pool, finalizer, &info, &item)
+                .await
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
+        {
+            admission
+                .release_claimed(&info, &item)
+                .await
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+            fn_concurrency
+                .release_after_terminal(&result.terminal)
+                .await
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+            return Ok(());
+        }
+        if consumed_cancel {
+            return Err(RunError::new(
+                Retry::Always,
+                "consumed cancellation is fenced but has no terminal receipt",
+            ));
+        }
     }
 
     let needs_admission = matches!(
@@ -1965,15 +2051,18 @@ pub(crate) fn direct_executor(
     keyspace: &DirectKeyspace,
 ) -> crate::executor::Executor<redis::aio::MultiplexedConnection> {
     crate::executor::Executor {
-        state: native_step_state::run_state::RunStateStore::new(
+        state: native_step_state::run_state::RunStateStore::new_direct(
             connection.clone(),
             keyspace.state.clone(),
         ),
-        queue: native_step_state::queue_store::QueueStore::new(
+        queue: native_step_state::queue_store::QueueStore::new_direct(
             connection.clone(),
             keyspace.queue.clone(),
         ),
-        pauses: native_step_state::pause_store::PauseStore::new(connection, keyspace.pause.clone()),
+        pauses: native_step_state::pause_store::PauseStore::new_direct(
+            connection,
+            keyspace.pause.clone(),
+        ),
     }
 }
 

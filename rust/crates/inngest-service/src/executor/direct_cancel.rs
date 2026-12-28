@@ -408,7 +408,7 @@ where
 {
     if !matches!(
         item.kind.as_str(),
-        "start" | "edge" | "edge-error" | "sleep"
+        "start" | "edge" | "edge-error" | "sleep" | "pause"
     ) {
         return Err(DirectCancelError::Invalid(
             "queue item kind cannot be finalized by the cancel owner",

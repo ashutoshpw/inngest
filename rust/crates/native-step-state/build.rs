@@ -116,6 +116,19 @@ fn queue_direct(name: &str) {
     let guarded = format!(
         "-- Direct-only enqueue fence.\nlocal directFenceKey = KEYS[#KEYS]\nif redis.call(\"EXISTS\", directFenceKey) ~= 0 then return 3 end\n{expanded}"
     );
+    // The Go script reserves KEYS[21] and KEYS[22] for up to two optional
+    // indexes. Direct enqueue appends a fence key after the indexes, so with
+    // zero or one indexes that fence would otherwise occupy an optional slot
+    // and be ZADDed to as if it were an index. #KEYS is 21 + index_count: the
+    // base script has 20 keys, then zero to two indexes, then the fence.
+    let index_guard = "local directIndexCount = #KEYS - 21\nif directIndexCount < 1 then keyItemIndexA = \"\" end\nif directIndexCount < 2 then keyItemIndexB = \"\" end\n";
+    let marker = "-- Add optional indexes.";
+    assert_eq!(
+        guarded.matches(marker).count(),
+        1,
+        "Go enqueue script optional-index marker changed"
+    );
+    let guarded = guarded.replacen(marker, &format!("{index_guard}{marker}"), 1);
     fs::write(out_dir().join(format!("direct-{name}.lua")), guarded).unwrap();
 }
 

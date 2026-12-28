@@ -8,9 +8,14 @@ use inngest_service::{
     schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer,
 };
 use native_step_state::{
-    queue_consumer::{ConsumerOptions, Retry, RunError, consume},
-    queue_item::{Edge, Item, KIND_CANCEL, KIND_SLEEP, PayloadEdge, QueueItem},
+    pause_store::{Pause, PauseIdentifier, PauseKeys, PauseStore},
+    queue_consumer::{ConsumerOptions, Retry, RunError, RunInfo, consume},
+    queue_item::{
+        Edge, Item, KIND_CANCEL, KIND_PAUSE, KIND_SLEEP, PayloadEdge, PayloadPauseTimeout,
+        QueueItem,
+    },
     queue_store::{QueueKeys, QueueStore},
+    run_state::RunStateKeys,
     schedule::{ScheduleClient, ScheduleSourceV1},
 };
 use redis::aio::{ConnectionLike, MultiplexedConnection};
@@ -76,6 +81,36 @@ async fn setup() -> (
     let now = client.server_time_ms().await.unwrap();
     set_current_timeouts(&db, &source, Some("1ms"), Some("2s")).await;
     (store, db, source, queue, now)
+}
+
+fn current_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+async fn install_cancel_fences(
+    store: &Store,
+    source: &ScheduleSourceV1,
+    identifier: &native_step_state::run_state::Identifier,
+) {
+    let connection = store.connection().await;
+    PauseStore::new_direct(connection.clone(), PauseKeys::default())
+        .mark_run_fenced(&source.identity.run_id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    native_step_state::run_state::RunStateStore::new_direct(
+        connection.clone(),
+        RunStateKeys::default(),
+    )
+    .mark_run_fenced(identifier, Duration::from_secs(60))
+    .await
+    .unwrap();
+    QueueStore::new_direct(connection, QueueKeys::default())
+        .mark_run_fenced(&source.identity.run_id, Duration::from_secs(60))
+        .await
+        .unwrap();
 }
 
 async fn set_current_timeouts(
@@ -765,19 +800,24 @@ async fn consume_cancelled_items(
     let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
     let pool = db.pool.clone();
     let (seen_tx, mut seen_rx) = mpsc::channel(expected);
-    let run = move |info, item: Item| {
+    let run = move |info: RunInfo, item: Item| {
         let seen = seen_tx.clone();
         let finalizer = finalizer.clone();
         let pool = pool.clone();
         async move {
-            let finalized = direct_cancel::finalize_claimed(&pool, &finalizer, &info, &item)
-                .await
-                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
-                .is_some();
-            seen.send((item.kind, finalized))
-                .await
-                .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
-            Ok(())
+            match direct_cancel::finalize_claimed(&pool, &finalizer, &info, &item).await {
+                Ok(result) => {
+                    seen.send(Ok((item.kind, result.is_some())))
+                        .await
+                        .map_err(|error| RunError::new(Retry::Always, error.to_string()))?;
+                    Ok(())
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let _ = seen.send(Err(message.clone())).await;
+                    Err(RunError::new(Retry::Always, message))
+                }
+            }
         }
     };
     let (stop_tx, stop_rx) = oneshot::channel();
@@ -798,12 +838,11 @@ async fn consume_cancelled_items(
     ));
     let mut handled = Vec::with_capacity(expected);
     for _ in 0..expected {
-        handled.push(
-            tokio::time::timeout(Duration::from_secs(8), seen_rx.recv())
-                .await
-                .expect("cancel wake did not make native item claimable")
-                .unwrap(),
-        );
+        let result = tokio::time::timeout(Duration::from_secs(8), seen_rx.recv())
+            .await
+            .expect("cancel wake did not make native item claimable")
+            .unwrap();
+        handled.push(result.unwrap_or_else(|error| panic!("cancel finalizer failed: {error}")));
     }
     stop_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(4), consumer)
@@ -870,6 +909,7 @@ async fn native_cancel_wake_releases_direct_start_and_sleep_items_to_native_cons
         direct_cancel::handle(&db.pool, &cancel, now).await.unwrap(),
         DirectCancelOutcome::Requested { inserted: true, .. }
     ));
+    install_cancel_fences(&store, &source, &start.data.identifier).await;
     assert_eq!(wake_cancelled_run(&store, &source).await, 2);
     assert_eq!(raw_queue_item(&store, &queue, &start.id).await, start_raw);
     assert_eq!(
@@ -946,6 +986,54 @@ async fn native_cancel_wake_releases_direct_start_and_sleep_items_to_native_cons
 #[tokio::test]
 async fn consumed_cancel_on_pause_alone_finalizes_native_claim() {
     let (store, db, source, queue, now) = setup().await;
+    let start = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("scheduled run should have one start item");
+    queue.dequeue(&start).await.unwrap();
+    let fence_identifier = start.data.identifier.clone();
+
+    let pause = Pause {
+        id: format!("{}-wait", source.identity.run_id),
+        workspace_id: source.identity.env_id.clone(),
+        identifier: PauseIdentifier {
+            run_id: source.identity.run_id.clone(),
+            function_id: source.identity.function_id.clone(),
+            account_id: source.identity.account_id.clone(),
+        },
+        outgoing: "step".into(),
+        incoming: "wait".into(),
+        step_name: "wait".into(),
+        opcode: Some("WaitForEvent".into()),
+        expires_ms: now + 60_000,
+        group_id: start.data.group_id.clone(),
+        ..Pause::default()
+    };
+    let pauses = PauseStore::new(store.connection().await, PauseKeys::default());
+    pauses.save(pause.clone()).await.unwrap();
+    let pause_item = Item {
+        job_id: Some(format!("{}-wait-timeout", source.identity.run_id)),
+        kind: KIND_PAUSE.into(),
+        payload: Some(
+            to_raw_value(&PayloadPauseTimeout {
+                pause_id: pause.id.clone(),
+                pause,
+            })
+            .unwrap(),
+        ),
+        ..start.data
+    };
+    queue.enqueue(pause_item, now, now, None).await.unwrap();
+    let remaining = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].data.kind, KIND_PAUSE);
+
     sqlx::query(
         "INSERT INTO native_pauses
          (run_id, step_id, function_id, account_id, event_name, trigger_event,
@@ -960,10 +1048,26 @@ async fn consumed_cancel_on_pause_alone_finalizes_native_claim() {
     .execute(&db.pool)
     .await
     .unwrap();
+    let fence_connection = store.connection().await;
+    PauseStore::new_direct(fence_connection.clone(), PauseKeys::default())
+        .mark_run_fenced(&source.identity.run_id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    native_step_state::run_state::RunStateStore::new_direct(
+        fence_connection.clone(),
+        RunStateKeys::default(),
+    )
+    .mark_run_fenced(&fence_identifier, Duration::from_secs(60))
+    .await
+    .unwrap();
+    QueueStore::new_direct(fence_connection, QueueKeys::default())
+        .mark_run_fenced(&source.identity.run_id, Duration::from_secs(60))
+        .await
+        .unwrap();
     assert_eq!(wake_cancelled_run(&store, &source).await, 0);
 
     let handled = consume_cancelled_items(&store, &db, &source, &queue, 1).await;
-    assert_eq!(handled, [("start".to_owned(), true)]);
+    assert_eq!(handled, [(KIND_PAUSE.to_owned(), true)]);
     let terminal: (String, i64, i64) = sqlx::query_as(
         "SELECT n.status,
                 (SELECT count(*) FROM native_finalizations WHERE run_id = n.run_id),
@@ -975,6 +1079,14 @@ async fn consumed_cancel_on_pause_alone_finalizes_native_claim() {
     .await
     .unwrap();
     assert_eq!(terminal, ("cancelled".into(), 1, 1));
+    assert!(
+        queue
+            .run_jobs(&source.identity.run_id, &source.identity.env_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "consumed cancellation must terminalize the paused-only run without resuming it"
+    );
     let pauses: i64 =
         sqlx::query_scalar("SELECT count(*) FROM native_pauses WHERE run_id = ? AND cancel = 1")
             .bind(&source.identity.run_id)
@@ -1001,6 +1113,14 @@ async fn consumed_singleton_pause_alone_finalizes_native_claim() {
     .execute(&db.pool)
     .await
     .unwrap();
+    let start = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("scheduled run should have a start item");
+    install_cancel_fences(&store, &source, &start.data.identifier).await;
 
     let handled = consume_cancelled_items(&store, &db, &source, &queue, 1).await;
     assert_eq!(handled, [("start".to_owned(), true)]);
@@ -1071,14 +1191,24 @@ impl ConnectionLike for ObserveCancelCheck {
 
 #[tokio::test]
 async fn cancel_marker_after_future_lease_wakes_before_original_due_time() {
-    let (store, _db, source, queue, now) = setup().await;
+    let (store, _db, source, queue, _) = setup().await;
     let start = queue
         .run_jobs(&source.identity.run_id, &source.identity.env_id)
         .await
         .unwrap()
         .pop()
         .unwrap();
-    let future = now + 900;
+    // The consumer peeks one second ahead, rounded to the next whole second.
+    // Start just after that boundary so the future item is visible on the
+    // first partition scan, even under parallel test load.
+    let now = current_ms();
+    let until_next_second = 1_000 - now.rem_euclid(1_000) + 5;
+    tokio::time::sleep(Duration::from_millis(
+        u64::try_from(until_next_second).unwrap(),
+    ))
+    .await;
+    let now = current_ms();
+    let future = now + 800;
     queue.requeue(start, future, now).await.unwrap();
 
     let (seen_tx, mut seen_rx) = mpsc::channel(1);
@@ -1122,6 +1252,10 @@ async fn cancel_marker_after_future_lease_wakes_before_original_due_time() {
         .await
         .expect("future item did not complete its first false cancel-marker read")
         .expect("cancel-marker observer closed before its first read");
+    assert!(
+        current_ms() < future,
+        "marker read happened after item due time"
+    );
     assert!(seen_rx.try_recv().is_err());
 
     assert_eq!(wake_cancelled_run(&store, &source).await, 0);
