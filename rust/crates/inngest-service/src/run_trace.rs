@@ -142,6 +142,232 @@ pub(crate) async fn start_run(
     queued_at_ms: i64,
     started_at_ms: i64,
 ) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    ensure_run_root_in(&mut tx, identity, queued_at_ms, started_at_ms).await?;
+    let trace_id = trace_id(&identity.run_id);
+    let root_span_id = root_span_id(&identity.run_id);
+    let started_at = sqlite_timestamp(started_at_ms);
+    sqlx::query(
+        "UPDATE trace_runs SET status = ?, started_at = ?
+         WHERE run_id = ? AND status = ?",
+    )
+    .bind(RUN_RUNNING)
+    .bind(started_at_ms)
+    .bind(&identity.run_id)
+    .bind(RUN_SCHEDULED)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE spans
+         SET start_time = ?, end_time = ?, status = 'Running',
+             attributes = json_set(attributes, '$.dynamic.status', 'Running', '$.started_at', ?)
+         WHERE trace_id = ? AND span_id = ? AND run_id = ? AND status = 'Queued'",
+    )
+    .bind(&started_at)
+    .bind(&started_at)
+    .bind(started_at_ms)
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .bind(&identity.run_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// Return a retryable direct run to queued status when no Connect worker can
+/// accept its request. The retained queue item remains authoritative; this
+/// only corrects trace readback until a later dispatch actually starts.
+pub(crate) async fn mark_run_queued(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let trace_id = trace_id(&identity.run_id);
+    let root_span_id = root_span_id(&identity.run_id);
+    sqlx::query("UPDATE trace_runs SET status = ? WHERE run_id = ? AND status = ?")
+        .bind(RUN_SCHEDULED)
+        .bind(&identity.run_id)
+        .bind(RUN_RUNNING)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE spans
+         SET status = 'Queued', attributes = json_set(attributes, '$.dynamic.status', 'Queued')
+         WHERE trace_id = ? AND span_id = ? AND run_id = ? AND status = 'Running'",
+    )
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .bind(&identity.run_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// A pre-start cancellation still needs the canonical run root for event and
+/// trace readback. Its root covers the queued interval without claiming a
+/// function start or creating an SDK-attempt child span. Existing rows are
+/// checked against the retained run identity and terminal receipt before a
+/// replay is accepted.
+pub(crate) async fn ensure_cancelled_run_trace_in(
+    tx: &mut SqliteConnection,
+    identity: &RunIdentity,
+    queued_at_ms: i64,
+    cancelled_at_ms: i64,
+    output: Option<&[u8]>,
+) -> Result<bool, sqlx::Error> {
+    let trace = trace_id(&identity.run_id);
+    let root = root_span_id(&identity.run_id);
+    let trace_run = sqlx::query(
+        "SELECT account_id, workspace_id, app_id, function_id, trace_id,
+                status, output
+         FROM trace_runs WHERE run_id = ?",
+    )
+    .bind(&identity.run_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(row) = &trace_run {
+        let account_id: String = row.try_get("account_id")?;
+        let workspace_id: String = row.try_get("workspace_id")?;
+        let app_id: String = row.try_get("app_id")?;
+        let function_id: String = row.try_get("function_id")?;
+        let trace_id_bytes: Vec<u8> = row.try_get("trace_id")?;
+        let status: i64 = row.try_get("status")?;
+        let stored_output: Option<Vec<u8>> = row.try_get("output")?;
+        if account_id != identity.account_id
+            || workspace_id != identity.workspace_id
+            || app_id != identity.app_id
+            || function_id != identity.function_id
+            || trace_id_bytes != trace.as_bytes()
+            || status != RUN_CANCELLED
+            || stored_output.as_deref() != output
+        {
+            return Err(cancelled_trace_conflict());
+        }
+    }
+    let root_rows = sqlx::query(
+        "SELECT span_id, trace_id, parent_span_id, name, dynamic_span_id,
+                account_id, app_id, function_id, run_id, env_id, status, output
+         FROM spans
+         WHERE (trace_id = ? AND span_id = ?) OR (run_id = ? AND span_id = ?)",
+    )
+    .bind(&trace)
+    .bind(&root)
+    .bind(&identity.run_id)
+    .bind(&root)
+    .fetch_all(&mut *tx)
+    .await?;
+    if root_rows.len() > 1 {
+        return Err(cancelled_trace_conflict());
+    }
+    if let Some(row) = root_rows.first() {
+        let span_id: String = row.try_get("span_id")?;
+        let trace_id_value: String = row.try_get("trace_id")?;
+        let parent_span_id: Option<String> = row.try_get("parent_span_id")?;
+        let name: String = row.try_get("name")?;
+        let dynamic_span_id: Option<String> = row.try_get("dynamic_span_id")?;
+        let account_id: String = row.try_get("account_id")?;
+        let app_id: String = row.try_get("app_id")?;
+        let function_id: String = row.try_get("function_id")?;
+        let run_id: String = row.try_get("run_id")?;
+        let env_id: String = row.try_get("env_id")?;
+        let status: Option<String> = row.try_get("status")?;
+        let stored_output: Option<Vec<u8>> = row.try_get("output")?;
+        if span_id != root
+            || trace_id_value != trace
+            || parent_span_id.is_some()
+            || name != "executor.run"
+            || dynamic_span_id.as_deref() != Some(root.as_str())
+            || account_id != identity.account_id
+            || app_id != identity.app_id
+            || function_id != identity.function_id
+            || run_id != identity.run_id
+            || env_id != identity.workspace_id
+            || status.as_deref() != Some("Cancelled")
+            || stored_output.as_deref() != output
+        {
+            return Err(cancelled_trace_conflict());
+        }
+    }
+    if trace_run.is_some() && !root_rows.is_empty() {
+        return Ok(false);
+    }
+    let trigger_source = load_trigger_source(tx, &identity.run_id).await?;
+    let trigger_ids = trigger_source.event_ids.join(",");
+    let start_time = sqlite_timestamp(queued_at_ms);
+    let end_time = sqlite_timestamp(cancelled_at_ms);
+    let mut attributes = serde_json::json!({
+        "dynamic.status": "Cancelled",
+        "run.id": identity.run_id,
+        "function.id": identity.function_id,
+        "app.id": identity.app_id,
+        "account.id": identity.account_id,
+        "env.id": identity.workspace_id,
+        "queued_at": queued_at_ms,
+        "ended_at": cancelled_at_ms
+    });
+    if output.is_some() {
+        attributes["output.id"] = span_output_id(&identity.run_id, &trace, &root).into();
+    }
+    sqlx::query(
+        "INSERT INTO trace_runs
+         (run_id, account_id, workspace_id, app_id, function_id, trace_id,
+          queued_at, started_at, ended_at, status, source_id, trigger_ids,
+          output, is_debounce, batch_id, cron_schedule, has_ai)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', ?, ?, 0, ?, ?, 0)
+         ON CONFLICT(run_id) DO NOTHING",
+    )
+    .bind(&identity.run_id)
+    .bind(&identity.account_id)
+    .bind(&identity.workspace_id)
+    .bind(&identity.app_id)
+    .bind(&identity.function_id)
+    .bind(trace.as_bytes())
+    .bind(queued_at_ms)
+    .bind(cancelled_at_ms)
+    .bind(RUN_CANCELLED)
+    .bind(trigger_ids.as_bytes())
+    .bind(output)
+    .bind(trigger_source.batch_id)
+    .bind(trigger_source.cron_schedule)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO spans
+         (span_id, trace_id, parent_span_id, name, start_time, end_time,
+          attributes, links, dynamic_span_id, account_id, app_id, function_id,
+          run_id, env_id, output, status, input, event_ids)
+         VALUES (?, ?, NULL, 'executor.run', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'Cancelled', NULL, NULL)
+         ON CONFLICT(trace_id, span_id) DO NOTHING",
+    )
+    .bind(&root)
+    .bind(&trace)
+    .bind(&start_time)
+    .bind(&end_time)
+    .bind(attributes.to_string())
+    .bind(&root)
+    .bind(&identity.account_id)
+    .bind(&identity.app_id)
+    .bind(&identity.function_id)
+    .bind(&identity.run_id)
+    .bind(&identity.workspace_id)
+    .bind(output)
+    .execute(&mut *tx)
+    .await?;
+    Ok(true)
+}
+
+fn cancelled_trace_conflict() -> sqlx::Error {
+    sqlx::Error::Protocol(
+        "existing cancelled trace conflicts with canonical run identity or terminal data".into(),
+    )
+}
+
+async fn ensure_run_root_in(
+    tx: &mut SqliteConnection,
+    identity: &RunIdentity,
+    queued_at_ms: i64,
+    started_at_ms: i64,
+) -> Result<(), sqlx::Error> {
     let trace_id = trace_id(&identity.run_id);
     let root_span_id = root_span_id(&identity.run_id);
     let timestamp = sqlite_timestamp(started_at_ms);
@@ -157,8 +383,7 @@ pub(crate) async fn start_run(
     })
     .to_string();
 
-    let mut tx = db.begin().await?;
-    let trigger_source = load_trigger_source(&mut tx, &identity.run_id).await?;
+    let trigger_source = load_trigger_source(tx, &identity.run_id).await?;
     let trigger_ids = trigger_source.event_ids.join(",");
     sqlx::query(
         "INSERT INTO trace_runs
@@ -204,57 +429,7 @@ pub(crate) async fn start_run(
     .bind(&identity.workspace_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE trace_runs SET status = ?, started_at = ? WHERE run_id = ? AND status = ?")
-        .bind(RUN_RUNNING)
-        .bind(started_at_ms)
-        .bind(&identity.run_id)
-        .bind(RUN_SCHEDULED)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "UPDATE spans
-         SET start_time = ?, end_time = ?, status = 'Running',
-             attributes = json_set(attributes, '$.dynamic.status', 'Running', '$.started_at', ?)
-         WHERE trace_id = ? AND span_id = ? AND run_id = ? AND status = 'Queued'",
-    )
-    .bind(&timestamp)
-    .bind(&timestamp)
-    .bind(started_at_ms)
-    .bind(&trace_id)
-    .bind(&root_span_id)
-    .bind(&identity.run_id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await
-}
-
-/// Return a retryable direct run to queued status when no Connect worker can
-/// accept its request. The retained queue item remains authoritative; this
-/// only corrects trace readback until a later dispatch actually starts.
-pub(crate) async fn mark_run_queued(
-    db: &SqlitePool,
-    identity: &RunIdentity,
-) -> Result<(), sqlx::Error> {
-    let mut tx = db.begin().await?;
-    let trace_id = trace_id(&identity.run_id);
-    let root_span_id = root_span_id(&identity.run_id);
-    sqlx::query("UPDATE trace_runs SET status = ? WHERE run_id = ? AND status = ?")
-        .bind(RUN_SCHEDULED)
-        .bind(&identity.run_id)
-        .bind(RUN_RUNNING)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "UPDATE spans
-         SET status = 'Queued', attributes = json_set(attributes, '$.dynamic.status', 'Queued')
-         WHERE trace_id = ? AND span_id = ? AND run_id = ? AND status = 'Running'",
-    )
-    .bind(&trace_id)
-    .bind(&root_span_id)
-    .bind(&identity.run_id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await
+    Ok(())
 }
 
 /// Record only a real StepRun response. Planned, sleeping, waiting, and
@@ -2456,6 +2631,224 @@ mod tests {
         assert_eq!(span_status, "Running");
     }
 
+    #[tokio::test]
+    async fn cancelled_trace_replay_rejects_tampered_identity_status_and_output() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let event_id = Ulid::new();
+        let run_bytes = Ulid::from_string(&run_id).unwrap().to_bytes();
+        sqlx::query(
+            "INSERT INTO function_runs(run_id, function_id, function_version, event_id, workspace_id)
+             VALUES (?, ?, 1, ?, ?)",
+        )
+        .bind(run_bytes.as_slice())
+        .bind(&identity.function_id)
+        .bind(event_id.to_bytes().as_slice())
+        .bind(&identity.workspace_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let queued_at_ms = 1_800_000_000_000;
+        let cancelled_at_ms = queued_at_ms + 25;
+        let output = b"cancelled";
+        let mut tx = db.begin().await.unwrap();
+        assert!(
+            ensure_cancelled_run_trace_in(
+                &mut tx,
+                &identity,
+                queued_at_ms,
+                cancelled_at_ms,
+                Some(output),
+            )
+            .await
+            .unwrap()
+        );
+        tx.commit().await.unwrap();
+
+        async fn assert_replay_rejected(
+            db: &sqlx::SqlitePool,
+            identity: &RunIdentity,
+            queued_at_ms: i64,
+            cancelled_at_ms: i64,
+            output: &[u8],
+        ) {
+            let mut connection = db.acquire().await.unwrap();
+            let error = ensure_cancelled_run_trace_in(
+                &mut connection,
+                identity,
+                queued_at_ms,
+                cancelled_at_ms,
+                Some(output),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, sqlx::Error::Protocol(_)),
+                "tampered cancelled trace should fail with an invariant error: {error}"
+            );
+        }
+
+        let trace_id = trace_id(&run_id);
+        let root = root_span_id(&run_id);
+        for (column, bad, expected) in [
+            (
+                "account_id",
+                "00000000-0000-4000-8000-000000000010",
+                identity.account_id.as_str(),
+            ),
+            (
+                "workspace_id",
+                "00000000-0000-4000-8000-000000000020",
+                identity.workspace_id.as_str(),
+            ),
+            (
+                "app_id",
+                "00000000-0000-4000-8000-000000000030",
+                identity.app_id.as_str(),
+            ),
+            (
+                "function_id",
+                "00000000-0000-4000-8000-000000000040",
+                identity.function_id.as_str(),
+            ),
+        ] {
+            let update = format!("UPDATE trace_runs SET {column} = ? WHERE run_id = ?");
+            sqlx::query(sqlx::AssertSqlSafe(update.clone()))
+                .bind(bad)
+                .bind(&run_id)
+                .execute(&db)
+                .await
+                .unwrap();
+            assert_replay_rejected(&db, &identity, queued_at_ms, cancelled_at_ms, output).await;
+            sqlx::query(sqlx::AssertSqlSafe(update))
+                .bind(expected)
+                .bind(&run_id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE trace_runs SET status = ? WHERE run_id = ?")
+            .bind(RUN_RUNNING)
+            .bind(&run_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_replay_rejected(&db, &identity, queued_at_ms, cancelled_at_ms, output).await;
+        sqlx::query("UPDATE trace_runs SET status = ? WHERE run_id = ?")
+            .bind(RUN_CANCELLED)
+            .bind(&run_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE trace_runs SET output = ? WHERE run_id = ?")
+            .bind(b"tampered".as_slice())
+            .bind(&run_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_replay_rejected(&db, &identity, queued_at_ms, cancelled_at_ms, output).await;
+        sqlx::query("UPDATE trace_runs SET output = ? WHERE run_id = ?")
+            .bind(output.as_slice())
+            .bind(&run_id)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        for (column, bad, expected) in [
+            (
+                "account_id",
+                "00000000-0000-4000-8000-000000000010",
+                identity.account_id.as_str(),
+            ),
+            (
+                "env_id",
+                "00000000-0000-4000-8000-000000000020",
+                identity.workspace_id.as_str(),
+            ),
+            (
+                "app_id",
+                "00000000-0000-4000-8000-000000000030",
+                identity.app_id.as_str(),
+            ),
+            (
+                "function_id",
+                "00000000-0000-4000-8000-000000000040",
+                identity.function_id.as_str(),
+            ),
+        ] {
+            let update =
+                format!("UPDATE spans SET {column} = ? WHERE trace_id = ? AND span_id = ?");
+            sqlx::query(sqlx::AssertSqlSafe(update.clone()))
+                .bind(bad)
+                .bind(&trace_id)
+                .bind(&root)
+                .execute(&db)
+                .await
+                .unwrap();
+            assert_replay_rejected(&db, &identity, queued_at_ms, cancelled_at_ms, output).await;
+            sqlx::query(sqlx::AssertSqlSafe(update))
+                .bind(expected)
+                .bind(&trace_id)
+                .bind(&root)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE spans SET status = 'Running' WHERE trace_id = ? AND span_id = ?")
+            .bind(&trace_id)
+            .bind(&root)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_replay_rejected(&db, &identity, queued_at_ms, cancelled_at_ms, output).await;
+        sqlx::query("UPDATE spans SET status = 'Cancelled' WHERE trace_id = ? AND span_id = ?")
+            .bind(&trace_id)
+            .bind(&root)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE spans SET output = ? WHERE trace_id = ? AND span_id = ?")
+            .bind(b"tampered".as_slice())
+            .bind(&trace_id)
+            .bind(&root)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_replay_rejected(&db, &identity, queued_at_ms, cancelled_at_ms, output).await;
+        sqlx::query("UPDATE spans SET output = ? WHERE trace_id = ? AND span_id = ?")
+            .bind(output.as_slice())
+            .bind(&trace_id)
+            .bind(&root)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let mut connection = db.acquire().await.unwrap();
+        assert!(
+            !ensure_cancelled_run_trace_in(
+                &mut connection,
+                &identity,
+                queued_at_ms,
+                cancelled_at_ms,
+                Some(output),
+            )
+            .await
+            .unwrap()
+        );
+    }
 
     #[test]
     fn legacy_execution_carrier_is_rebased_to_canonical_run_trace() {

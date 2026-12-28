@@ -979,3 +979,22 @@ Postgres/throughput; process-local Realtime, SSE/tee, Durable Endpoints and
 complete observability; CLI/release/cutover. The direct-worker path remains
 opt-in, so this readback commit does not claim the default service has moved
 off the journaled path.
+
+## 2026-12-28: cancellation recovery and full direct-worker suite
+
+Commit `984bb18fa` adds the transactional consumed-cancel guard for direct
+invoke publication and the shared scheduling-time value. Commit `6b409e4c3`
+adds unstarted cancellation fence installation and receipt replay. The
+no-preinstalled-marker `AfterReceiptWrite` replay regression passed 1/1, and
+the direct invoke cancellation guard tests passed 5/5.
+
+The release binary at
+`rust/target/release/inngest` has SHA-256
+`a7d789d9824fa042534b48f2646e25cc175e861ea8c8da98e74af5c27138800c`. The
+strict Go harness ran with `--direct-worker --debug-api --strict` against a
+copied frozen binary. `TestSingletonCancelMode` passed 1/1 in
+`rust/target/go_e2e/worker-singleton-20261228-01/`. The full suite passed 85,
+skipped 1, failed 0, and timed out 0 across 43/43 files in
+`rust/target/go_e2e/worker-full-20261228-01/`. Both
+`TestStartTimeoutEagerCancellation` and `TestFinishTimeoutEagerCancellation`
+passed in that full run.

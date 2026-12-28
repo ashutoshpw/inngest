@@ -91,17 +91,28 @@ struct RetryState {
 
 async fn retry_sdk(State(state): State<RetryState>, body: Bytes) -> Response<axum::body::Body> {
     let request: Value = serde_json::from_slice(&body).unwrap();
-    let mut requests = state.requests.lock().unwrap();
-    let retry = !requests.is_empty();
-    requests.push(request);
-    drop(requests);
-    if !retry {
-        return Response::builder()
+    let index = {
+        let mut requests = state.requests.lock().unwrap();
+        let index = requests.len();
+        requests.push(request);
+        index
+    };
+    match index {
+        0 => Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .body(axum::body::Body::empty())
-            .unwrap();
+            .unwrap(),
+        1 => sdk_response(),
+        _ => Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-inngest-sdk", "inngest-js:v3.0.0")
+            .header("x-inngest-req-version", "2")
+            .body(axum::body::Body::from(
+                r#"[{"op":"RunComplete","data":{"done":true}}]"#,
+            ))
+            .unwrap(),
     }
-    sdk_response()
 }
 
 #[derive(Clone)]
@@ -126,8 +137,10 @@ async fn step_error_sdk(
             r#"[{{"op":"StepError","id":"flaky","name":"flaky","error":{{"name":"Error","message":"retry me","noRetry":{}}}}}]"#,
             state.no_retry
         )
-    } else {
+    } else if index == 1 {
         r#"[{"op":"StepRun","id":"result","name":"result","data":{"ok":true}}]"#.into()
+    } else {
+        r#"[{"op":"RunComplete","data":{"done":true}}]"#.into()
     };
     let mut response = Response::builder()
         .status(StatusCode::PARTIAL_CONTENT)
@@ -192,6 +205,28 @@ async fn counted_sdk(
 }
 
 #[derive(Clone)]
+struct ObservedSdkState {
+    requests: Arc<Mutex<Vec<Value>>>,
+    second_request: Arc<Notify>,
+}
+
+async fn observed_step_sdk(
+    State(state): State<ObservedSdkState>,
+    body: Bytes,
+) -> Response<axum::body::Body> {
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    let second = {
+        let mut requests = state.requests.lock().unwrap();
+        requests.push(request);
+        requests.len() == 2
+    };
+    if second {
+        state.second_request.notify_one();
+    }
+    sdk_response()
+}
+
+#[derive(Clone)]
 struct DiscoveryState {
     requests: Arc<Mutex<Vec<Value>>>,
 }
@@ -251,6 +286,24 @@ async fn scheduled_run(
     source.function.retries = retries;
     let run = ulid(&source.identity.run_id);
     let event_id = ulid(&source.internal_event_id);
+    sqlx::query(
+        "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url)
+         VALUES(?, 'direct-worker-test', 'js', '3.0.0', 'ok', 'direct-worker-test', ?)",
+    )
+    .bind(&source.identity.app_id)
+    .bind(&source.function.step_uri)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO functions(id,app_id,name,slug,config)
+         VALUES(?, ?, 'direct-worker-test', 'direct-worker-test', '{}')",
+    )
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.app_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id)
          VALUES (?, ?, ?, ?, ?)",
@@ -356,7 +409,12 @@ async fn observed_executor(
     (executor, queue)
 }
 
-async fn insert_consumed_timeout_cancel(db: &Database, source: &ScheduleSourceV1, step_id: &str) {
+async fn insert_consumed_timeout_cancel(
+    store: &Store,
+    db: &Database,
+    source: &ScheduleSourceV1,
+    step_id: &str,
+) {
     let now = chrono::Utc::now().timestamp_millis();
     sqlx::query(
         "INSERT INTO native_pauses
@@ -373,6 +431,26 @@ async fn insert_consumed_timeout_cancel(db: &Database, source: &ScheduleSourceV1
     .execute(&db.pool)
     .await
     .unwrap();
+
+    let identifier = native_step_state::run_state::Identifier {
+        run_id: source.identity.run_id.clone(),
+        function_id: source.identity.function_id.clone(),
+        account_id: source.identity.account_id.clone(),
+        ..Default::default()
+    };
+    let connection = store.connection().await;
+    RunStateStore::new_direct(connection.clone(), RunStateKeys::default())
+        .mark_run_fenced(&identifier, Duration::from_secs(60))
+        .await
+        .unwrap();
+    PauseStore::new_direct(connection.clone(), PauseKeys::default())
+        .mark_run_fenced(&source.identity.run_id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    QueueStore::new_direct(connection, QueueKeys::default())
+        .mark_run_fenced(&source.identity.run_id, Duration::from_secs(60))
+        .await
+        .unwrap();
 }
 
 async fn wake_run_cancel(store: &Store, source: &ScheduleSourceV1) {
@@ -461,16 +539,18 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
         let finished_tx = finished_tx.clone();
         async move {
             match adapter.handle(info, item).await? {
-                DirectRunOutcome::Continued => {
+                DirectRunOutcome::Continued => Ok(()),
+                DirectRunOutcome::Completed { .. } => {
                     if let Some(sender) = finished_tx.lock().unwrap().take() {
                         let _ = sender.send(());
                     }
                     Ok(())
                 }
                 DirectRunOutcome::NoRequest | DirectRunOutcome::Cancelled => Ok(()),
-                DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
-                    RunError::new(Retry::Never, "test expected a continued SDK response"),
-                ),
+                DirectRunOutcome::Failed { .. } => Err(RunError::new(
+                    Retry::Never,
+                    "test expected SDK completion after its transport retry",
+                )),
             }
         }
     };
@@ -493,11 +573,12 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
     let requests = requests.lock().unwrap().clone();
     assert_eq!(
         requests.len(),
-        2,
-        "expected one retry request: {requests:?}"
+        3,
+        "expected the retry request and its distinct discovery successor: {requests:?}"
     );
     let first = &requests[0]["ctx"];
     let second = &requests[1]["ctx"];
+    let third = &requests[2]["ctx"];
     assert_eq!(first["run_id"], source.identity.run_id);
     assert_eq!(first["step_id"], source.function.step_id);
     assert_eq!(first["attempt"], 0);
@@ -505,6 +586,8 @@ async fn native_consume_retries_sdk_request_using_registered_attempt_limit() {
     assert_eq!(first["max_attempts"], 2);
     assert_eq!(second["max_attempts"], 2);
     assert_eq!(first["job_id"], second["job_id"]);
+    assert_ne!(second["job_id"], third["job_id"]);
+    assert_eq!(third["attempt"], 0);
     assert_ne!(first["generation_id"], second["generation_id"]);
     assert_ne!(first["request_id"], second["request_id"]);
     let expected_qi = base64::engine::general_purpose::STANDARD
@@ -780,7 +863,7 @@ async fn finish_timeout_cancels_an_inflight_sdk_request_without_saving_late_outp
         .await
         .expect("in-flight cancellation poll did not observe a false marker")
         .expect("in-flight cancellation observer closed");
-    insert_consumed_timeout_cancel(&db, &source, "timeout:finish").await;
+    insert_consumed_timeout_cancel(&store, &db, &source, "timeout:finish").await;
     wake_run_cancel(&store, &source).await;
 
     assert!(
@@ -922,7 +1005,7 @@ async fn timeout_wake_bypasses_a_future_start_admission_retry() {
         .await
         .expect("parked start did not observe its first false cancel-marker read")
         .expect("cancel-marker observer closed before lease wait");
-    insert_consumed_timeout_cancel(&db, &source, "timeout:start").await;
+    insert_consumed_timeout_cancel(&store, &db, &source, "timeout:start").await;
     wake_run_cancel(&store, &source).await;
     assert!(
         tokio::time::timeout(Duration::from_secs(3), done_rx)
@@ -965,16 +1048,18 @@ async fn native_consume_retries_step_error_and_keeps_retry_trace() {
         let handled_tx = handled_tx.clone();
         async move {
             match adapter.handle(info, item).await? {
-                DirectRunOutcome::Continued => {
+                DirectRunOutcome::Continued => Ok(()),
+                DirectRunOutcome::Completed { .. } => {
                     if let Some(sender) = handled_tx.lock().unwrap().take() {
                         let _ = sender.send(());
                     }
                     Ok(())
                 }
                 DirectRunOutcome::NoRequest | DirectRunOutcome::Cancelled => Ok(()),
-                DirectRunOutcome::Completed { .. } | DirectRunOutcome::Failed { .. } => Err(
-                    RunError::new(Retry::Never, "step error retry did not continue"),
-                ),
+                DirectRunOutcome::Failed { .. } => Err(RunError::new(
+                    Retry::Never,
+                    "step error retry did not complete successfully",
+                )),
             }
         }
     };
@@ -996,9 +1081,16 @@ async fn native_consume_retries_step_error_and_keeps_retry_trace() {
 
     {
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests.len(),
+            3,
+            "StepRun after the SDK retry should schedule one distinct successor"
+        );
         assert_eq!(requests[0]["ctx"]["attempt"], 0);
         assert_eq!(requests[1]["ctx"]["attempt"], 1);
+        assert_eq!(requests[2]["ctx"]["attempt"], 0);
+        assert_eq!(requests[0]["ctx"]["job_id"], requests[1]["ctx"]["job_id"]);
+        assert_ne!(requests[1]["ctx"]["job_id"], requests[2]["ctx"]["job_id"]);
     }
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT status, attributes FROM spans WHERE run_id = ? ORDER BY span_id")
@@ -1185,11 +1277,15 @@ async fn invalid_wait_preflight_does_not_leave_queued_trace_or_pause() {
 
 #[tokio::test]
 async fn failed_trace_projection_keeps_receipt_without_replaying_sdk_request() {
-    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let second_request = Arc::new(Notify::new());
     let (address, server) = serve(
         Router::new()
-            .route("/serve", post(counted_sdk))
-            .with_state(calls.clone()),
+            .route("/serve", post(observed_step_sdk))
+            .with_state(ObservedSdkState {
+                requests: requests.clone(),
+                second_request: second_request.clone(),
+            }),
     )
     .await;
     let (_store, db, source, executor, queue) = scheduled_run(address, 0).await;
@@ -1202,19 +1298,13 @@ async fn failed_trace_projection_keeps_receipt_without_replaying_sdk_request() {
     .await
     .unwrap();
     let adapter = adapter(&db, executor);
-    let (handled_tx, handled_rx) = oneshot::channel();
-    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
     let run = move |info, item| {
         let adapter = adapter.clone();
-        let handled_tx = handled_tx.clone();
         async move {
             match adapter.handle(info, item).await? {
-                DirectRunOutcome::Continued => {
-                    if let Some(sender) = handled_tx.lock().unwrap().take() {
-                        let _ = sender.send(());
-                    }
-                    Ok(())
-                }
+                DirectRunOutcome::Continued
+                | DirectRunOutcome::NoRequest
+                | DirectRunOutcome::Cancelled => Ok(()),
                 other => Err(RunError::new(
                     Retry::Never,
                     format!(
@@ -1228,10 +1318,9 @@ async fn failed_trace_projection_keeps_receipt_without_replaying_sdk_request() {
     let consumer = tokio::spawn(consume(queue, options(), run, async move {
         let _ = shutdown_rx.await;
     }));
-    tokio::time::timeout(Duration::from_secs(8), handled_rx)
+    tokio::time::timeout(Duration::from_secs(8), second_request.notified())
         .await
-        .expect("accepted SDK response was retried after trace projection failure")
-        .unwrap();
+        .expect("accepted StepRun did not reach its distinct discovery request");
     shutdown_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(4), consumer)
         .await
@@ -1240,27 +1329,37 @@ async fn failed_trace_projection_keeps_receipt_without_replaying_sdk_request() {
         .unwrap();
     server.abort();
 
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "expected one distinct discovery follow-up"
+    );
+    assert_ne!(
+        requests[0]["ctx"]["job_id"], requests[1]["ctx"]["job_id"],
+        "the second SDK request must be a successor, not a replay"
+    );
+    assert_ne!(
+        requests[0]["ctx"]["request_id"], requests[1]["ctx"]["request_id"],
+        "the successor request must have its own request ID"
+    );
     let pending: Vec<String> =
         sqlx::query_scalar("SELECT payload FROM native_run_trace_receipts WHERE run_id = ?")
             .bind(&source.identity.run_id)
             .fetch_all(&db.pool)
             .await
             .unwrap();
-    assert_eq!(
-        pending.len(),
-        2,
-        "failed projection keeps both bounded receipts"
+    let receipt_kinds = pending
+        .iter()
+        .map(|payload| serde_json::from_str::<Value>(payload).unwrap()["kind"].clone())
+        .collect::<Vec<_>>();
+    assert!(
+        receipt_kinds.iter().any(|kind| kind == "step"),
+        "failed projection must keep the accepted step receipt"
     );
     assert!(
-        pending
-            .iter()
-            .any(|payload| { serde_json::from_str::<Value>(payload).unwrap()["kind"] == "step" })
-    );
-    assert!(
-        pending.iter().any(|payload| {
-            serde_json::from_str::<Value>(payload).unwrap()["kind"] == "execution"
-        })
+        receipt_kinds.iter().any(|kind| kind == "execution"),
+        "failed projection must keep the execution receipt"
     );
 }
 

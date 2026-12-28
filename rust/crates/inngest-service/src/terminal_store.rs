@@ -411,11 +411,29 @@ pub(crate) async fn project_direct(
         .await?;
         receipt_in(&mut tx, terminal).await?
     };
-    // The existing-receipt branch performs reads only after the initial global
-    // audit. BEGIN IMMEDIATE excludes another writer, so repeating the same
-    // global audit inside that transaction cannot observe a different store.
-    // First-write projection still needs a post-mutation audit.
-    if !already_projected {
+    let trace_created = if terminal.payload().status == TerminalStatus::Cancelled {
+        let retained = retained_source_in(&mut tx, run).await?;
+        let identity = retained.source.identity();
+        crate::run_trace::ensure_cancelled_run_trace_in(
+            &mut tx,
+            &crate::run_trace::RunIdentity {
+                run_id: identity.run_id.clone(),
+                account_id: identity.account_id.clone(),
+                workspace_id: identity.env_id.clone(),
+                app_id: identity.app_id.clone(),
+                function_id: identity.function_id.clone(),
+            },
+            retained.source.scheduled_at_ms(),
+            terminal.payload().finished_at_ms,
+            Some(terminal.payload().finish_output.as_bytes()),
+        )
+        .await?
+    } else {
+        false
+    };
+    // First projection and cancellation-trace repair both mutate SQL. An
+    // already-projected terminal with a complete trace remains read-only.
+    if !already_projected || trace_created {
         crate::terminal_retention::validate_storage(&mut tx)
             .await
             .map_err(|_| StoreError::InvalidSnapshot)?;
@@ -489,20 +507,57 @@ async fn project_terminal_in(
     .execute(&mut *tx)
     .await?
     .rows_affected())?;
-    let trace_status = match t.status {
-        native_step_state::terminal::TerminalStatus::Completed => crate::run_trace::RUN_COMPLETED,
-        native_step_state::terminal::TerminalStatus::Failed => crate::run_trace::RUN_FAILED,
-        native_step_state::terminal::TerminalStatus::Cancelled => crate::run_trace::RUN_CANCELLED,
+    let identity = retained.source.identity();
+    let trace_identity = crate::run_trace::RunIdentity {
+        run_id: identity.run_id.clone(),
+        account_id: identity.account_id.clone(),
+        workspace_id: identity.env_id.clone(),
+        app_id: identity.app_id.clone(),
+        function_id: identity.function_id.clone(),
     };
-    crate::run_trace::finish_run_with_error_in(
-        tx,
-        &crate::intake::ulid_string(&run),
-        trace_status,
-        t.finished_at_ms,
-        Some(t.finish_output.as_bytes()),
-        t.error_json.as_deref().map(str::as_bytes),
-    )
-    .await?;
+    match t.status {
+        native_step_state::terminal::TerminalStatus::Completed => {
+            crate::run_trace::finish_run_with_error_in(
+                tx,
+                &trace_identity.run_id,
+                crate::run_trace::RUN_COMPLETED,
+                t.finished_at_ms,
+                Some(t.finish_output.as_bytes()),
+                t.error_json.as_deref().map(str::as_bytes),
+            )
+            .await?;
+        }
+        native_step_state::terminal::TerminalStatus::Failed => {
+            crate::run_trace::finish_run_with_error_in(
+                tx,
+                &trace_identity.run_id,
+                crate::run_trace::RUN_FAILED,
+                t.finished_at_ms,
+                Some(t.finish_output.as_bytes()),
+                t.error_json.as_deref().map(str::as_bytes),
+            )
+            .await?;
+        }
+        native_step_state::terminal::TerminalStatus::Cancelled => {
+            crate::run_trace::finish_run_with_error_in(
+                tx,
+                &trace_identity.run_id,
+                crate::run_trace::RUN_CANCELLED,
+                t.finished_at_ms,
+                Some(t.finish_output.as_bytes()),
+                t.error_json.as_deref().map(str::as_bytes),
+            )
+            .await?;
+            crate::run_trace::ensure_cancelled_run_trace_in(
+                tx,
+                &trace_identity,
+                retained.source.scheduled_at_ms(),
+                t.finished_at_ms,
+                Some(t.finish_output.as_bytes()),
+            )
+            .await?;
+        }
+    }
     // The run's pauses end with it: its cancel pauses (Go deletes them when a
     // match finds the run gone) and, for a cancelled run, the waits/invokes
     // executor.Cancel consumes. A cancellation that matched while this run
