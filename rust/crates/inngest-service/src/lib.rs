@@ -33,6 +33,9 @@ mod lifecycle;
 mod migrations;
 pub mod operation_store;
 mod pause;
+#[cfg(feature = "postgres-history")]
+#[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
+mod postgres_history;
 mod realtime_api;
 mod redis_uri;
 mod registration;

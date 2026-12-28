@@ -1,5 +1,6 @@
 //! Sole C SQL writer. Private post-COMMIT tokens never arise from DATA enums.
 use super::*;
+use crate::history_store::HistoryTerminalRepository as _;
 use crate::internal_source::{EventSnapshot, FinishSnapshot, MatchEvidenceV1, RunSnapshot};
 use native_step_state::{
     finalizing::{TerminalReceiptBinding, TerminalReceiptBindingV1},
@@ -492,8 +493,6 @@ async fn project_terminal_in(
             .await?
             .rows_affected(),
     )?;
-    let finishrow=sqlx::query("INSERT INTO function_finishes(run_id,status,completed_step_count,created_at,output) VALUES(?,?,0,?,?)").bind(run.as_slice()).bind(t.status.as_str()).bind(&t.finished_at).bind(&t.finish_output).execute(&mut *tx).await?;
-    one(finishrow.rows_affected())?;
     let history_identifier: native_step_state::run_state::Identifier = serde_json::from_str(
         retained
             .witness
@@ -579,17 +578,25 @@ async fn project_terminal_in(
     };
     let mut fact = fact;
     fact.result = history_result;
-    crate::history_store::write_history_on_connection(
-        tx,
-        &format!(
+    let terminal_write = crate::history_store::TerminalWrite {
+        operation_key: format!(
             "function-terminal:{}:{}",
             crate::intake::ulid_string(&run),
             t.status.as_str()
         ),
-        &fact,
-    )
-    .await
-    .map_err(|_| StoreError::InvalidSource)?;
+        finish: crate::history_store::TerminalFinish {
+            run_id: ulid::Ulid::from_bytes(run),
+            status: t.status,
+            completed_step_count: 0,
+            created_at: t.finished_at.clone(),
+            created_at_ms: t.finished_at_ms,
+            output: t.finish_output.clone(),
+        },
+        history: fact,
+    };
+    let finish_reference = crate::history_store::SqliteHistoryTerminalRepository
+        .write_terminal(tx, &terminal_write)
+        .await?;
     one(sqlx::query(
         "UPDATE native_run_status
              SET status = ?, blocked_reason = CASE WHEN ? THEN NULL ELSE blocked_reason END
@@ -665,7 +672,7 @@ async fn project_terminal_in(
     )
     .await?;
     let finish = FinishSnapshot {
-        rowid: finishrow.last_insert_rowid(),
+        rowid: finish_reference.rowid,
         run_id: run,
         status: t.status.as_str().into(),
         completed_step_count: 0,

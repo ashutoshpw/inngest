@@ -1,7 +1,9 @@
 //! Idempotent writes to the legacy-compatible function run history table.
 //!
-//! The caller owns the surrounding SQLite transaction. A lifecycle transition
-//! can therefore persist its history row together with the state change it records.
+//! The caller owns the surrounding transaction. A lifecycle transition can
+//! therefore persist its history row together with the state change it records.
+
+use std::{error::Error, fmt};
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use native_step_state::{run_state::Identifier, schedule::ScheduleSource};
@@ -10,6 +12,90 @@ use serde_json::Value;
 use sqlx::{Connection, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use ulid::Ulid;
 use uuid::Uuid;
+
+#[derive(Debug)]
+pub enum HistoryRepositoryError {
+    InvalidFact(String),
+    Database {
+        operation: &'static str,
+        source: sqlx::Error,
+    },
+    ReplayConflict(String),
+    CorruptStoredRow(String),
+}
+
+impl fmt::Display for HistoryRepositoryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFact(reason) => write!(formatter, "invalid history fact: {reason}"),
+            Self::Database { operation, source } => {
+                write!(formatter, "{operation}: {source}")
+            }
+            Self::ReplayConflict(reason) => write!(formatter, "history replay conflict: {reason}"),
+            Self::CorruptStoredRow(reason) => {
+                write!(formatter, "stored history row is corrupt: {reason}")
+            }
+        }
+    }
+}
+
+impl Error for HistoryRepositoryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Database { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Backend-neutral function-finish values. `created_at` preserves Go's
+/// timestamp text on SQLite; `created_at_ms` is the canonical instant used by
+/// PostgreSQL's TIMESTAMP column.
+#[derive(Clone, Debug)]
+pub(crate) struct TerminalFinish {
+    pub run_id: Ulid,
+    pub status: native_step_state::terminal::TerminalStatus,
+    pub completed_step_count: i64,
+    pub created_at: String,
+    pub created_at_ms: i64,
+    pub output: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TerminalWrite {
+    pub operation_key: String,
+    pub finish: TerminalFinish,
+    pub history: HistoryFact,
+}
+
+/// Narrow typed persistence seam shared by the existing SQLite projection and
+/// the additive PostgreSQL history vertical. The caller owns the transaction
+/// in both implementations, so terminal finish and history commit together.
+pub(crate) trait HistoryTerminalRepository {
+    type Connection;
+    type FinishReference;
+
+    async fn write_history(
+        &self,
+        connection: &mut Self::Connection,
+        operation_key: &str,
+        fact: &HistoryFact,
+    ) -> Result<Ulid, HistoryRepositoryError>;
+
+    async fn write_terminal(
+        &self,
+        connection: &mut Self::Connection,
+        terminal: &TerminalWrite,
+    ) -> Result<Self::FinishReference, HistoryRepositoryError>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SqliteHistoryTerminalRepository;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SqliteFinishReference {
+    pub rowid: i64,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryType {
@@ -155,7 +241,7 @@ pub(crate) fn fact_from_source_item(
     let mut fact = fact_from_identifier(identifier, attempt, group_id, kind)?;
     let source_batch = match source {
         ScheduleSource::PublicV1(public) => public.batch.as_ref().map(|batch| batch.id.as_str()),
-        ScheduleSource::InternalV2(_) => None,
+        ScheduleSource::InternalV2(_) | ScheduleSource::RerunV3(_) => None,
     }
     .map(|value| Ulid::from_string(value).map_err(|error| format!("invalid batch ID: {error}")))
     .transpose()?;
@@ -231,36 +317,38 @@ pub(crate) fn fact_from_identifier(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct PersistedFact {
-    account_id: String,
-    workspace_id: String,
-    function_id: String,
-    function_version: i64,
-    run_id: Vec<u8>,
-    event_id: Vec<u8>,
-    batch_id: Option<Vec<u8>>,
-    group_id: Option<String>,
-    idempotency_key: String,
-    kind: String,
-    attempt: i64,
-    latency_ms: Option<i64>,
-    step_name: Option<String>,
-    step_id: Option<String>,
-    step_type: Option<String>,
-    url: Option<String>,
-    cancel_request: Option<String>,
-    sleep: Option<String>,
-    wait_for_event: Option<String>,
-    wait_result: Option<String>,
-    invoke_function: Option<String>,
-    invoke_function_result: Option<String>,
-    result: Option<String>,
+pub(crate) struct PersistedFact {
+    pub(crate) account_id: String,
+    pub(crate) workspace_id: String,
+    pub(crate) function_id: String,
+    pub(crate) function_version: i64,
+    pub(crate) run_id: Vec<u8>,
+    pub(crate) event_id: Vec<u8>,
+    pub(crate) batch_id: Option<Vec<u8>>,
+    pub(crate) group_id: Option<String>,
+    pub(crate) idempotency_key: String,
+    pub(crate) kind: String,
+    pub(crate) attempt: i64,
+    pub(crate) latency_ms: Option<i64>,
+    pub(crate) step_name: Option<String>,
+    pub(crate) step_id: Option<String>,
+    pub(crate) step_type: Option<String>,
+    pub(crate) url: Option<String>,
+    pub(crate) cancel_request: Option<String>,
+    pub(crate) sleep: Option<String>,
+    pub(crate) wait_for_event: Option<String>,
+    pub(crate) wait_result: Option<String>,
+    pub(crate) invoke_function: Option<String>,
+    pub(crate) invoke_function_result: Option<String>,
+    pub(crate) result: Option<String>,
 }
 
 impl HistoryFact {
-    fn persisted(&self) -> Result<PersistedFact, String> {
+    pub(crate) fn persisted(&self) -> Result<PersistedFact, HistoryRepositoryError> {
         if self.function_version < 0 || self.attempt < 0 {
-            return Err("history function version and attempt must be non-negative".to_owned());
+            return Err(HistoryRepositoryError::InvalidFact(
+                "function version and attempt must be non-negative".to_owned(),
+            ));
         }
         Ok(PersistedFact {
             account_id: self.account_id.to_string(),
@@ -290,10 +378,12 @@ impl HistoryFact {
     }
 }
 
-fn json_text<T: Serialize>(value: &Option<T>) -> Result<Option<String>, String> {
-    serde_json::to_string(value)
-        .map(Some)
-        .map_err(|error| format!("could not serialize history JSON field: {error}"))
+pub(crate) fn json_text<T: Serialize>(
+    value: &Option<T>,
+) -> Result<Option<String>, HistoryRepositoryError> {
+    serde_json::to_string(value).map(Some).map_err(|error| {
+        HistoryRepositoryError::InvalidFact(format!("could not serialize JSON field: {error}"))
+    })
 }
 
 /// Inserts a history row once, or returns the original ULID for an exact replay.
@@ -305,7 +395,7 @@ pub async fn write_history_in(
     transaction: &mut Transaction<'_, Sqlite>,
     operation_key: &str,
     fact: &HistoryFact,
-) -> Result<Ulid, String> {
+) -> Result<Ulid, HistoryRepositoryError> {
     write_history_on_connection(transaction, operation_key, fact).await
 }
 
@@ -316,8 +406,10 @@ pub(crate) async fn write_history_on_connection(
     connection: &mut SqliteConnection,
     operation_key: &str,
     fact: &HistoryFact,
-) -> Result<Ulid, String> {
-    write_history_with_id(connection, operation_key, fact, Ulid::new()).await
+) -> Result<Ulid, HistoryRepositoryError> {
+    SqliteHistoryTerminalRepository
+        .write_history(connection, operation_key, fact)
+        .await
 }
 
 /// Writes one lifecycle fact in its own short SQLite transaction. Use
@@ -328,21 +420,107 @@ pub async fn write_history(
     pool: &SqlitePool,
     operation_key: &str,
     fact: &HistoryFact,
-) -> Result<Ulid, String> {
-    let mut connection = pool
-        .acquire()
-        .await
-        .map_err(|error| format!("could not acquire history connection: {error}"))?;
+) -> Result<Ulid, HistoryRepositoryError> {
+    let mut connection =
+        pool.acquire()
+            .await
+            .map_err(|source| HistoryRepositoryError::Database {
+                operation: "could not acquire history connection",
+                source,
+            })?;
     let mut transaction = connection
         .begin_with("BEGIN IMMEDIATE")
         .await
-        .map_err(|error| format!("could not begin history transaction: {error}"))?;
+        .map_err(|source| HistoryRepositoryError::Database {
+            operation: "could not begin history transaction",
+            source,
+        })?;
     let id = write_history_in(&mut transaction, operation_key, fact).await?;
     transaction
         .commit()
         .await
-        .map_err(|error| format!("could not commit history transaction: {error}"))?;
+        .map_err(|source| HistoryRepositoryError::Database {
+            operation: "could not commit history transaction",
+            source,
+        })?;
     Ok(id)
+}
+
+impl HistoryTerminalRepository for SqliteHistoryTerminalRepository {
+    type Connection = SqliteConnection;
+    type FinishReference = SqliteFinishReference;
+
+    async fn write_history(
+        &self,
+        connection: &mut Self::Connection,
+        operation_key: &str,
+        fact: &HistoryFact,
+    ) -> Result<Ulid, HistoryRepositoryError> {
+        write_history_with_id(connection, operation_key, fact, Ulid::new()).await
+    }
+
+    async fn write_terminal(
+        &self,
+        connection: &mut Self::Connection,
+        terminal: &TerminalWrite,
+    ) -> Result<Self::FinishReference, HistoryRepositoryError> {
+        validate_terminal_write(terminal)?;
+        let finish = sqlx::query(
+            "INSERT INTO function_finishes(run_id,status,completed_step_count,created_at,output)
+             VALUES(?,?,?,?,?)",
+        )
+        .bind(terminal.finish.run_id.to_bytes().to_vec())
+        .bind(terminal.finish.status.as_str())
+        .bind(terminal.finish.completed_step_count)
+        .bind(&terminal.finish.created_at)
+        .bind(&terminal.finish.output)
+        .execute(&mut *connection)
+        .await
+        .map_err(|source| HistoryRepositoryError::Database {
+            operation: "could not insert function finish",
+            source,
+        })?;
+        if finish.rows_affected() != 1 {
+            return Err(HistoryRepositoryError::CorruptStoredRow(
+                "function finish insert did not affect exactly one row".to_owned(),
+            ));
+        }
+        self.write_history(connection, &terminal.operation_key, &terminal.history)
+            .await?;
+        Ok(SqliteFinishReference {
+            rowid: finish.last_insert_rowid(),
+        })
+    }
+}
+
+pub(crate) fn validate_terminal_write(
+    terminal: &TerminalWrite,
+) -> Result<(), HistoryRepositoryError> {
+    if terminal.operation_key.trim().is_empty() || terminal.operation_key.len() > 512 {
+        return Err(HistoryRepositoryError::InvalidFact(
+            "terminal operation key must contain 1 to 512 bytes".to_owned(),
+        ));
+    }
+    if terminal.history.run_id != terminal.finish.run_id {
+        return Err(HistoryRepositoryError::InvalidFact(
+            "terminal finish and history run IDs differ".to_owned(),
+        ));
+    }
+    if terminal.finish.completed_step_count < 0 {
+        return Err(HistoryRepositoryError::InvalidFact(
+            "completed step count must be non-negative".to_owned(),
+        ));
+    }
+    let created_at_ms = u64::try_from(terminal.finish.created_at_ms).map_err(|_| {
+        HistoryRepositoryError::InvalidFact("finish timestamp must be non-negative".to_owned())
+    })?;
+    let parsed_created_at_ms = parse_sqlite_time_ms(&terminal.finish.created_at);
+    if parsed_created_at_ms != Some(created_at_ms) {
+        return Err(HistoryRepositoryError::InvalidFact(format!(
+            "finish created_at and timestamp differ (parsed {parsed_created_at_ms:?}, expected {created_at_ms})"
+        )));
+    }
+    Ok(())
 }
 
 async fn write_history_with_id(
@@ -350,9 +528,11 @@ async fn write_history_with_id(
     operation_key: &str,
     fact: &HistoryFact,
     id: Ulid,
-) -> Result<Ulid, String> {
+) -> Result<Ulid, HistoryRepositoryError> {
     if operation_key.trim().is_empty() || operation_key.len() > 512 {
-        return Err("history operation key must contain 1 to 512 bytes".to_owned());
+        return Err(HistoryRepositoryError::InvalidFact(
+            "operation key must contain 1 to 512 bytes".to_owned(),
+        ));
     }
     let expected = fact.persisted()?;
     let run_started_at = sqlite_time(fact.run_id.timestamp_ms())?;
@@ -397,7 +577,10 @@ async fn write_history_with_id(
     .bind(&expected.workspace_id)
     .execute(&mut *connection)
     .await
-    .map_err(|error| format!("could not insert history row: {error}"))?;
+    .map_err(|source| HistoryRepositoryError::Database {
+        operation: "could not insert history row",
+        source,
+    })?;
 
     if result.rows_affected() == 1 {
         return Ok(id);
@@ -406,11 +589,12 @@ async fn write_history_with_id(
     load_replayed_history(connection, operation_key, &expected, &run_started_at).await
 }
 
-fn sqlite_time(timestamp_ms: u64) -> Result<String, String> {
-    let timestamp_ms =
-        i64::try_from(timestamp_ms).map_err(|_| "history timestamp is out of range".to_owned())?;
-    let timestamp = DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
-        .ok_or_else(|| "history timestamp is out of range".to_owned())?;
+fn sqlite_time(timestamp_ms: u64) -> Result<String, HistoryRepositoryError> {
+    let timestamp_ms = i64::try_from(timestamp_ms)
+        .map_err(|_| HistoryRepositoryError::InvalidFact("timestamp is out of range".to_owned()))?;
+    let timestamp = DateTime::<Utc>::from_timestamp_millis(timestamp_ms).ok_or_else(|| {
+        HistoryRepositoryError::InvalidFact("timestamp is out of range".to_owned())
+    })?;
     Ok(timestamp.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
 }
 
@@ -420,15 +604,21 @@ fn parse_sqlite_time_ms(value: &str) -> Option<u64> {
         .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
         .map(|timestamp| Utc.from_utc_datetime(&timestamp).timestamp_millis())
         .and_then(|timestamp| u64::try_from(timestamp).ok());
-    naive.or_else(|| {
-        ["%Y-%m-%dT%H:%M:%S%.fZ", "%Y-%m-%dT%H:%M:%S%.f%:z"]
-            .iter()
-            .find_map(|format| {
-                DateTime::parse_from_str(value, format)
-                    .ok()
-                    .and_then(|timestamp| u64::try_from(timestamp.timestamp_millis()).ok())
-            })
-    })
+    naive
+        .or_else(|| {
+            DateTime::parse_from_rfc3339(value)
+                .ok()
+                .and_then(|timestamp| u64::try_from(timestamp.timestamp_millis()).ok())
+        })
+        .or_else(|| {
+            ["%Y-%m-%dT%H:%M:%S%.fZ", "%Y-%m-%dT%H:%M:%S%.f%:z"]
+                .iter()
+                .find_map(|format| {
+                    DateTime::parse_from_str(value, format)
+                        .ok()
+                        .and_then(|timestamp| u64::try_from(timestamp.timestamp_millis()).ok())
+                })
+        })
 }
 
 async fn load_replayed_history(
@@ -436,7 +626,7 @@ async fn load_replayed_history(
     operation_key: &str,
     expected: &PersistedFact,
     run_started_at: &str,
-) -> Result<Ulid, String> {
+) -> Result<Ulid, HistoryRepositoryError> {
     let row = sqlx::query(
         "SELECT id, created_at, run_started_at, function_id, function_version, run_id,
                 event_id, batch_id, group_id, idempotency_key, type, attempt,
@@ -448,40 +638,57 @@ async fn load_replayed_history(
     .bind(operation_key)
     .fetch_optional(&mut *connection)
     .await
-    .map_err(|error| format!("could not read replayed history row: {error}"))?
-    .ok_or_else(|| "history insert conflicted without a matching operation key".to_owned())?;
+    .map_err(|source| HistoryRepositoryError::Database {
+        operation: "could not read replayed history row",
+        source,
+    })?
+    .ok_or_else(|| {
+        HistoryRepositoryError::ReplayConflict(
+            "insert conflicted without a matching operation key".to_owned(),
+        )
+    })?;
 
-    let stored_id = row
-        .try_get::<Vec<u8>, _>("id")
-        .map_err(|error| format!("stored history ID is invalid: {error}"))?;
+    let stored_id = row.try_get::<Vec<u8>, _>("id").map_err(|error| {
+        HistoryRepositoryError::CorruptStoredRow(format!("history ID is invalid: {error}"))
+    })?;
     let stored_id = <[u8; 16]>::try_from(stored_id.as_slice())
         .map(Ulid::from_bytes)
-        .map_err(|_| "stored history ID is not a ULID".to_owned())?;
-    let stored_created_at: String = row
-        .try_get("created_at")
-        .map_err(|error| format!("stored history timestamp is invalid: {error}"))?;
+        .map_err(|_| {
+            HistoryRepositoryError::CorruptStoredRow("history ID is not a ULID".to_owned())
+        })?;
+    let stored_created_at: String = row.try_get("created_at").map_err(|error| {
+        HistoryRepositoryError::CorruptStoredRow(format!("history timestamp is invalid: {error}"))
+    })?;
     if parse_sqlite_time_ms(&stored_created_at) != Some(stored_id.timestamp_ms()) {
-        return Err("stored history ID and created_at timestamp disagree".to_owned());
+        return Err(HistoryRepositoryError::CorruptStoredRow(
+            "history ID and created_at timestamp disagree".to_owned(),
+        ));
     }
 
     let stored = persisted_fact_from_row(&row)?;
-    let stored_run_started_at: String = row
-        .try_get("run_started_at")
-        .map_err(|error| format!("stored history run timestamp is invalid: {error}"))?;
+    let stored_run_started_at: String = row.try_get("run_started_at").map_err(|error| {
+        HistoryRepositoryError::CorruptStoredRow(format!(
+            "history run timestamp is invalid: {error}"
+        ))
+    })?;
     if stored != *expected || stored_run_started_at != run_started_at {
-        return Err("history operation key was replayed with different lifecycle facts".to_owned());
+        return Err(HistoryRepositoryError::ReplayConflict(
+            "operation key was replayed with different lifecycle facts".to_owned(),
+        ));
     }
     Ok(stored_id)
 }
 
-fn persisted_fact_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PersistedFact, String> {
+fn persisted_fact_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<PersistedFact, HistoryRepositoryError> {
     macro_rules! field {
         ($name:literal, $description:literal) => {
             row.try_get($name).map_err(|error| {
-                format!(
-                    concat!("stored history ", $description, " is invalid: {}"),
+                HistoryRepositoryError::CorruptStoredRow(format!(
+                    concat!("history ", $description, " is invalid: {}"),
                     error
-                )
+                ))
             })?
         };
     }
@@ -531,6 +738,16 @@ mod tests {
             .unwrap();
         crate::migrations::migrate(&pool).await.unwrap();
         pool
+    }
+
+    #[test]
+    fn terminal_utc_timestamp_text_matches_millisecond_value() {
+        let expected = 1_700_000_000_123_i64;
+        let text = format!(
+            "{}Z",
+            crate::intake::sqlite_timestamp(expected).replace(' ', "T")
+        );
+        assert_eq!(parse_sqlite_time_ms(&text), Some(expected as u64));
     }
 
     #[test]
@@ -670,7 +887,7 @@ mod tests {
         let error = write_history_in(&mut tx, "function:run:scheduled", &changed)
             .await
             .unwrap_err();
-        assert!(error.contains("different lifecycle facts"));
+        assert!(error.to_string().contains("different lifecycle facts"));
         tx.rollback().await.unwrap();
 
         sqlx::query("UPDATE history SET account_id = ? WHERE operation_key = ?")

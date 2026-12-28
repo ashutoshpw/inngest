@@ -23,6 +23,7 @@ const QUEUE_KEY: &str = "{queue}:queue:item";
 #[derive(Debug)]
 pub enum StoreError {
     Sqlite(sqlx::Error),
+    History(crate::history_store::HistoryRepositoryError),
     InvalidEnvelope,
     InvalidSource,
     UnsupportedSource,
@@ -36,10 +37,23 @@ impl std::fmt::Display for StoreError {
         write!(f, "operation storage: {self:?}")
     }
 }
-impl std::error::Error for StoreError {}
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sqlite(error) => Some(error),
+            Self::History(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 impl From<sqlx::Error> for StoreError {
     fn from(value: sqlx::Error) -> Self {
         Self::Sqlite(value)
+    }
+}
+impl From<crate::history_store::HistoryRepositoryError> for StoreError {
+    fn from(value: crate::history_store::HistoryRepositoryError) -> Self {
+        Self::History(value)
     }
 }
 

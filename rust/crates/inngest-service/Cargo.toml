@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish = false
 autobins = false
 
+[features]
+postgres-history = ["sqlx/postgres"]
+
 [[bin]]
 name = "inngest"
 path = "src/main.rs"
