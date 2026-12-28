@@ -782,17 +782,29 @@ Recent accepted implementation slices are recorded by commit:
 - `76c879e19` adds the R118 runner and sanitized comparison report. It compares
   Go with archived Rust snapshot `2298761a7`; it does not measure the current
   opt-in session.
+- `bd15bd86c` aligns the persisted GraphQL readback slice with Go for event
+  queries, `runs` filtering/order/cursors, run triggers and trace outputs. The
+  staged-export GraphQL target passed 5/5 and the focused SDK terminal-error
+  tests passed 2/2. The three direct Go `TestFunctionRunList*` selectors passed
+  against release SHA
+  `f2bf4bd3b19fff32f77d1fa47000f78b9809843da211f290a0946d351f6eaeba`.
 
-The latest saved full harness result is
-`rust/target/go_e2e/current-full-20261227/results.tsv`: 43 PASS, 42 FAIL and 1
-SKIP. The skipped case is the opt-in `TestR118ComparableWorkload`, so 43 of the
-85 ordinary tests passed. Its binary SHA is
-`96cdfb956f5de31825957ca72c2cb8289178283af5d3c666cc3b17e0590a8c0b`; the
-artifact does not record build profile or worker mode. It predates R067 and
-R046: `TestEventList` reports unknown `eventsV2`, and both checkpoint selectors
-fail there. Treat it as a broad historical snapshot, not validation of the
-later slices. There is not yet a full Go run against the current committed
-source.
+The latest ordinary direct-worker full harness is
+`rust/target/go_e2e/direct-full-20261228-f2bf4bd3/results.tsv`, run with
+`--direct-worker --strict` against release SHA
+`f2bf4bd3b19fff32f77d1fa47000f78b9809843da211f290a0946d351f6eaeba`: 61 PASS,
+24 FAIL, 1 opt-in benchmark SKIP, 0 TIMEOUT (26/43 complete test files). The
+R069 `TestFunctionRunList*` selectors pass in this run. Remaining failures are
+clustered around function/step limits and large-response failure projection,
+retry/finalization attempt spans, direct parallel/wait handling, non-SDK error
+classification, and the strict event-timestamp-before-run-ULID check. The
+`TestFunctionSteps` trace fields pass through wait-step output; its remaining
+failure is the trigger timestamp comparison, where the stored event timestamp
+and run ULID timestamp were both 1798420272533 ms in this fixture. This release
+run predates the follow-up no-retry error mapping and Runtime's current attempt
+trace changes. Keep the 2026-12-27 43 PASS / 42 FAIL / 1 SKIP artifact as
+historical evidence only; it used an unidentified worker mode and predates
+R067/R046.
 
 Remaining gates with focused evidence:
 
@@ -800,8 +812,10 @@ Remaining gates with focused evidence:
   SQLite and Valkey, but complete pause/cancel and endpoint parity remains
   open.
 - R068 legacy `functionRun` history, cancel and rerun resolvers remain absent.
-- R069's current `TestFunctionSteps` focused rerun still fails on the wait-step
-  output/span. The run, trace and output query slice is not complete.
+- R069's GraphQL query slice is committed and its focused selectors pass, but
+  trace-attempt readback remains incomplete: full direct tests still fail on
+  retry/Finalization groups and `TestFunctionSteps`' trigger timestamp
+  comparison. The legacy R068 resolver remains separate and open.
 - R112, R113 and R115 remain open; the saved full run still has these failures,
   and R112's 15-second cancellation gate remains sensitive to serial terminal
   work.
