@@ -124,6 +124,10 @@ async fn legacy_get_event_ui_query_reads_run_fields_and_pending_queue_count() {
                 pendingSteps
                 output
                 waitingFor { expiryTime eventName expression }
+                event { id externalID raw name createdAt payload }
+                events { id externalID raw name createdAt payload }
+                batchCreatedAt
+                history { id type }
             }
         }
     }"#;
@@ -169,6 +173,326 @@ async fn legacy_get_event_ui_query_reads_run_fields_and_pending_queue_count() {
     );
     assert!(run["output"].is_null());
     assert!(run["waitingFor"].is_null());
+    assert_eq!(run["event"]["id"], event_id.to_string());
+    assert!(run["event"]["externalID"].is_null());
+    assert!(run["event"]["raw"].is_null());
+    assert_eq!(run["event"]["createdAt"], "2024-01-01T00:00:01.500Z");
+    assert_eq!(run["events"].as_array().unwrap().len(), 1);
+    assert!(run["events"][0]["externalID"].is_null());
+    assert!(run["events"][0]["raw"].is_null());
+    assert!(run["batchCreatedAt"].is_null());
+    assert_eq!(run["history"], json!([]));
+    state.close().await;
+}
+
+#[tokio::test]
+async fn legacy_function_run_reads_batch_events_and_seeded_history() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-legacy-run.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+
+    let event_id = Ulid::from_parts(1_704_067_201_000, 31);
+    let second_event_id = Ulid::from_parts(1_704_067_202_000, 32);
+    let run_id = Ulid::from_parts(1_704_067_203_000, 33);
+    let batch_id = Ulid::from_parts(1_704_067_204_000, 34);
+    let schedule_history_id = Ulid::from_parts(1_704_067_205_000, 35);
+    let wait_history_id = Ulid::from_parts(1_704_067_206_000, 36);
+    for (id, name, data) in [
+        (event_id, "app/order.created", r#"{"order":42}"#),
+        (second_event_id, "app/order.updated", r#"{"order":43}"#),
+    ] {
+        sqlx::query(
+            "INSERT INTO events
+             (internal_id, account_id, workspace_id, received_at, event_id, event_name,
+              event_data, event_user, event_v, event_ts)
+             VALUES (?, ?, ?, '2024-01-01 00:00:01.500', ?, ?, ?, '{}', '1',
+                     '2024-01-01 00:00:01.123')",
+        )
+        .bind(id.to_bytes().as_slice())
+        .bind("00000000-0000-4000-a000-000000000000")
+        .bind(APP_ID)
+        .bind(format!("external-{}", id))
+        .bind(name)
+        .bind(data)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO function_runs
+         (run_id, run_started_at, function_id, function_version, event_id, batch_id, cron,
+          workspace_id)
+         VALUES (?, '2024-01-01 00:00:02.000', ?, 1, ?, ?, '0 12 * * *', ?)",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .bind(FUNCTION_ID)
+    .bind(event_id.to_bytes().as_slice())
+    .bind(batch_id.to_bytes().as_slice())
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO function_finishes(run_id, status, output, created_at)
+         VALUES (?, 'Completed', ?, '2024-01-01 00:00:08.000')",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .bind(r#"{"data":"done"}"#)
+    .execute(&db)
+    .await
+    .unwrap();
+    let batch_events = format!("{},{}", event_id, second_event_id);
+    sqlx::query(
+        "INSERT INTO event_batches(id, run_id, started_at, executed_at, event_ids)
+         VALUES (?, ?, '2024-01-01 00:00:03.000', '2024-01-01 00:00:04.000', ?)",
+    )
+    .bind(batch_id.to_string())
+    .bind(run_id.to_string())
+    .bind(batch_events.as_bytes())
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO history
+         (id, created_at, run_started_at, function_id, function_version, run_id, event_id,
+          batch_id, idempotency_key, type, attempt, step_name, step_type, result)
+         VALUES (?, '2024-01-01 00:00:02.100', '2024-01-01 00:00:02.000', ?, 1, ?, ?, ?,
+                 'idem', 'FunctionScheduled', 0, NULL, NULL, NULL),
+                (?, '2024-01-01 00:00:05.100', '2024-01-01 00:00:02.000', ?, 1, ?, ?, ?,
+                 'idem', 'StepWaiting', 1, 'wait-for-order', 'Wait', ?)",
+    )
+    .bind(schedule_history_id.to_bytes().as_slice())
+    .bind(FUNCTION_ID)
+    .bind(run_id.to_bytes().as_slice())
+    .bind(event_id.to_bytes().as_slice())
+    .bind(batch_id.to_bytes().as_slice())
+    .bind(wait_history_id.to_bytes().as_slice())
+    .bind(FUNCTION_ID)
+    .bind(run_id.to_bytes().as_slice())
+    .bind(event_id.to_bytes().as_slice())
+    .bind(batch_id.to_bytes().as_slice())
+    .bind(r#"{"output":"{\"order\":42}","response_duration_ms":17,"sdk_language":"js","sdk_version":"v3.0.0","response_size_bytes":33}"#)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE history SET wait_for_event = ?, wait_result = ? WHERE id = ?",
+    )
+    .bind(r#"{"event_name":"app/order.updated","expression":"async.data.order == event.data.order","timeout":"2024-01-01T00:10:00Z"}"#)
+    .bind(format!(r#"{{"event_id":"{event_id}","timeout":false}}"#))
+    .bind(wait_history_id.to_bytes().as_slice())
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+
+    let query = r#"query LegacyRun($runID: ID!, $historyID: ULID!) {
+        functionRun(query: {functionRunId: $runID}) {
+            id functionID eventID status startedAt finishedAt batchID batchCreatedAt cron output
+            event { id externalID raw name createdAt payload }
+            events { id externalID raw name createdAt payload }
+            history {
+                id attempt createdAt functionVersion type stepName stepType
+                waitForEvent { eventName expression timeout }
+                waitResult { eventID timeout }
+                result { durationMS sdkLanguage sdkVersion sizeBytes }
+            }
+            historyItemOutput(id: $historyID)
+            waitingFor { eventName expression expiryTime }
+        }
+    }"#;
+    let response = state
+        .router()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query": query,
+                "variables": {
+                    "runID": run_id.to_string(),
+                    "historyID": wait_history_id.to_string()
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response_json(response).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    let run = &body["data"]["functionRun"];
+    assert_eq!(run["id"], run_id.to_string());
+    assert_eq!(run["functionID"], FUNCTION_ID);
+    assert_eq!(run["eventID"], event_id.to_string());
+    assert_eq!(run["status"], "COMPLETED");
+    assert_eq!(run["batchID"], batch_id.to_string());
+    assert_eq!(run["batchCreatedAt"], "2024-01-01T00:00:04Z");
+    assert_eq!(run["cron"], "0 12 * * *");
+    assert_eq!(run["output"], r#"{"data":"done"}"#);
+    assert_eq!(run["event"]["id"], event_id.to_string());
+    assert_eq!(run["event"]["name"], "app/order.created");
+    assert!(run["event"]["externalID"].is_null());
+    assert!(run["event"]["raw"].is_null());
+    assert_eq!(run["event"]["createdAt"], "2024-01-01T00:00:01.500Z");
+    assert_eq!(run["event"]["payload"], r#"{"order":42}"#);
+    assert_eq!(run["events"].as_array().unwrap().len(), 2);
+    let returned_event_ids = run["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["id"].as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        returned_event_ids,
+        [event_id.to_string(), second_event_id.to_string()]
+            .into_iter()
+            .collect()
+    );
+    assert!(
+        run["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["externalID"].is_null() && event["raw"].is_null())
+    );
+    assert_eq!(run["history"].as_array().unwrap().len(), 2);
+    assert_eq!(run["history"][0]["type"], "FunctionScheduled");
+    assert_eq!(run["history"][1]["type"], "StepWaiting");
+    assert_eq!(run["history"][1]["attempt"], 1);
+    assert_eq!(run["history"][1]["stepType"], "Wait");
+    assert_eq!(
+        run["history"][1]["waitForEvent"]["eventName"],
+        "app/order.updated"
+    );
+    assert_eq!(run["history"][1]["result"]["durationMS"], 17);
+    assert_eq!(run["historyItemOutput"], r#"{"order":42}"#);
+    assert!(run["waitingFor"].is_null());
+
+    let json_null_id = Ulid::from_parts(1_704_067_207_000, 37);
+    let null_output_id = Ulid::from_parts(1_704_067_208_000, 38);
+    let malformed_id = Ulid::from_parts(1_704_067_209_000, 39);
+    let numeric_output_id = Ulid::from_parts(1_704_067_210_000, 40);
+    let null_result_id = Ulid::from_parts(1_704_067_211_000, 41);
+    let missing_id = Ulid::from_parts(1_704_067_212_000, 42);
+    let invoke_history_id = Ulid::from_parts(1_704_067_213_000, 43);
+    let skipped_history_id = Ulid::from_parts(1_704_067_214_000, 44);
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    for (id, result) in [
+        (json_null_id, Some("null")),
+        (null_output_id, Some(r#"{"output":null}"#)),
+        (malformed_id, Some(r#"{"output":"unfinished""#)),
+        (numeric_output_id, Some(r#"{"output":42}"#)),
+        (null_result_id, None),
+        (invoke_history_id, None),
+        (skipped_history_id, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO history
+             (id, created_at, run_started_at, function_id, function_version, run_id, event_id,
+              idempotency_key, type, attempt, result)
+             VALUES (?, '2024-01-01 00:00:09.000', '2024-01-01 00:00:02.000', ?, 1, ?, ?,
+                     'history-output-case', ?, 0, ?)",
+        )
+        .bind(id.to_bytes().as_slice())
+        .bind(FUNCTION_ID)
+        .bind(run_id.to_bytes().as_slice())
+        .bind(event_id.to_bytes().as_slice())
+        .bind(if id == invoke_history_id {
+            "StepInvoking"
+        } else if id == skipped_history_id {
+            "FunctionSkipped"
+        } else {
+            "FunctionStarted"
+        })
+        .bind(result)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    db.close().await;
+
+    let output_query = r#"query HistoryOutputCases(
+        $runID: ID!, $jsonNullID: ULID!, $nullOutputID: ULID!, $malformedID: ULID!,
+        $numericOutputID: ULID!, $nullResultID: ULID!, $missingID: ULID!
+    ) {
+        functionRun(query: {functionRunId: $runID}) {
+            history { type }
+            jsonNull: historyItemOutput(id: $jsonNullID)
+            nullOutput: historyItemOutput(id: $nullOutputID)
+            malformed: historyItemOutput(id: $malformedID)
+            numericOutput: historyItemOutput(id: $numericOutputID)
+            nullResult: historyItemOutput(id: $nullResultID)
+            missing: historyItemOutput(id: $missingID)
+        }
+    }"#;
+    let response = state
+        .router()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query": output_query,
+                "variables": {
+                    "runID": run_id.to_string(),
+                    "jsonNullID": json_null_id.to_string(),
+                    "nullOutputID": null_output_id.to_string(),
+                    "malformedID": malformed_id.to_string(),
+                    "numericOutputID": numeric_output_id.to_string(),
+                    "nullResultID": null_result_id.to_string(),
+                    "missingID": missing_id.to_string()
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response_json(response).await;
+    let run = &body["data"]["functionRun"];
+    let history_types = run["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["type"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(history_types.contains("StepInvoking"));
+    assert!(history_types.contains("FunctionSkipped"));
+    assert_eq!(run["jsonNull"], "");
+    assert_eq!(run["nullOutput"], "");
+    assert!(run["malformed"].is_null());
+    assert!(run["numericOutput"].is_null());
+    assert!(run["nullResult"].is_null());
+    assert!(run["missing"].is_null());
+    let errors = body["errors"].as_array().expect("missing-item errors");
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().all(|error| error["message"] == "not found"));
     state.close().await;
 }
 

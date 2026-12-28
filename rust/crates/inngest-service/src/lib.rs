@@ -31,6 +31,7 @@ mod lifecycle;
 mod migrations;
 pub mod operation_store;
 mod pause;
+mod realtime_api;
 mod redis_uri;
 mod registration;
 mod rest_api;
@@ -89,6 +90,7 @@ pub struct AppState {
     run_limits: run_limits::SharedRunLimitOverrides,
     function_pauses: flow::FunctionPauses,
     connect_api: Option<connect_api::ConnectApi>,
+    pub(crate) realtime: realtime_api::DevRealtimeHub,
     graphql: graphql::GraphSchema,
 }
 
@@ -147,6 +149,7 @@ async fn initialize_resources(
         run_limits: Arc::new(run_limits::RunLimitOverrides::default()),
         function_pauses: flow::FunctionPauses::default(),
         connect_api: None,
+        realtime: realtime_api::DevRealtimeHub::default(),
         graphql: graphql::schema(pool.clone()),
     })
 }

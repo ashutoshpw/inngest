@@ -15,8 +15,9 @@ use serde::Serialize;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::{
-    AppState, REGISTRATION_BODY_LIMIT, accept_event, checkpoint_api, connect_api, graphql, intake, invoke_api,
-    readback, readiness, rest_api, run_limit_api, run_status, sdk_api, signals, sync, test_api,
+    AppState, REGISTRATION_BODY_LIMIT, accept_event, checkpoint_api, connect_api, graphql, intake,
+    invoke_api, readback, readiness, realtime_api, rest_api, run_limit_api, run_status, sdk_api,
+    signals, sync, test_api,
 };
 
 /// Go `headers.HeaderKeyServerKind`.
@@ -82,6 +83,13 @@ impl AppState {
         } else {
             Router::new()
         };
+        // Realtime token issuance is intentionally unsigned in Go dev mode;
+        // the publish handler performs signing-key or realtime-JWT auth itself.
+        let realtime = if self.server_kind == crate::ServerKind::Dev {
+            realtime_api::routes()
+        } else {
+            Router::new()
+        };
         Router::new()
             .route("/health", get(health))
             .route("/ready", get(readiness))
@@ -97,6 +105,7 @@ impl AppState {
             )
             .merge(signed)
             .merge(test_api)
+            .merge(realtime)
             .fallback(not_found)
             .layer(DefaultBodyLimit::max(REGISTRATION_BODY_LIMIT))
             .layer(middleware::map_response(move |mut response: Response| {

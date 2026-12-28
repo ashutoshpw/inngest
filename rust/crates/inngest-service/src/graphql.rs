@@ -1,7 +1,8 @@
 //! The first slice of Go's `pkg/coreapi` GraphQL API: app and function reads.
 use async_graphql::{
-    Context, EmptyMutation, EmptySubscription, Enum, Error, ID, InputObject, InputValueError,
-    InputValueResult, Object, Request, Scalar, ScalarType, Schema, Union,
+    Context, ContextSelectionSet, EmptyMutation, EmptySubscription, Enum, Error, ID, InputObject,
+    InputValueError, InputValueResult, Object, OutputType, Positioned, Request, Scalar, ScalarType,
+    Schema, ServerResult, Union, Value,
     http::{GraphQLPlaygroundConfig, parse_query_string, playground_source},
 };
 use axum::{
@@ -15,9 +16,13 @@ use cel::{Context as CelContext, Program as CelProgram, Value as CelValue};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use native_step_state::queue_store::QueueKeys;
 use redis::aio::MultiplexedConnection;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
     sync::Arc,
 };
 use ulid::Ulid;
@@ -500,7 +505,7 @@ struct Event {
     name: String,
     created_at: GraphqlTime,
     payload: String,
-    raw: String,
+    raw: Option<String>,
 }
 
 struct StepEventWait {
@@ -589,7 +594,7 @@ impl Event {
     }
 
     async fn raw(&self) -> Option<&str> {
-        Some(&self.raw)
+        self.raw.as_deref()
     }
 
     async fn function_runs(
@@ -637,11 +642,242 @@ enum EventStatus {
 struct FunctionRun {
     id: String,
     function_id: String,
+    event_id: GraphqlUlid,
     started_at: GraphqlTime,
     finished_at: Option<GraphqlTime>,
     batch_id: Option<GraphqlUlid>,
     status: Option<FunctionRunStatus>,
     output: Option<String>,
+    cron: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum HistoryType {
+    #[graphql(name = "FunctionCancelled")]
+    FunctionCancelled,
+    #[graphql(name = "FunctionCompleted")]
+    FunctionCompleted,
+    #[graphql(name = "FunctionFailed")]
+    FunctionFailed,
+    #[graphql(name = "FunctionScheduled")]
+    FunctionScheduled,
+    #[graphql(name = "FunctionStarted")]
+    FunctionStarted,
+    #[graphql(name = "FunctionStatusUpdated")]
+    FunctionStatusUpdated,
+    #[graphql(name = "None")]
+    None,
+    #[graphql(name = "StepCompleted")]
+    StepCompleted,
+    #[graphql(name = "StepErrored")]
+    StepErrored,
+    #[graphql(name = "StepFailed")]
+    StepFailed,
+    #[graphql(name = "StepScheduled")]
+    StepScheduled,
+    #[graphql(name = "StepSleeping")]
+    StepSleeping,
+    #[graphql(name = "StepStarted")]
+    StepStarted,
+    #[graphql(name = "StepWaiting")]
+    StepWaiting,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum HistoryStepType {
+    #[graphql(name = "Run")]
+    Run,
+    #[graphql(name = "Send")]
+    Send,
+    #[graphql(name = "Sleep")]
+    Sleep,
+    #[graphql(name = "Wait")]
+    Wait,
+}
+
+struct RunHistoryItem {
+    id: GraphqlUlid,
+    attempt: i32,
+    created_at: GraphqlTime,
+    function_version: i32,
+    group_id: Option<Uuid>,
+    kind: HistoryTypeValue,
+    cancel: Option<RunHistoryCancel>,
+    result: Option<RunHistoryResult>,
+    sleep: Option<RunHistorySleep>,
+    step_name: Option<String>,
+    step_type: Option<HistoryStepType>,
+    url: Option<String>,
+    wait_for_event: Option<RunHistoryWaitForEvent>,
+    wait_result: Option<RunHistoryWaitResult>,
+    invoke_function: Option<RunHistoryInvokeFunction>,
+    invoke_function_result: Option<RunHistoryInvokeFunctionResult>,
+}
+
+/// gqlgen serializes these two stored values even though its SDL omits them.
+/// Keep the declared enum schema unchanged while preserving that wire output.
+struct HistoryTypeValue(String);
+
+impl OutputType for HistoryTypeValue {
+    fn type_name() -> Cow<'static, str> {
+        Cow::Borrowed("HistoryType")
+    }
+
+    fn create_type_info(registry: &mut async_graphql::registry::Registry) -> String {
+        <HistoryType as OutputType>::create_type_info(registry)
+    }
+
+    fn resolve(
+        &self,
+        _ctx: &ContextSelectionSet<'_>,
+        _field: &Positioned<async_graphql::parser::types::Field>,
+    ) -> impl Future<Output = ServerResult<Value>> + Send {
+        std::future::ready(Ok(Value::Enum(async_graphql::Name::new(self.0.clone()))))
+    }
+}
+
+struct RunHistoryCancel {
+    event_id: Option<GraphqlUlid>,
+    expression: Option<String>,
+    user_id: Option<Uuid>,
+}
+
+struct RunHistoryResult {
+    duration_ms: i32,
+    error_code: Option<String>,
+    framework: Option<String>,
+    platform: Option<String>,
+    sdk_language: String,
+    sdk_version: String,
+    size_bytes: i32,
+}
+
+struct RunHistorySleep {
+    until: GraphqlTime,
+}
+
+struct RunHistoryWaitForEvent {
+    event_name: String,
+    expression: Option<String>,
+    timeout: GraphqlTime,
+}
+
+struct RunHistoryWaitResult {
+    event_id: Option<GraphqlUlid>,
+    timeout: bool,
+}
+
+struct RunHistoryInvokeFunction {
+    event_id: GraphqlUlid,
+    function_id: String,
+    correlation_id: String,
+    timeout: GraphqlTime,
+}
+
+struct RunHistoryInvokeFunctionResult {
+    event_id: Option<GraphqlUlid>,
+    run_id: Option<GraphqlUlid>,
+    timeout: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct StoredHistoryCancel {
+    #[serde(default, rename = "eventID", alias = "EventID", alias = "event_id")]
+    event_id: Option<String>,
+    #[serde(default)]
+    expression: Option<String>,
+    #[serde(default, rename = "userID", alias = "UserID", alias = "user_id")]
+    user_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct StoredHistoryResult {
+    #[serde(default, rename = "response_duration_ms", alias = "durationMS")]
+    duration_ms: i32,
+    #[serde(default, rename = "error_code", alias = "errorCode")]
+    error_code: Option<String>,
+    #[serde(default)]
+    framework: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default, rename = "sdk_language", alias = "sdkLanguage")]
+    sdk_language: String,
+    #[serde(default, rename = "sdk_version", alias = "sdkVersion")]
+    sdk_version: String,
+    #[serde(default, rename = "response_size_bytes", alias = "sizeBytes")]
+    size_bytes: i32,
+}
+
+#[derive(Deserialize, Default)]
+struct StoredHistoryOutput {
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default, rename = "response_duration_ms")]
+    _duration_ms: Option<i64>,
+    #[serde(default, rename = "error_code")]
+    _error_code: Option<String>,
+    #[serde(default)]
+    _framework: Option<String>,
+    #[serde(default, rename = "response_headers")]
+    _response_headers: Option<HashMap<String, Vec<String>>>,
+    #[serde(default, rename = "raw_output")]
+    _raw_output: serde_json::Value,
+    #[serde(default)]
+    _platform: Option<String>,
+    #[serde(default, rename = "sdk_language")]
+    _sdk_language: Option<String>,
+    #[serde(default, rename = "sdk_version")]
+    _sdk_version: Option<String>,
+    #[serde(default, rename = "response_size_bytes")]
+    _size_bytes: Option<i64>,
+    #[serde(default)]
+    _stack: Option<Vec<HashMap<String, serde_json::Value>>>,
+}
+
+#[derive(Deserialize, Default)]
+struct StoredHistorySleep {
+    #[serde(default)]
+    until: String,
+}
+
+#[derive(Deserialize, Default)]
+struct StoredHistoryWaitForEvent {
+    #[serde(default, rename = "event_name", alias = "eventName")]
+    event_name: String,
+    #[serde(default)]
+    expression: Option<String>,
+    #[serde(default)]
+    timeout: String,
+}
+
+#[derive(Deserialize, Default)]
+struct StoredHistoryWaitResult {
+    #[serde(default, rename = "event_id", alias = "eventID")]
+    event_id: Option<String>,
+    #[serde(default)]
+    timeout: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct StoredHistoryInvokeFunction {
+    #[serde(default, rename = "event_id", alias = "eventID")]
+    event_id: String,
+    #[serde(default, rename = "function_id", alias = "functionID")]
+    function_id: String,
+    #[serde(default, rename = "correlation_id", alias = "correlationID")]
+    correlation_id: String,
+    #[serde(default)]
+    timeout: String,
+}
+
+#[derive(Deserialize, Default)]
+struct StoredHistoryInvokeFunctionResult {
+    #[serde(default, rename = "event_id", alias = "eventID")]
+    event_id: Option<String>,
+    #[serde(default, rename = "run_id", alias = "runID")]
+    run_id: Option<String>,
+    #[serde(default)]
+    timeout: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -1425,6 +1661,21 @@ impl FunctionRun {
         load_function_by_id(ctx.data::<SqlitePool>()?, &self.function_id).await
     }
 
+    async fn event(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<Event>> {
+        load_legacy_run_event(ctx.data::<SqlitePool>()?, &self.event_id.0).await
+    }
+
+    async fn events(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<Event>> {
+        load_legacy_run_events(ctx.data::<SqlitePool>()?, &self.id, &self.event_id.0).await
+    }
+
+    async fn batch_created_at(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Option<GraphqlTime>> {
+        load_legacy_batch_created_at(ctx.data::<SqlitePool>()?, &self.id).await
+    }
+
     async fn status(&self) -> Option<FunctionRunStatus> {
         self.status
     }
@@ -1457,6 +1708,218 @@ impl FunctionRun {
 
     async fn output(&self) -> Option<&str> {
         self.output.as_deref()
+    }
+
+    async fn history(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<RunHistoryItem>> {
+        load_legacy_run_history(ctx.data::<SqlitePool>()?, &self.id).await
+    }
+
+    async fn history_item_output(
+        &self,
+        ctx: &Context<'_>,
+        id: GraphqlUlid,
+    ) -> async_graphql::Result<Option<String>> {
+        load_legacy_history_item_output(ctx.data::<SqlitePool>()?, &id.0).await
+    }
+
+    #[graphql(name = "eventID")]
+    async fn event_id(&self) -> ID {
+        ID::from(self.event_id.0.clone())
+    }
+
+    async fn cron(&self) -> Option<&str> {
+        self.cron.as_deref()
+    }
+}
+
+#[Object(name = "RunHistoryItem")]
+impl RunHistoryItem {
+    async fn id(&self) -> GraphqlUlid {
+        self.id.clone()
+    }
+
+    async fn attempt(&self) -> i32 {
+        self.attempt
+    }
+
+    async fn created_at(&self) -> GraphqlTime {
+        self.created_at.clone()
+    }
+
+    async fn function_version(&self) -> i32 {
+        self.function_version
+    }
+
+    #[graphql(name = "groupID")]
+    async fn group_id(&self) -> Option<Uuid> {
+        self.group_id
+    }
+
+    async fn cancel(&self) -> Option<&RunHistoryCancel> {
+        self.cancel.as_ref()
+    }
+
+    async fn result(&self) -> Option<&RunHistoryResult> {
+        self.result.as_ref()
+    }
+
+    async fn sleep(&self) -> Option<&RunHistorySleep> {
+        self.sleep.as_ref()
+    }
+
+    async fn step_name(&self) -> Option<&str> {
+        self.step_name.as_deref()
+    }
+
+    async fn step_type(&self) -> Option<HistoryStepType> {
+        self.step_type
+    }
+
+    #[graphql(name = "type")]
+    async fn history_type(&self) -> &HistoryTypeValue {
+        &self.kind
+    }
+
+    async fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
+    async fn wait_for_event(&self) -> Option<&RunHistoryWaitForEvent> {
+        self.wait_for_event.as_ref()
+    }
+
+    async fn wait_result(&self) -> Option<&RunHistoryWaitResult> {
+        self.wait_result.as_ref()
+    }
+
+    async fn invoke_function(&self) -> Option<&RunHistoryInvokeFunction> {
+        self.invoke_function.as_ref()
+    }
+
+    async fn invoke_function_result(&self) -> Option<&RunHistoryInvokeFunctionResult> {
+        self.invoke_function_result.as_ref()
+    }
+}
+
+#[Object(name = "RunHistoryCancel")]
+impl RunHistoryCancel {
+    #[graphql(name = "eventID")]
+    async fn event_id(&self) -> Option<GraphqlUlid> {
+        self.event_id.clone()
+    }
+
+    async fn expression(&self) -> Option<&str> {
+        self.expression.as_deref()
+    }
+
+    #[graphql(name = "userID")]
+    async fn user_id(&self) -> Option<Uuid> {
+        self.user_id
+    }
+}
+
+#[Object(name = "RunHistoryResult")]
+impl RunHistoryResult {
+    #[graphql(name = "durationMS")]
+    async fn duration_ms(&self) -> i32 {
+        self.duration_ms
+    }
+
+    async fn error_code(&self) -> Option<&str> {
+        self.error_code.as_deref()
+    }
+
+    async fn framework(&self) -> Option<&str> {
+        self.framework.as_deref()
+    }
+
+    async fn platform(&self) -> Option<&str> {
+        self.platform.as_deref()
+    }
+
+    async fn sdk_language(&self) -> &str {
+        &self.sdk_language
+    }
+
+    async fn sdk_version(&self) -> &str {
+        &self.sdk_version
+    }
+
+    async fn size_bytes(&self) -> i32 {
+        self.size_bytes
+    }
+}
+
+#[Object(name = "RunHistorySleep")]
+impl RunHistorySleep {
+    async fn until(&self) -> GraphqlTime {
+        self.until.clone()
+    }
+}
+
+#[Object(name = "RunHistoryWaitForEvent")]
+impl RunHistoryWaitForEvent {
+    async fn event_name(&self) -> &str {
+        &self.event_name
+    }
+
+    async fn expression(&self) -> Option<&str> {
+        self.expression.as_deref()
+    }
+
+    async fn timeout(&self) -> GraphqlTime {
+        self.timeout.clone()
+    }
+}
+
+#[Object(name = "RunHistoryWaitResult")]
+impl RunHistoryWaitResult {
+    #[graphql(name = "eventID")]
+    async fn event_id(&self) -> Option<GraphqlUlid> {
+        self.event_id.clone()
+    }
+
+    async fn timeout(&self) -> bool {
+        self.timeout
+    }
+}
+
+#[Object(name = "RunHistoryInvokeFunction")]
+impl RunHistoryInvokeFunction {
+    #[graphql(name = "eventID")]
+    async fn event_id(&self) -> GraphqlUlid {
+        self.event_id.clone()
+    }
+
+    #[graphql(name = "functionID")]
+    async fn function_id(&self) -> &str {
+        &self.function_id
+    }
+
+    #[graphql(name = "correlationID")]
+    async fn correlation_id(&self) -> &str {
+        &self.correlation_id
+    }
+
+    async fn timeout(&self) -> GraphqlTime {
+        self.timeout.clone()
+    }
+}
+
+#[Object(name = "RunHistoryInvokeFunctionResult")]
+impl RunHistoryInvokeFunctionResult {
+    #[graphql(name = "eventID")]
+    async fn event_id(&self) -> Option<GraphqlUlid> {
+        self.event_id.clone()
+    }
+
+    #[graphql(name = "runID")]
+    async fn run_id(&self) -> Option<GraphqlUlid> {
+        self.run_id.clone()
+    }
+
+    async fn timeout(&self) -> bool {
+        self.timeout
     }
 }
 
@@ -2686,13 +3149,29 @@ struct LegacyRawEvent<'a> {
 
 async fn load_legacy_event(db: &SqlitePool, id: Ulid) -> async_graphql::Result<Event> {
     let row = sqlx::query(
-        "SELECT event_id, event_name, event_data, event_user, event_v, CAST(event_ts AS TEXT) AS event_ts
+        "SELECT CAST(internal_id AS BLOB) AS internal_id,
+                event_id, event_name, CAST(event_data AS TEXT) AS event_data,
+                CAST(event_user AS TEXT) AS event_user, event_v,
+                CAST(event_ts AS TEXT) AS event_ts,
+                CAST(received_at AS TEXT) AS received_at
          FROM events WHERE internal_id = ? LIMIT 1",
     )
     .bind(id.to_bytes().as_slice())
     .fetch_optional(db)
     .await?
     .ok_or_else(|| Error::new("event not found"))?;
+    legacy_event_from_row(row, false, true)
+}
+
+fn legacy_event_from_row(
+    row: SqliteRow,
+    use_received_at: bool,
+    include_root_fields: bool,
+) -> async_graphql::Result<Event> {
+    let id: Vec<u8> = row.try_get("internal_id")?;
+    let id = <[u8; 16]>::try_from(id.as_slice())
+        .map(Ulid::from_bytes)
+        .map_err(|_| Error::new("stored event internal ID is not a ULID"))?;
     let external_id: String = row.try_get("event_id")?;
     let name: String = row.try_get("event_name")?;
     let data_json: String = row.try_get("event_data")?;
@@ -2740,13 +3219,24 @@ async fn load_legacy_event(db: &SqlitePool, id: Ulid) -> async_graphql::Result<E
     .map_err(|error| Error::new(format!("could not serialize raw event: {error}")))?;
     let payload = serde_json::to_string(&data)
         .map_err(|error| Error::new(format!("could not serialize event payload: {error}")))?;
+    let created_at = if use_received_at {
+        let received_at: String = row.try_get("received_at")?;
+        parse_db_time(&received_at)
+            .ok_or_else(|| Error::new("stored event received_at timestamp is invalid"))?
+    } else {
+        time_from_ms(effective_timestamp)?
+    };
     Ok(Event {
         id: GraphqlUlid(id.to_string()),
-        external_id: external_id_ref.map(str::to_owned),
+        external_id: if include_root_fields {
+            external_id_ref.map(str::to_owned)
+        } else {
+            None
+        },
         name,
-        created_at: GraphqlTime(time_from_ms(effective_timestamp)?),
+        created_at: GraphqlTime(created_at),
         payload,
-        raw,
+        raw: include_root_fields.then_some(raw),
     })
 }
 
@@ -2755,7 +3245,8 @@ async fn load_legacy_function_run(
     run_id: Ulid,
 ) -> async_graphql::Result<Option<FunctionRun>> {
     let row = sqlx::query(
-        "SELECT run.run_id, run.function_id, run.run_started_at, finish.status AS finish_status,
+        "SELECT run.run_id, run.function_id, run.event_id, run.run_started_at, run.cron,
+                finish.status AS finish_status,
                 finish.output AS finish_output, finish.created_at AS finish_created_at,
                 run.batch_id
          FROM function_runs run
@@ -2775,7 +3266,8 @@ async fn load_legacy_function_runs(
     let event_id = Ulid::from_string(event_id)
         .map_err(|error| Error::new(format!("invalid event ID: {error}")))?;
     let rows = sqlx::query(
-        "SELECT run.run_id, run.function_id, run.run_started_at, finish.status AS finish_status,
+        "SELECT run.run_id, run.function_id, run.event_id, run.run_started_at, run.cron,
+                finish.status AS finish_status,
                 finish.output AS finish_output, finish.created_at AS finish_created_at,
                 run.batch_id
          FROM function_runs run
@@ -2788,12 +3280,325 @@ async fn load_legacy_function_runs(
     rows.into_iter().map(function_run_from_row).collect()
 }
 
+async fn load_legacy_run_event(
+    db: &SqlitePool,
+    event_id: &str,
+) -> async_graphql::Result<Option<Event>> {
+    let parsed = Ulid::from_string(event_id)
+        .map_err(|error| Error::new(format!("invalid event ID: {error}")))?;
+    let row = sqlx::query(
+        "SELECT CAST(internal_id AS BLOB) AS internal_id,
+                event_id, event_name, CAST(event_data AS TEXT) AS event_data,
+                CAST(event_user AS TEXT) AS event_user, event_v,
+                CAST(event_ts AS TEXT) AS event_ts,
+                CAST(received_at AS TEXT) AS received_at
+         FROM events WHERE internal_id = ? LIMIT 1",
+    )
+    .bind(parsed.to_bytes().as_slice())
+    .fetch_optional(db)
+    .await?;
+    row.map(|row| legacy_event_from_row(row, true, false))
+        .transpose()
+}
+
+async fn load_legacy_run_events(
+    db: &SqlitePool,
+    run_id: &str,
+    fallback_event_id: &str,
+) -> async_graphql::Result<Vec<Event>> {
+    let batch_result = sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT CAST(event_ids AS BLOB) FROM event_batches WHERE run_id = ? LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(db)
+    .await;
+    let batch_event_ids = match batch_result {
+        Ok(Some(event_ids)) => event_ids,
+        // The Go resolver treats any batch lookup error like a missing batch,
+        // and suppresses a fallback event lookup error as an empty list.
+        Ok(None) | Err(_) => {
+            return Ok(load_legacy_run_event(db, fallback_event_id)
+                .await
+                .ok()
+                .flatten()
+                .into_iter()
+                .collect());
+        }
+    };
+    let encoded = String::from_utf8_lossy(&batch_event_ids);
+    // The Go SQLite converter skips malformed IDs when constructing the
+    // domain batch, so keep that behavior here as well.
+    let event_ids: Vec<Ulid> = encoded
+        .split(',')
+        .filter_map(|value| Ulid::from_string(value).ok())
+        .collect();
+
+    // Keep Go's GetEventsByInternalIDs query shape: it asks SQLite for the
+    // full set of event IDs without adding an application-level sort.
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT CAST(internal_id AS BLOB) AS internal_id,
+                event_id, event_name, CAST(event_data AS TEXT) AS event_data,
+                CAST(event_user AS TEXT) AS event_user, event_v,
+                CAST(event_ts AS TEXT) AS event_ts,
+                CAST(received_at AS TEXT) AS received_at
+         FROM events WHERE internal_id IN (",
+    );
+    let mut separated = query.separated(", ");
+    for event_id in &event_ids {
+        separated.push_bind(event_id.to_bytes().to_vec());
+    }
+    separated.push_unseparated(")");
+    let rows = query.build().fetch_all(db).await?;
+    rows.into_iter()
+        .map(|row| legacy_event_from_row(row, true, false))
+        .collect()
+}
+
+async fn load_legacy_batch_created_at(
+    db: &SqlitePool,
+    run_id: &str,
+) -> async_graphql::Result<Option<GraphqlTime>> {
+    let batch_id: Option<String> =
+        sqlx::query_scalar("SELECT id FROM event_batches WHERE run_id = ? LIMIT 1")
+            .bind(run_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(batch_id) = batch_id else {
+        return Ok(None);
+    };
+    let batch_id = Ulid::from_string(&batch_id)
+        .map_err(|error| Error::new(format!("stored event batch ID is invalid: {error}")))?;
+    let timestamp_ms = i64::try_from(batch_id.timestamp_ms())
+        .map_err(|_| Error::new("stored event batch timestamp is out of range"))?;
+    Ok(Some(GraphqlTime(time_from_ms(timestamp_ms)?)))
+}
+
+async fn load_legacy_run_history(
+    db: &SqlitePool,
+    run_id: &str,
+) -> async_graphql::Result<Vec<RunHistoryItem>> {
+    let run_id = Ulid::from_string(run_id)
+        .map_err(|error| Error::new(format!("invalid run ID: {error}")))?;
+    let rows = sqlx::query(
+        "SELECT id, created_at, function_version, group_id, type, attempt,
+                cancel_request, result, sleep, step_name, step_type, url,
+                wait_for_event, wait_result, invoke_function, invoke_function_result
+         FROM history WHERE run_id = ? ORDER BY created_at ASC",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .fetch_all(db)
+    .await?;
+    rows.into_iter().map(run_history_from_row).collect()
+}
+
+async fn load_legacy_history_item_output(
+    db: &SqlitePool,
+    history_id: &str,
+) -> async_graphql::Result<Option<String>> {
+    let history_id = Ulid::from_string(history_id)
+        .map_err(|error| Error::new(format!("invalid history ID: {error}")))?;
+    let row = sqlx::query("SELECT result FROM history WHERE id = ? LIMIT 1")
+        .bind(history_id.to_bytes().as_slice())
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| Error::new("not found"))?;
+    let raw: Option<String> = row.try_get("result")?;
+    let Some(raw) = raw else {
+        return Err(Error::new("not found"));
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        // Go's encoding/json treats a top-level null into the result struct as
+        // a successful no-op, leaving Result.Output at its zero value.
+        return Ok(Some(String::new()));
+    }
+    let Ok(result) = serde_json::from_value::<StoredHistoryOutput>(value) else {
+        return Ok(None);
+    };
+    Ok(Some(result.output.unwrap_or_default()))
+}
+
+fn run_history_from_row(row: SqliteRow) -> async_graphql::Result<RunHistoryItem> {
+    let id: Vec<u8> = row.try_get("id")?;
+    let id = <[u8; 16]>::try_from(id.as_slice())
+        .map(Ulid::from_bytes)
+        .map_err(|_| Error::new("stored history ID is not a ULID"))?;
+    let created_at: String = row.try_get("created_at")?;
+    let created_at = parse_db_time(&created_at)
+        .ok_or_else(|| Error::new("stored history created_at timestamp is invalid"))?;
+    let function_version: i64 = row.try_get("function_version")?;
+    let attempt: i64 = row.try_get("attempt")?;
+    let kind: String = row.try_get("type")?;
+    let kind = history_type_from_str(&kind)?;
+    let group_id: Option<String> = row.try_get("group_id")?;
+    let step_name: Option<String> = row.try_get("step_name")?;
+    let step_type: Option<String> = row.try_get("step_type")?;
+    let url: Option<String> = row.try_get("url")?;
+    let cancel_request: Option<String> = row.try_get("cancel_request")?;
+    let result: Option<String> = row.try_get("result")?;
+    let sleep: Option<String> = row.try_get("sleep")?;
+    let wait_for_event: Option<String> = row.try_get("wait_for_event")?;
+    let wait_result: Option<String> = row.try_get("wait_result")?;
+    let invoke_function: Option<String> = row.try_get("invoke_function")?;
+    let invoke_function_result: Option<String> = row.try_get("invoke_function_result")?;
+    Ok(RunHistoryItem {
+        id: GraphqlUlid(id.to_string()),
+        attempt: i32::try_from(attempt)
+            .map_err(|_| Error::new("stored history attempt is out of range"))?,
+        created_at: GraphqlTime(created_at),
+        function_version: i32::try_from(function_version)
+            .map_err(|_| Error::new("stored function version is out of range"))?,
+        group_id: group_id.and_then(|value| Uuid::parse_str(&value).ok()),
+        kind,
+        cancel: decode_history_cancel(cancel_request.as_deref()),
+        result: decode_history_result(result.as_deref()),
+        sleep: decode_history_sleep(sleep.as_deref()),
+        step_name,
+        step_type: step_type.as_deref().and_then(history_step_type_from_str),
+        url,
+        wait_for_event: decode_history_wait_for_event(wait_for_event.as_deref()),
+        wait_result: decode_history_wait_result(wait_result.as_deref()),
+        invoke_function: decode_history_invoke_function(invoke_function.as_deref()),
+        invoke_function_result: decode_history_invoke_function_result(
+            invoke_function_result.as_deref(),
+        ),
+    })
+}
+
+fn decode_optional_json<T: DeserializeOwned>(raw: Option<&str>) -> Option<T> {
+    let raw = raw?;
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    if value.is_null() {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
+fn decode_history_cancel(raw: Option<&str>) -> Option<RunHistoryCancel> {
+    let value: StoredHistoryCancel = decode_optional_json(raw)?;
+    Some(RunHistoryCancel {
+        event_id: value
+            .event_id
+            .and_then(|event_id| Ulid::from_string(&event_id).ok())
+            .map(|event_id| GraphqlUlid(event_id.to_string())),
+        expression: value.expression,
+        user_id: value
+            .user_id
+            .and_then(|user_id| Uuid::parse_str(&user_id).ok()),
+    })
+}
+
+fn decode_history_result(raw: Option<&str>) -> Option<RunHistoryResult> {
+    let value: StoredHistoryResult = decode_optional_json(raw)?;
+    Some(RunHistoryResult {
+        duration_ms: value.duration_ms,
+        error_code: value.error_code,
+        framework: value.framework,
+        platform: value.platform,
+        sdk_language: value.sdk_language,
+        sdk_version: value.sdk_version,
+        size_bytes: value.size_bytes,
+    })
+}
+
+fn decode_history_sleep(raw: Option<&str>) -> Option<RunHistorySleep> {
+    let value: StoredHistorySleep = decode_optional_json(raw)?;
+    Some(RunHistorySleep {
+        until: GraphqlTime(parse_db_time(&value.until)?),
+    })
+}
+
+fn decode_history_wait_for_event(raw: Option<&str>) -> Option<RunHistoryWaitForEvent> {
+    let value: StoredHistoryWaitForEvent = decode_optional_json(raw)?;
+    Some(RunHistoryWaitForEvent {
+        event_name: value.event_name,
+        expression: value.expression,
+        timeout: GraphqlTime(parse_db_time(&value.timeout)?),
+    })
+}
+
+fn decode_history_wait_result(raw: Option<&str>) -> Option<RunHistoryWaitResult> {
+    let value: StoredHistoryWaitResult = decode_optional_json(raw)?;
+    Some(RunHistoryWaitResult {
+        event_id: value
+            .event_id
+            .and_then(|event_id| Ulid::from_string(&event_id).ok())
+            .map(|event_id| GraphqlUlid(event_id.to_string())),
+        timeout: value.timeout,
+    })
+}
+
+fn decode_history_invoke_function(raw: Option<&str>) -> Option<RunHistoryInvokeFunction> {
+    let value: StoredHistoryInvokeFunction = decode_optional_json(raw)?;
+    Some(RunHistoryInvokeFunction {
+        event_id: GraphqlUlid(Ulid::from_string(&value.event_id).ok()?.to_string()),
+        function_id: value.function_id,
+        correlation_id: value.correlation_id,
+        timeout: GraphqlTime(parse_db_time(&value.timeout)?),
+    })
+}
+
+fn decode_history_invoke_function_result(
+    raw: Option<&str>,
+) -> Option<RunHistoryInvokeFunctionResult> {
+    let value: StoredHistoryInvokeFunctionResult = decode_optional_json(raw)?;
+    Some(RunHistoryInvokeFunctionResult {
+        event_id: value
+            .event_id
+            .and_then(|event_id| Ulid::from_string(&event_id).ok())
+            .map(|event_id| GraphqlUlid(event_id.to_string())),
+        run_id: value
+            .run_id
+            .and_then(|run_id| Ulid::from_string(&run_id).ok())
+            .map(|run_id| GraphqlUlid(run_id.to_string())),
+        timeout: value.timeout,
+    })
+}
+
+fn history_type_from_str(value: &str) -> async_graphql::Result<HistoryTypeValue> {
+    match value {
+        "FunctionCancelled"
+        | "FunctionCompleted"
+        | "FunctionFailed"
+        | "FunctionScheduled"
+        | "FunctionStarted"
+        | "FunctionStatusUpdated"
+        | "None"
+        | "StepCompleted"
+        | "StepErrored"
+        | "StepFailed"
+        | "StepScheduled"
+        | "StepSleeping"
+        | "StepStarted"
+        | "StepWaiting"
+        | "StepInvoking"
+        | "FunctionSkipped" => Ok(HistoryTypeValue(value.to_owned())),
+        _ => Err(Error::new(format!("unsupported history type: {value}"))),
+    }
+}
+
+fn history_step_type_from_str(value: &str) -> Option<HistoryStepType> {
+    match value.to_ascii_lowercase().as_str() {
+        "run" => Some(HistoryStepType::Run),
+        "send" => Some(HistoryStepType::Send),
+        "sleep" => Some(HistoryStepType::Sleep),
+        "wait" => Some(HistoryStepType::Wait),
+        _ => None,
+    }
+}
+
 fn function_run_from_row(row: SqliteRow) -> async_graphql::Result<FunctionRun> {
     let run_bytes: Vec<u8> = row.try_get("run_id")?;
     let run_bytes = <[u8; 16]>::try_from(run_bytes.as_slice())
         .map_err(|_| Error::new("stored function run ID is not a ULID"))?;
     let run_id = Ulid::from_bytes(run_bytes);
     let function_id: String = row.try_get("function_id")?;
+    let event_bytes: Vec<u8> = row.try_get("event_id")?;
+    let event_bytes = <[u8; 16]>::try_from(event_bytes.as_slice())
+        .map_err(|_| Error::new("stored function run event ID is not a ULID"))?;
+    let event_id = Ulid::from_bytes(event_bytes).to_string();
     let started_at: String = row.try_get("run_started_at")?;
     let started_at = parse_db_time(&started_at)
         .ok_or_else(|| Error::new("stored function run start time is invalid"))?;
@@ -2817,14 +3622,17 @@ fn function_run_from_row(row: SqliteRow) -> async_graphql::Result<FunctionRun> {
         })
         .transpose()?
         .map(|id| GraphqlUlid(id.to_string()));
+    let cron: Option<String> = row.try_get("cron")?;
     Ok(FunctionRun {
         id: run_id.to_string(),
         function_id,
+        event_id: GraphqlUlid(event_id),
         started_at: GraphqlTime(started_at),
         finished_at,
         batch_id,
         status,
         output,
+        cron,
     })
 }
 
@@ -4736,14 +5544,103 @@ mod tests {
                     "id",
                     "functionID",
                     "function",
+                    "event",
+                    "events",
                     "status",
                     "waitingFor",
                     "pendingSteps",
                     "startedAt",
                     "finishedAt",
                     "batchID",
+                    "batchCreatedAt",
                     "output",
+                    "history",
+                    "historyItemOutput",
+                    "eventID",
+                    "cron",
                 ][..],
+            ),
+            (
+                "enum",
+                "HistoryType",
+                &[
+                    "FunctionCancelled",
+                    "FunctionCompleted",
+                    "FunctionFailed",
+                    "FunctionScheduled",
+                    "FunctionStarted",
+                    "FunctionStatusUpdated",
+                    "None",
+                    "StepCompleted",
+                    "StepErrored",
+                    "StepFailed",
+                    "StepScheduled",
+                    "StepSleeping",
+                    "StepStarted",
+                    "StepWaiting",
+                ][..],
+            ),
+            (
+                "enum",
+                "HistoryStepType",
+                &["Run", "Send", "Sleep", "Wait"][..],
+            ),
+            (
+                "type",
+                "RunHistoryItem",
+                &[
+                    "attempt",
+                    "cancel",
+                    "createdAt",
+                    "functionVersion",
+                    "groupID",
+                    "id",
+                    "result",
+                    "sleep",
+                    "stepName",
+                    "stepType",
+                    "type",
+                    "url",
+                    "waitForEvent",
+                    "waitResult",
+                    "invokeFunction",
+                    "invokeFunctionResult",
+                ][..],
+            ),
+            (
+                "type",
+                "RunHistoryCancel",
+                &["eventID", "expression", "userID"][..],
+            ),
+            (
+                "type",
+                "RunHistoryResult",
+                &[
+                    "durationMS",
+                    "errorCode",
+                    "framework",
+                    "platform",
+                    "sdkLanguage",
+                    "sdkVersion",
+                    "sizeBytes",
+                ][..],
+            ),
+            ("type", "RunHistorySleep", &["until"][..]),
+            (
+                "type",
+                "RunHistoryWaitForEvent",
+                &["eventName", "expression", "timeout"][..],
+            ),
+            ("type", "RunHistoryWaitResult", &["eventID", "timeout"][..]),
+            (
+                "type",
+                "RunHistoryInvokeFunction",
+                &["eventID", "functionID", "correlationID", "timeout"][..],
+            ),
+            (
+                "type",
+                "RunHistoryInvokeFunctionResult",
+                &["eventID", "timeout", "runID"][..],
             ),
             (
                 "type",
