@@ -892,6 +892,13 @@ mod tests {
                         "length(operation_payload) BETWEEN 1 AND 4194304",
                         "length(operation_payload) BETWEEN 1 AND 180355072",
                     )
+                } else if name == "history" {
+                    // Native migration 24 appends nullable idempotency and tenant
+                    // columns. Existing legacy history rows remain unchanged.
+                    sql.replace(
+                        "step_type VARCHAR)",
+                        "step_type VARCHAR, operation_key TEXT, account_id TEXT, workspace_id TEXT)",
+                    )
                 } else {
                     sql
                 };
