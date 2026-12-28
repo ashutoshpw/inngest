@@ -2279,6 +2279,286 @@ async fn graphql_rejects_oversized_and_non_json_post_bodies() {
     state.close().await;
 }
 
+#[tokio::test]
+async fn app_delete_mutations_match_soft_delete_and_name_lookup_contract() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-delete-app.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    let first = "00000000-0000-4000-8000-000000000101";
+    let second = "00000000-0000-4000-8000-000000000102";
+    let archived = "00000000-0000-4000-8000-000000000103";
+    let by_id = "00000000-0000-4000-8000-000000000104";
+    sqlx::query(
+        "INSERT INTO apps (id, name, sdk_language, sdk_version, framework, metadata, status,
+                           error, checksum, url, method, app_version)
+         VALUES (?, 'delete-target', 'js', 'v3.0.0', 'test', '{}', 'connected', NULL,
+                 'delete-first', 'http://localhost:3001/api/inngest', 'serve', NULL),
+                (?, 'other-active', 'js', 'v3.0.0', 'test', '{}', 'connected', NULL,
+                 'delete-second', 'http://localhost:3002/api/inngest', 'serve', NULL),
+                (?, 'already-archived', 'js', 'v3.0.0', 'test', '{}', 'connected', NULL,
+                 'delete-archived', 'http://localhost:3003/api/inngest', 'serve', NULL),
+                (?, 'delete-by-id', 'js', 'v3.0.0', 'test', '{}', 'connected', NULL,
+                 'delete-by-id', 'http://localhost:3004/api/inngest', 'serve', NULL)",
+    )
+    .bind(first)
+    .bind(second)
+    .bind(archived)
+    .bind(by_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE apps SET archived_at = '2030-01-01T00:00:00Z' WHERE id = ?")
+        .bind(archived)
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+
+    let router = state.router();
+    let delete_by_id = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation DeleteApp($id: String!) { deleteApp(id: $id) }",
+                "variables":{"id":by_id}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(delete_by_id).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["deleteApp"], by_id);
+
+    let missing_id = "00000000-0000-4000-8000-000000000105";
+    let delete_missing = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation DeleteApp($id: String!) { deleteApp(id: $id) }",
+                "variables":{"id":missing_id}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(delete_missing).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["deleteApp"], missing_id);
+
+    let delete_by_name = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation DeleteAppByName($name: String!) { deleteAppByName(name: $name) }",
+                "variables":{"name":"delete-target"}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(delete_by_name).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["deleteAppByName"], true);
+
+    let delete_absent_name = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation DeleteAppByName($name: String!) { deleteAppByName(name: $name) }",
+                "variables":{"name":"not-present"}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(delete_absent_name).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["deleteAppByName"], false);
+
+    let delete_archived_name = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation DeleteAppByName($name: String!) { deleteAppByName(name: $name) }",
+                "variables":{"name":"already-archived"}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(delete_archived_name).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["deleteAppByName"], false);
+
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    let archived_at: Option<String> =
+        sqlx::query_scalar("SELECT archived_at FROM apps WHERE id = ?")
+            .bind(first)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(
+        archived_at.is_some(),
+        "first active name match was not deleted"
+    );
+    let second_archived_at: Option<String> =
+        sqlx::query_scalar("SELECT archived_at FROM apps WHERE id = ?")
+            .bind(second)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(second_archived_at.is_none(), "unrelated app was deleted");
+    let existing_archived_at: Option<String> =
+        sqlx::query_scalar("SELECT archived_at FROM apps WHERE id = ?")
+            .bind(archived)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        existing_archived_at.as_deref(),
+        Some("2030-01-01T00:00:00Z")
+    );
+    let deleted_by_id: Option<String> =
+        sqlx::query_scalar("SELECT archived_at FROM apps WHERE id = ?")
+            .bind(by_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(deleted_by_id.is_some());
+    state.close().await;
+}
+
+#[tokio::test]
+async fn app_update_mutation_matches_url_only_returning_contract() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-update-app.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO apps (id, name, sdk_language, sdk_version, framework, metadata, status,
+                           error, checksum, url, method, app_version)
+         VALUES (?, 'update-target', 'js', 'v3.0.0', 'test', '{}', 'connected', NULL,
+                 'update-checksum', 'http://localhost:3001/api/inngest', 'serve', NULL)",
+    )
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+
+    let router = state.router();
+    let updated = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation UpdateApp($input: UpdateAppInput!) { updateApp(input: $input) { id name } }",
+                "variables":{"input":{"id":APP_ID,"url":"relative/path"}}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(updated).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["updateApp"]["id"], APP_ID);
+    assert_eq!(body["data"]["updateApp"]["name"], "update-target");
+
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    let stored_url: String = sqlx::query_scalar("SELECT url FROM apps WHERE id = ?")
+        .bind(APP_ID)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_url, "relative/path",
+        "updateApp must not normalize URLs"
+    );
+    db.close().await;
+
+    let absent = router
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query":"mutation UpdateApp($input: UpdateAppInput!) { updateApp(input: $input) { id } }",
+                "variables":{"input":{"id":"00000000-0000-4000-8000-000000000099","url":"http://new.example"}}
+            }),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(absent).await;
+    assert!(body.get("errors").is_some(), "{body}");
+    assert!(body["data"]["updateApp"].is_null());
+    state.close().await;
+}
+
 fn request(method: &str, uri: &str, auth: Option<&str>, body: Value) -> Request<Body> {
     let mut request = Request::builder()
         .method(method)

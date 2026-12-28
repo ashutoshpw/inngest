@@ -1,8 +1,8 @@
 //! The first slice of Go's `pkg/coreapi` GraphQL API: app and function reads.
 use async_graphql::{
-    Context, ContextSelectionSet, EmptyMutation, EmptySubscription, Enum, Error, ID, InputObject,
-    InputValueError, InputValueResult, Object, OutputType, Positioned, Request, Scalar, ScalarType,
-    Schema, ServerResult, Union, Value,
+    Context, ContextSelectionSet, EmptySubscription, Enum, Error, ID, InputObject, InputValueError,
+    InputValueResult, Object, OutputType, Positioned, Request, Scalar, ScalarType, Schema,
+    ServerResult, Union, Value,
     http::{GraphQLPlaygroundConfig, parse_query_string, playground_source},
 };
 use axum::{
@@ -36,10 +36,10 @@ const MAX_REQUEST_BYTES: usize = 1_048_576;
 const MAX_EVENTS: i32 = 51;
 const DEFAULT_EVENT_PAGE_SIZE: i32 = 40;
 
-pub(crate) type GraphSchema = Schema<QueryRoot, EmptyMutation, EmptySubscription>;
+pub(crate) type GraphSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
 pub(crate) fn schema(db: SqlitePool) -> GraphSchema {
-    Schema::build(QueryRoot, EmptyMutation, EmptySubscription)
+    Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(db)
         .limit_depth(MAX_QUERY_DEPTH)
         .limit_complexity(MAX_QUERY_COMPLEXITY)
@@ -111,6 +111,65 @@ pub(crate) async fn playground() -> Html<String> {
 }
 
 pub(crate) struct QueryRoot;
+
+pub(crate) struct MutationRoot;
+
+#[Object(name = "Mutation")]
+impl MutationRoot {
+    #[graphql(name = "updateApp")]
+    async fn update_app(
+        &self,
+        ctx: &Context<'_>,
+        input: UpdateAppInput,
+    ) -> async_graphql::Result<App> {
+        let id = Uuid::parse_str(&input.id).map_err(|error| Error::new(error.to_string()))?;
+        let row = sqlx::query("UPDATE apps SET url = ? WHERE id = ? RETURNING id, name")
+            .bind(input.url)
+            .bind(id.to_string())
+            .fetch_one(ctx.data::<SqlitePool>()?)
+            .await?;
+        app_from_row(row)
+    }
+
+    #[graphql(name = "deleteApp")]
+    async fn delete_app(&self, ctx: &Context<'_>, id: String) -> async_graphql::Result<String> {
+        let parsed = Uuid::parse_str(&id).map_err(|error| Error::new(error.to_string()))?;
+        sqlx::query("UPDATE apps SET archived_at = datetime('now') WHERE id = ?")
+            .bind(parsed.to_string())
+            .execute(ctx.data::<SqlitePool>()?)
+            .await?;
+        Ok(id)
+    }
+
+    #[graphql(name = "deleteAppByName")]
+    async fn delete_app_by_name(
+        &self,
+        ctx: &Context<'_>,
+        name: String,
+    ) -> async_graphql::Result<bool> {
+        let db = ctx.data::<SqlitePool>()?;
+        let app_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM apps WHERE archived_at IS NULL AND name = ? ORDER BY id ASC LIMIT 1",
+        )
+        .bind(name)
+        .fetch_optional(db)
+        .await?;
+        let Some(app_id) = app_id else {
+            return Ok(false);
+        };
+        sqlx::query("UPDATE apps SET archived_at = datetime('now') WHERE id = ?")
+            .bind(app_id)
+            .execute(db)
+            .await?;
+        Ok(true)
+    }
+}
+
+#[derive(InputObject)]
+struct UpdateAppInput {
+    id: String,
+    url: String,
+}
 
 #[Object(name = "Query")]
 impl QueryRoot {
