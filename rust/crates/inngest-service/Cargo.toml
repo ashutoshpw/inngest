@@ -13,10 +13,11 @@ path = "src/main.rs"
 [dependencies]
 sdk-transport = { path = "../sdk-transport" }
 native-step-state = { path = "../native-step-state" }
-axum = "=0.8.9"
+axum = { version = "=0.8.9", features = ["ws"] }
 async-graphql = { version = "=7.2.1", default-features = false, features = ["playground", "uuid"] }
 futures-util = "=0.3.34"
 base64 = "=0.22.1"
+jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws_lc_rs"] }
 clap = { version = "=4.6.7", features = ["derive"] }
 # parser_pratt: the default ANTLR parser overflows a worker stack on a few
 # levels of nesting.
@@ -28,13 +29,14 @@ getrandom = "=0.4.3"
 redis = { version = "=1.8.0", default-features = false, features = ["script", "tls-rustls-insecure", "tokio-comp", "tokio-rustls-comp"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_jcs = "=0.2.0"
 serde_stacker = "=0.1.14"
 serde_yaml = "=0.9.34"
 sha2 = "=0.10.9"
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "sqlite"] }
 subtle = "=2.6.1"
 tower-http = { version = "=0.6.11", features = ["cors"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 ulid = "1"
 semver = "1"
@@ -47,6 +49,13 @@ percent-encoding = "2.3"
 unicode-general-category = "1.1.0"
 multer = "3"
 unidecode = "0.3"
+prost = "=0.14.4"
+tonic = { version = "=0.14.6", features = ["transport"] }
+tonic-prost = "=0.14.6"
+tokio-stream = { version = "=0.1.19", features = ["net"] }
+
+[build-dependencies]
+tonic-prost-build = "=0.14.6"
 
 [dev-dependencies]
 hmac = "=0.12.1"

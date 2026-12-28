@@ -22,11 +22,12 @@ use sdk_transport::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Acquire, Connection, Row, SqlitePool};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 const HTTP_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
 const CONNECT_BUDGET: Duration = Duration::from_secs(15);
+const CONNECT_UNAVAILABLE_RETRY_MS: i64 = 2_000;
 const GO_HTTP_DRIVER_ENV: &str = "";
 const RUN_INTEGRITY_BLOCK: &str = "direct_queue_integrity_failure";
 const CLAIM_CHECK_BUDGET: Duration = Duration::from_millis(250);
@@ -54,6 +55,17 @@ pub enum DirectRunFailure {
     Transport(String),
 }
 
+enum DirectSdkCallError {
+    Transport(sdk_transport::sdk_http::SdkHttpError),
+    Connect(crate::connect_api::ConnectDispatchError),
+}
+
+impl From<sdk_transport::sdk_http::SdkHttpError> for DirectSdkCallError {
+    fn from(error: sdk_transport::sdk_http::SdkHttpError) -> Self {
+        Self::Transport(error)
+    }
+}
+
 /// A completed request's next owner. The queue callback may acknowledge
 /// `Continued` and `NoRequest`; it must hand terminal outcomes to its
 /// finalizer before acknowledging the queue item.
@@ -78,6 +90,7 @@ pub struct DirectRequestAdapter<C> {
     address_policy: AddressPolicy,
     signing_key: Vec<u8>,
     run_limits: crate::run_limits::SharedRunLimitOverrides,
+    connect_dispatcher: Option<Arc<dyn crate::connect_api::ConnectDispatcher>>,
 }
 
 impl<C> DirectRequestAdapter<C>
@@ -96,6 +109,7 @@ where
             address_policy,
             signing_key: signing_key.to_vec(),
             run_limits: std::sync::Arc::new(crate::run_limits::RunLimitOverrides::default()),
+            connect_dispatcher: None,
         }
     }
 
@@ -104,6 +118,14 @@ where
         run_limits: crate::run_limits::SharedRunLimitOverrides,
     ) -> Self {
         self.run_limits = run_limits;
+        self
+    }
+
+    pub(crate) fn with_connect_dispatcher(
+        mut self,
+        connect_dispatcher: Arc<dyn crate::connect_api::ConnectDispatcher>,
+    ) -> Self {
+        self.connect_dispatcher = Some(connect_dispatcher);
         self
     }
 
@@ -362,7 +384,92 @@ where
         };
         let execution_started_at_ms = now_ms();
         let response_future = async {
-            if run.metadata.request_version == -1 {
+            if is_connect_step_uri(&source.function().step_uri) {
+                let dispatcher = self
+                    .connect_dispatcher
+                    .as_ref()
+                    .ok_or(sdk_transport::sdk_http::SdkHttpError::RequestFailed)?;
+                let app_name = sqlx::query_scalar::<_, String>(
+                    "SELECT name FROM apps WHERE id = ? AND archived_at IS NULL",
+                )
+                .bind(&source.identity().app_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| sdk_transport::sdk_http::SdkHttpError::RequestFailed)?
+                .ok_or(sdk_transport::sdk_http::SdkHttpError::RequestFailed)?;
+                let request_payload = if run.metadata.request_version == -1 {
+                    let first_event = &events[0];
+                    sdk_transport::sdk_request::initial_request_body(InitialRequest {
+                        account_id: &source.identity().account_id,
+                        function_id: &source.identity().function_id,
+                        run_id: &source.identity().run_id,
+                        environment: GO_HTTP_DRIVER_ENV,
+                        step_id: &source.function().step_id,
+                        attempt,
+                        max_attempts: configured_attempts,
+                        queue_item_id: &queue_item_id,
+                        job_id: Some(&info.job_id),
+                        request_id: Some(&request_id),
+                        generation_id: Some(generation),
+                        event_json: first_event,
+                        later_events_json: &events[1..],
+                    })
+                } else {
+                    let (steps, state_size) = replay_state
+                        .as_ref()
+                        .expect("replay state was prepared for a replay request");
+                    sdk_transport::sdk_request::replay_request_body(ReplayRequest {
+                        account_id: &source.identity().account_id,
+                        function_id: &source.identity().function_id,
+                        run_id: &source.identity().run_id,
+                        environment: GO_HTTP_DRIVER_ENV,
+                        step_id: &source.function().step_id,
+                        max_attempts: configured_attempts,
+                        queue_item_id: &queue_item_id,
+                        job_id: Some(&info.job_id),
+                        request_id: Some(&request_id),
+                        generation_id: Some(generation),
+                        events_json: &events,
+                        steps_json: steps,
+                        stack: &run.metadata.stack,
+                        stack_index: run.stack_index,
+                        attempt,
+                        request_version: run.metadata.request_version,
+                        disable_immediate_execution: run.metadata.force_step_plan,
+                        state_size: *state_size,
+                        defers: &BTreeMap::new(),
+                    })
+                }
+                .map_err(|_| sdk_transport::sdk_http::SdkHttpError::InvalidRequest)?;
+                let parse_uuid = |value: &str| {
+                    uuid::Uuid::parse_str(value)
+                        .map_err(|_| sdk_transport::sdk_http::SdkHttpError::InvalidRequest)
+                };
+                dispatcher
+                    .dispatch(crate::connect_api::ConnectDispatchRequest {
+                        account_id: parse_uuid(&source.identity().account_id)?,
+                        env_id: parse_uuid(&source.identity().env_id)?,
+                        app_id: parse_uuid(&source.identity().app_id)?,
+                        app_name,
+                        function_id: parse_uuid(&source.identity().function_id)?,
+                        function_slug: source.function().slug.clone(),
+                        step_id: (!edge_step_id.is_empty()).then(|| edge_step_id.to_owned()),
+                        run_id: source.identity().run_id.clone(),
+                        lease_id: lease_id.clone(),
+                        job_id: info.job_id.clone(),
+                        request_id: request_id.clone(),
+                        request_payload,
+                        // Go's Connect flush endpoint always unmarshals this
+                        // field as a JSON propagation map. An absent context
+                        // is therefore an empty object, not an empty byte
+                        // string (which Go rejects with HTTP 400).
+                        system_trace_ctx: b"{}".to_vec(),
+                        user_trace_ctx: trace_carrier.as_bytes().to_vec(),
+                        deadline: Instant::now() + HTTP_BUDGET,
+                    })
+                    .await
+                    .map_err(DirectSdkCallError::Connect)
+            } else if run.metadata.request_version == -1 {
                 let first_event = &events[0];
                 client
                     .execute_initial(
@@ -390,6 +497,7 @@ where
                         std::future::pending::<()>(),
                     )
                     .await
+                    .map_err(DirectSdkCallError::Transport)
             } else {
                 let (steps, state_size) = replay_state
                     .as_ref()
@@ -426,6 +534,7 @@ where
                         std::future::pending::<()>(),
                     )
                     .await
+                    .map_err(DirectSdkCallError::Transport)
             }
         };
         let response = tokio::select! {
@@ -449,6 +558,25 @@ where
             return Ok(DirectRunOutcome::NoRequest);
         }
 
+        let response = match response {
+            Ok(response) => Ok(response),
+            Err(DirectSdkCallError::Connect(
+                crate::connect_api::ConnectDispatchError::Unavailable,
+            )) => {
+                crate::run_trace::mark_run_queued(&self.pool, &trace_identity)
+                    .await
+                    .map_err(|error| {
+                        retry_always(format!(
+                            "could not return Connect run to queued status: {error}"
+                        ))
+                    })?;
+                let mut retry = retry_always("no available Connect worker");
+                retry.retry_at_ms = Some(now_ms().saturating_add(CONNECT_UNAVAILABLE_RETRY_MS));
+                return Err(retry);
+            }
+            Err(DirectSdkCallError::Connect(error)) => Err(connect_dispatch_http_error(error)),
+            Err(DirectSdkCallError::Transport(error)) => Err(error),
+        };
         let response = match response {
             Ok(response) => response,
             Err(sdk_transport::sdk_http::SdkHttpError::ResponseTooLarge) => {
@@ -1503,7 +1631,7 @@ where
             || item.env_id != identity.env_id
             || account_id != identity.account_id
             || workspace_id != identity.env_id
-            || !source.function().is_admissible()
+            || !source.function().is_admissible_direct()
         {
             return Err(invariant(
                 "queue item does not match retained function config",
@@ -2205,6 +2333,34 @@ fn output_too_large_message() -> String {
 
 fn invariant(message: impl Into<String>) -> RunError {
     RunError::new(Retry::Never, message)
+}
+
+fn is_connect_step_uri(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    url.scheme() == "ws"
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("connect"))
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.path(), "" | "/")
+}
+
+fn connect_dispatch_http_error(
+    error: crate::connect_api::ConnectDispatchError,
+) -> sdk_transport::sdk_http::SdkHttpError {
+    use crate::connect_api::ConnectDispatchError;
+    use sdk_transport::sdk_http::SdkHttpError;
+
+    match error {
+        ConnectDispatchError::Unavailable => SdkHttpError::RequestFailed,
+        ConnectDispatchError::DeadlineExceeded => SdkHttpError::DeadlineExceeded,
+        ConnectDispatchError::Protocol => SdkHttpError::InvalidStreamResponse,
+        ConnectDispatchError::ResponseTooLarge => SdkHttpError::ResponseTooLarge,
+    }
 }
 
 fn retry_always(message: impl Into<String>) -> RunError {

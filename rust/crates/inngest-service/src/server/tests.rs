@@ -125,6 +125,23 @@ async fn unknown_paths_and_methods() {
 }
 
 #[tokio::test]
+async fn connect_routes_fail_closed_until_dependencies_are_injected() {
+    let server = Server::start(ServerKind::Cloud, SIGNING_KEY, &[]).await;
+    let bearer = format!("Bearer {SIGNING_KEY}");
+    let (status, _, body) = server
+        .call(
+            Method::POST,
+            "/v0/connect/start",
+            &[("authorization", bearer.as_str())],
+            "",
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert!(body.contains("Connect API dependencies are not configured"));
+    server.state.close().await;
+}
+
+#[tokio::test]
 async fn cors_mirrors_the_origin_and_answers_preflights() {
     let server = Server::start(ServerKind::Cloud, SIGNING_KEY, &["key"]).await;
     let origin = ("origin", "https://app.example.com");

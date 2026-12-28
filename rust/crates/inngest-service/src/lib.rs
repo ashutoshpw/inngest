@@ -3,8 +3,11 @@ mod batch;
 mod checkpoint_api;
 pub mod cli;
 mod config;
+pub mod connect_api;
+pub mod connect_gateway;
 mod cron;
 mod debounce;
+pub mod debug_api;
 pub(crate) mod direct_admission;
 pub(crate) mod direct_fn_concurrency;
 mod direct_signal;
@@ -85,6 +88,7 @@ pub struct AppState {
     event_keys: Arc<Vec<String>>,
     run_limits: run_limits::SharedRunLimitOverrides,
     function_pauses: flow::FunctionPauses,
+    connect_api: Option<connect_api::ConnectApi>,
     graphql: graphql::GraphSchema,
 }
 
@@ -142,6 +146,7 @@ async fn initialize_resources(
         event_keys: Arc::new(config.event_keys.clone()),
         run_limits: Arc::new(run_limits::RunLimitOverrides::default()),
         function_pauses: flow::FunctionPauses::default(),
+        connect_api: None,
         graphql: graphql::schema(pool.clone()),
     })
 }
@@ -167,6 +172,7 @@ pub struct ServiceSession {
     lease_renewal: Option<tokio::task::JoinHandle<()>>,
     lease_stop: Option<tokio::sync::watch::Sender<bool>>,
     role_lease: Option<lifecycle::SessionLease>,
+    connect_dispatcher: Option<Arc<dyn connect_api::ConnectDispatcher>>,
     retry_backoff_divisor: u32,
     tick_interval: std::time::Duration,
     retry_interval: Option<std::time::Duration>,
@@ -175,6 +181,14 @@ pub struct ServiceSession {
 }
 
 impl AppState {
+    /// Attach the optional Connect worker API dependencies before serving.
+    /// Endpoints stay absent unless a caller provides an authenticator and a
+    /// real gateway registry, so Start cannot return an unusable gateway URL.
+    pub fn with_connect_api(mut self, api: connect_api::ConnectApi) -> Self {
+        self.connect_api = Some(api);
+        self
+    }
+
     pub async fn open(config: &Config) -> Result<Self, String> {
         Self::open_with_shutdown(config, std::future::pending())
             .await
@@ -252,6 +266,23 @@ impl AppState {
             return self.server_kind == ServerKind::Dev;
         }
         auth::authorized(headers, self.signing_key.as_str())
+    }
+}
+
+impl ServiceSession {
+    /// Installs the Connect HTTP dependencies after initialization and before
+    /// serving. The dev gateway owns readiness and only exposes a usable
+    /// endpoint after its WebSocket listener has completed the self-check.
+    pub fn install_connect_api(&mut self, api: connect_api::ConnectApi) -> Result<(), String> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| "initialize the service before installing Connect".to_owned())?;
+        if state.server_kind != ServerKind::Dev {
+            return Err("the local Connect gateway is available only in dev mode".to_owned());
+        }
+        state.connect_api = Some(api);
+        Ok(())
     }
 }
 
@@ -440,13 +471,23 @@ async fn accept_event(
     let reply = match body {
         Ok(body) => {
             let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-            intake::receive(
-                &state.db,
-                header(intake::EVENT_ID_SEED_HEADER),
-                header("content-type").unwrap_or_default(),
-                &body,
-            )
-            .await
+            if state.direct_keyspace.is_some() {
+                intake::receive_direct(
+                    &state.db,
+                    header(intake::EVENT_ID_SEED_HEADER),
+                    header("content-type").unwrap_or_default(),
+                    &body,
+                )
+                .await
+            } else {
+                intake::receive(
+                    &state.db,
+                    header(intake::EVENT_ID_SEED_HEADER),
+                    header("content-type").unwrap_or_default(),
+                    &body,
+                )
+                .await
+            }
         }
         Err(rejection) => {
             if rejection.into_response().status() == StatusCode::PAYLOAD_TOO_LARGE {

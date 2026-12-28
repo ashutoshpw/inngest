@@ -1,6 +1,8 @@
 use inngest_service::{
     ServiceSession, ShutdownContext,
     cli::{self, CliInvocation},
+    connect_gateway::{DevConnectGateway, DevConnectGatewayOptions},
+    debug_api::DebugApi,
 };
 use sdk_transport::sdk_http::AddressPolicy;
 use std::{
@@ -119,13 +121,96 @@ async fn run(
     session.set_queue_workers(invocation.queue_workers);
     session.set_tick_millis(invocation.tick_millis);
     session.set_retry_interval_seconds(invocation.retry_interval_seconds);
-    session.start_worker(config, policy)?;
     let listener = tokio::select! {
         biased;
         result = &mut shutdown => { result?; return Ok(()); }
         result = TcpListener::bind(config.listen_addr) =>
             result.map_err(|_| "could not bind configured HTTP listener".to_owned())?,
     };
+    let (gateway, app_semaphore_reader) =
+        match DevConnectGatewayOptions::from_env(config.server_kind)? {
+            Some(options) => {
+                let api_addr = listener
+                    .local_addr()
+                    .map_err(|_| "could not inspect HTTP listener for Connect sync".to_owned())?;
+                let gateway =
+                    DevConnectGateway::bind(options, local_api_base_url(api_addr)).await?;
+                let app_semaphore_reader = gateway.app_semaphore_reader();
+                let api = gateway.connect_api(&config.signing_key, &config.valkey)?;
+                session.install_connect_api(api)?;
+                if invocation.direct_worker {
+                    session.install_connect_gateway(&gateway)?;
+                }
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let gateway_context = context.clone();
+                let task = tokio::spawn(async move {
+                    let shutdown_context = gateway_context.clone();
+                    let result = gateway
+                        .serve(
+                            async move { shutdown_context.cancelled().await },
+                            started_tx,
+                        )
+                        .await;
+                    if result.is_err() {
+                        gateway_context.begin_stop();
+                    }
+                    result
+                });
+                let address = tokio::select! {
+                    biased;
+                    result = started_rx => result
+                        .map_err(|_| "Connect gateway failed before readiness".to_owned())?,
+                    result = &mut shutdown => {
+                        context.begin_stop();
+                        result?;
+                        let _ = task.await;
+                        return Ok(());
+                    }
+                };
+                eprintln!("inngest-service Connect gateway ready on {address}");
+                (Some(task), Some(app_semaphore_reader))
+            }
+            None => (None, None),
+        };
+    let debug_api_task = match DebugApi::from_env(config.server_kind, app_semaphore_reader)? {
+        Some(debug_api) => {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let debug_context = context.clone();
+            let task = tokio::spawn(async move {
+                let shutdown_context = debug_context.clone();
+                let result = debug_api
+                    .serve(
+                        async move { shutdown_context.cancelled().await },
+                        started_tx,
+                    )
+                    .await;
+                if result.is_err() {
+                    debug_context.begin_stop();
+                }
+                result
+            });
+            let address = tokio::select! {
+                biased;
+                result = started_rx => result
+                    .map_err(|_| "debug gRPC server failed before readiness".to_owned())?,
+                result = &mut shutdown => {
+                    context.begin_stop();
+                    result?;
+                    let _ = task.await;
+                    if let Some(task) = gateway {
+                        let _ = task.await;
+                    }
+                    return Ok(());
+                }
+            };
+            eprintln!("inngest-service debug gRPC ready on {address}");
+            Some(task)
+        }
+        None => None,
+    };
+    // Install the Connect response store and start the gateway before the
+    // direct queue consumer can claim a Connect function's first SDK request.
+    session.start_worker(config, policy)?;
     eprintln!("inngest-service listening on {}", config.listen_addr);
     session.start_polling(config, invocation.polling.clone());
     let (signal_tx, mut signal_rx) = tokio::sync::oneshot::channel();
@@ -135,9 +220,44 @@ async fn run(
         })
         .await;
     if let Ok(Err(error)) = signal_rx.try_recv() {
+        context.begin_stop();
+        if let Some(task) = debug_api_task {
+            let _ = task.await;
+        }
+        if let Some(task) = gateway {
+            let _ = task.await;
+        }
         return Err(error);
     }
-    serving.map_err(|error| format!("HTTP service stopped with an error: {error}"))
+    context.begin_stop();
+    let debug_api_result = match debug_api_task {
+        Some(task) => task
+            .await
+            .map_err(|_| "debug gRPC task stopped unexpectedly".to_owned())?,
+        None => Ok(()),
+    };
+    let gateway_result = match gateway {
+        Some(task) => task
+            .await
+            .map_err(|_| "Connect gateway task stopped unexpectedly".to_owned())?
+            .map_err(|_| "Connect gateway stopped with an error".to_owned()),
+        None => Ok(()),
+    };
+    serving.map_err(|error| format!("HTTP service stopped with an error: {error}"))?;
+    debug_api_result?;
+    gateway_result
+}
+
+fn local_api_base_url(address: std::net::SocketAddr) -> String {
+    let ip = if address.ip().is_unspecified() {
+        match address.ip() {
+            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        }
+    } else {
+        address.ip()
+    };
+    format!("http://{}", std::net::SocketAddr::new(ip, address.port()))
 }
 
 fn validate_startup(invocation: &CliInvocation) -> Result<(), String> {

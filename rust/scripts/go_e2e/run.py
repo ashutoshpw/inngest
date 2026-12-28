@@ -221,7 +221,7 @@ def parse_events(raw: str, test: str) -> tuple[str, str | None, float | None]:
 
 
 def run_test(containers: Containers, out: pathlib.Path, test: str, timeout: int,
-             direct_worker: bool) -> tuple[str, float]:
+             direct_worker: bool, debug_api: bool) -> tuple[str, float]:
     logs, bin_dir = out / "logs", out / "bin"
     data = out / "data" / test
     data.mkdir(parents=True)
@@ -237,8 +237,11 @@ def run_test(containers: Containers, out: pathlib.Path, test: str, timeout: int,
         server_args = list(SERVER_ARGS)
         if direct_worker:
             server_args.append("--direct-worker")
+        server_env = dict(SERVER_ENV)
+        if debug_api:
+            server_env["DEBUG"] = "1"
         server = containers.create(
-            "server", *network, *user_args(), *env_args(SERVER_ENV),
+            "server", *network, *user_args(), *env_args(server_env),
             "-v", f"{bin_dir / 'inngest'}:/usr/local/bin/inngest:ro", "-v", f"{data}:/data",
             GO_IMAGE, "/usr/local/bin/inngest", *server_args)
         docker("start", server)
@@ -338,6 +341,8 @@ def main() -> int:
     ap.add_argument("--binary", type=pathlib.Path, help="server binary to use instead of building one")
     ap.add_argument("--direct-worker", action="store_true",
                     help="start each Rust dev server with the opt-in native worker")
+    ap.add_argument("--debug-api", action="store_true",
+                    help="start the dev-only gRPC debug API on the isolated Rust test server")
     ap.add_argument("--out", type=pathlib.Path,
                     help="new or empty results directory (default: rust/target/go_e2e/<time>-<pid>)")
     ap.add_argument("--timeout", type=positive, default=300, help="seconds per test (default: 300)")
@@ -372,7 +377,9 @@ def main() -> int:
         with (out / "results.tsv").open("w") as tsv:
             tsv.write("file\ttest\tstatus\tseconds\n")
             for number, (file, test) in enumerate(tests, 1):
-                status, seconds = run_test(containers, out, test, args.timeout, args.direct_worker)
+                status, seconds = run_test(
+                    containers, out, test, args.timeout, args.direct_worker, args.debug_api
+                )
                 tsv.write(f"{file}\t{test}\t{status}\t{seconds:.2f}\n")
                 tsv.flush()
                 print(f"[{number}/{len(tests)}] {status:7} {seconds:7.2f}s {file} {test}", flush=True)

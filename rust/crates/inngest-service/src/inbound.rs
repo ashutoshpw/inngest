@@ -175,6 +175,7 @@ pub(crate) fn invocation(
         .map_err(|_| error(400, "Unable to read post data request"))?;
     let event =
         decode_raw(raw.get()).map_err(|_| error(400, "Unable to read post data request"))?;
+    let timestamp_was_defaulted = event.timestamp_ms == 0;
     let timestamp_ms = if event.timestamp_ms == 0 {
         now_ms
     } else {
@@ -218,6 +219,7 @@ pub(crate) fn invocation(
         user,
         version: Some(event.version).filter(|version| !version.is_empty()),
         timestamp_ms,
+        timestamp_was_defaulted,
         sessions,
     })
 }
@@ -339,6 +341,7 @@ pub(crate) fn normalize(event: Decoded) -> Result<EventInput, IntakeError> {
             format!("event name is reserved for internal use: {}", event.name),
         ));
     }
+    let timestamp_was_defaulted = event.timestamp_ms == 0;
     let mut data = event.data.unwrap_or_default();
     data.remove("_inngest");
     let mut data = Value::Object(data);
@@ -371,6 +374,7 @@ pub(crate) fn normalize(event: Decoded) -> Result<EventInput, IntakeError> {
         user,
         version: Some(event.version).filter(|version| !version.is_empty()),
         timestamp_ms: event.timestamp_ms,
+        timestamp_was_defaulted,
         sessions,
     })
 }

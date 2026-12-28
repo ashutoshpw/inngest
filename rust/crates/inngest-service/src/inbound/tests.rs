@@ -29,6 +29,9 @@ fn normalization_strips_internal_data_and_fills_defaults() {
     assert_eq!(first.user, json!({}));
     assert_eq!(first.user, retry.user);
     assert_eq!((first.timestamp_ms, retry.timestamp_ms), (0, 0));
+    assert!(first.timestamp_was_defaulted);
+    assert!(retry.timestamp_was_defaulted);
+    assert!(!event(r#"{"name":"x","ts":1700000000000}"#).timestamp_was_defaulted);
     // Data is optional.
     assert_eq!(event(r#"{"name":"x"}"#).data, json!({}));
     assert_eq!(event(r#"{"name":"x","data":null}"#).data, json!({}));
@@ -103,6 +106,7 @@ fn invocation_replaces_the_name_and_metadata_and_reads_one_json_value() {
         ])
     );
     assert_eq!(event.timestamp_ms, 1_700_000_000_000);
+    assert!(event.timestamp_was_defaulted);
     assert_eq!(event.external_id.len(), 26);
 }
 

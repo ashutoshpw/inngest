@@ -105,7 +105,15 @@ pub(crate) async fn invoke(
     let seed = headers
         .get(intake::EVENT_ID_SEED_HEADER)
         .and_then(|value| value.to_str().ok());
-    match intake::invoke(&state.db, seed, &slug, &body).await {
+    match intake::invoke(
+        &state.db,
+        seed,
+        &slug,
+        &body,
+        state.direct_keyspace.is_some(),
+    )
+    .await
+    {
         Ok(id) => json_line(
             StatusCode::OK,
             serde_json::to_string(&InvokeResponse { id, status: 200 })

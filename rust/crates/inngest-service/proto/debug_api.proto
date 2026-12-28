@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package debug.v1;
+
+service Debug {
+  rpc GetAppSemaphoreLevel(AppSemaphoreLevelRequest) returns (SemaphoreLevelResponse);
+}
+
+message AppSemaphoreLevelRequest {
+  string account_id = 1;
+  string app_id = 2;
+  string key = 3;
+}
+
+message SemaphoreLevel {
+  string name = 1;
+  string key = 2;
+  int64 capacity = 3;
+  int64 usage = 4;
+  int64 remaining = 5;
+}
+
+message SemaphoreLevelResponse {
+  SemaphoreLevel level = 1;
+}

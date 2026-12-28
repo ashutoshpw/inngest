@@ -521,6 +521,7 @@ impl ServiceSession {
             lease_renewal: None,
             lease_stop: None,
             role_lease: None,
+            connect_dispatcher: None,
             retry_backoff_divisor: 1,
             tick_interval: DEFAULT_TICK_INTERVAL,
             retry_interval: None,
@@ -723,6 +724,7 @@ impl ServiceSession {
                         .to_vec(),
                     address_policy,
                     run_limits: state.run_limits.clone(),
+                    connect_dispatcher: self.connect_dispatcher.clone(),
                     workers: self.queue_workers,
                     tick_interval: self.tick_interval,
                     retry_interval: self.retry_interval,
@@ -749,6 +751,22 @@ impl ServiceSession {
             self.queue_workers,
             self.shutdown.clone(),
         )));
+        Ok(())
+    }
+
+    /// Installs the direct Connect worker dispatcher before queue consumption
+    /// starts. The Connect API installs its durable response store first.
+    pub fn install_connect_gateway(
+        &mut self,
+        gateway: &crate::connect_gateway::DevConnectGateway,
+    ) -> Result<(), String> {
+        if self.mode != SessionMode::Direct {
+            return Err("Connect dispatch requires the direct worker mode".to_owned());
+        }
+        if self.worker.is_some() {
+            return Err("Connect dispatch must be installed before the worker starts".to_owned());
+        }
+        self.connect_dispatcher = Some(gateway.dispatcher());
         Ok(())
     }
 
@@ -1298,6 +1316,7 @@ struct DirectWorkerOptions {
     signing_key: Vec<u8>,
     address_policy: AddressPolicy,
     run_limits: crate::run_limits::SharedRunLimitOverrides,
+    connect_dispatcher: Option<Arc<dyn crate::connect_api::ConnectDispatcher>>,
     workers: usize,
     tick_interval: Duration,
     retry_interval: Option<Duration>,
@@ -1329,6 +1348,7 @@ async fn direct_worker_loop(
         signing_key,
         address_policy,
         run_limits,
+        connect_dispatcher,
         workers,
         tick_interval,
         retry_interval,
@@ -1369,6 +1389,10 @@ async fn direct_worker_loop(
                 &signing_key,
             )
             .with_run_limits(run_limits.clone());
+            let adapter = connect_dispatcher
+                .as_ref()
+                .map(|dispatcher| adapter.clone().with_connect_dispatcher(dispatcher.clone()))
+                .unwrap_or(adapter);
             let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
                 DirectTerminalFinalizer::new_with_keyspaces(
                     pool.clone(),

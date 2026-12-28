@@ -78,9 +78,30 @@ impl ScheduleFunction {
     /// event: the function half of the source validator. Intake checks it per
     /// function so that one outside it does not fail the event for the others.
     pub fn is_admissible(&self) -> bool {
+        self.is_admissible_with_connect(false)
+    }
+
+    /// Direct workers may route the reserved `ws://connect` URI through the
+    /// injected Connect dispatcher. The legacy schedule profile stays HTTP
+    /// only through `is_admissible()`.
+    pub fn is_admissible_direct(&self) -> bool {
+        self.is_admissible_with_connect(true)
+    }
+
+    fn is_admissible_with_connect(&self, allow_connect: bool) -> bool {
         self.step_uri.len() <= 4096
             && url::Url::parse(&self.step_uri).is_ok_and(|url| {
-                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                let http = matches!(url.scheme(), "http" | "https") && url.host_str().is_some();
+                let connect = allow_connect
+                    && url.scheme() == "ws"
+                    && url
+                        .host_str()
+                        .is_some_and(|host| host.eq_ignore_ascii_case("connect"))
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && matches!(url.path(), "" | "/");
+                http || connect
             })
             && self.version != 0
             && self.version <= i32::MAX as u32
@@ -393,7 +414,7 @@ impl ScheduleSourceV1 {
         {
             return Err(ScheduleError::InvalidSource);
         }
-        if !self.function.is_admissible() {
+        if !self.function.is_admissible_direct() {
             return Err(ScheduleError::InvalidSource);
         }
         let event_size = serde_json::to_vec(&self.event).map_err(invalid)?.len();
@@ -1203,6 +1224,26 @@ impl ScheduleClient {
 #[cfg(test)]
 mod batch_event_id_tests {
     use super::*;
+
+    #[test]
+    fn reserved_connect_uri_is_direct_only() {
+        let function = |uri: &str| ScheduleFunction {
+            version: 1,
+            name: "connect function".into(),
+            slug: "connect-function".into(),
+            step_id: "step".into(),
+            step_name: "step".into(),
+            step_uri: uri.into(),
+            retries: 1,
+            priority_factor: None,
+        };
+        assert!(function("http://localhost:3000/serve").is_admissible());
+        assert!(!function("ws://connect?fnId=connect-function").is_admissible());
+        assert!(function("ws://connect?fnId=connect-function").is_admissible_direct());
+        assert!(!function("ws://localhost:3000/serve").is_admissible_direct());
+        assert!(!function("ws://user@connect/serve").is_admissible_direct());
+        assert!(!function("wss://connect").is_admissible_direct());
+    }
 
     #[test]
     fn new_batch_ids_are_complete_and_old_witnesses_remain_loadable() {

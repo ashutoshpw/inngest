@@ -15,7 +15,7 @@ use serde::Serialize;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::{
-    AppState, REGISTRATION_BODY_LIMIT, accept_event, checkpoint_api, graphql, intake, invoke_api,
+    AppState, REGISTRATION_BODY_LIMIT, accept_event, checkpoint_api, connect_api, graphql, intake, invoke_api,
     readback, readiness, rest_api, run_limit_api, run_status, sdk_api, signals, sync, test_api,
 };
 
@@ -57,6 +57,7 @@ impl AppState {
             .route("/v1/runs/{run_id}/jobs", get(rest_api::get_run_jobs))
             .route("/v1/functions", get(rest_api::list_functions))
             .route("/v1/apps/{app_id}/functions", get(readback))
+            .merge(connect_api::routes())
             .merge(if self.server_kind == crate::ServerKind::Dev {
                 Router::new()
                     .route(

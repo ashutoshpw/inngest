@@ -204,6 +204,56 @@ pub(crate) async fn start_run(
     .bind(&identity.workspace_id)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("UPDATE trace_runs SET status = ?, started_at = ? WHERE run_id = ? AND status = ?")
+        .bind(RUN_RUNNING)
+        .bind(started_at_ms)
+        .bind(&identity.run_id)
+        .bind(RUN_SCHEDULED)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE spans
+         SET start_time = ?, end_time = ?, status = 'Running',
+             attributes = json_set(attributes, '$.dynamic.status', 'Running', '$.started_at', ?)
+         WHERE trace_id = ? AND span_id = ? AND run_id = ? AND status = 'Queued'",
+    )
+    .bind(&timestamp)
+    .bind(&timestamp)
+    .bind(started_at_ms)
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .bind(&identity.run_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// Return a retryable direct run to queued status when no Connect worker can
+/// accept its request. The retained queue item remains authoritative; this
+/// only corrects trace readback until a later dispatch actually starts.
+pub(crate) async fn mark_run_queued(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let trace_id = trace_id(&identity.run_id);
+    let root_span_id = root_span_id(&identity.run_id);
+    sqlx::query("UPDATE trace_runs SET status = ? WHERE run_id = ? AND status = ?")
+        .bind(RUN_SCHEDULED)
+        .bind(&identity.run_id)
+        .bind(RUN_RUNNING)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE spans
+         SET status = 'Queued', attributes = json_set(attributes, '$.dynamic.status', 'Queued')
+         WHERE trace_id = ? AND span_id = ? AND run_id = ? AND status = 'Running'",
+    )
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .bind(&identity.run_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await
 }
 
@@ -2349,6 +2399,63 @@ mod tests {
             deterministic_span_config(b"sleep-step:my-step-id").1
         );
     }
+
+    #[tokio::test]
+    async fn connect_unavailable_returns_trace_to_queued_until_a_worker_accepts() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let identity = RunIdentity {
+            run_id: Ulid::new().to_string(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+
+        start_run(&db, &identity, 1_800_000_000_000, 1_800_000_000_100)
+            .await
+            .unwrap();
+        mark_run_queued(&db, &identity).await.unwrap();
+        let status: i64 = sqlx::query_scalar("SELECT status FROM trace_runs WHERE run_id = ?")
+            .bind(&identity.run_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(status, RUN_SCHEDULED);
+        let span_status: String =
+            sqlx::query_scalar("SELECT status FROM spans WHERE trace_id = ? AND span_id = ?")
+                .bind(trace_id(&identity.run_id))
+                .bind(root_span_id(&identity.run_id))
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(span_status, "Queued");
+
+        start_run(&db, &identity, 1_800_000_000_000, 1_800_000_000_200)
+            .await
+            .unwrap();
+        let (status, started_at): (i64, i64) =
+            sqlx::query_as("SELECT status, started_at FROM trace_runs WHERE run_id = ?")
+                .bind(&identity.run_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(status, RUN_RUNNING);
+        assert_eq!(started_at, 1_800_000_000_200);
+        let span_status: String =
+            sqlx::query_scalar("SELECT status FROM spans WHERE trace_id = ? AND span_id = ?")
+                .bind(trace_id(&identity.run_id))
+                .bind(root_span_id(&identity.run_id))
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(span_status, "Running");
+    }
+
 
     #[test]
     fn legacy_execution_carrier_is_rebased_to_canonical_run_trace() {

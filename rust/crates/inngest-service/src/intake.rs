@@ -11,7 +11,7 @@ use serde_json::{Map, Number, Value, json};
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::{
     borrow::Cow,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::body::Bytes;
@@ -26,6 +26,7 @@ const ACCOUNT_ID: &str = "00000000-0000-4000-a000-000000000000";
 pub(crate) const WORKSPACE_ID: &str = "00000000-0000-4000-b000-000000000000";
 const FUNCTION_EVENT_IDEMPOTENCY_MS: i64 = 24 * 60 * 60 * 1_000;
 const ULID_MAX_TIMESTAMP: u64 = (1_u64 << 48) - 1;
+const MAX_SCHEDULE_TICK_WAITS: usize = 5;
 const ULID_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const GO_BASE64: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -74,7 +75,47 @@ pub(crate) struct EventInput {
     pub(crate) user: Value,
     pub(crate) version: Option<String>,
     pub(crate) timestamp_ms: i64,
+    /// True when Go's inbound normalization supplied the event timestamp from
+    /// the receive clock because the request omitted it (or sent zero).
+    pub(crate) timestamp_was_defaulted: bool,
     pub(crate) sessions: inbound::Sessions,
+}
+
+trait ScheduleClock: Sync {
+    fn now_ms(&self) -> Result<i64, IntakeError>;
+
+    async fn wait_one_millisecond(&self);
+}
+
+struct SystemScheduleClock;
+
+impl ScheduleClock for SystemScheduleClock {
+    fn now_ms(&self) -> Result<i64, IntakeError> {
+        now_millis().ok_or_else(|| error(500, "could not read system clock"))
+    }
+
+    async fn wait_one_millisecond(&self) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+async fn schedule_clock_after_event(
+    clock: &impl ScheduleClock,
+    event_timestamp_ms: i64,
+    timestamp_was_defaulted: bool,
+) -> Result<i64, IntakeError> {
+    let mut schedule_now_ms = clock.now_ms()?;
+    if !timestamp_was_defaulted || schedule_now_ms != event_timestamp_ms {
+        return Ok(schedule_now_ms);
+    }
+    for _ in 0..MAX_SCHEDULE_TICK_WAITS {
+        clock.wait_one_millisecond().await;
+        schedule_now_ms = clock.now_ms()?;
+        if schedule_now_ms > event_timestamp_ms {
+            break;
+        }
+    }
+    Ok(schedule_now_ms)
 }
 
 pub(crate) struct FunctionSchedule {
@@ -123,6 +164,42 @@ pub async fn receive(
     content_type: &str,
     body: &Bytes,
 ) -> EventResponse {
+    receive_with_clock_mode(
+        db,
+        seed_header,
+        content_type,
+        body,
+        &SystemScheduleClock,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn receive_direct(
+    db: &SqlitePool,
+    seed_header: Option<&str>,
+    content_type: &str,
+    body: &Bytes,
+) -> EventResponse {
+    receive_with_clock_mode(
+        db,
+        seed_header,
+        content_type,
+        body,
+        &SystemScheduleClock,
+        true,
+    )
+    .await
+}
+
+async fn receive_with_clock_mode<C: ScheduleClock>(
+    db: &SqlitePool,
+    seed_header: Option<&str>,
+    content_type: &str,
+    body: &Bytes,
+    clock: &C,
+    allow_connect: bool,
+) -> EventResponse {
     let parsed = eventstream::parse(body, content_type, eventstream::MAX_EVENT_SIZE).await;
     let mut response = EventResponse {
         ids: Vec::with_capacity(parsed.items.len().max(1)),
@@ -143,7 +220,7 @@ pub async fn receive(
         // Go numbers a request's events from 1 when seeding their IDs.
         let index = u32::try_from(position + 1).unwrap_or(u32::MAX);
         let accepted = match inbound::normalize(event) {
-            Ok(event) => accept(db, seed_header, index, event).await,
+            Ok(event) => accept(db, seed_header, index, event, clock, allow_connect).await,
             Err(failed) => Err(failed),
         };
         match accepted {
@@ -166,8 +243,11 @@ async fn accept(
     seed_header: Option<&str>,
     index: u32,
     mut event: EventInput,
+    clock: &impl ScheduleClock,
+    allow_connect: bool,
 ) -> Result<String, IntakeError> {
     let now_ms = now_millis().ok_or_else(|| error(500, "could not read system clock"))?;
+    let timestamp_was_defaulted = event.timestamp_was_defaulted;
     let internal_id = match seeded_ulid(seed_header, index) {
         Some(id) => id,
         None => random_ulid(now_ms)?,
@@ -176,6 +256,12 @@ async fn accept(
     if event.timestamp_ms == 0 {
         event.timestamp_ms = now_ms;
     }
+    // Go receives the event first, then its asynchronous executor creates run
+    // IDs from a separate clock read. If both observations land in the same
+    // millisecond for a defaulted timestamp, wait outside the SQL transaction
+    // for the real next tick. Do this once per event, before fan-out.
+    let schedule_now_ms =
+        schedule_clock_after_event(clock, event.timestamp_ms, timestamp_was_defaulted).await?;
 
     // Go's NewBaseTrackedEvent fills an omitted external event ID with the
     // internal ULID before storing or publishing the tracked event.
@@ -196,8 +282,13 @@ async fn accept(
     // pruning and conflict replacement use a strict comparison.
     prune_expired_function_event_keys(&mut transaction, idempotency_now_ms).await?;
 
-    let (schedules, unschedulable) =
-        matching_functions(&mut transaction, &event.name, &event_map(&event)).await?;
+    let (schedules, unschedulable) = matching_functions(
+        &mut transaction,
+        &event.name,
+        &event_map(&event),
+        allow_connect,
+    )
+    .await?;
     let waiting = record_event(&mut transaction, &internal_id, &event, now_ms).await?;
     // With nothing else to take it, acknowledging the event would lose it.
     if let Some(failed) = unschedulable
@@ -219,6 +310,7 @@ async fn accept(
         &internal_id,
         &event,
         now_ms,
+        schedule_now_ms,
         idempotency_now_ms,
     )
     .await?;
@@ -239,9 +331,16 @@ pub(crate) async fn invoke(
     seed_header: Option<&str>,
     function_id: &str,
     body: &[u8],
+    allow_connect: bool,
 ) -> Result<String, IntakeError> {
     let now_ms = now_millis().ok_or_else(|| error(500, "could not read system clock"))?;
     let event = inbound::invocation(body, function_id, now_ms)?;
+    let schedule_now_ms = schedule_clock_after_event(
+        &SystemScheduleClock,
+        event.timestamp_ms,
+        event.timestamp_was_defaulted,
+    )
+    .await?;
     let internal_id = match seeded_ulid(seed_header, 0) {
         Some(id) => id,
         None => random_ulid(now_ms)?,
@@ -260,7 +359,7 @@ pub(crate) async fn invoke(
     prune_expired_function_event_keys(&mut transaction, idempotency_now_ms).await?;
     record_event(&mut transaction, &internal_id, &event, now_ms).await?;
 
-    match invoked_function(&mut transaction, function_id).await? {
+    match invoked_function(&mut transaction, function_id, allow_connect).await? {
         Err(message) => {
             eprintln!("inngest-service: invocation {function_id}: {message}");
             // Go's runner publishes a function.finished error when its
@@ -281,10 +380,18 @@ pub(crate) async fn invoke(
                 user: Value::Object(Map::new()),
                 version: None,
                 timestamp_ms: now_ms,
+                timestamp_was_defaulted: false,
                 sessions: Default::default(),
             };
             record_event(&mut transaction, &failure_internal_id, &failed, now_ms).await?;
-            trigger_published(&mut transaction, &failure_internal_id, &failed, now_ms).await?;
+            trigger_published(
+                &mut transaction,
+                &failure_internal_id,
+                &failed,
+                now_ms,
+                now_ms,
+            )
+            .await?;
         }
         Ok(schedule) => {
             let target = schedule.function_id.clone();
@@ -298,6 +405,7 @@ pub(crate) async fn invoke(
                 &internal_id,
                 &event,
                 now_ms,
+                schedule_now_ms,
                 idempotency_now_ms,
                 RunOrigin::Invoke,
             )
@@ -318,7 +426,14 @@ pub(crate) async fn invoke(
             }
         }
     }
-    trigger_published(&mut transaction, &internal_id, &event, now_ms).await?;
+    trigger_published(
+        &mut transaction,
+        &internal_id,
+        &event,
+        now_ms,
+        schedule_now_ms,
+    )
+    .await?;
     transaction
         .commit()
         .await
@@ -334,8 +449,17 @@ async fn trigger_published(
     internal_id: &[u8; 16],
     event: &EventInput,
     now_ms: i64,
+    schedule_now_ms: i64,
 ) -> Result<(), IntakeError> {
-    trigger_published_except(transaction, internal_id, event, now_ms, None).await
+    trigger_published_except(
+        transaction,
+        internal_id,
+        event,
+        now_ms,
+        schedule_now_ms,
+        None,
+    )
+    .await
 }
 
 /// Matches every subscriber except the explicit target of a step.invoke, which
@@ -345,9 +469,11 @@ async fn trigger_published_except(
     internal_id: &[u8; 16],
     event: &EventInput,
     now_ms: i64,
+    schedule_now_ms: i64,
     excluded_function_id: Option<&str>,
 ) -> Result<(), IntakeError> {
-    let (schedules, _) = matching_functions(transaction, &event.name, &event_map(event)).await?;
+    let (schedules, _) =
+        matching_functions(transaction, &event.name, &event_map(event), false).await?;
     for schedule in schedules {
         if excluded_function_id == Some(schedule.function_id.as_str()) {
             continue;
@@ -363,6 +489,7 @@ async fn trigger_published_except(
             internal_id,
             event,
             now_ms,
+            schedule_now_ms,
             now_ms,
         )
         .await;
@@ -526,7 +653,8 @@ fn schedule_payload(
     internal_id: &[u8; 16],
     run_id: [u8; 16],
     event: &EventInput,
-    now_ms: i64,
+    received_at_ms: i64,
+    schedule_now_ms: i64,
     origin: RunOrigin<'_>,
 ) -> Result<String, IntakeError> {
     // Go executor.schedule: the factor is computed once from the trigger event.
@@ -568,15 +696,15 @@ fn schedule_payload(
             meta: session_meta(&event.sessions),
         },
         constraints,
-        received_at_ms: now_ms,
+        received_at_ms,
         scheduled_at_ms: match origin {
             RunOrigin::Batch(run) => run
                 .rest
                 .iter()
                 .map(|extra| extra.event.ts)
                 .fold(event.timestamp_ms, i64::max)
-                .max(now_ms),
-            _ => event.timestamp_ms.max(now_ms),
+                .max(schedule_now_ms),
+            _ => event.timestamp_ms.max(schedule_now_ms),
         },
         batch: match origin {
             RunOrigin::Batch(run) => Some(native_step_state::schedule::ScheduleBatch {
@@ -604,6 +732,7 @@ async fn schedule_runs(
     internal_id: &[u8; 16],
     event: &EventInput,
     now_ms: i64,
+    schedule_now_ms: i64,
     idempotency_now_ms: i64,
     origin: RunOrigin<'_>,
 ) -> Result<ScheduleOutcome, IntakeError> {
@@ -629,11 +758,19 @@ async fn schedule_runs(
             );
             continue;
         }
-        let run_id = random_ulid(now_ms)?;
+        let run_id = random_ulid(schedule_now_ms)?;
         let run_id_text = ulid_string(&run_id);
         // Admit before any flow control holds the event: a debounce is deleted
         // when it fires, so it must not hold an event no run can start with.
-        let payload = schedule_payload(&schedule, internal_id, run_id, event, now_ms, origin)?;
+        let payload = schedule_payload(
+            &schedule,
+            internal_id,
+            run_id,
+            event,
+            now_ms,
+            schedule_now_ms,
+            origin,
+        )?;
         // Go executor.schedule: a debounced function's event only creates or
         // updates its debounce (after the rate limit, which judges every
         // event). The run is scheduled when the debounce fires (`debounced`:
@@ -927,6 +1064,7 @@ pub(crate) async fn schedule_cron(
         user: Value::Object(Map::new()),
         version: None,
         timestamp_ms: tick.fire_at_ms,
+        timestamp_was_defaulted: false,
         sessions: Default::default(),
     };
     record_event(transaction, &internal_id, &event, now_ms).await?;
@@ -937,11 +1075,12 @@ pub(crate) async fn schedule_cron(
         &event,
         now_ms,
         now_ms,
+        now_ms,
         RunOrigin::Cron(tick.expression),
     )
     .await?;
     // Go publishes the timer event, so triggers on it run too.
-    trigger_published(transaction, &internal_id, &event, now_ms).await
+    trigger_published(transaction, &internal_id, &event, now_ms, now_ms).await
 }
 
 /// The `EventInput` of a stored `Event.Map()`.
@@ -961,6 +1100,7 @@ fn event_from_map(event: &Value, now_ms: i64) -> EventInput {
         user: event.get("user").cloned().unwrap_or(Value::Null),
         version: event.get("v").and_then(Value::as_str).map(str::to_owned),
         timestamp_ms: event.get("ts").and_then(Value::as_i64).unwrap_or(now_ms),
+        timestamp_was_defaulted: false,
         sessions: event
             .pointer("/meta/sessions")
             .and_then(|sessions| serde_json::from_value(sessions.clone()).ok())
@@ -992,6 +1132,7 @@ pub(crate) async fn schedule_debounced(
         &event,
         now_ms,
         now_ms,
+        now_ms,
         RunOrigin::Debounced,
     )
     .await
@@ -1007,6 +1148,7 @@ async fn schedule_published(
     internal_id: &[u8; 16],
     event: &EventInput,
     now_ms: i64,
+    schedule_now_ms: i64,
     idempotency_now_ms: i64,
 ) -> Result<ScheduleOutcome, IntakeError> {
     let mut direct = Vec::with_capacity(schedules.len());
@@ -1025,6 +1167,7 @@ async fn schedule_published(
             random_ulid(now_ms)?,
             event,
             now_ms,
+            schedule_now_ms,
             RunOrigin::Event,
         )?;
         match crate::batch::append(
@@ -1049,12 +1192,13 @@ async fn schedule_published(
         internal_id,
         event,
         now_ms,
+        schedule_now_ms,
         idempotency_now_ms,
         RunOrigin::Event,
     )
     .await?;
     for (schedule, batch) in started {
-        schedule_batch(&mut *transaction, schedule, batch, now_ms).await?;
+        schedule_batch(&mut *transaction, schedule, batch, now_ms, schedule_now_ms).await?;
     }
     Ok(outcome)
 }
@@ -1066,6 +1210,7 @@ async fn schedule_batch(
     schedule: FunctionSchedule,
     started: crate::batch::Started,
     now_ms: i64,
+    schedule_now_ms: i64,
 ) -> Result<(), IntakeError> {
     let mut items = started.items.into_iter();
     let Some(first) = items.next() else {
@@ -1099,6 +1244,7 @@ async fn schedule_batch(
         &first.internal_id,
         &event,
         now_ms,
+        schedule_now_ms,
         now_ms,
         RunOrigin::Batch(&run),
     )
@@ -1131,7 +1277,7 @@ pub(crate) async fn schedule_started_batch(
         .execute(&mut *transaction)
         .await
         .map_err(sql)?;
-    match schedule_batch(&mut *transaction, schedule, started, now_ms).await {
+    match schedule_batch(&mut *transaction, schedule, started, now_ms, now_ms).await {
         Ok(()) => Ok(true),
         // Outside the M2 schedule profile: nothing to run.
         Err(failed) if failed.status == 501 => {
@@ -1214,6 +1360,14 @@ pub(crate) async fn publish_invoke(
     request: &InvokeRequest<'_>,
 ) -> Result<i64, IntakeError> {
     let now_ms = now_millis().ok_or_else(|| error(500, "could not read system clock"))?;
+    let timestamp_was_defaulted = request.payload.ts.is_none();
+    let event_timestamp_ms = request.payload.ts.unwrap_or(now_ms);
+    let schedule_now_ms = schedule_clock_after_event(
+        &SystemScheduleClock,
+        event_timestamp_ms,
+        timestamp_was_defaulted,
+    )
+    .await?;
     let mut connection = db
         .acquire()
         .await
@@ -1251,12 +1405,13 @@ pub(crate) async fn publish_invoke(
         data,
         user,
         version: payload.v.clone(),
-        timestamp_ms: payload.ts.unwrap_or(now_ms),
+        timestamp_ms: event_timestamp_ms,
+        timestamp_was_defaulted,
         sessions: Default::default(),
     };
     record_event(&mut transaction, &internal_id, &event, now_ms).await?;
 
-    let failure = match invoked_function(&mut transaction, request.target).await? {
+    let failure = match invoked_function(&mut transaction, request.target, true).await? {
         Err(message) => Some(message),
         Ok(schedule) => {
             // A run the M2 schedule profile cannot represent fails the
@@ -1271,6 +1426,7 @@ pub(crate) async fn publish_invoke(
                 &internal_id,
                 &event,
                 now_ms,
+                schedule_now_ms,
                 now_ms,
                 RunOrigin::Invoke,
             )
@@ -1310,14 +1466,22 @@ pub(crate) async fn publish_invoke(
             user: Value::Object(Map::new()),
             version: None,
             timestamp_ms: now_ms,
+            timestamp_was_defaulted: false,
             sessions: Default::default(),
         };
         record_event(&mut transaction, &failed_id, &failed, now_ms).await?;
-        trigger_published(&mut transaction, &failed_id, &failed, now_ms).await?;
+        trigger_published(&mut transaction, &failed_id, &failed, now_ms, now_ms).await?;
     }
     // Go runner.functions also matches the invocation event against triggers,
     // beside the invoked function (which its event ID keeps from running twice).
-    trigger_published(&mut transaction, &internal_id, &event, now_ms).await?;
+    trigger_published(
+        &mut transaction,
+        &internal_id,
+        &event,
+        now_ms,
+        schedule_now_ms,
+    )
+    .await?;
     transaction
         .commit()
         .await
@@ -1380,8 +1544,15 @@ pub(crate) async fn publish_direct_step_invoke(
         user,
         version: publication.payload.v.clone(),
         timestamp_ms: invocation_timestamp_ms,
+        timestamp_was_defaulted: publication.payload.ts.is_none(),
         sessions: Default::default(),
     };
+    let schedule_now_ms = schedule_clock_after_event(
+        &SystemScheduleClock,
+        event.timestamp_ms,
+        event.timestamp_was_defaulted,
+    )
+    .await?;
     let expected_received_at = sqlite_timestamp(publication.receipt_at_ms);
     let data_json = serde_json::to_string(&event.data)
         .map_err(|_| error(500, "could not encode invoke event data"))?;
@@ -1491,7 +1662,9 @@ pub(crate) async fn publish_direct_step_invoke(
     .await?;
 
     let mut invoked_target_id = None;
-    let failure = match invoked_function(&mut transaction, &publication.target_function_id).await? {
+    let failure = match invoked_function(&mut transaction, &publication.target_function_id, true)
+        .await?
+    {
         Err(message) => Some(message),
         Ok(schedule) => {
             invoked_target_id = Some(schedule.function_id.clone());
@@ -1505,6 +1678,7 @@ pub(crate) async fn publish_direct_step_invoke(
                 &internal_id,
                 &event,
                 publication.receipt_at_ms,
+                schedule_now_ms,
                 publication.receipt_at_ms,
             )
             .await
@@ -1548,6 +1722,7 @@ pub(crate) async fn publish_direct_step_invoke(
             user: Value::Object(Map::new()),
             version: None,
             timestamp_ms: finished_at_ms,
+            timestamp_was_defaulted: false,
             sessions: Default::default(),
         };
         insert_direct_event(
@@ -1559,13 +1734,21 @@ pub(crate) async fn publish_direct_step_invoke(
             finished_at_ms,
         )
         .await?;
-        trigger_published(&mut transaction, &failure_id, &finished, finished_at_ms).await?;
+        trigger_published(
+            &mut transaction,
+            &failure_id,
+            &finished,
+            finished_at_ms,
+            finished_at_ms,
+        )
+        .await?;
     }
     trigger_published_except(
         &mut transaction,
         &internal_id,
         &event,
         publication.receipt_at_ms,
+        schedule_now_ms,
         invoked_target_id.as_deref(),
     )
     .await?;
@@ -1922,6 +2105,7 @@ fn parse_sqlite_timestamp_millis(timestamp: &str) -> Option<i64> {
 async fn invoked_function(
     transaction: &mut SqliteConnection,
     function_id: &str,
+    allow_connect: bool,
 ) -> Result<Result<FunctionSchedule, String>, IntakeError> {
     let row = sqlx::query(
         "SELECT functions.id, functions.app_id, functions.config, apps.method
@@ -1943,7 +2127,7 @@ async fn invoked_function(
     };
     let invalid = |_| error(500, "invalid registered function");
     let method: String = row.try_get("method").map_err(invalid)?;
-    if method == "connect" {
+    if method == "connect" && !allow_connect {
         return Ok(Err(format!(
             "could not invoke function with ID: {function_id}: Connect functions are outside the M2 execution profile"
         )));
@@ -1953,10 +2137,11 @@ async fn invoked_function(
     let config = config
         .as_object()
         .ok_or_else(|| error(500, "invalid registered function configuration"))?;
-    Ok(select_function_schedule(
+    Ok(select_function_schedule_with_connect(
         row.try_get("id").map_err(invalid)?,
         row.try_get("app_id").map_err(invalid)?,
         config,
+        allow_connect && method == "connect",
     )
     .map_err(|failed| {
         format!(
@@ -1990,6 +2175,7 @@ async fn matching_functions(
     transaction: &mut SqliteConnection,
     event_name: &str,
     event: &Value,
+    allow_connect: bool,
 ) -> Result<(Vec<FunctionSchedule>, Option<IntakeError>), IntakeError> {
     let rows = sqlx::query(
         "SELECT functions.id, functions.app_id, functions.config, apps.method
@@ -2014,7 +2200,15 @@ async fn matching_functions(
         let app_id: String = row
             .try_get("app_id")
             .map_err(|_| error(500, "invalid registered app identity"))?;
-        match match_function(&id, app_id, &app_method, &config_text, event_name, event) {
+        match match_function(
+            &id,
+            app_id,
+            &app_method,
+            &config_text,
+            event_name,
+            event,
+            allow_connect,
+        ) {
             Ok(schedule) => schedules.extend(schedule),
             Err(failed) => {
                 eprintln!(
@@ -2036,6 +2230,7 @@ fn match_function(
     config_text: &str,
     event_name: &str,
     event: &Value,
+    allow_connect: bool,
 ) -> Result<Option<FunctionSchedule>, IntakeError> {
     let patterns = matching_patterns(event_name);
     let config: Value = serde_json::from_str(config_text)
@@ -2083,16 +2278,27 @@ fn match_function(
     if !matched {
         return Ok(None);
     }
-    if app_method == "connect" {
+    if app_method == "connect" && !allow_connect {
         return Err(error(
             501,
             "Connect functions are outside the M2 execution profile",
         ));
     }
-    let schedule = select_function_schedule(id.to_owned(), app_id, function)?;
+    let schedule = select_function_schedule_with_connect(
+        id.to_owned(),
+        app_id,
+        function,
+        allow_connect && app_method == "connect",
+    )?;
     // Checked here, per function: the schedule source would fail the whole
     // event.
-    if !schedule_function(&schedule, None)?.is_admissible() {
+    let direct_schedule = schedule_function(&schedule, None)?;
+    let admissible = if allow_connect {
+        direct_schedule.is_admissible_direct()
+    } else {
+        direct_schedule.is_admissible()
+    };
+    if !admissible {
         return Err(error(
             501,
             "registered function is outside the M2 schedule profile",
@@ -2105,6 +2311,15 @@ pub(crate) fn select_function_schedule(
     id: String,
     app_id: String,
     function: &Map<String, Value>,
+) -> Result<FunctionSchedule, IntakeError> {
+    select_function_schedule_with_connect(id, app_id, function, false)
+}
+
+fn select_function_schedule_with_connect(
+    id: String,
+    app_id: String,
+    function: &Map<String, Value>,
+    allow_connect: bool,
 ) -> Result<FunctionSchedule, IntakeError> {
     const SUPPORTED_FUNCTION_FIELDS: [&str; 15] = [
         "id",
@@ -2167,7 +2382,22 @@ pub(crate) fn select_function_schedule(
         .ok_or_else(|| error(500, "registered SDK step has no valid URI"))?;
     let parsed_uri = url::Url::parse(step_uri)
         .map_err(|_| error(501, "SDK step URI is outside the M2 HTTP profile"))?;
-    if !matches!(parsed_uri.scheme(), "http" | "https") || parsed_uri.host_str().is_none() {
+    let http_uri =
+        matches!(parsed_uri.scheme(), "http" | "https") && parsed_uri.host_str().is_some();
+    let connect_uri = allow_connect
+        && parsed_uri.scheme() == "ws"
+        && parsed_uri
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("connect"))
+        && parsed_uri.port().is_none()
+        && parsed_uri.username().is_empty()
+        && parsed_uri.password().is_none()
+        && matches!(parsed_uri.path(), "" | "/");
+    if if allow_connect {
+        !connect_uri
+    } else {
+        !http_uri
+    } {
         return Err(error(501, "SDK step URI is outside the M2 HTTP profile"));
     }
     if step
@@ -2446,15 +2676,114 @@ pub(crate) fn error(status: u16, message: impl Into<Cow<'static, str>>) -> Intak
 #[cfg(test)]
 mod tests {
     use super::{
-        EventInput, RunIdentity, RunOrigin, ScheduleEvent, ScheduleFunction, ScheduleSource,
-        ScheduleSourceV1, match_function, matching_patterns, publish_direct_step_invoke,
+        EventInput, IntakeError, RunIdentity, RunOrigin, ScheduleClock, ScheduleEvent,
+        ScheduleFunction, ScheduleSource, ScheduleSourceV1, error, match_function,
+        matching_patterns, publish_direct_step_invoke, schedule_clock_after_event,
         schedule_payload, seeded_ulid, sqlite_timestamp, ulid_string,
     };
     use crate::executor::invoke_direct::{InvokePublication, InvokePublishOutcome};
     use serde_json::json;
     use sqlx::SqlitePool;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-    use std::{path::PathBuf, time::Duration};
+    use std::{
+        collections::VecDeque,
+        path::PathBuf,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    struct FakeScheduleClock {
+        readings: Mutex<VecDeque<i64>>,
+        waits: AtomicUsize,
+    }
+
+    impl FakeScheduleClock {
+        fn new(readings: impl IntoIterator<Item = i64>) -> Self {
+            Self {
+                readings: Mutex::new(readings.into_iter().collect()),
+                waits: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ScheduleClock for FakeScheduleClock {
+        fn now_ms(&self) -> Result<i64, IntakeError> {
+            self.readings
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| error(500, "fake clock exhausted"))
+        }
+
+        async fn wait_one_millisecond(&self) {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn defaulted_event_timestamp_uses_a_later_real_schedule_tick() {
+        let clock = FakeScheduleClock::new([1_000, 1_001]);
+
+        let schedule_at = schedule_clock_after_event(&clock, 1_000, true)
+            .await
+            .unwrap();
+        let run_id = super::random_ulid(schedule_at).unwrap();
+
+        assert_eq!(schedule_at, 1_001);
+        assert_eq!(ulid::Ulid::from_bytes(run_id).timestamp_ms(), 1_001);
+        assert_eq!(clock.waits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn defaulted_event_timestamp_does_not_wait_after_clock_advances() {
+        let clock = FakeScheduleClock::new([1_001]);
+
+        let schedule_at = schedule_clock_after_event(&clock, 1_000, true)
+            .await
+            .unwrap();
+
+        assert_eq!(schedule_at, 1_001);
+        assert_eq!(clock.waits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn future_defaulted_timestamp_does_not_block_on_wall_clock() {
+        let clock = FakeScheduleClock::new([999]);
+
+        let schedule_at = schedule_clock_after_event(&clock, 1_000, true)
+            .await
+            .unwrap();
+
+        assert_eq!(schedule_at, 999);
+        assert_eq!(clock.waits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tied_schedule_clock_waits_only_a_bounded_number_of_ticks() {
+        let clock = FakeScheduleClock::new([1_000, 1_000, 1_000, 1_000, 1_000, 1_000]);
+
+        let schedule_at = schedule_clock_after_event(&clock, 1_000, true)
+            .await
+            .unwrap();
+
+        assert_eq!(schedule_at, 1_000);
+        assert_eq!(clock.waits.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn explicit_event_timestamp_is_preserved_without_waiting() {
+        let clock = FakeScheduleClock::new([1_000]);
+
+        let schedule_at = schedule_clock_after_event(&clock, 1_000, false)
+            .await
+            .unwrap();
+
+        assert_eq!(schedule_at, 1_000);
+        assert_eq!(clock.waits.load(Ordering::SeqCst), 0);
+    }
 
     async fn migrated_pool() -> (tempfile::TempDir, SqlitePool) {
         let directory = tempfile::tempdir().unwrap();
@@ -2527,6 +2856,7 @@ mod tests {
             &config.to_string(),
             "my-event",
             &json!({}),
+            false,
         )
         .unwrap()
         .expect("Go-valid function should match");
@@ -2542,6 +2872,7 @@ mod tests {
             user: json!({}),
             version: None,
             timestamp_ms: now_ms,
+            timestamp_was_defaulted: false,
             sessions: Default::default(),
         };
         let payload = schedule_payload(
@@ -2549,6 +2880,7 @@ mod tests {
             &internal_id,
             run_id,
             &event,
+            now_ms,
             now_ms,
             RunOrigin::Event,
         )
@@ -2565,6 +2897,7 @@ mod tests {
             &too_long.to_string(),
             "my-event",
             &json!({}),
+            false,
         )
         .err()
         .expect("overlong step IDs should fail registration");
@@ -2579,6 +2912,7 @@ mod tests {
             &missing_name.to_string(),
             "my-event",
             &json!({}),
+            false,
         )
         .err()
         .expect("an empty step name should fail registration");
@@ -2623,6 +2957,7 @@ mod tests {
             &config.to_string(),
             "flow/test",
             &json!({}),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -2636,6 +2971,7 @@ mod tests {
             user: json!({}),
             version: None,
             timestamp_ms: now_ms,
+            timestamp_was_defaulted: false,
             sessions: Default::default(),
         };
         let payload = schedule_payload(
@@ -2643,6 +2979,7 @@ mod tests {
             &internal_id,
             run_id,
             &event,
+            now_ms,
             now_ms,
             RunOrigin::Event,
         )
@@ -2683,6 +3020,7 @@ mod tests {
             run_id,
             &event,
             now_ms,
+            now_ms,
             RunOrigin::Event,
         )
         .unwrap();
@@ -2698,6 +3036,73 @@ mod tests {
                 .constraints,
             reloaded.constraints
         );
+    }
+
+    #[test]
+    fn connect_functions_are_admitted_only_by_direct_intake() {
+        let config = json!({
+            "fv": 1,
+            "name": "connect function",
+            "slug": "connect-function",
+            "triggers": [{"event": "connect/test"}],
+            "steps": [{
+                "id": "step",
+                "name": "Connect step",
+                "uri": "ws://connect?fnId=connect-function&app_name=test-app",
+                "retries": 1
+            }]
+        });
+        let function_id = "10000000-0000-4000-8000-000000000001";
+        let app_id = "10000000-0000-4000-8000-000000000004";
+        let event = json!({});
+
+        let legacy = match match_function(
+            function_id,
+            app_id.into(),
+            "connect",
+            &config.to_string(),
+            "connect/test",
+            &event,
+            false,
+        ) {
+            Err(failed) => failed,
+            Ok(_) => panic!("legacy intake must reject Connect functions"),
+        };
+        assert_eq!(legacy.status, 501);
+
+        let direct = match match_function(
+            function_id,
+            app_id.into(),
+            "connect",
+            &config.to_string(),
+            "connect/test",
+            &event,
+            true,
+        ) {
+            Ok(Some(schedule)) => schedule,
+            Ok(None) => panic!("a direct Connect function did not match"),
+            Err(_) => panic!("a direct Connect function should schedule"),
+        };
+        assert_eq!(
+            direct.step_uri,
+            "ws://connect?fnId=connect-function&app_name=test-app"
+        );
+
+        let mut invalid_uri = config;
+        invalid_uri["steps"][0]["uri"] = "ws://localhost:3000/serve".into();
+        let rejected = match match_function(
+            function_id,
+            app_id.into(),
+            "connect",
+            &invalid_uri.to_string(),
+            "connect/test",
+            &event,
+            true,
+        ) {
+            Err(failed) => failed,
+            Ok(_) => panic!("a Connect URI outside the supported shape must fail"),
+        };
+        assert_eq!(rejected.status, 501);
     }
 
     async fn seed_invoked_function(
