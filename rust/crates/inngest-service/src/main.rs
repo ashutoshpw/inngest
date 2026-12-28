@@ -343,6 +343,7 @@ mod tests {
             retry_interval_seconds: 0,
             cleanup_sqlite: None,
             direct_worker: true,
+            no_ui: false,
         };
         let shutdown = ShutdownContext::new();
         let mut session = ServiceSession::new_direct(shutdown.clone());
