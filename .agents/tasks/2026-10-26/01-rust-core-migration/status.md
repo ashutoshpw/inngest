@@ -960,13 +960,17 @@ Signed `/v0/gql` integration tests passed 6/6 and the SDL comparison passed
 `rust/target/go_e2e/realtime-release-8fc2d6b4-20261228/results.tsv`.
 
 **Still open:** the readback fixture seeds history; Rust has no production
-`INSERT INTO history` or lifecycle history driver. Go's dev server registers
-`history.NewLifecycleListener` with `base_cqrs.NewHistoryDriver`, whose `Write`
-inserts typed rows, so returning an empty history for a live Rust run is not
-parity. The next separate slice is a typed transactional writer with stable
-history IDs, operation-key replay, and generated child scheduling, followed by
-a real signed service-run-to-GraphQL history gate. R066 mutations and legacy
-`cancelRun`/rerun remain separate unimplemented resolvers.
+`INSERT INTO history` or lifecycle history driver yet. Commit `26b89699a`
+adds native schema v24 and a typed transactional store with one stable history
+ULID per operation key, exact tenant/fact replay validation, and Go-compatible
+timestamp/JSON serialization. Its focused store tests passed 5/5 and migration
+tests passed 16/16. Go's dev server registers `history.NewLifecycleListener`
+with `base_cqrs.NewHistoryDriver`, whose `Write` inserts typed rows, so returning
+empty history for a live Rust run is still not parity. The next slice is wiring
+the store to run scheduling, starts, generated child scheduling and terminal
+transitions, followed by a real signed service-run-to-GraphQL history gate.
+R066 mutations and legacy `cancelRun`/rerun remain separate unimplemented
+resolvers.
 
 The broader migration remains partial: account/function-run concurrency and
 step throttle plus cross-process constraint state; defers and remaining
