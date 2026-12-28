@@ -33,6 +33,7 @@ macro_rules! go_script {
     };
 }
 go_script!(ENQUEUE, "enqueue.lua");
+go_script!(DIRECT_ENQUEUE, "direct-enqueue.lua");
 go_script!(LEASE, "lease.lua");
 go_script!(EXTEND_LEASE, "extendLease.lua");
 go_script!(REQUEUE, "requeue.lua");
@@ -44,6 +45,8 @@ go_script!(REMOVE_ITEM, "removeItem.lua");
 #[derive(Debug)]
 pub enum QueueError {
     Redis(redis::RedisError),
+    /// Direct-only per-run mutation fence is installed.
+    Fenced,
     /// Go `queue.ErrQueueItemExists`, with the run of the queued item if it is
     /// still there.
     ItemExists {
@@ -92,6 +95,7 @@ impl std::fmt::Display for QueueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Redis(error) => write!(f, "queue store: {error}"),
+            Self::Fenced => f.write_str("queue store: run is fenced"),
             Self::ItemExists { .. } => f.write_str("queue item already exists"),
             Self::SingletonExists => f.write_str("queue item singleton already exists"),
             Self::ItemNotFound => f.write_str("queue item not found"),
@@ -328,6 +332,7 @@ pub struct QueueStore<C> {
     pub(crate) connection: C,
     pub(crate) keys: QueueKeys,
     idempotency_ttl: Duration,
+    direct_fence: bool,
 }
 
 impl<C> QueueStore<C>
@@ -339,6 +344,20 @@ where
             connection,
             keys,
             idempotency_ttl: DEFAULT_IDEMPOTENCY_TTL,
+            direct_fence: false,
+        }
+    }
+
+    /// Constructs a direct-owner queue store whose enqueue script atomically
+    /// rejects new work after `mark_run_fenced` installs the run marker. Lease,
+    /// requeue and dequeue remain available so a claimed cancellation can be
+    /// retried and terminal cleanup can drain the existing item.
+    pub fn new_direct(connection: C, keys: QueueKeys) -> Self {
+        Self {
+            connection,
+            keys,
+            idempotency_ttl: DEFAULT_IDEMPOTENCY_TTL,
+            direct_fence: true,
         }
     }
 
@@ -356,6 +375,23 @@ where
     /// keyspace, such as a request-scoped dispatch fence.
     pub fn connection_clone(&self) -> C {
         self.connection.clone()
+    }
+
+    pub async fn mark_run_fenced(&self, run_id: &str, ttl: Duration) -> Result<(), QueueError> {
+        let ttl_ms = i64::try_from(ttl.as_millis())
+            .map_err(|_| QueueError::Invalid("run fence TTL is too large".into()))?;
+        if ttl_ms <= 0 {
+            return Err(QueueError::Invalid("run fence TTL must be positive".into()));
+        }
+        let mut connection = self.connection.clone();
+        redis::cmd("SET")
+            .arg(self.keys.run_cancel_wake(run_id))
+            .arg("1")
+            .arg("PX")
+            .arg(ttl_ms)
+            .query_async::<()>(&mut connection)
+            .await?;
+        Ok(())
     }
 
     /// Go `queueProducer.Enqueue`: builds the queue item, scores it and applies
@@ -453,8 +489,16 @@ where
             keys.singleton(singleton),
         ];
         names.extend(keys.indexes(&item));
+        if self.direct_fence {
+            names.push(keys.run_cancel_wake(run));
+        }
         let mut connection = self.connection.clone();
-        let status: i64 = keyed(&ENQUEUE, &names)
+        let script = if self.direct_fence {
+            &*DIRECT_ENQUEUE
+        } else {
+            &*ENQUEUE
+        };
+        let status: i64 = keyed(script, &names)
             .arg(marshal(&item)?)
             .arg(&item.id)
             .arg(at_ms)
@@ -487,6 +531,7 @@ where
                 })
             }
             2 => Err(QueueError::SingletonExists),
+            3 if self.direct_fence => Err(QueueError::Fenced),
             other => Err(unknown("enqueueing item", other)),
         }
     }

@@ -12,8 +12,20 @@ use std::sync::LazyLock;
 
 static SAVE_PAUSE: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!(concat!(env!("OUT_DIR"), "/savePause.lua"))));
+static DIRECT_SAVE_PAUSE: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/directSavePause.lua"
+    )))
+});
 static DELETE_PAUSE: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!(concat!(env!("OUT_DIR"), "/deletePause.lua"))));
+static DIRECT_DELETE_PAUSE: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/directDeletePause.lua"
+    )))
+});
 const ZERO_CREATED_AT: &str = "0001-01-01T00:00:00Z";
 
 fn zero_created_at() -> String {
@@ -166,6 +178,11 @@ impl PauseKeys {
         format!("{}:pr:{run_id}", self.tag())
     }
 
+    /// Direct-only terminal fence in the pause keyspace.
+    pub fn run_fence(&self, run_id: &str) -> String {
+        format!("{}:direct-fence:{run_id}", self.tag())
+    }
+
     pub fn pause_event(&self, workspace_id: &str, event: &str) -> String {
         format!("{}:pause-events:{workspace_id}:{event}", self.tag())
     }
@@ -191,6 +208,8 @@ impl PauseKeys {
 #[derive(Debug)]
 pub enum PauseStoreError {
     Redis(redis::RedisError),
+    /// Direct-only per-run mutation fence is installed.
+    Fenced,
     AlreadyExists,
     SignalConflict,
     NotInBuffer,
@@ -201,6 +220,7 @@ impl std::fmt::Display for PauseStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Redis(error) => write!(f, "pause store: {error}"),
+            Self::Fenced => f.write_str("pause store: run is fenced"),
             Self::AlreadyExists => f.write_str("pause already exists"),
             Self::SignalConflict => f.write_str("signal already has a pause"),
             Self::NotInBuffer => f.write_str("pause not in buffer"),
@@ -249,6 +269,7 @@ fn decode_pause(raw: &str) -> Result<Pause, PauseStoreError> {
 pub struct PauseStore<C> {
     connection: C,
     keys: PauseKeys,
+    direct_fence: bool,
 }
 
 impl<C> PauseStore<C>
@@ -256,11 +277,57 @@ where
     C: ConnectionLike + Clone + Send + Sync,
 {
     pub fn new(connection: C, keys: PauseKeys) -> Self {
-        Self { connection, keys }
+        Self {
+            connection,
+            keys,
+            direct_fence: false,
+        }
+    }
+
+    /// Constructs a direct-owner pause store whose save/resume-delete scripts
+    /// atomically honor `mark_run_fenced` markers.
+    pub fn new_direct(connection: C, keys: PauseKeys) -> Self {
+        Self {
+            connection,
+            keys,
+            direct_fence: true,
+        }
     }
 
     pub fn keys(&self) -> &PauseKeys {
         &self.keys
+    }
+
+    pub async fn mark_run_fenced(
+        &self,
+        run_id: &str,
+        ttl: std::time::Duration,
+    ) -> Result<(), PauseStoreError> {
+        let ttl_ms = i64::try_from(ttl.as_millis())
+            .map_err(|_| PauseStoreError::Invalid("run fence TTL is too large".into()))?;
+        if ttl_ms <= 0 {
+            return Err(PauseStoreError::Invalid(
+                "run fence TTL must be positive".into(),
+            ));
+        }
+        let mut connection = self.connection.clone();
+        redis::cmd("SET")
+            .arg(self.keys.run_fence(run_id))
+            .arg("1")
+            .arg("PX")
+            .arg(ttl_ms)
+            .query_async::<()>(&mut connection)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn run_is_fenced(&self, run_id: &str) -> Result<bool, PauseStoreError> {
+        let mut connection = self.connection.clone();
+        let exists: i64 = redis::cmd("EXISTS")
+            .arg(self.keys.run_fence(run_id))
+            .query_async(&mut connection)
+            .await?;
+        Ok(exists != 0)
     }
 
     /// Go `PauseStore.SavePause`, including CreatedAt stamping, the ten-minute
@@ -302,16 +369,19 @@ where
             self.keys.global_pause_index(),
         ];
         let mut connection = self.connection.clone();
-        let status: i64 = SAVE_PAUSE
-            .prepare_invoke()
-            .key(&keys[0])
-            .key(&keys[1])
-            .key(&keys[2])
-            .key(&keys[3])
-            .key(&keys[4])
-            .key(&keys[5])
-            .key(&keys[6])
-            .key(&keys[7])
+        let script = if self.direct_fence {
+            &*DIRECT_SAVE_PAUSE
+        } else {
+            &*SAVE_PAUSE
+        };
+        let mut invocation = script.prepare_invoke();
+        for key in &keys {
+            invocation.key(key);
+        }
+        if self.direct_fence {
+            invocation.key(self.keys.run_fence(&pause.identifier.run_id));
+        }
+        let status: i64 = invocation
             .arg(raw)
             .arg(&pause.id)
             .arg(event_index)
@@ -331,6 +401,9 @@ where
             })?;
         if status == -1 {
             return Err(PauseStoreError::AlreadyExists);
+        }
+        if status == -2 && self.direct_fence {
+            return Err(PauseStoreError::Fenced);
         }
         Ok(status)
     }
@@ -504,6 +577,16 @@ where
     /// the fourth argument is always empty and the Go script removes the pause
     /// from its run set.
     pub async fn delete(&self, pause: &Pause) -> Result<(), PauseStoreError> {
+        self.delete_inner(pause, self.direct_fence).await
+    }
+
+    /// Intentional terminal cleanup bypass. Resume paths must use `delete`,
+    /// which is atomically fenced for direct-owner stores.
+    pub async fn delete_for_cleanup(&self, pause: &Pause) -> Result<(), PauseStoreError> {
+        self.delete_inner(pause, false).await
+    }
+
+    async fn delete_inner(&self, pause: &Pause, apply_fence: bool) -> Result<(), PauseStoreError> {
         let event_key_name = pause.event.as_deref().unwrap_or("-");
         let event_index = if pause.event.is_some()
             && pause
@@ -529,17 +612,19 @@ where
             self.keys.pause_block_index(&pause.id),
         ];
         let mut connection = self.connection.clone();
-        let status: i64 = DELETE_PAUSE
-            .prepare_invoke()
-            .key(&keys[0])
-            .key(&keys[1])
-            .key(&keys[2])
-            .key(&keys[3])
-            .key(&keys[4])
-            .key(&keys[5])
-            .key(&keys[6])
-            .key(&keys[7])
-            .key(&keys[8])
+        let script = if apply_fence {
+            &*DIRECT_DELETE_PAUSE
+        } else {
+            &*DELETE_PAUSE
+        };
+        let mut invocation = script.prepare_invoke();
+        for key in &keys {
+            invocation.key(key);
+        }
+        if apply_fence {
+            invocation.key(self.keys.run_fence(&pause.identifier.run_id));
+        }
+        let status: i64 = invocation
             .arg(&pause.id)
             .arg(pause.invoke_correlation_id.as_deref().unwrap_or_default())
             .arg(pause.signal_id.as_deref().unwrap_or_default())
@@ -549,14 +634,16 @@ where
         match status {
             0 => Ok(()),
             1 => Err(PauseStoreError::NotInBuffer),
+            2 if apply_fence => Err(PauseStoreError::Fenced),
             other => Err(PauseStoreError::Invalid(format!(
                 "unknown deletePause reply {other}"
             ))),
         }
     }
 
-    /// Go `PauseStore.DeletePausesForRun`: delete each still-present payload,
-    /// then remove the run index even if a payload's TTL already elapsed.
+    /// Intentional terminal cleanup: delete each still-present payload, then
+    /// remove the run index even if a payload's TTL already elapsed. Resume
+    /// paths use the per-pause `delete` method and honor the direct fence.
     pub async fn delete_for_run(&self, run_id: &str) -> Result<(), PauseStoreError> {
         let ids = self.ids_for_run(run_id).await?;
         for id in ids {

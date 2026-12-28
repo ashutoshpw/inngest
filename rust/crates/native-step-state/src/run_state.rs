@@ -34,10 +34,15 @@ macro_rules! go_script {
     };
 }
 go_script!(NEW, "new.lua");
+go_script!(DIRECT_NEW, "directNew.lua");
 go_script!(SAVE_RESPONSE, "saveResponse.lua");
+go_script!(DIRECT_SAVE_RESPONSE, "directSaveResponse.lua");
 go_script!(SAVE_PENDING, "savePending.lua");
+go_script!(DIRECT_SAVE_PENDING, "directSavePending.lua");
 go_script!(UPDATE_METADATA, "updateMetadata.lua");
+go_script!(DIRECT_UPDATE_METADATA, "directUpdateMetadata.lua");
 go_script!(SET_STATUS, "setStatus.lua");
+go_script!(DIRECT_SET_STATUS, "directSetStatus.lua");
 /// Go `releaseFinalizationClaimLua`, which is a constant in `v2_adapter.go`.
 static RELEASE_FINALIZATION: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
@@ -47,10 +52,18 @@ end
 return 0"#,
     )
 });
+static DIRECT_IDEMPOTENCY: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r#"if redis.call("EXISTS", KEYS[2]) ~= 0 then return "__DIRECT_RUN_FENCED__" end
+return redis.call("SET", KEYS[1], ARGV[1], "NX", "GET", "EX", ARGV[2])"#,
+    )
+});
 
 #[derive(Debug)]
 pub enum RunStateError {
     Redis(redis::RedisError),
+    /// Direct-only per-run mutation fence is installed.
+    Fenced,
     /// Go `state.ErrRunNotFound`.
     RunNotFound,
     /// Go `state.ErrEventNotFound`.
@@ -64,6 +77,7 @@ impl std::fmt::Display for RunStateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Redis(error) => write!(f, "run state store: {error}"),
+            Self::Fenced => f.write_str("run state store: run is fenced"),
             Self::RunNotFound => f.write_str("run not found in state store"),
             Self::EventNotFound => f.write_str("event not found in state store"),
             Self::DuplicateResponse => f.write_str("duplicate response"),
@@ -222,8 +236,16 @@ impl RunStateKeys {
             id.idempotency_key()?
         ))
     }
+    /// Direct-only fence sharing the account-sharded idempotency key slot.
+    pub fn idempotency_fence(&self, id: &Identifier) -> String {
+        format!("{}:direct-fence:{}", self.tag(&id.account_id), id.run_id)
+    }
     pub fn metadata(&self, run: &str) -> String {
         format!("{}:metadata:{run}", self.tag(run))
+    }
+    /// Direct-only terminal fence in the same slot as this run's state keys.
+    pub fn run_fence(&self, run: &str) -> String {
+        format!("{}:direct-fence:{run}", self.tag(run))
     }
     pub fn stack(&self, run: &str) -> String {
         format!("{}:stack:{run}", self.tag(run))
@@ -374,6 +396,7 @@ where
     let mut attempt = 1;
     loop {
         match call().await {
+            Err(error @ RunStateError::Fenced) => return (Err(error), attempt),
             Err(_) if attempt < policy.attempts => {
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(policy.max);
@@ -388,6 +411,7 @@ where
 pub struct RunStateStore<C> {
     connection: C,
     keys: RunStateKeys,
+    direct_fence: bool,
 }
 
 impl<C> RunStateStore<C>
@@ -395,11 +419,70 @@ where
     C: ConnectionLike + Clone + Send + Sync,
 {
     pub fn new(connection: C, keys: RunStateKeys) -> Self {
-        Self { connection, keys }
+        Self {
+            connection,
+            keys,
+            direct_fence: false,
+        }
+    }
+
+    /// Constructs a direct-owner state store whose mutating scripts atomically
+    /// reject writes after `mark_run_fenced` has installed the per-run fence.
+    pub fn new_direct(connection: C, keys: RunStateKeys) -> Self {
+        Self {
+            connection,
+            keys,
+            direct_fence: true,
+        }
     }
 
     pub fn keys(&self) -> &RunStateKeys {
         &self.keys
+    }
+
+    /// Installs or refreshes the direct-only per-run write fence.
+    pub async fn mark_run_fenced(
+        &self,
+        identifier: &Identifier,
+        ttl: Duration,
+    ) -> Result<(), RunStateError> {
+        let ttl_ms = i64::try_from(ttl.as_millis())
+            .map_err(|_| RunStateError::Invalid("run fence TTL is too large".into()))?;
+        if ttl_ms <= 0 {
+            return Err(RunStateError::Invalid(
+                "run fence TTL must be positive".into(),
+            ));
+        }
+        let mut connection = self.connection.clone();
+        // These keys are in different Redis slots. Fence state mutations
+        // first so a partial install still closes the run; direct create
+        // checks this slot again in its NEW script after reserving idempotency.
+        for fence in [
+            self.keys.run_fence(&identifier.run_id),
+            self.keys.idempotency_fence(identifier),
+        ] {
+            redis::cmd("SET")
+                .arg(fence)
+                .arg("1")
+                .arg("PX")
+                .arg(ttl_ms)
+                .query_async::<()>(&mut connection)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn run_is_fenced(&self, identifier: &Identifier) -> Result<bool, RunStateError> {
+        let mut connection = self.connection.clone();
+        let run_fence: i64 = redis::cmd("EXISTS")
+            .arg(self.keys.run_fence(&identifier.run_id))
+            .query_async(&mut connection)
+            .await?;
+        let idempotency_fence: i64 = redis::cmd("EXISTS")
+            .arg(self.keys.idempotency_fence(identifier))
+            .query_async(&mut connection)
+            .await?;
+        Ok(run_fence != 0 || idempotency_fence != 0)
     }
 
     /// Go `v2.Create` over `shardedMgr.New`.
@@ -407,15 +490,29 @@ where
         let mut identifier = input.identifier;
         let mut connection = self.connection.clone();
         // Claimed outside the script: the key lives in the account's slot.
-        let previous: Option<String> = redis::cmd("SET")
-            .arg(self.keys.idempotency(&identifier)?)
-            .arg(&identifier.run_id)
-            .arg("NX")
-            .arg("GET")
-            .arg("EX")
-            .arg(IDEMPOTENCY_SECONDS)
-            .query_async(&mut connection)
-            .await?;
+        let previous: Option<String> = if self.direct_fence {
+            let previous: Option<String> = DIRECT_IDEMPOTENCY
+                .key(self.keys.idempotency(&identifier)?)
+                .key(self.keys.idempotency_fence(&identifier))
+                .arg(&identifier.run_id)
+                .arg(IDEMPOTENCY_SECONDS)
+                .invoke_async(&mut connection)
+                .await?;
+            if previous.as_deref() == Some("__DIRECT_RUN_FENCED__") {
+                return Err(RunStateError::Fenced);
+            }
+            previous
+        } else {
+            redis::cmd("SET")
+                .arg(self.keys.idempotency(&identifier)?)
+                .arg(&identifier.run_id)
+                .arg("NX")
+                .arg("GET")
+                .arg("EX")
+                .arg(IDEMPOTENCY_SECONDS)
+                .query_async(&mut connection)
+                .await?
+        };
         if let Some(previous) = previous {
             if let Some(run) = previous.strip_prefix(TOMBSTONE) {
                 let run_id = if is_ulid(run) {
@@ -484,12 +581,22 @@ where
 
         let function = &identifier.function_id;
         let run = &identifier.run_id;
-        let status: i64 = NEW
+        let script = if self.direct_fence {
+            &*DIRECT_NEW
+        } else {
+            &*NEW
+        };
+        let mut invocation = script.prepare_invoke();
+        invocation
             .key(self.keys.events(function, run))
             .key(self.keys.metadata(run))
             .key(self.keys.actions(function, run))
             .key(self.keys.stack(run))
-            .key(self.keys.inputs(function, run))
+            .key(self.keys.inputs(function, run));
+        if self.direct_fence {
+            invocation.key(self.keys.run_fence(run));
+        }
+        let status: i64 = invocation
             .arg(&events)
             .arg(serde_json::to_vec(&fields).map_err(invalid("metadata"))?)
             .arg(&steps)
@@ -526,6 +633,7 @@ where
                     state: state.ok().map(Box::new),
                 })
             }
+            -3 if self.direct_fence => Err(RunStateError::Fenced),
             other => Err(RunStateError::Invalid(format!(
                 "unknown status {other} when creating run state"
             ))),
@@ -678,12 +786,22 @@ where
         // A duplicate is an answer, not a failure to retry.
         let (saved, attempts) = retrying(SAVE_RETRY, || async {
             let mut connection = self.connection.clone();
-            let reply: Vec<i64> = SAVE_RESPONSE
+            let script = if self.direct_fence {
+                &*DIRECT_SAVE_RESPONSE
+            } else {
+                &*SAVE_RESPONSE
+            };
+            let mut invocation = script.prepare_invoke();
+            invocation
                 .key(self.keys.actions(function, run))
                 .key(self.keys.metadata(run))
                 .key(self.keys.stack(run))
                 .key(self.keys.inputs(function, run))
-                .key(self.keys.pending(function, run))
+                .key(self.keys.pending(function, run));
+            if self.direct_fence {
+                invocation.key(self.keys.run_fence(run));
+            }
+            let reply: Vec<i64> = invocation
                 .arg(step_id)
                 .arg(output)
                 .arg(metadata_delta)
@@ -706,6 +824,7 @@ where
             }
             [0] => Ok(SavedStep::New { has_pending: false }),
             [1] => Ok(SavedStep::New { has_pending: true }),
+            [-3] if self.direct_fence => Err(RunStateError::Fenced),
             other => Err(RunStateError::Invalid(format!(
                 "unknown response saving step: {other:?}"
             ))),
@@ -722,11 +841,28 @@ where
         let argument = serde_json::to_vec(pending).map_err(invalid("pending steps"))?;
         retrying(DEFAULT_RETRY, || async {
             let mut connection = self.connection.clone();
-            let _: i64 = SAVE_PENDING
-                .key(self.keys.pending(function, run))
+            let script = if self.direct_fence {
+                &*DIRECT_SAVE_PENDING
+            } else {
+                &*SAVE_PENDING
+            };
+            let mut invocation = script.prepare_invoke();
+            invocation.key(self.keys.pending(function, run));
+            if self.direct_fence {
+                invocation.key(self.keys.run_fence(run));
+            }
+            let status: i64 = invocation
                 .arg(&argument)
                 .invoke_async(&mut connection)
                 .await?;
+            if status == -3 && self.direct_fence {
+                return Err(RunStateError::Fenced);
+            }
+            if status != 0 {
+                return Err(RunStateError::Invalid(format!(
+                    "unknown response saving pending steps: {status}"
+                )));
+            }
             Ok(())
         })
         .await
@@ -740,14 +876,31 @@ where
     ) -> Result<(), RunStateError> {
         retrying(DEFAULT_RETRY, || async {
             let mut connection = self.connection.clone();
-            let _: i64 = UPDATE_METADATA
-                .key(self.keys.metadata(run))
+            let script = if self.direct_fence {
+                &*DIRECT_UPDATE_METADATA
+            } else {
+                &*UPDATE_METADATA
+            };
+            let mut invocation = script.prepare_invoke();
+            invocation.key(self.keys.metadata(run));
+            if self.direct_fence {
+                invocation.key(self.keys.run_fence(run));
+            }
+            let status: i64 = invocation
                 .arg(u8::from(update.force_step_plan))
                 .arg(update.request_version)
                 .arg(update.started_at_ms)
                 .arg(u8::from(update.has_ai))
                 .invoke_async(&mut connection)
                 .await?;
+            if status == -3 && self.direct_fence {
+                return Err(RunStateError::Fenced);
+            }
+            if status != 0 {
+                return Err(RunStateError::Invalid(format!(
+                    "unknown response updating metadata: {status}"
+                )));
+            }
             Ok(())
         })
         .await
@@ -756,11 +909,25 @@ where
 
     pub async fn set_status(&self, run: &str, status: i64) -> Result<(), RunStateError> {
         let mut connection = self.connection.clone();
-        let _: i64 = SET_STATUS
-            .key(self.keys.metadata(run))
-            .arg(status)
-            .invoke_async(&mut connection)
-            .await?;
+        let script = if self.direct_fence {
+            &*DIRECT_SET_STATUS
+        } else {
+            &*SET_STATUS
+        };
+        let mut invocation = script.prepare_invoke();
+        invocation.key(self.keys.metadata(run));
+        if self.direct_fence {
+            invocation.key(self.keys.run_fence(run));
+        }
+        let reply: i64 = invocation.arg(status).invoke_async(&mut connection).await?;
+        if reply == -3 && self.direct_fence {
+            return Err(RunStateError::Fenced);
+        }
+        if reply != 0 {
+            return Err(RunStateError::Invalid(format!(
+                "unknown response setting run status: {reply}"
+            )));
+        }
         Ok(())
     }
 
@@ -770,12 +937,27 @@ where
         delta: i64,
     ) -> Result<(), RunStateError> {
         let mut connection = self.connection.clone();
-        let _: i64 = redis::cmd("HINCRBY")
-            .arg(self.keys.metadata(run))
-            .arg("metadata_size")
+        if self.direct_fence {
+            let reply: i64 = redis::Script::new(
+                r#"if redis.call("EXISTS", KEYS[2]) ~= 0 then return -3 end
+return redis.call("HINCRBY", KEYS[1], "metadata_size", ARGV[1])"#,
+            )
+            .key(self.keys.metadata(run))
+            .key(self.keys.run_fence(run))
             .arg(delta)
-            .query_async(&mut connection)
+            .invoke_async(&mut connection)
             .await?;
+            if reply == -3 {
+                return Err(RunStateError::Fenced);
+            }
+        } else {
+            let _: i64 = redis::cmd("HINCRBY")
+                .arg(self.keys.metadata(run))
+                .arg("metadata_size")
+                .arg(delta)
+                .query_async(&mut connection)
+                .await?;
+        }
         Ok(())
     }
 
@@ -818,9 +1000,11 @@ where
         Ok(format!("{}:finalize", self.keys.idempotency(id)?))
     }
 
-    /// Go `shardedMgr.delete`: tombstone the idempotency key, keeping its TTL,
-    /// then remove the run's keys. `id.key` may be empty, in which case the key
-    /// is derived from the stored identifier.
+    /// Intentional terminal cleanup: tombstone the idempotency key, keeping
+    /// its TTL, then remove the run's keys. This bypasses direct mutation
+    /// fences; response/resume mutations use the fenced methods above.
+    /// `id.key` may be empty, in which case the key is derived from the stored
+    /// identifier.
     pub async fn delete(&self, id: &Identifier) -> Result<(), RunStateError> {
         let mut connection = self.connection.clone();
         let idempotency = if id.key.is_empty() {

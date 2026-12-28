@@ -25,6 +25,17 @@ fn main() {
     ] {
         copy(name);
     }
+    for (name, fenced_name, blocked_reply) in [
+        ("new.lua", "directNew.lua", "-3"),
+        ("saveResponse.lua", "directSaveResponse.lua", "{-3}"),
+        ("savePending.lua", "directSavePending.lua", "-3"),
+        ("updateMetadata.lua", "directUpdateMetadata.lua", "-3"),
+        ("setStatus.lua", "directSetStatus.lua", "-3"),
+        ("savePause.lua", "directSavePause.lua", "-2"),
+        ("deletePause.lua", "directDeletePause.lua", "2"),
+    ] {
+        direct_copy(name, fenced_name, blocked_reply);
+    }
     for name in [
         "enqueue",
         "lease",
@@ -44,6 +55,7 @@ fn main() {
     ] {
         queue(name);
     }
+    queue_direct("enqueue");
     native_queue("wakeRequeued");
 }
 
@@ -52,6 +64,19 @@ fn copy(name: &str) {
     println!("cargo:rerun-if-changed={}", source.display());
     let body = fs::read(source).expect("Go state script is required");
     fs::write(out_dir().join(name), body).unwrap();
+}
+
+// Direct-owner writes use separate script copies so a per-run fence is checked
+// atomically without changing any Go-shared script. The store appends the
+// fence key after the script's ordinary keys; the original body ignores it.
+fn direct_copy(name: &str, output_name: &str, blocked_reply: &str) {
+    let source = lua_root().join(name);
+    println!("cargo:rerun-if-changed={}", source.display());
+    let body = fs::read_to_string(source).expect("Go state script is required");
+    let guarded = format!(
+        "-- Direct-only run fence.\nlocal directFenceKey = KEYS[#KEYS]\nif redis.call(\"EXISTS\", directFenceKey) ~= 0 then return {blocked_reply} end\n{body}"
+    );
+    fs::write(out_dir().join(output_name), guarded).unwrap();
 }
 
 // Go expands each `-- $include(name.lua)` directive of a queue script with the
@@ -72,6 +97,26 @@ fn queue(name: &str) {
         expanded = expanded.replace(&format!("{OPEN}{include})"), &body);
     }
     fs::write(out_dir().join(format!("{name}.lua")), expanded).unwrap();
+}
+
+fn queue_direct(name: &str) {
+    const OPEN: &str = "-- $include(";
+    let root = lua_root();
+    let path = root.join(format!("queue/{name}.lua"));
+    println!("cargo:rerun-if-changed={}", path.display());
+    let source = fs::read_to_string(path).expect("Go queue script is required");
+    let mut expanded = source.clone();
+    for directive in source.split(OPEN).skip(1) {
+        let include = &directive[..directive.find(')').expect("unclosed include")];
+        let path = root.join("includes").join(include);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let body = fs::read_to_string(path).expect("queue include is required");
+        expanded = expanded.replace(&format!("{OPEN}{include})"), &body);
+    }
+    let guarded = format!(
+        "-- Direct-only enqueue fence.\nlocal directFenceKey = KEYS[#KEYS]\nif redis.call(\"EXISTS\", directFenceKey) ~= 0 then return 3 end\n{expanded}"
+    );
+    fs::write(out_dir().join(format!("direct-{name}.lua")), guarded).unwrap();
 }
 
 // Native-only queue scripts use the same Go helpers while adding guards that
