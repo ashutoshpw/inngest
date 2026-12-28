@@ -2490,3 +2490,5 @@ mod terminal_intent;
 
 mod internal_source;
 mod retry;
+#[path = "queue_ownership/model.rs"]
+mod model;

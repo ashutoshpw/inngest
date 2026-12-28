@@ -21,6 +21,7 @@ url = "=2.5.8"
 xxhash-rust = { version = "=0.8.15", features = ["xxh64"] }
 
 [dev-dependencies]
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 sdk-transport = { path = "../sdk-transport" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
