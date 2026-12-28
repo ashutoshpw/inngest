@@ -54,14 +54,26 @@ Detail and current status are in the [roadmap](references/full-rust-backend-road
 - [x] Foundation and event-to-result slice: registration, intake, outbox, queue worker,
   multi-step/parallel runs, retries, sleep, waitForEvent, invoke, cancelOn, run status,
   real TypeScript SDK end-to-end driver (`rust/scripts/ts_sdk_e2e`).
-- [ ] M1 Flow control (partial: function concurrency, throttle, rate limit, idempotency, priority, timeouts, singleton, debounce, batch done; account concurrency pending)
+- [ ] M1 Flow control (partial: function concurrency and its direct semaphores, throttle, rate limit, idempotency, priority, timeouts, singleton, debounce and batch are implemented; account concurrency, function-run concurrency, step throttle, and cross-process constraint/backlog behavior remain)
 - [ ] M2 Cron, signals, lifecycle (partial: cron triggers, signals, onFailure done; defers, remaining lifecycle events pending)
-- [ ] M3 CEL (blocked 2026-12-18: no CEL crate in the offline cargo cache; see status.md)
-- [ ] M4 REST, GraphQL, CLI (partial: REST read APIs for events, runs, run jobs and functions done; cancel, cancellations, GraphQL, CLI pending)
+- [ ] M3 CEL (partial: the `cel` 0.16.1 crate is in use; Go compatibility gaps in expression parsing, bindings and SQL lowering remain in status.md)
+- [ ] M4 REST, GraphQL, CLI (partial: signed event/run/trace queries and legacy FunctionRun event/batch/history readback are implemented; production history writes, GraphQL mutations/cancel/rerun, remaining REST routes and CLI commands remain)
 - [ ] M5 Postgres and throughput
-- [ ] M6 Connect, realtime, observability
+- [ ] M6 Connect, realtime, observability (partial: dev Connect worker routing/debug gRPC and dev HTTP/WebSocket Realtime are implemented; cross-process Realtime, SSE/tee, durable endpoints and full traces/metrics remain)
 - [ ] M7 Release and cutover
   - Before handback, review all open repository PRs: merge those that are ready and close the rest with a comment, leaving no PRs open.
+
+## Direct-worker cancellation acceptance gate
+
+- [ ] Close the response check-to-write race with a native direct-mode fence.
+  The direct mode installs idempotent pause, run-state/idempotency and queue
+  wake markers in that order; local Lua guards reject mutations after their
+  domain marker, and startup/resumer recovery replays partial installs. The
+  remaining gate is to bind invoke publication to the active direct-run and
+  consumed-cancellation authority in its SQLite transaction, then test a
+  cancellation committed between the final SQL check and first executor
+  mutation, including pause resume, a would-be successor and replay. Preserve
+  the Go-shared scripts for the legacy worker.
 
 ## References
 

@@ -825,3 +825,153 @@ Remaining gates with focused evidence:
 - R118's report is useful only for the archived snapshot and fixed 16-run
   workload. A parity-validated current release needs a matched rerun before
   those numbers can describe the direct session.
+
+## 2026-12-28: direct cancellation fences implemented; acceptance test remains
+
+Commit `4fa940c5f` adds direct-only mutation markers for pause, run-state,
+idempotency and queue domains. A consumed SQLite cancel pause is the durable
+intent. `direct_fence::ensure_consumed_cancel_fenced` validates the retained
+schedule owner, source witness, tenant, event and active run status, then
+installs pause, run-state/idempotency and queue-wake markers in that order.
+Direct-mode Lua variants check their local marker atomically with the mutation;
+the Go-shared scripts remain unchanged. Startup and dispatcher recovery replay
+partial marker installation, and the direct terminal finalizer requires all
+markers before projecting cancellation.
+
+The focused source coverage includes partial-marker and expired-marker replay,
+startup recovery before a schedule witness exists, wrong-tenant/witness
+rejection, cancellation of a held SDK request, and pre-start terminal
+projection/replay. The Go cancellation selectors still need to be rerun on a
+release after the current fence and trace changes.
+
+Two acceptance items remain. First, add a deterministic interleaving test that
+commits the SQL cancel pause after the worker's last pre-response check but
+before its first executor mutation, then verifies post-marker writes, invoke
+publication and queue successors are fenced and terminal replay is idempotent.
+Second, the direct invoke publisher's `BEGIN IMMEDIATE` transaction must reject
+an already-consumed cancellation pause as well as an inactive owner before it
+inserts an event or child schedule; a source review found that predicate
+missing, and the fix/test are assigned to the Worker slice. These are distinct
+from crash recovery of an already-installed marker sequence.
+
+## 2026-12-28: frozen direct full suite
+
+Ran the full strict Go e2e selector against the frozen release binary
+`05f95d3681e4e1247878538885868e15ad5bb8d6aaa3fa4521947f99b964e3fc` with
+`--direct-worker`. Result: 77 passed, 8 failed, 1 skipped, 0 timed out; 35 of
+43 test files passed. Full per-test results and logs are under
+`rust/target/go_e2e/frozen-05f95d36-full-20261228/`.
+
+The eight failures were `TestFunctionSteps`, `TestWorkerConcurrency`,
+`TestEndToEnd`, `TestStepInfer`, `TestParallelDisabledOptimization`,
+`TestRealtime`, `TestSingletonCancelMode`, and
+`TestStartTimeoutEagerCancellation`. `TestFunctionSteps` failed only because
+the defaulted trigger timestamp equaled its run ULID timestamp; Go stamps the
+event at receive time and creates the run ID later in the asynchronous
+executor. The Rust intake currently reused one millisecond value for both.
+The separate scheduling-clock fix is in progress: read once before SQL, wait
+outside the transaction only for a defaulted timestamp tie, and reuse that
+time across fan-out. Explicit timestamps remain unchanged.
+
+The two Connect tests and `TestRealtime` received 404s from the not-yet-wired
+Connect gateway. `TestSingletonCancelMode` logged cancellation requests but
+then repeatedly reported `direct schedule cancellation terminalization
+failed`; `TestStartTimeoutEagerCancellation` logged each start cancellation
+and a held item due now, but the test still observed zero completed runs.
+Those cancellation failures need a focused rerun after the terminalization
+diagnostic is narrowed. The remaining `TestStepInfer` and
+`TestParallelDisabledOptimization` failures are captured in the same run
+directory for separate follow-up.
+
+The timing fix is now implemented and its Rust tests pass: `intake::tests`
+17/17 and `inbound::tests` 8/8. A first broad intake run exposed a
+future-dated direct-invoke fixture (`receipt_at_ms = 1_800_000_000_123`); the
+initial wait loop would have waited for wall time to pass that value. The
+final helper waits only when a defaulted event timestamp exactly ties the
+separate scheduling-clock read, caps the wait at five 1 ms ticks, and returns
+the actual clock reading without future-dating IDs. The previously hung
+direct-invoke tests then passed. A focused `TestFunctionSteps` rerun on a
+binary built from the changed source is still pending.
+
+## 2026-12-28: dev Realtime HTTP and WebSocket slice
+
+Added dev-only `/v1/realtime/token`, `/v1/realtime/connect`, and
+`/v1/realtime/publish`. Token claims use the Go dev issuer, fixed dev identity,
+HS256 secret, one-minute expiry, and server-overwritten environment IDs.
+Publishing accepts a valid publish JWT or the configured service signing key;
+subscription-only JWTs are rejected. Published bodies are capped at Go's
+512 KiB prefix and valid JSON remains raw while text is JSON-encoded. The
+in-process development hub bounds each subscriber queue to 64 messages and
+removes disconnected or slow sockets.
+
+Focused Rust Realtime tests passed 8/8, including token expiry/auth, dynamic
+subscribe/unsubscribe, bounded queues, exact 512 KiB body-prefix truncation,
+and a real HTTP publish-to-WebSocket delivery followed by disconnect cleanup.
+Slow subscribers receive a close signal and idle sockets send Go's 15-second
+keepalive ping. Go currently retries a slow write rather than closing it, so
+the Rust queue-full close (1013) is a deliberate stronger cleanup behavior.
+Go `TestRealtime` passed 1/1 against the latest release SHA
+`8fc2d6b4820dcc10862c77df00c5e2991e0d7a6abdf94c9336e08651b358ab0f`; the
+artifact is `rust/target/go_e2e/realtime-release-8fc2d6b4-20261228/`. The dev
+hub is still process-local: cross-process Redis broadcast, SSE, and
+`/realtime/publish/tee` remain outside this slice.
+
+## 2026-12-28: dev Connect worker routing and debug gRPC
+
+The dev service now routes `ws://connect` direct SDK requests through the
+Connect worker registry and durable response buffer. Go-compatible response
+handling accepts omitted `account_id` and `run_id` on successful `SDKResponse`
+messages, rejects nonempty identity mismatches, and sends an empty JSON object
+for `system_trace_ctx` when no propagation fields exist. A missing READY worker
+returns a no-attempt `Retry::Always` with a bounded 2-second fallback; trace
+readback stays queued until a later dispatch starts.
+
+The dev-only gRPC `GetAppSemaphoreLevel` serves Go's debug proto contract on
+port 7777 and reads capacity plus active reservations from the synced Connect
+worker registry. It starts only when `DEBUG` is set; the e2e harness exposes an
+explicit `--debug-api` option that sets this only on the Rust test server.
+
+On release binary
+`8fc2d6b4820dcc10862c77df00c5e2991e0d7a6abdf94c9336e08651b358ab0f`, the
+strict direct-worker Go selectors passed: `TestEndToEnd` (9.04s),
+`TestWorkerConcurrency` (21.31s), and `TestRealtime` (1/1). The semaphore
+capacity/usage/remaining assertions passed, the no-worker run stayed queued
+until a worker reconnected, and all three concurrency-limited runs completed.
+Focused Rust Connect API tests passed 10/10, gateway tests 11/11, and the
+queued-to-running trace transition test passed 1/1. The full direct-worker
+integration target passed 15/15.
+
+## 2026-12-28: R068 legacy FunctionRun readback
+
+Commit `ef974af64` adds signed legacy `functionRun` event, batch and history
+readback. `FunctionRun.eventID` and `cron` are loaded from `function_runs`;
+`event`/`events` use received time and omit `externalID`/`raw` as the Go
+resolver does; batch lookup preserves Go's unordered `IN` query and skips
+malformed stored IDs; `batchCreatedAt` comes from the batch ULID. History rows
+are ordered by `created_at ASC`, their typed JSON children are decoded with Go
+field names, and history output lookup distinguishes missing/SQL-NULL rows,
+JSON null, malformed JSON and a non-string output. The SDL keeps Go's enum list
+while the output wrapper preserves Go's emitted `StepInvoking` and
+`FunctionSkipped` strings, which the Go SDL itself omits.
+
+Signed `/v0/gql` integration tests passed 6/6 and the SDL comparison passed
+1/1. The Go `TestRealtime` gate remains green on release SHA
+`8fc2d6b4820dcc10862c77df00c5e2991e0d7a6abdf94c9336e08651b358ab0f` at
+`rust/target/go_e2e/realtime-release-8fc2d6b4-20261228/results.tsv`.
+
+**Still open:** the readback fixture seeds history; Rust has no production
+`INSERT INTO history` or lifecycle history driver. Go's dev server registers
+`history.NewLifecycleListener` with `base_cqrs.NewHistoryDriver`, whose `Write`
+inserts typed rows, so returning an empty history for a live Rust run is not
+parity. The next separate slice is a typed transactional writer with stable
+history IDs, operation-key replay, and generated child scheduling, followed by
+a real signed service-run-to-GraphQL history gate. R066 mutations and legacy
+`cancelRun`/rerun remain separate unimplemented resolvers.
+
+The broader migration remains partial: account/function-run concurrency and
+step throttle plus cross-process constraint state; defers and remaining
+lifecycle events; CEL semantic gaps; production history and GraphQL mutations;
+Postgres/throughput; process-local Realtime, SSE/tee, Durable Endpoints and
+complete observability; CLI/release/cutover. The direct-worker path remains
+opt-in, so this readback commit does not claim the default service has moved
+off the journaled path.

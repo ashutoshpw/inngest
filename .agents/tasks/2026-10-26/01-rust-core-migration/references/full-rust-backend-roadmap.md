@@ -69,8 +69,10 @@ throttle/rate-limit/debounce/batch/singleton packages, executor `Schedule`.
   (`priority.run`, queue score and item time), function timeouts (start/finish,
   `timeouts.rs`), singleton (skip/cancel, `singleton.rs`), debounce
   (`debounce.rs`), event batching (`batch.rs`).
-- Not started: account concurrency.
-  Registration refuses these options.
+- Still needed: account concurrency, function-run concurrency, step throttle,
+  and cross-process constraint/backlog/refill behavior. Function concurrency
+  semaphores are implemented only for the direct worker path; account-scope and
+  multi-process capacity remain unported.
 
 ### M2 — Cron, signals, lifecycle (partial)
 
@@ -82,8 +84,8 @@ Go: `pkg/execution/runner` (cron), `pkg/execution/state` signals,
   (`inngest-service/src/cron.rs`), `step.waitForSignal` with `POST /v1/signals`
   (`signals.rs`, `pause.rs`), `onFailure` handlers (event trigger
   expressions on `inngest/function.failed`), wildcard event triggers.
-- Not started: defers, `step.sendEvent` verification, lifecycle events beyond
-  finished/failed/cancelled.
+- Still needed: defers, `step.sendEvent` verification, lifecycle events beyond
+  finished/failed/cancelled, and production history lifecycle writes.
 
 ### M3 — CEL (partial)
 
@@ -102,10 +104,14 @@ Go: `pkg/api` (v1/v2), `pkg/coreapi` (GraphQL `/v0/gql`), `cmd`, dev server UI A
 - Done: `/health`, `/ready`, `/fn/register`, `/e/{key}`, `/fn/remove`,
   `/v1/apps/{id}/functions`, `/native/v1/runs/{id}`, `/v1/events[/{id}[/runs]]`,
   `/v1/runs/{id}[/jobs]`, `/v1/functions`, `POST /invoke/{slug}`, SDK-facing
-  large-payload run APIs, telemetry acceptance, and step/state limit controls.
+  large-payload run APIs, telemetry acceptance, step/state limit controls,
+  signed event/run/trace queries, and legacy `FunctionRun` event/batch/history
+  readback (`ef974af64`).
 - In progress: CLI `dev`, `start`, `version` (R022).
-- Needed: remaining dev-server routes, other run/event/function REST behavior,
-  GraphQL, and later CLI commands and configuration phases.
+- Still needed: the typed production history writer, GraphQL app/function and
+  invoke mutations, `cancelRun`/rerun, remaining run/event REST behavior, and
+  later CLI commands/configuration phases. The readback test seeds `history`;
+  current Rust production paths do not insert history rows yet.
 
 ### M5 — Postgres and throughput (not started)
 
@@ -113,11 +119,14 @@ Go: `pkg/api` (v1/v2), `pkg/coreapi` (GraphQL `/v0/gql`), `cmd`, dev server UI A
 - History/trace persistence, block store, queue sharding, Redis/Valkey cluster.
 - Load tests against the Go service for throughput parity.
 
-### M6 — Connect, realtime, observability (not started)
+### M6 — Connect, realtime, observability (partial)
 
 Go: `pkg/connect`, `pkg/execution/realtime`, `docs/durable-endpoints`, tracing/metrics.
 
-- Connect gateway and worker sessions, realtime SSE/WebSocket, Durable Endpoints,
+- Dev Connect gateway/worker routing, debug `GetAppSemaphoreLevel` gRPC, and
+  dev HTTP/WebSocket Realtime token/connect/publish are implemented and covered
+  by focused Go selectors. Still needed: cross-process Realtime broadcast,
+  SSE and `/realtime/publish/tee`, Durable Endpoints, and complete
   OpenTelemetry traces/metrics (`/metrics`).
 
 ### M7 — Release and cutover (not started)
