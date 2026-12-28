@@ -13,9 +13,15 @@ tracked in `.agents/tasks/2026-10-26/01-rust-core-migration/`.
 From the repository root:
 
 ```sh
+make build-ui
 cargo test --manifest-path rust/Cargo.toml -p inngest-service
 cargo run --manifest-path rust/Cargo.toml -p inngest-service -- dev --help
 ```
+
+`make build-ui` builds the dev-server UI. Cargo embeds only the generated
+`pkg/devserver/static/client` files; the TanStack server bundle is not embedded.
+Release package builds run the UI build automatically. Pass `--no-ui` to `dev`
+or `start` to disable the UI, GraphQL endpoint, and playground routes.
 
 ## Live authenticated Valkey smoke
 

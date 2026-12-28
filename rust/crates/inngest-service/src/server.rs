@@ -17,7 +17,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use crate::{
     AppState, REGISTRATION_BODY_LIMIT, accept_event, checkpoint_api, connect_api, graphql, intake,
     invoke_api, readback, readiness, realtime_api, rest_api, run_limit_api, run_status, sdk_api,
-    signals, sync, test_api,
+    signals, sync, test_api, ui,
 };
 
 /// Go `headers.HeaderKeyServerKind`.
@@ -27,6 +27,11 @@ impl AppState {
     /// Every mount of the service. Go mounts its other APIs on the same router
     /// (`api.Mount`); port them as nested routers here.
     pub fn router(&self) -> Router {
+        let graphql_routes = if self.ui_enabled {
+            Router::new().route("/v0/gql", get(graphql::handle).post(graphql::handle))
+        } else {
+            Router::new()
+        };
         // Routes behind Go's authn.SigningKeyMiddleware.
         let signed = Router::new()
             .route("/fn/register", post(sync::register))
@@ -45,8 +50,8 @@ impl AppState {
                     checkpoint_api::MAX_CHECKPOINT_BODY_BYTES,
                 )),
             )
-            // Go coreapi, mounted at /v0.
-            .route("/v0/gql", get(graphql::handle).post(graphql::handle))
+            // Go coreapi, mounted at /v0 when the UI/GraphQL is enabled.
+            .merge(graphql_routes)
             .route("/v0/runs/{run_id}", delete(sdk_api::cancel))
             .route("/v0/runs/{run_id}/batch", get(sdk_api::batch))
             .route("/v0/runs/{run_id}/actions", get(sdk_api::actions))
@@ -90,11 +95,17 @@ impl AppState {
         } else {
             Router::new()
         };
-        Router::new()
+        let playground_routes = if self.ui_enabled {
+            Router::new()
+                .route("/v0", get(graphql::playground))
+                .route("/v0/", get(graphql::playground))
+        } else {
+            Router::new()
+        };
+        let router = Router::new()
             .route("/health", get(health))
             .route("/ready", get(readiness))
-            .route("/v0", get(graphql::playground))
-            .route("/v0/", get(graphql::playground))
+            .merge(playground_routes)
             .route(
                 "/e/{event_key}",
                 post(accept_event).layer(DefaultBodyLimit::max(intake::MAX_EVENT_BODY_BYTES)),
@@ -106,7 +117,6 @@ impl AppState {
             .merge(signed)
             .merge(test_api)
             .merge(realtime)
-            .fallback(not_found)
             .layer(DefaultBodyLimit::max(REGISTRATION_BODY_LIMIT))
             .layer(middleware::map_response(move |mut response: Response| {
                 let server_kind = server_kind.clone();
@@ -119,8 +129,12 @@ impl AppState {
             }))
             // Outermost, so a preflight is answered here, as Go's cors handler
             // does.
-            .layer(cors())
-            .with_state(self.clone())
+            .layer(cors());
+        if self.ui_enabled {
+            router.fallback(ui::fallback).with_state(self.clone())
+        } else {
+            router.fallback(not_found).with_state(self.clone())
+        }
     }
 }
 

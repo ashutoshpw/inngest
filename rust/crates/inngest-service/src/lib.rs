@@ -64,6 +64,7 @@ mod sync;
 mod terminal_retention;
 mod test_api;
 mod timeouts;
+mod ui;
 mod valkey;
 
 pub use config::{Config, DEFAULT_QUEUE_WORKERS, ServerKind, ValkeyConfig, queue_workers_from_env};
@@ -99,6 +100,7 @@ pub struct AppState {
     /// store ID scopes every direct native key to the same SQLite database.
     pub(crate) direct_keyspace: Option<lifecycle::DirectKeyspace>,
     server_kind: ServerKind,
+    ui_enabled: bool,
     signing_key: Arc<String>,
     event_keys: Arc<Vec<String>>,
     run_limits: run_limits::SharedRunLimitOverrides,
@@ -158,6 +160,7 @@ async fn initialize_resources(
         valkey_config: config.valkey.clone(),
         direct_keyspace: None,
         server_kind: config.server_kind,
+        ui_enabled: true,
         signing_key: Arc::new(config.signing_key.clone()),
         event_keys: Arc::new(config.event_keys.clone()),
         run_limits: Arc::new(run_limits::RunLimitOverrides::default()),
@@ -212,6 +215,12 @@ impl AppState {
     pub fn with_connect_api(mut self, api: connect_api::ConnectApi) -> Self {
         api.set_history_pool(self.db.clone());
         self.connect_api = Some(api);
+        self
+    }
+
+    /// Enables or disables the UI and GraphQL routes before serving.
+    pub fn with_ui_enabled(mut self, enabled: bool) -> Self {
+        self.ui_enabled = enabled;
         self
     }
 
@@ -296,6 +305,13 @@ impl AppState {
 }
 
 impl ServiceSession {
+    /// Applies the CLI's UI selection after initialization and before serving.
+    pub fn set_ui_enabled(&mut self, enabled: bool) {
+        if let Some(state) = self.state.as_mut() {
+            state.ui_enabled = enabled;
+        }
+    }
+
     /// Installs the Connect HTTP dependencies after initialization and before
     /// serving. The dev gateway owns readiness and only exposes a usable
     /// endpoint after its WebSocket listener has completed the self-check.

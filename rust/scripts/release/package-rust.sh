@@ -70,6 +70,23 @@ case "$target" in
 esac
 
 cd "$repo_root"
+ui_shell="$repo_root/pkg/devserver/static/client/_shell.html"
+if [[ "${INNGEST_UI_PREBUILT:-0}" != "1" ]]; then
+  if ! command -v node >/dev/null; then
+    echo "Node.js is required to build the dev-server UI" >&2
+    exit 1
+  fi
+  if ! command -v pnpm >/dev/null; then
+    echo "pnpm is required to build the dev-server UI" >&2
+    exit 1
+  fi
+  make build-ui
+fi
+if [[ ! -s "$ui_shell" ]]; then
+  echo "built dev server UI is missing: $ui_shell" >&2
+  exit 1
+fi
+
 build_hash=${INNGEST_BUILD_HASH:-$(git rev-parse --short=7 HEAD)}
 if [[ ! "$build_hash" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
   printf 'invalid build hash: %s\n' "$build_hash" >&2

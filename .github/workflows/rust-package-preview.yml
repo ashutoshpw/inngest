@@ -31,6 +31,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Set up pinned pnpm
+        uses: pnpm/action-setup@fe02b34f77f8bc703788d5817da081398fad5dd2 # v4.0.0
+        with:
+          version: "10.18.2"
+
+      - name: Set up Node for UI build
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.14.0
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
       - name: Install package build dependencies
         run: |
           sudo apt-get update
@@ -39,10 +51,14 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.94.0 --profile minimal
 
+      - name: Build dev server UI assets
+        run: make build-ui
+
       - name: Build and inspect package
         env:
           INNGEST_BUILD_HASH: ${{ github.sha }}
           PACKAGE_VERSION: ${{ inputs.version }}
+          INNGEST_UI_PREBUILT: "1"
         run: |
           package_dir="$RUNNER_TEMP/rust-package"
           archive="$(rust/scripts/release/package-rust.sh "$PACKAGE_VERSION" '${{ matrix.target }}' "$package_dir")"

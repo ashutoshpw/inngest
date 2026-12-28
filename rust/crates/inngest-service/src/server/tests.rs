@@ -99,6 +99,126 @@ async fn health_is_gos_api_response_with_the_server_kind() {
 }
 
 #[tokio::test]
+async fn no_ui_disables_playground_graphql_and_static_routes_without_disabling_signed_api() {
+    let server = Server::start(ServerKind::Dev, SIGNING_KEY, &[]).await;
+    let router = server.state.clone().with_ui_enabled(false).router();
+    for (method, uri) in [
+        (Method::GET, "/v0"),
+        (Method::GET, "/v0/"),
+        (Method::GET, "/v0/gql"),
+        (Method::POST, "/v0/gql"),
+        (Method::GET, "/assets/not-built.js"),
+        (Method::GET, "/unknown/page"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+
+    let health = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    let signed = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/fn/register")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed.status(), StatusCode::UNAUTHORIZED);
+    server.state.close().await;
+}
+
+#[tokio::test]
+async fn built_ui_assets_are_served_through_the_dev_router() {
+    if crate::ui::UI_ASSETS.is_empty() {
+        // CI and package builds build the UI before compiling the service.
+        return;
+    }
+    let Some((asset_path, asset_bytes)) = crate::ui::UI_ASSETS
+        .iter()
+        .find(|(path, _)| path.starts_with("assets/") && path.ends_with(".js"))
+    else {
+        panic!("a built UI must include a JavaScript asset");
+    };
+
+    assert!(crate::ui::UI_ASSETS.iter().all(|(path, _)| {
+        !path.starts_with("server/") && !path.ends_with("/server.js") && *path != "server.js"
+    }));
+
+    for kind in [ServerKind::Dev, ServerKind::Cloud] {
+        let server = Server::start(kind.clone(), SIGNING_KEY, &[]).await;
+        let (status, headers, body) = server
+            .call(Method::GET, &format!("/{asset_path}"), &[], "")
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind:?} asset route");
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(body.as_bytes(), *asset_bytes);
+
+        let (status, headers, body) = server
+            .call(Method::HEAD, &format!("/{asset_path}"), &[], "")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CONTENT_LENGTH],
+            asset_bytes.len().to_string()
+        );
+        assert!(body.is_empty());
+
+        let (status, headers, shell) = server.call(Method::GET, "/", &[], "").await;
+        assert_eq!(status, StatusCode::OK, "{kind:?} shell route");
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "no-cache, no-store, must-revalidate"
+        );
+        assert!(shell.starts_with("<!DOCTYPE html>"));
+
+        let (status, _, spa) = server
+            .call(Method::GET, "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV", &[], "")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(spa, shell);
+
+        let (status, _, _) = server
+            .call(Method::GET, "/assets/not-built.js", &[], "")
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) = server.call(Method::GET, "/%2e%2e/secret.js", &[], "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        server.state.close().await;
+    }
+}
+
+#[tokio::test]
 async fn unknown_paths_and_methods() {
     let server = Server::start(ServerKind::Cloud, SIGNING_KEY, &[]).await;
     for (method, uri, expected, text) in [

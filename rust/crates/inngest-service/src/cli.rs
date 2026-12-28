@@ -66,6 +66,8 @@ struct DevArgs {
     no_discovery: Option<bool>,
     #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     no_poll: Option<bool>,
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    no_ui: Option<bool>,
     #[arg(long)]
     config: Option<String>,
     #[arg(long)]
@@ -112,6 +114,8 @@ struct StartArgs {
     signing_key: Option<String>,
     #[arg(long = "event-key", value_delimiter = ',', action = ArgAction::Append)]
     event_key: Option<Vec<String>>,
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    no_ui: Option<bool>,
     #[arg(long)]
     sqlite_dir: Option<String>,
     #[arg(long)]
@@ -145,6 +149,7 @@ pub struct CliInvocation {
     pub retry_interval_seconds: u64,
     pub cleanup_sqlite: Option<PathBuf>,
     pub direct_worker: bool,
+    pub no_ui: bool,
 }
 
 /// Parse the CLI and resolve config, environment, and flags before a runtime is built.
@@ -197,6 +202,7 @@ fn prepare_dev(args: DevArgs) -> Result<Option<CliInvocation>, String> {
             event_key: None,
             no_discovery: args.no_discovery,
             no_poll: args.no_poll,
+            no_ui: args.no_ui,
             persist: args.persist,
         },
     )
@@ -225,6 +231,7 @@ fn prepare_start(args: StartArgs) -> Result<Option<CliInvocation>, String> {
             postgres_conn_max_lifetime: args.postgres_conn_max_lifetime,
             signing_key: args.signing_key,
             event_key: args.event_key,
+            no_ui: args.no_ui,
             no_discovery: None,
             no_poll: None,
             persist: None,
@@ -250,6 +257,7 @@ struct ServerArgs {
     postgres_conn_max_lifetime: Option<i64>,
     signing_key: Option<String>,
     event_key: Option<Vec<String>>,
+    no_ui: Option<bool>,
     no_discovery: Option<bool>,
     no_poll: Option<bool>,
     persist: Option<bool>,
@@ -262,6 +270,7 @@ fn prepare_server(
 ) -> Result<Option<CliInvocation>, String> {
     let signing_key = settings.get_string("signing-key", args.signing_key.as_deref(), "");
     let event_keys = settings.get_string_list("event-key", args.event_key.as_deref());
+    let no_ui = settings.get_bool("no-ui", args.no_ui, false);
 
     if kind == ServerKind::Cloud {
         validate_start_keys(&signing_key, &event_keys)?;
@@ -427,6 +436,7 @@ fn prepare_server(
         retry_interval_seconds,
         cleanup_sqlite,
         direct_worker: kind == ServerKind::Dev && args.direct_worker,
+        no_ui,
     }))
 }
 
@@ -527,7 +537,6 @@ fn unsupported_setting(settings: &settings::Settings) -> Option<&'static str> {
         "connect-gateway-grpc-ip",
         "connect-executor-grpc-port",
         "connect-executor-grpc-ip",
-        "no-ui",
         "debug-api-port",
         "system-trace-endpoint",
         "system-trace-url-path",
@@ -662,6 +671,7 @@ mod tests {
             "--no-discovery=false",
             "--no-poll",
             "--persist=false",
+            "--no-ui",
         ])
         .unwrap();
         let Some(Command::Dev(args)) = cli.command else {
@@ -674,6 +684,7 @@ mod tests {
         assert_eq!(args.no_discovery, Some(false));
         assert_eq!(args.no_poll, Some(true));
         assert_eq!(args.persist, Some(false));
+        assert_eq!(args.no_ui, Some(true));
     }
 
     #[test]
@@ -697,6 +708,7 @@ mod tests {
             "one,two",
             "--event-key",
             "three",
+            "--no-ui",
             "--postgres-uri",
             "postgres://example/db",
             "--postgres-max-open-conns",
@@ -710,6 +722,7 @@ mod tests {
         assert_eq!(args.event_key.unwrap(), ["one", "two", "three"]);
         assert_eq!(args.postgres_uri.as_deref(), Some("postgres://example/db"));
         assert_eq!(args.postgres_max_open_conns, Some(55));
+        assert_eq!(args.no_ui, Some(true));
     }
 
     #[test]
@@ -748,6 +761,7 @@ mod tests {
                 postgres_conn_max_lifetime: None,
                 signing_key: Some("0123456789abcdef".to_owned()),
                 event_key: Some(vec![" event-key ".to_owned()]),
+                no_ui: None,
                 no_discovery: None,
                 no_poll: None,
                 persist: None,
@@ -797,6 +811,7 @@ mod tests {
                 postgres_conn_max_lifetime: None,
                 signing_key: None,
                 event_key: None,
+                no_ui: Some(true),
                 no_discovery: None,
                 no_poll: None,
                 persist: None,
@@ -809,6 +824,7 @@ mod tests {
         assert!(invocation.config.event_keys.is_empty());
         assert!(invocation.cleanup_sqlite.is_some());
         assert!(invocation.direct_worker);
+        assert!(invocation.no_ui);
     }
 
     #[test]

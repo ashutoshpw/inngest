@@ -109,6 +109,7 @@ async fn run(
     if !session.initialize(config, &mut shutdown).await? {
         return Ok(());
     }
+    session.set_ui_enabled(!invocation.no_ui);
     session.start_dispatcher();
     session.start_cron_scheduler();
     // Go's dev and self-hosted servers call SDK URLs on any address

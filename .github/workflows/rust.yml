@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - "rust/**"
+      - "ui/**"
+      - "Makefile"
+      - "pkg/devserver/static/**"
       - ".github/workflows/rust.yml"
       - ".github/workflows/rust-package-preview.yml"
   push:
@@ -11,6 +14,9 @@ on:
       - main
     paths:
       - "rust/**"
+      - "ui/**"
+      - "Makefile"
+      - "pkg/devserver/static/**"
       - ".github/workflows/rust.yml"
       - ".github/workflows/rust-package-preview.yml"
 
@@ -32,10 +38,20 @@ jobs:
         with:
           submodules: true
 
-      - name: Set up Node for the TypeScript SDK smoke
+      - name: Set up pinned pnpm
+        uses: pnpm/action-setup@fe02b34f77f8bc703788d5817da081398fad5dd2 # v4.0.0
+        with:
+          version: "10.18.2"
+
+      - name: Set up Node for UI and SDK smoke
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.14.0
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Build dev server UI assets
+        run: make build-ui
 
       - name: Install system build dependencies
         run: |
@@ -65,6 +81,7 @@ jobs:
       - name: Build and verify the host package
         env:
           INNGEST_BUILD_HASH: ${{ github.sha }}
+          INNGEST_UI_PREBUILT: "1"
         run: |
           version=0.1.0-snapshot
           package_dir="$RUNNER_TEMP/rust-package"

@@ -6,6 +6,13 @@ are `.tar.gz`; Windows packages are `.zip`. Each archive contains only the
 `inngest` executable (or `inngest.exe`) and `LICENSE.md`. `checksums.txt` in the
 output directory contains SHA-256 sums for the generated archives.
 
+The package script builds the dev-server UI with `make build-ui` before
+compiling the binary. CI may set `INNGEST_UI_PREBUILT=1` after building the UI
+once for earlier Rust tests; the script still verifies that the generated
+`static/client/_shell.html` exists. Only `static/client` is embedded in the
+binary, so the TanStack server bundle is not included. A local package build
+needs Node.js and the pinned pnpm version from `.tool-versions`.
+
 The build stamps `inngest version` and `inngest --version` with
 `VERSION-HASH`. The build version and hash come from `INNGEST_BUILD_VERSION`
 and `INNGEST_BUILD_HASH`; the script sets the version argument and defaults

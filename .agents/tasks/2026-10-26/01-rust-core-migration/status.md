@@ -1120,3 +1120,19 @@ that strict all-target/all-feature workspace Clippy passed; the serialized
 native-step-state package test is running before the remaining CI test/e2e
 checks. Timezone lookup comes from the compiled `chrono-tz` database, so no
 runtime tzdata file is required.
+
+## 2026-12-28: embedded dev UI for Rust dev and self-hosted start
+
+Rust now embeds the generated `pkg/devserver/static/client` tree and serves
+real assets, the shell, and extensionless SPA routes for both `dev` and
+self-hosted `start`. Dotted missing files return 404, traversal paths are
+rejected, hashed `assets/` get immutable caching, and the shell is no-store.
+`--no-ui` disables the playground, GraphQL route, and static fallback while
+leaving signed APIs protected.
+
+`make build-ui` runs before Rust CI checks and package previews. The package
+script builds it by default (or accepts the CI prebuilt marker after verifying
+`_shell.html`); only client assets are embedded, not the TanStack server
+bundle. The actual built-asset router/no-UI tests passed 3/3 and CLI parsing
+passed 7/7. The release package script succeeded, its checksum verified, and
+the archive contained only `LICENSE.md` and the executable.
