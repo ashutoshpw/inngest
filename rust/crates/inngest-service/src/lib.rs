@@ -9,6 +9,7 @@ mod cron;
 mod debounce;
 pub mod debug_api;
 pub(crate) mod direct_admission;
+mod direct_fence;
 pub(crate) mod direct_fn_concurrency;
 mod direct_signal;
 pub mod direct_worker;
@@ -2894,7 +2895,7 @@ pub(crate) mod tests {
         // `test/*` matches `test/event` too.
         let mut started = started;
         started.sort();
-        let mut want = [healthy["id"].as_str().unwrap(), "wildcard"];
+        let mut want = [healthy["id"].as_str().unwrap(), "wildcard", "empty-step-id"];
         want.sort_unstable();
         assert_eq!(started, want);
         state.close().await;
@@ -4022,4 +4023,3 @@ pub(crate) mod tests {
         );
     }
 }
-mod direct_fence;

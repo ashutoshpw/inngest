@@ -45,9 +45,11 @@ impl std::fmt::Display for DirectScheduleError {
             Self::Redis(_) => formatter.write_str("direct schedule Valkey time is unavailable"),
             Self::RunState(_) => formatter.write_str("direct schedule run-state operation failed"),
             Self::Queue(_) => formatter.write_str("direct schedule queue operation failed"),
-            Self::Terminal(_) => {
-                formatter.write_str("direct schedule cancellation terminalization failed")
-            }
+            Self::Terminal(error) => write!(
+                formatter,
+                "direct schedule cancellation terminalization failed: {}",
+                terminal_error_summary(error)
+            ),
             Self::SqlDeadline => formatter.write_str("direct schedule SQL deadline exceeded"),
             Self::InvalidSource => formatter.write_str("direct schedule source is invalid"),
             Self::InvalidWitness => formatter.write_str("direct schedule witness is invalid"),
@@ -56,6 +58,25 @@ impl std::fmt::Display for DirectScheduleError {
     }
 }
 impl std::error::Error for DirectScheduleError {}
+
+/// Keep cancellation diagnostics actionable without logging provider payloads,
+/// SQL arguments, or raw Redis errors. `Invalid` carries only static reasons.
+fn terminal_error_summary(
+    error: &crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalError,
+) -> &str {
+    use crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalError;
+
+    match error {
+        DirectTerminalError::Invalid(reason) => reason,
+        DirectTerminalError::LeaseLost => "direct terminal queue lease was lost",
+        DirectTerminalError::Injected(_) => "injected terminalization failure",
+        DirectTerminalError::Redis(_) => "terminal receipt store failed",
+        DirectTerminalError::Sql(_) => "terminal SQL projection failed",
+        DirectTerminalError::Fence(_) => "direct cancellation fence installation failed",
+        DirectTerminalError::RedisDeadline => "terminal receipt store deadline exceeded",
+        DirectTerminalError::SqlDeadline => "terminal SQL projection deadline exceeded",
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DirectScheduleOutcome {
@@ -697,4 +718,31 @@ fn queue_item_matches(
         && stored.function_id == expected.identifier.function_id
         && stored.env_id == expected.env_id
         && same_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        operation_store::StoreError,
+        schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalError,
+    };
+
+    #[test]
+    fn terminal_schedule_errors_show_safe_reasons() {
+        let invalid = DirectScheduleError::Terminal(DirectTerminalError::Invalid(
+            "consumed cancellation is not active",
+        ));
+        assert_eq!(
+            invalid.to_string(),
+            "direct schedule cancellation terminalization failed: consumed cancellation is not active"
+        );
+
+        let sql =
+            DirectScheduleError::Terminal(DirectTerminalError::Sql(StoreError::InvariantConflict));
+        assert_eq!(
+            sql.to_string(),
+            "direct schedule cancellation terminalization failed: terminal SQL projection failed"
+        );
+    }
 }

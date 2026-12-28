@@ -1433,10 +1433,7 @@ async fn direct_worker_loop(
                         admission: admission.clone(),
                         lease_duration,
                     };
-                    async move {
-                        let mut context = context;
-                        direct_worker_item(&mut context, info, item).await
-                    }
+                    direct_worker_item_future(context, info, item)
                 }
             };
             let (capacity_wakeup_tx, mut capacity_wakeup_rx) = mpsc::channel(workers.max(1));
@@ -1485,8 +1482,8 @@ async fn direct_worker_loop(
     }
 }
 
-async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>(
-    context: &mut DirectWorkerContext<C>,
+async fn direct_worker_item(
+    mut context: DirectWorkerContext<redis::aio::MultiplexedConnection>,
     info: native_step_state::queue_consumer::RunInfo,
     item: native_step_state::queue_item::Item,
 ) -> Result<(), native_step_state::queue_consumer::RunError> {
@@ -1768,6 +1765,14 @@ async fn direct_worker_item<C: redis::aio::ConnectionLike + Clone + Send + Sync>
             .await
         }
     }
+}
+
+async fn direct_worker_item_future(
+    context: DirectWorkerContext<redis::aio::MultiplexedConnection>,
+    info: native_step_state::queue_consumer::RunInfo,
+    item: native_step_state::queue_item::Item,
+) -> Result<(), native_step_state::queue_consumer::RunError> {
+    direct_worker_item(context, info, item).await
 }
 
 async fn handle_direct_with_admission_lease<C: redis::aio::ConnectionLike + Clone + Send + Sync>(
@@ -2795,7 +2800,7 @@ mod tests {
         DIRECT_DISPATCH_DRAIN_BATCH, DIRECT_IDLE_RECOVERY_INTERVAL, DirectDrainAction,
         DirectDrainBudget, DirectKeyspace, DirectRecoveryCadence, DirectWorkerContext,
         SessionLease, SessionMode, admission_heartbeat_interval, canonical_standard_error_json,
-        direct_worker_item, go_standard_error_json, retry_at_with_jitter, terminal_failure,
+        direct_worker_item_future, go_standard_error_json, retry_at_with_jitter, terminal_failure,
     };
     use sqlx::sqlite::SqlitePoolOptions;
     use std::{
@@ -3181,10 +3186,12 @@ mod tests {
             b"lifecycle-limited-timeout-test",
         );
         let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::
-            DirectTerminalFinalizer::new_with_queue_keys(
+            DirectTerminalFinalizer::new_with_keyspaces(
                 pool.clone(),
                 connection.clone(),
                 keyspace.queue.clone(),
+                keyspace.state.clone(),
+                keyspace.pause.clone(),
             );
         let fn_concurrency = crate::direct_fn_concurrency::DirectFnConcurrency::new(
             pool.clone(),
@@ -3193,7 +3200,7 @@ mod tests {
         );
         let (limited_tx, limited_rx) = tokio::sync::oneshot::channel();
         let limited_tx = Arc::new(Mutex::new(Some(limited_tx)));
-        let (diagnostic_tx, diagnostic_rx) = tokio::sync::oneshot::channel();
+        let (diagnostic_tx, mut diagnostic_rx) = tokio::sync::oneshot::channel();
         let diagnostic_tx = Arc::new(Mutex::new(Some(diagnostic_tx)));
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let done_tx = Arc::new(Mutex::new(Some(done_tx)));
@@ -3208,7 +3215,7 @@ mod tests {
         let callback_diagnostic_tx = diagnostic_tx.clone();
         let callback_done_tx = done_tx.clone();
         let callback = move |info, item| {
-            let mut context = DirectWorkerContext {
+            let context = DirectWorkerContext {
                 pool: callback_pool.clone(),
                 keyspace: callback_keyspace.clone(),
                 connection: callback_connection.clone(),
@@ -3222,7 +3229,7 @@ mod tests {
             let diagnostic_tx = callback_diagnostic_tx.clone();
             let done_tx = callback_done_tx.clone();
             async move {
-                let result = direct_worker_item(&mut context, info, item).await;
+                let result = direct_worker_item_future(context, info, item).await;
                 match &result {
                     Err(error)
                         if error.message == "direct concurrency or throttle limit reached" =>
@@ -3263,7 +3270,7 @@ mod tests {
             limited = tokio::time::timeout(Duration::from_secs(5), limited_rx) => {
                 limited.expect("start admission did not reach the real limited result").unwrap()
             }
-            diagnostic = diagnostic_rx => {
+            diagnostic = &mut diagnostic_rx => {
                 panic!("start worker callback returned before limiting: {}", diagnostic.unwrap())
             }
         };
@@ -3317,10 +3324,14 @@ mod tests {
                 > 0
         );
 
-        tokio::time::timeout(Duration::from_secs(5), done_rx)
-            .await
-            .expect("consumed timeout did not finalize the parked start")
-            .unwrap();
+        tokio::select! {
+            done = tokio::time::timeout(Duration::from_secs(5), done_rx) => {
+                done.expect("consumed timeout did not finalize the parked start").unwrap();
+            }
+            diagnostic = &mut diagnostic_rx => {
+                panic!("consumed timeout callback failed before finalization: {}", diagnostic.unwrap());
+            }
+        }
         stop_tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), consumer)
             .await
@@ -3578,7 +3589,7 @@ mod tests {
         let callback_admission = admission.clone();
         let callback_done_tx = done_tx.clone();
         let callback = move |info, item| {
-            let mut context = DirectWorkerContext {
+            let context = DirectWorkerContext {
                 pool: callback_pool.clone(),
                 keyspace: callback_keyspace.clone(),
                 connection: callback_connection.clone(),
@@ -3590,7 +3601,7 @@ mod tests {
             };
             let done_tx = callback_done_tx.clone();
             async move {
-                let result = direct_worker_item(&mut context, info, item).await;
+                let result = direct_worker_item_future(context, info, item).await;
                 if let Some(sender) = done_tx.lock().unwrap().take() {
                     let _ = sender.send(
                         result

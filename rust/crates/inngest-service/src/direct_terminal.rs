@@ -48,6 +48,7 @@ pub enum DirectTerminalError {
     Injected(DirectTerminalFaultPoint),
     Redis(redis::RedisError),
     Sql(crate::operation_store::StoreError),
+    Fence(String),
     RedisDeadline,
     SqlDeadline,
 }
@@ -59,6 +60,7 @@ impl std::fmt::Display for DirectTerminalError {
             Self::Injected(point) => write!(formatter, "injected direct terminal fault: {point:?}"),
             Self::Redis(error) => write!(formatter, "direct terminal receipt store: {error}"),
             Self::Sql(error) => write!(formatter, "direct terminal SQL projection: {error}"),
+            Self::Fence(error) => write!(formatter, "direct cancellation fence: {error}"),
             Self::RedisDeadline => formatter.write_str("direct terminal Redis deadline exceeded"),
             Self::SqlDeadline => formatter.write_str("direct terminal SQL deadline exceeded"),
         }
@@ -136,7 +138,7 @@ pub enum DirectTerminalUnstarted {
     /// owns terminalization instead of the schedule dispatcher.
     NeedsClaim,
     /// The unstarted cancellation receipt was persisted and projected.
-    Finished(DirectTerminalResult),
+    Finished(Box<DirectTerminalResult>),
 }
 
 /// A constructed, inactive finalizer. It starts no consumer and does not
@@ -276,10 +278,12 @@ where
                 ));
             }
             self.project_and_mark(&terminal).await?;
-            return Ok(DirectTerminalUnstarted::Finished(DirectTerminalResult {
-                terminal,
-                replayed: true,
-            }));
+            return Ok(DirectTerminalUnstarted::Finished(Box::new(
+                DirectTerminalResult {
+                    terminal,
+                    replayed: true,
+                },
+            )));
         }
 
         // A projected SQL terminal remains authoritative after its bounded
@@ -291,10 +295,12 @@ where
                     "unstarted cancellation conflicts with another terminal outcome",
                 ));
             }
-            return Ok(DirectTerminalUnstarted::Finished(DirectTerminalResult {
-                terminal,
-                replayed: true,
-            }));
+            return Ok(DirectTerminalUnstarted::Finished(Box::new(
+                DirectTerminalResult {
+                    terminal,
+                    replayed: true,
+                },
+            )));
         }
 
         if !self
@@ -302,6 +308,59 @@ where
             .await?
         {
             return Ok(DirectTerminalUnstarted::NotCancelled);
+        }
+        let identity = source.identity();
+        let fence_target = crate::direct_fence::DirectFenceTarget {
+            run_id: identity.run_id.clone(),
+            function_id: identity.function_id.clone(),
+            account_id: identity.account_id.clone(),
+            workspace_id: identity.env_id.clone(),
+            app_id: identity.app_id.clone(),
+        };
+        let fenced = crate::direct_fence::ensure_consumed_cancel_fenced(
+            &self.pool,
+            &self.connection,
+            &self.state_keys,
+            &self.pause_keys,
+            &self.queue_keys,
+            &fence_target,
+        )
+        .await
+        .map_err(DirectTerminalError::Fence)?;
+        if !fenced {
+            // Cancellation authority was just validated. If its row vanished
+            // while fences were installed, only an exact terminal receipt or
+            // projected terminal can safely resolve the race.
+            if let Some(terminal) = self.read_receipt(&run, &binding).await? {
+                if terminal.payload().status != TerminalStatus::Cancelled {
+                    return Err(DirectTerminalError::Invalid(
+                        "unstarted cancellation conflicts with another terminal outcome",
+                    ));
+                }
+                self.project_and_mark(&terminal).await?;
+                return Ok(DirectTerminalUnstarted::Finished(Box::new(
+                    DirectTerminalResult {
+                        terminal,
+                        replayed: true,
+                    },
+                )));
+            }
+            if let Some(terminal) = self.read_projected_terminal(&run, &binding).await? {
+                if terminal.payload().status != TerminalStatus::Cancelled {
+                    return Err(DirectTerminalError::Invalid(
+                        "unstarted cancellation conflicts with another terminal outcome",
+                    ));
+                }
+                return Ok(DirectTerminalUnstarted::Finished(Box::new(
+                    DirectTerminalResult {
+                        terminal,
+                        replayed: true,
+                    },
+                )));
+            }
+            return Err(DirectTerminalError::Invalid(
+                "consumed cancellation disappeared before its fences were installed",
+            ));
         }
         let identifier = witness_identifier(witness)?;
         self.require_cancel_fences(&identifier).await?;
@@ -317,10 +376,10 @@ where
         let reply: (String, Option<String>) = redis_deadline(
             WRITE_UNSTARTED_RECEIPT
                 .key(&keys.queue_items)
-                .key(&self.queue_keys.run_index(&claim.run_id))
+                .key(self.queue_keys.run_index(&claim.run_id))
                 .key(&keys.receipts)
                 .key(&keys.pending)
-                .key(&self.queue_keys.run_cancel_wake(&claim.run_id))
+                .key(self.queue_keys.run_cancel_wake(&claim.run_id))
                 .arg(&claim.run_id)
                 .arg(witness.item_id())
                 .arg(proposed.as_bytes())
@@ -328,12 +387,10 @@ where
         )
         .await?;
         match reply.0.as_str() {
-            "NEEDS_CLAIM" => return Ok(DirectTerminalUnstarted::NeedsClaim),
-            "NOT_READY" => {
-                return Err(DirectTerminalError::Invalid(
-                    "direct cancellation fences are not installed",
-                ));
-            }
+            "NEEDS_CLAIM" => Ok(DirectTerminalUnstarted::NeedsClaim),
+            "NOT_READY" => Err(DirectTerminalError::Invalid(
+                "direct cancellation fences are not installed",
+            )),
             "WRITTEN" | "ALREADY" | "CONFLICT" => {
                 let raw = reply.1.ok_or(DirectTerminalError::Invalid(
                     "unstarted terminal receipt reply omitted bytes",
@@ -353,10 +410,13 @@ where
                     ));
                 }
                 self.project_and_mark(&terminal).await?;
-                Ok(DirectTerminalUnstarted::Finished(DirectTerminalResult {
-                    replayed: reply.0 != "WRITTEN" || terminal.as_bytes() != proposed.as_bytes(),
-                    terminal,
-                }))
+                Ok(DirectTerminalUnstarted::Finished(Box::new(
+                    DirectTerminalResult {
+                        replayed: reply.0 != "WRITTEN"
+                            || terminal.as_bytes() != proposed.as_bytes(),
+                        terminal,
+                    },
+                )))
             }
             _ => Err(DirectTerminalError::Invalid(
                 "unknown unstarted terminal receipt reply",
@@ -1155,4 +1215,223 @@ async fn redis_deadline<T>(
         .await
         .map_err(|_| DirectTerminalError::RedisDeadline)?
         .map_err(DirectTerminalError::Redis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        event_delivery::test_support::Fixture,
+        pause::{NewCancellations, create_cancellations},
+        schedule_store::{PreparedWitness, claim_next_direct},
+    };
+    use native_step_state::{
+        pause_store::PauseKeys,
+        queue_store::{QueueKeys, QueueStore},
+        run_state::{RunStateKeys, RunStateStore},
+        schedule::{PreparedScheduleV1, ScheduleSource, prepare_source},
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn unstarted_cancel_installs_missing_fences_and_replays_after_receipt_write() {
+        let fixture = Fixture::new().await;
+        let source_payload: String =
+            sqlx::query_scalar("SELECT payload FROM native_outbox WHERE dedupe_key = ?")
+                .bind(format!("schedule:{}", fixture.run_id))
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        let source = ScheduleSource::from_bytes(source_payload.as_bytes()).unwrap();
+        let event = source.event().unwrap();
+        let internal_event_id = Ulid::from_string(source.internal_event_id())
+            .unwrap()
+            .to_bytes();
+        sqlx::query(
+            "INSERT INTO events
+             (internal_id, received_at, event_id, event_name, event_data, event_user,
+              event_v, event_ts)
+             VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0, 'unixepoch'),
+                     ?, ?, ?, ?, ?,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0, 'unixepoch'))",
+        )
+        .bind(internal_event_id.as_slice())
+        .bind(source.received_at_ms())
+        .bind(&event.id)
+        .bind(&event.name)
+        .bind(event.data.to_string())
+        .bind(event.user.to_string())
+        .bind(&event.v)
+        .bind(event.ts)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        let witness = prepare_source(&source, source.received_at_ms()).unwrap();
+        let stored_witness =
+            PreparedWitness::new(String::from_utf8(witness.as_bytes().to_vec()).unwrap());
+        sqlx::query(
+            "UPDATE native_outbox SET prepared_payload = ?, prepared_sha256 = ?
+             WHERE dedupe_key = ?",
+        )
+        .bind(stored_witness.payload())
+        .bind(stored_witness.sha256())
+        .bind(format!("schedule:{}", fixture.run_id))
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+        let trigger = json!({
+            "id": event.id,
+            "name": event.name,
+            "ts": event.ts,
+            "data": event.data,
+            "user": event.user,
+        });
+        let cancellations = [json!({"event": "direct/test.cancel"})];
+        let mut transaction = fixture.pool.begin().await.unwrap();
+        create_cancellations(
+            &mut transaction,
+            &NewCancellations {
+                run_id: &source.identity().run_id,
+                function_id: &source.identity().function_id,
+                account_id: &source.identity().account_id,
+                cancel: &cancellations,
+                trigger_event: &trigger,
+            },
+            fixture.now_ms,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE native_pauses SET state = 'consumed'
+             WHERE run_id = ? AND cancel = 1",
+        )
+        .bind(&fixture.run_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let claim = claim_next_direct(&fixture.pool, fixture.now_ms + 5)
+            .await
+            .unwrap()
+            .expect("the direct schedule should be claimable");
+        let claimed_witness = claim
+            .prepared
+            .as_ref()
+            .expect("the claim should retain the prepared witness");
+        let witness = PreparedScheduleV1::from_bytes(
+            claimed_witness.payload().as_bytes(),
+            claimed_witness.sha256(),
+        )
+        .unwrap();
+
+        let queue_keys = QueueKeys::default();
+        let state_keys = RunStateKeys::default();
+        let pause_keys = PauseKeys::default();
+        let id = witness_identifier(&witness).unwrap();
+        let marker_keys = [
+            pause_keys.run_fence(&claim.run_id),
+            state_keys.run_fence(&claim.run_id),
+            state_keys.idempotency_fence(&id),
+            queue_keys.run_cancel_wake(&claim.run_id),
+        ];
+        let mut connection = fixture.queue.connection_clone();
+        for key in &marker_keys {
+            let exists: i64 = redis::cmd("EXISTS")
+                .arg(key)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            assert_eq!(exists, 0, "marker was preinstalled: {key}");
+        }
+
+        let faults = DirectTerminalFaults::default();
+        faults.fail_once(DirectTerminalFaultPoint::AfterReceiptWrite);
+        let finalizer = DirectTerminalFinalizer::new_with_keyspaces(
+            fixture.pool.clone(),
+            fixture.queue.connection_clone(),
+            queue_keys.clone(),
+            state_keys.clone(),
+            pause_keys,
+        )
+        .with_faults(faults);
+        let first = finalizer.finish_unstarted(&claim, &source, &witness).await;
+        assert!(
+            matches!(
+                &first,
+                Err(DirectTerminalError::Injected(
+                    DirectTerminalFaultPoint::AfterReceiptWrite
+                ))
+            ),
+            "unexpected unstarted finalizer result: {first:?}"
+        );
+
+        let mut connection = fixture.queue.connection_clone();
+        for key in &marker_keys {
+            let exists: i64 = redis::cmd("EXISTS")
+                .arg(key)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            assert_eq!(exists, 1, "fence was not installed before receipt: {key}");
+        }
+        let run = run_bytes(&claim.run_id).unwrap();
+        let receipt_key = DirectTerminalKeys::new(&queue_keys).receipts;
+        let persisted_receipt: String = redis::cmd("HGET")
+            .arg(receipt_key)
+            .arg(&claim.run_id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let projected: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM native_finalizations WHERE run_id = ?")
+                .bind(run.as_slice())
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(projected, 0, "fault must happen before SQL projection");
+
+        let replay = finalizer.finish_unstarted(&claim, &source, &witness).await;
+        assert!(
+            replay.is_ok(),
+            "unstarted cancellation replay failed: {replay:?}"
+        );
+        let replay = replay.unwrap();
+        let DirectTerminalUnstarted::Finished(replay) = replay else {
+            panic!("expected the persisted cancellation to replay");
+        };
+        assert!(replay.replayed);
+        assert_eq!(replay.terminal.payload().status, TerminalStatus::Cancelled);
+        assert_eq!(replay.terminal.as_bytes(), persisted_receipt.as_bytes());
+
+        let (status, finish_status, receipt_count): (String, String, i64) = sqlx::query_as(
+            "SELECT n.status, ff.status,
+                    (SELECT COUNT(*) FROM native_finalizations nf WHERE nf.run_id = n.run_id)
+             FROM native_run_status n
+             JOIN function_finishes ff ON ff.run_id = n.run_id
+             WHERE n.run_id = ?",
+        )
+        .bind(run.as_slice())
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "cancelled");
+        assert_eq!(finish_status, "Cancelled");
+        assert_eq!(receipt_count, 1);
+
+        let state = RunStateStore::new_direct(fixture.queue.connection_clone(), state_keys);
+        assert!(matches!(
+            state.load_state(&claim.run_id).await,
+            Err(native_step_state::run_state::RunStateError::RunNotFound)
+        ));
+        let queue = QueueStore::new_direct(fixture.queue.connection_clone(), queue_keys);
+        assert!(
+            queue
+                .run_jobs(&claim.run_id, &claim.workspace_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
