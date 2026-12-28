@@ -1,3 +1,4 @@
+mod app_function_store;
 mod auth;
 mod batch;
 mod checkpoint_api;
@@ -33,6 +34,9 @@ mod lifecycle;
 mod migrations;
 pub mod operation_store;
 mod pause;
+#[cfg(feature = "postgres-repositories")]
+#[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
+mod postgres_app_function_store;
 #[cfg(feature = "postgres-history")]
 #[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
 mod postgres_history;
@@ -689,6 +693,10 @@ pub(crate) mod tests {
                 "PING" if !authenticated => b"-NOAUTH Authentication required\r\n".as_slice(),
                 "PING" if healthy.load(Ordering::SeqCst) => b"+PONG\r\n".as_slice(),
                 "PING" => b"-LOADING dependency unavailable\r\n".as_slice(),
+                "INFO" if !authenticated => b"-NOAUTH Authentication required\r\n".as_slice(),
+                "INFO" => b"+cluster_enabled:0\r\n".as_slice(),
+                "ROLE" if !authenticated => b"-NOAUTH Authentication required\r\n".as_slice(),
+                "ROLE" => b"*3\r\n$6\r\nmaster\r\n$1\r\n0\r\n*0\r\n".as_slice(),
                 "SELECT" | "CLIENT" => b"+OK\r\n".as_slice(),
                 "QUIT" => {
                     let _ = stream.write_all(b"+OK\r\n").await;

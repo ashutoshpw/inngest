@@ -1,6 +1,4 @@
 //! App sync: Go `pkg/devserver/api.go` (`Register`, `register`, `RemoveApp`).
-use std::collections::HashSet;
-
 use axum::{
     body::Bytes,
     extract::{Query, State},
@@ -9,15 +7,19 @@ use axum::{
 };
 use semver::Version;
 use serde::Serialize;
-use serde_json::{Value, json};
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use serde_json::json;
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::{
-    AppState, cron,
+    AppState,
+    app_function_store::{
+        AppFunctionRepository, AppFunctionRepositoryError, SqliteAppFunctionRepository,
+    },
+    cron,
     go_url::normalize_app_url,
     intake,
-    registration::{self, ParsedFunction, ParsedRegistration, Rejection},
+    registration::{self, ParsedRegistration, Rejection},
 };
 
 /// Go `headers.HeaderKeyExpectedServerKind`.
@@ -52,11 +54,17 @@ enum Failure {
     /// Every function failure is stored on the app; the reply names none.
     InvalidFunctions,
     BlockedSdk,
-    Storage(sqlx::Error),
+    Storage(AppFunctionRepositoryError),
 }
 
 impl From<sqlx::Error> for Failure {
     fn from(error: sqlx::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+impl From<AppFunctionRepositoryError> for Failure {
+    fn from(error: AppFunctionRepositoryError) -> Self {
         Self::Storage(error)
     }
 }
@@ -151,53 +159,66 @@ pub(crate) async fn register(
 
 /// Go `devapi.register`, in one transaction.
 async fn sync_app(db: &SqlitePool, registration: ParsedRegistration) -> Result<Reply, Failure> {
+    let repository = SqliteAppFunctionRepository;
     let mut transaction = db.begin().await?;
-    reconcile_placeholders(&mut transaction, &registration).await?;
+    repository
+        .reconcile_placeholders(&mut transaction, &registration)
+        .await?;
 
     if blocked_sdk_version(&registration.sdk_language, &registration.sdk_version) {
-        upsert_app(&mut transaction, &registration, Some(BLOCKED_SDK_CODE)).await?;
+        repository
+            .upsert_app(&mut transaction, &registration, Some(BLOCKED_SDK_CODE))
+            .await?;
         transaction.commit().await?;
         return Err(Failure::BlockedSdk);
     }
 
     // An app already synced from this exact request has nothing to change.
-    let synced: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT id, error FROM apps WHERE checksum = ? AND archived_at IS NULL LIMIT 1",
-    )
-    .bind(&registration.checksum)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    if let Some((app_id, error)) = synced {
+    if let Some(synced) = repository
+        .find_synced(&mut transaction, &registration.checksum)
+        .await?
+    {
+        let app_id = synced.id;
+        let error = synced.error;
         if error.is_none() {
             // Observations are not part of the checksum, so store new ones.
             if registration.metadata.is_some() {
-                upsert_app(&mut transaction, &registration, None).await?;
+                repository
+                    .upsert_app(&mut transaction, &registration, None)
+                    .await?;
             }
             transaction.commit().await?;
             return Ok(Reply::new(app_id, false));
         }
-        sqlx::query("UPDATE apps SET error = NULL WHERE id = ?")
-            .bind(&app_id)
-            .execute(&mut *transaction)
+        repository
+            .update_app_error(&mut transaction, &app_id, None)
             .await?;
     }
 
-    let app_id = upsert_app(&mut transaction, &registration, None).await?;
+    let app_id = repository
+        .upsert_app(&mut transaction, &registration, None)
+        .await?;
     let functions = match &registration.functions {
         Ok(functions) => functions,
         Err(errors) => {
             // Go `syscode.Error.Error` of the collected failures.
             let message = format!("{} errors occurred: * {}", errors.len(), errors.join(" * "));
-            upsert_app(&mut transaction, &registration, Some(&message)).await?;
+            repository
+                .upsert_app(&mut transaction, &registration, Some(&message))
+                .await?;
             transaction.commit().await?;
             return Err(Failure::InvalidFunctions);
         }
     };
-    let archived = store_functions(&mut transaction, &app_id, functions).await?;
+    let archived = repository
+        .store_functions(&mut transaction, &app_id, functions)
+        .await?;
     // Go leaves `ErrNoFunctions` as the sync's error, which its deferred
     // upsert records, unless archiving a removed function reset it.
     if functions.is_empty() && archived == 0 {
-        upsert_app(&mut transaction, &registration, Some(NO_FUNCTIONS)).await?;
+        repository
+            .upsert_app(&mut transaction, &registration, Some(NO_FUNCTIONS))
+            .await?;
     }
     // Go: registration syncs the cron schedules of the functions it changed.
     cron::sync(&mut transaction, now_millis()?).await?;
@@ -209,151 +230,9 @@ fn now_millis() -> Result<i64, sqlx::Error> {
     intake::now_millis().ok_or_else(|| sqlx::Error::Protocol("system clock".into()))
 }
 
-/// Rows without a name sharing the app's URL: a placeholder (added by URL
-/// before the SDK registered) is archived; one with functions is a legacy app
-/// whose name was lost, and is adopted.
-async fn reconcile_placeholders(
-    connection: &mut SqliteConnection,
-    registration: &ParsedRegistration,
-) -> Result<(), sqlx::Error> {
-    let url = normalize_app_url(&registration.url);
-    let unnamed: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, url FROM apps WHERE name = '' AND archived_at IS NULL")
-            .fetch_all(&mut *connection)
-            .await?;
-    for (id, app_url) in unnamed {
-        if normalize_app_url(&app_url) != url {
-            continue;
-        }
-        let functions: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM functions WHERE app_id = ? AND archived_at IS NULL",
-        )
-        .bind(&id)
-        .fetch_one(&mut *connection)
-        .await?;
-        if functions == 0 {
-            sqlx::query("UPDATE apps SET archived_at = CURRENT_TIMESTAMP WHERE id = ?")
-                .bind(&id)
-                .execute(&mut *connection)
-                .await?;
-            continue;
-        }
-        // Naming the row lets the upsert by name below find and refresh it.
-        // `OR IGNORE`: another row may hold the name already.
-        sqlx::query("UPDATE OR IGNORE apps SET name = ? WHERE id = ?")
-            .bind(&registration.app_name)
-            .bind(&id)
-            .execute(&mut *connection)
-            .await?;
-    }
-    Ok(())
-}
-
-/// Go `UpsertAppByName`: the row with this name, archived or not, keeps its ID
-/// and is revived.
-async fn upsert_app(
-    connection: &mut SqliteConnection,
-    registration: &ParsedRegistration,
-    error: Option<&str>,
-) -> Result<String, sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO apps (id, name, sdk_language, sdk_version, framework, metadata, status, error, checksum, url, method, app_version, archived_at)
-         VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, NULL)
-         ON CONFLICT(name) WHERE name <> '' DO UPDATE SET
-            sdk_language = excluded.sdk_language,
-            sdk_version = excluded.sdk_version,
-            framework = excluded.framework,
-            metadata = excluded.metadata,
-            status = excluded.status,
-            error = excluded.error,
-            checksum = excluded.checksum,
-            url = excluded.url,
-            method = excluded.method,
-            app_version = excluded.app_version,
-            archived_at = NULL
-         RETURNING id",
-    )
-    .bind(deterministic_go_uuid(&registration.app_name))
-    .bind(&registration.app_name)
-    .bind(&registration.sdk_language)
-    .bind(&registration.sdk_version)
-    .bind(&registration.framework)
-    .bind(registration.metadata.as_deref().unwrap_or("{}"))
-    .bind(error)
-    .bind(&registration.checksum)
-    .bind(&registration.url)
-    .bind(registration.method)
-    .bind(&registration.app_version)
-    .fetch_one(&mut *connection)
-    .await?
-    .try_get("id")
-}
-
-/// Archives the app's functions that are gone and writes the others, keeping
-/// the ID of a function known by its slug and raising its version. Returns how
-/// many were archived.
-async fn store_functions(
-    connection: &mut SqliteConnection,
-    app_id: &str,
-    functions: &[ParsedFunction],
-) -> Result<usize, sqlx::Error> {
-    let active: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, slug FROM functions WHERE app_id = ? AND archived_at IS NULL")
-            .bind(app_id)
-            .fetch_all(&mut *connection)
-            .await?;
-    let registered: HashSet<&str> = functions.iter().map(|f| f.slug.as_str()).collect();
-    let mut archived = 0;
-    for (id, slug) in &active {
-        if !registered.contains(slug.as_str()) {
-            sqlx::query("UPDATE functions SET archived_at = CURRENT_TIMESTAMP WHERE id = ?")
-                .bind(id)
-                .execute(&mut *connection)
-                .await?;
-            archived += 1;
-        }
-    }
-
-    for function in functions {
-        let function_id = active
-            .iter()
-            .find(|(_, slug)| *slug == function.slug)
-            .map_or_else(|| function.id.clone(), |(id, _)| id.clone());
-        let previous: Option<String> =
-            sqlx::query_scalar("SELECT config FROM functions WHERE id = ? LIMIT 1")
-                .bind(&function_id)
-                .fetch_optional(&mut *connection)
-                .await?;
-        let version = previous
-            .and_then(|config| serde_json::from_str::<Value>(&config).ok())
-            .and_then(|config| config.get("fv").and_then(Value::as_i64))
-            .unwrap_or(0)
-            + 1;
-        sqlx::query(
-            "INSERT INTO functions (id, app_id, name, slug, config, archived_at)
-             VALUES (?, ?, ?, ?, ?, NULL)
-             ON CONFLICT(id) DO UPDATE SET
-                app_id = excluded.app_id,
-                name = excluded.name,
-                slug = excluded.slug,
-                config = excluded.config,
-                archived_at = NULL",
-        )
-        .bind(&function_id)
-        .bind(app_id)
-        .bind(&function.name)
-        .bind(&function.slug)
-        .bind(function.config(&function_id, version))
-        .execute(&mut *connection)
-        .await?;
-    }
-    Ok(archived)
-}
-
+#[cfg(test)]
 fn deterministic_go_uuid(name: &str) -> String {
-    // Go's util.DeterministicUUID calls google/uuid.NewSHA1 with NameSpaceOID.
-    // The Go helper comment says "V3", but NewSHA1 produces UUID v5 bits.
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()).to_string()
+    crate::app_function_store::deterministic_app_id(name)
 }
 
 /// Go `deploy.HasBlockedSDKVersion`: JavaScript SDKs v3.22.0 through v3.53.1.
@@ -404,25 +283,19 @@ pub(crate) async fn remove_app(
     }
 }
 
-async fn archive_app(db: &SqlitePool, url: &str) -> Result<bool, sqlx::Error> {
+async fn archive_app(db: &SqlitePool, url: &str) -> Result<bool, AppFunctionRepositoryError> {
+    let repository = SqliteAppFunctionRepository;
     let mut transaction = db.begin().await?;
-    let app: Option<String> =
-        sqlx::query_scalar("SELECT id FROM apps WHERE url = ? AND archived_at IS NULL LIMIT 1")
-            // Go `GetAppByURL` normalizes the URL it looks up.
-            .bind(normalize_app_url(url))
-            .fetch_optional(&mut *transaction)
-            .await?;
-    let Some(app_id) = app else {
+    let app = repository
+        .active_app_by_url(&mut transaction, &normalize_app_url(url))
+        .await?;
+    let Some(app) = app else {
         return Ok(false);
     };
-    sqlx::query("UPDATE functions SET archived_at = CURRENT_TIMESTAMP WHERE app_id = ?")
-        .bind(&app_id)
-        .execute(&mut *transaction)
+    repository
+        .archive_functions_for_app(&mut transaction, &app.id)
         .await?;
-    sqlx::query("UPDATE apps SET archived_at = CURRENT_TIMESTAMP WHERE id = ?")
-        .bind(&app_id)
-        .execute(&mut *transaction)
-        .await?;
+    repository.archive_app(&mut transaction, &app.id).await?;
     // Drops the removed functions' cron schedules.
     cron::sync(&mut transaction, now_millis()?).await?;
     transaction.commit().await?;

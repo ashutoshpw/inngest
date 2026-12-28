@@ -18,7 +18,13 @@ use sqlx::SqlitePool;
 use tokio::{net::TcpStream, task::JoinSet, time::sleep};
 use uuid::Uuid;
 
-use crate::{ServerKind, go_url::normalize_app_url};
+use crate::{
+    ServerKind,
+    app_function_store::{
+        AppFunctionRepository, AppFunctionRepositoryError, SqliteAppFunctionRepository,
+    },
+    go_url::normalize_app_url,
+};
 
 mod options;
 pub use options::PollOptions;
@@ -294,10 +300,16 @@ async fn run_discovery(
 ) {
     eprintln!("inngest-service: autodiscovering locally hosted SDKs");
     loop {
-        let apps: Result<i64, _> =
-            sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE archived_at IS NULL")
-                .fetch_one(db)
-                .await;
+        let apps = async {
+            let mut connection = db
+                .acquire()
+                .await
+                .map_err(AppFunctionRepositoryError::from)?;
+            SqliteAppFunctionRepository
+                .count_active_apps(&mut connection)
+                .await
+        }
+        .await;
         if apps.is_ok_and(|apps| apps > 0) {
             eprintln!("inngest-service: apps synced, disabling auto-discovery");
             *active.lock().expect("discovery flag") = false;
@@ -338,65 +350,79 @@ pub(crate) async fn create_app(
     // Go waits briefly for the ping-triggered out-of-band /fn/register call.
     sleep(Duration::from_millis(100)).await;
 
-    sqlx::query_as::<_, (String, String)>(
-        "SELECT id, name FROM apps WHERE url = ? AND archived_at IS NULL ORDER BY id LIMIT 1",
-    )
-    .bind(url)
-    .fetch_optional(db)
-    .await
-    .map_err(|error| format!("could not load synced app: {error}"))?
-    .ok_or_else(|| "There was an error creating your app".to_owned())
+    let mut connection = db
+        .acquire()
+        .await
+        .map_err(|error| format!("could not load synced app: {error}"))?;
+    SqliteAppFunctionRepository
+        .active_app_by_url_ordered(&mut connection, &url)
+        .await
+        .map_err(|error| format!("could not load synced app: {error}"))?
+        .map(|app| (app.id, app.name))
+        .ok_or_else(|| "There was an error creating your app".to_owned())
 }
 
 /// Go `UpsertApp` with an empty name (keyed by ID). A named, active row keeps
 /// everything but its URL; an archived one is revived with no checksum, so the
 /// next registration is not short-circuited.
-async fn upsert_placeholder(db: &SqlitePool, url: &str, error: &str) -> Result<(), sqlx::Error> {
+async fn upsert_placeholder(
+    db: &SqlitePool,
+    url: &str,
+    error: &str,
+) -> Result<(), AppFunctionRepositoryError> {
     let url = normalize_app_url(url);
-    sqlx::query(
-        "INSERT INTO apps (id, name, sdk_language, sdk_version, status, error, checksum, url, method)
-         VALUES (?, '', '', '', '', ?, '', ?, 'serve')
-         ON CONFLICT(id) DO UPDATE SET
-            sdk_language = CASE WHEN apps.name <> '' AND apps.archived_at IS NULL THEN apps.sdk_language ELSE excluded.sdk_language END,
-            sdk_version = CASE WHEN apps.name <> '' AND apps.archived_at IS NULL THEN apps.sdk_version ELSE excluded.sdk_version END,
-            framework = CASE WHEN apps.name <> '' AND apps.archived_at IS NULL THEN apps.framework ELSE excluded.framework END,
-            metadata = CASE WHEN apps.name <> '' AND apps.archived_at IS NULL THEN apps.metadata ELSE excluded.metadata END,
-            status = CASE WHEN apps.name <> '' AND apps.archived_at IS NULL THEN apps.status ELSE excluded.status END,
-            error = CASE WHEN apps.name <> '' AND apps.archived_at IS NULL THEN apps.error ELSE excluded.error END,
-            checksum = CASE WHEN apps.archived_at IS NULL THEN apps.checksum ELSE excluded.checksum END,
-            method = CASE WHEN apps.name <> '' AND apps.archived_at IS NULL THEN apps.method ELSE excluded.method END,
-            app_version = CASE WHEN apps.name <> '' AND apps.archived_at IS NULL THEN apps.app_version ELSE excluded.app_version END,
-            archived_at = NULL,
-            url = excluded.url",
-    )
-    .bind(url_app_id(&url))
-    .bind(error)
-    .bind(&url)
-    .execute(db)
-    .await?;
+    let mut transaction = db.begin().await?;
+    SqliteAppFunctionRepository
+        .upsert_placeholder(&mut transaction, &url_app_id(&url), &url, error)
+        .await?;
+    transaction.commit().await?;
     Ok(())
 }
 
-async fn update_app_error(db: &SqlitePool, id: &str, error: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE apps SET error = ? WHERE id = ?")
-        .bind(error)
-        .bind(id)
-        .execute(db)
+async fn update_app_error(
+    db: &SqlitePool,
+    id: &str,
+    error: &str,
+) -> Result<(), AppFunctionRepositoryError> {
+    let mut transaction = db.begin().await?;
+    SqliteAppFunctionRepository
+        .update_app_error(&mut transaction, id, Some(error))
         .await?;
+    transaction.commit().await?;
     Ok(())
 }
 
 /// Go `upsertErroredApp`: keep an SDK that refused to sync visible.
-async fn upsert_errored_app(db: &SqlitePool, url: &str, error: &str) -> Result<(), sqlx::Error> {
-    let app: Option<String> =
-        sqlx::query_scalar("SELECT id FROM apps WHERE url = ? AND archived_at IS NULL LIMIT 1")
-            .bind(normalize_app_url(url))
-            .fetch_optional(db)
-            .await?;
-    match app {
-        Some(id) => update_app_error(db, &id, error).await,
-        None => upsert_placeholder(db, url, error).await,
+async fn upsert_errored_app(
+    db: &SqlitePool,
+    url: &str,
+    error: &str,
+) -> Result<(), AppFunctionRepositoryError> {
+    let normalized_url = normalize_app_url(url);
+    let mut transaction = db.begin().await?;
+    let repository = SqliteAppFunctionRepository;
+    match repository
+        .active_app_by_url(&mut transaction, &normalized_url)
+        .await?
+    {
+        Some(app) => {
+            repository
+                .update_app_error(&mut transaction, &app.id, Some(error))
+                .await?;
+        }
+        None => {
+            repository
+                .upsert_placeholder(
+                    &mut transaction,
+                    &url_app_id(&normalized_url),
+                    &normalized_url,
+                    error,
+                )
+                .await?;
+        }
     }
+    transaction.commit().await?;
+    Ok(())
 }
 
 /// Go `shouldPollSDK`: the one startup sync of a `-u` URL, then every app when
@@ -428,26 +454,30 @@ async fn poll_sdks(
     }
 
     loop {
-        let apps: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, url, error FROM apps
-             WHERE archived_at IS NULL AND method NOT IN ('connect', 'api') ORDER BY id",
-        )
-        .fetch_all(db)
+        let apps = async {
+            let mut connection = db
+                .acquire()
+                .await
+                .map_err(AppFunctionRepositoryError::from)?;
+            SqliteAppFunctionRepository
+                .active_apps(&mut connection)
+                .await
+        }
         .await
         .unwrap_or_else(|error| {
             eprintln!("inngest-service: error listing apps to poll: {error}");
             Vec::new()
         });
         let mut seen = HashSet::new();
-        for (id, url, error) in apps {
-            let first_sync = pending_first_sync.remove(&url);
-            let poll = should_poll_sdk(options.poll, &error.unwrap_or_default(), first_sync);
-            seen.insert(url.clone());
+        for app in apps {
+            let first_sync = pending_first_sync.remove(&app.url);
+            let poll = should_poll_sdk(options.poll, &app.error.unwrap_or_default(), first_sync);
+            seen.insert(app.url.clone());
             if !poll {
                 continue;
             }
-            if let Err(failure) = pinger.ping(&url).await
-                && let Err(error) = update_app_error(db, &id, &failure.message).await
+            if let Err(failure) = pinger.ping(&app.url).await
+                && let Err(error) = update_app_error(db, &app.id, &failure.message).await
             {
                 eprintln!("inngest-service: error updating app: {error}");
             }

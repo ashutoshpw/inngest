@@ -41,5 +41,7 @@ cd "$repo_root"
 RUST_HISTORY_TEST_FRESH_URI="$fresh_uri" \
 RUST_HISTORY_TEST_GO_URI="$go_uri" \
 RUST_HISTORY_TEST_EMPTY_URI="$empty_uri" \
+RUST_APP_FUNCTION_TEST_FRESH_URI="$fresh_uri" \
+RUST_APP_FUNCTION_TEST_GO_URI="$go_uri" \
 	"$cargo_bin" +1.94.0 test --locked --offline --manifest-path rust/Cargo.toml \
-		-p inngest-service --features postgres-history --lib postgres_history::tests:: -- --nocapture
+		-p inngest-service --features postgres-history --lib postgres_ -- --nocapture
