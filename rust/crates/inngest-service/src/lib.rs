@@ -44,6 +44,9 @@ mod postgres_event_run_store;
 #[cfg(feature = "postgres-history")]
 #[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
 mod postgres_history;
+#[cfg(feature = "postgres-history")]
+#[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
+mod postgres_schedule_store;
 mod realtime_api;
 mod redis_uri;
 mod registration;
@@ -53,6 +56,7 @@ mod run_limit_api;
 mod run_limits;
 mod run_status;
 mod run_trace;
+mod schedule_authority;
 pub mod schedule_dispatch;
 pub mod schedule_store;
 mod sdk_api;
