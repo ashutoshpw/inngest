@@ -644,13 +644,56 @@ fn public_error(status: StatusCode, message: &str) -> Response {
 }
 
 #[derive(Clone)]
+enum RedisConnectResponseConnector {
+    Client(redis::Client),
+    Target {
+        target: native_step_state::redis_connection::RedisConnectionTarget,
+        connect_timeout: std::time::Duration,
+        response_timeout: std::time::Duration,
+    },
+}
+
+#[derive(Clone)]
 pub struct RedisConnectResponseStore {
-    client: redis::Client,
+    connector: RedisConnectResponseConnector,
 }
 
 impl RedisConnectResponseStore {
     pub fn new(client: redis::Client) -> Self {
-        Self { client }
+        Self {
+            connector: RedisConnectResponseConnector::Client(client),
+        }
+    }
+
+    pub fn new_with_target(
+        target: native_step_state::redis_connection::RedisConnectionTarget,
+        connect_timeout: std::time::Duration,
+        response_timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            connector: RedisConnectResponseConnector::Target {
+                target,
+                connect_timeout,
+                response_timeout,
+            },
+        }
+    }
+
+    async fn connection(&self) -> Result<redis::aio::MultiplexedConnection, String> {
+        match &self.connector {
+            RedisConnectResponseConnector::Client(client) => client
+                .get_multiplexed_async_connection()
+                .await
+                .map_err(|error| format!("Redis connection: {error}")),
+            RedisConnectResponseConnector::Target {
+                target,
+                connect_timeout,
+                response_timeout,
+            } => target
+                .connect(*connect_timeout, *response_timeout)
+                .await
+                .map_err(|error| format!("Redis connection: {error}")),
+        }
     }
 }
 
@@ -663,11 +706,7 @@ impl ConnectResponseStore for RedisConnectResponseStore {
     ) -> ConnectFuture<'a, bool> {
         Box::pin(async move {
             let key = format!("{{{env_id}}}:buffered-response:{request_id}");
-            let mut connection = self
-                .client
-                .get_multiplexed_async_connection()
-                .await
-                .map_err(|error| format!("Redis connection: {error}"))?;
+            let mut connection = self.connection().await?;
             let stored: Option<String> = redis::cmd("SET")
                 .arg(key)
                 .arg(protobuf_response)
@@ -684,11 +723,7 @@ impl ConnectResponseStore for RedisConnectResponseStore {
     fn get<'a>(&'a self, env_id: Uuid, request_id: &'a str) -> ConnectFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move {
             let key = format!("{{{env_id}}}:buffered-response:{request_id}");
-            let mut connection = self
-                .client
-                .get_multiplexed_async_connection()
-                .await
-                .map_err(|error| format!("Redis connection: {error}"))?;
+            let mut connection = self.connection().await?;
             redis::cmd("GET")
                 .arg(key)
                 .query_async(&mut connection)
@@ -700,11 +735,7 @@ impl ConnectResponseStore for RedisConnectResponseStore {
     fn delete<'a>(&'a self, env_id: Uuid, request_id: &'a str) -> ConnectFuture<'a, ()> {
         Box::pin(async move {
             let key = format!("{{{env_id}}}:buffered-response:{request_id}");
-            let mut connection = self
-                .client
-                .get_multiplexed_async_connection()
-                .await
-                .map_err(|error| format!("Redis connection: {error}"))?;
+            let mut connection = self.connection().await?;
             redis::cmd("DEL")
                 .arg(key)
                 .query_async::<i64>(&mut connection)
@@ -1580,7 +1611,21 @@ mod tests {
     async fn redis_response_store_uses_durable_go_key_and_sixty_second_nx_ttl() {
         let valkey = TestValkey::start().await;
         let client = valkey.client();
-        let store = RedisConnectResponseStore::new(client.clone());
+        let config = crate::ValkeyConfig {
+            host: valkey.address.ip().to_string(),
+            port: valkey.address.port(),
+            username: None,
+            password: valkey.password.clone(),
+            connect_timeout: std::time::Duration::from_secs(2),
+            command_timeout: std::time::Duration::from_secs(1),
+            uri: None,
+        };
+        let target = config.connection_target().unwrap();
+        let store = RedisConnectResponseStore::new_with_target(
+            target,
+            config.connect_timeout,
+            config.command_timeout,
+        );
         let env_id = identity().env_id;
         let payload = b"protobuf response bytes";
         assert!(

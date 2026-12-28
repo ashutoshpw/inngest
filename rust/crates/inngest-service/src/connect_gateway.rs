@@ -797,11 +797,13 @@ impl DevConnectGateway {
         signing_key: &str,
         valkey: &ValkeyConfig,
     ) -> Result<ConnectApi, String> {
-        let info = valkey.connection_info()?;
-        let redis = redis::Client::open(info)
-            .map_err(|_| "could not create Connect response store".to_owned())?;
+        let target = valkey.connection_target()?;
         let response_store: Arc<dyn ConnectResponseStore> =
-            Arc::new(RedisConnectResponseStore::new(redis));
+            Arc::new(RedisConnectResponseStore::new_with_target(
+                target,
+                valkey.connect_timeout,
+                valkey.command_timeout,
+            ));
         self.state
             .shared
             .workers
