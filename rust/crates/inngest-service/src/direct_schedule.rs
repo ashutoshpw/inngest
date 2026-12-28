@@ -6,8 +6,10 @@
 //! cutover moves those admissions to Valkey. Do not run this beside the legacy
 //! schedule effect dispatcher for the same outbox rows.
 
-use crate::schedule_authority::{ScheduleAuthorityRepository, SqliteScheduleStore};
 use crate::schedule_store::{self, Claim, OutcomeEvidence, PreparedWitness};
+use crate::{
+    direct_backend::DirectScheduleAuthority, schedule_authority::ScheduleAuthorityRepository,
+};
 use native_step_state::{
     pause_store::PauseKeys,
     queue_item::{Item, PayloadEdge, QueueItem, hash_id},
@@ -102,7 +104,7 @@ pub enum DirectScheduleOutcome {
 #[derive(Clone)]
 pub struct DirectScheduleConsumer<C> {
     pool: SqlitePool,
-    authority: SqliteScheduleStore,
+    authority: DirectScheduleAuthority,
     clock: C,
     state: RunStateStore<C>,
     queue: QueueStore<C>,
@@ -150,7 +152,7 @@ where
         queue_keys: QueueKeys,
     ) -> Self {
         Self {
-            authority: SqliteScheduleStore::new(pool.clone()),
+            authority: DirectScheduleAuthority::sqlite(pool.clone()),
             pool,
             clock: connection.clone(),
             state: RunStateStore::new_direct(connection.clone(), state_keys.clone()),

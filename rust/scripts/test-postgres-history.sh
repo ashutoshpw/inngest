@@ -35,6 +35,7 @@ event_run_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/event_run_go_se
 event_run_drift_uri="postgres://postgres:postgres@127.0.0.1:${port}/event_run_drift?sslmode=disable"
 schedule_fresh_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_fresh?sslmode=disable"
 schedule_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_go_seeded?sslmode=disable"
+schedule_contract_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_contract?sslmode=disable"
 "$docker_bin" exec "$container_name" createdb -U postgres history_fresh
 "$docker_bin" exec "$container_name" createdb -U postgres history_go_seeded
 "$docker_bin" exec "$container_name" createdb -U postgres history_empty
@@ -43,6 +44,7 @@ schedule_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_go_seed
 "$docker_bin" exec "$container_name" createdb -U postgres event_run_drift
 "$docker_bin" exec "$container_name" createdb -U postgres schedule_fresh
 "$docker_bin" exec "$container_name" createdb -U postgres schedule_go_seeded
+"$docker_bin" exec "$container_name" createdb -U postgres schedule_contract
 
 cd "$repo_root"
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$fresh_uri" empty
@@ -52,6 +54,7 @@ cd "$repo_root"
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$event_run_drift_uri" empty
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$schedule_fresh_uri" empty
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$schedule_go_uri" seed-go-event-run
+"$go_bin" run ./rust/scripts/postgres_history_fixture "$schedule_contract_uri" empty
 
 RUST_HISTORY_TEST_FRESH_URI="$fresh_uri" \
 RUST_HISTORY_TEST_GO_URI="$go_uri" \
@@ -63,5 +66,6 @@ RUST_EVENT_RUN_TEST_GO_URI="$event_run_go_uri" \
 RUST_EVENT_RUN_TEST_DRIFT_URI="$event_run_drift_uri" \
 RUST_SCHEDULE_TEST_FRESH_URI="$schedule_fresh_uri" \
 RUST_SCHEDULE_TEST_GO_URI="$schedule_go_uri" \
+RUST_SCHEDULE_CONTRACT_TEST_URI="$schedule_contract_uri" \
 	"$cargo_bin" +1.94.0 test --locked --offline --manifest-path rust/Cargo.toml \
 		-p inngest-service --features postgres-history --lib postgres_ -- --nocapture

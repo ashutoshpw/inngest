@@ -10,6 +10,8 @@ mod cron;
 mod debounce;
 pub mod debug_api;
 pub(crate) mod direct_admission;
+#[allow(dead_code)] // PostgreSQL selection waits until all direct SQL paths share one pool.
+mod direct_backend;
 mod direct_fence;
 pub(crate) mod direct_fn_concurrency;
 mod direct_signal;

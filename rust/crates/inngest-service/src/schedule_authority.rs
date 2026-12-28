@@ -213,3 +213,7 @@ impl SqliteScheduleStore {
         Self { pool }
     }
 }
+
+#[cfg(test)]
+#[path = "schedule_authority_contract.rs"]
+pub(crate) mod contract;
