@@ -98,8 +98,12 @@ async fn invoke_database() -> sqlx::SqlitePool {
          CREATE TABLE functions (
            id TEXT, app_id TEXT, slug TEXT, config TEXT, archived_at TEXT
          );
+         CREATE TABLE function_runs (
+           run_id BLOB, function_id TEXT, event_id BLOB
+         );
          CREATE TABLE events (
            internal_id BLOB, account_id TEXT, workspace_id TEXT,
+           source TEXT, source_id TEXT,
            received_at TEXT NOT NULL, event_id TEXT NOT NULL, event_name TEXT NOT NULL,
            event_data TEXT NOT NULL DEFAULT '{}', event_user TEXT NOT NULL DEFAULT '{}',
            event_v TEXT, event_ts TEXT NOT NULL
@@ -108,6 +112,27 @@ async fn invoke_database() -> sqlx::SqlitePool {
            id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL,
            workspace_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, kind TEXT NOT NULL,
            payload TEXT NOT NULL
+         );
+         CREATE TABLE native_run_owners (
+           run_id TEXT PRIMARY KEY NOT NULL, outbox_id INTEGER NOT NULL, owner TEXT NOT NULL
+         );
+         CREATE TABLE native_run_status (
+           run_id BLOB PRIMARY KEY NOT NULL, function_id TEXT NOT NULL,
+           status TEXT NOT NULL, blocked_reason TEXT
+         );
+         CREATE TABLE native_direct_event_deliveries (
+           event_rowid INTEGER NOT NULL, event_internal_id BLOB NOT NULL,
+           account_id TEXT NOT NULL, workspace_id TEXT NOT NULL, received_at_ms INTEGER NOT NULL,
+           event_meta TEXT, event_sha256 TEXT NOT NULL
+         );
+         CREATE TABLE spans (
+           span_id TEXT NOT NULL, trace_id TEXT NOT NULL, parent_span_id TEXT,
+           name TEXT NOT NULL, start_time DATETIME NOT NULL, end_time DATETIME NOT NULL,
+           attributes JSON, links JSON, dynamic_span_id TEXT,
+           account_id TEXT NOT NULL, app_id TEXT NOT NULL, function_id TEXT NOT NULL,
+           run_id TEXT NOT NULL, env_id TEXT NOT NULL, output JSON,
+           debug_run_id CHAR(36), debug_session_id CHAR(36), status TEXT,
+           input JSON, event_ids JSON, PRIMARY KEY (trace_id, span_id)
          );",
     )
     .execute(&pool)
@@ -190,14 +215,31 @@ async fn seed_invoke_parent_source(pool: &sqlx::SqlitePool, run: &Run) {
         batch: None,
     });
     let payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
-    sqlx::query(
+    let outbox_id = sqlx::query(
         "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload)
          VALUES (?, ?, ?, 'schedule_run', ?)",
     )
     .bind(identifier.account_id.as_str())
     .bind(identifier.env_id.as_str())
-    .bind(format!("parent-run-{}", identifier.run_id))
+    .bind(format!("schedule:{}", identifier.run_id))
     .bind(payload)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    let run_id_bytes = Ulid::from_string(&identifier.run_id).unwrap().to_bytes();
+    sqlx::query("INSERT INTO native_run_owners (run_id, outbox_id, owner) VALUES (?, ?, 'direct')")
+        .bind(&identifier.run_id)
+        .bind(outbox_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO native_run_status (run_id, function_id, status, blocked_reason)
+         VALUES (?, ?, 'running', NULL)",
+    )
+    .bind(run_id_bytes.as_slice())
+    .bind(&identifier.function_id)
     .execute(pool)
     .await
     .unwrap();

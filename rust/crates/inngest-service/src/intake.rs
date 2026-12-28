@@ -1459,6 +1459,20 @@ pub(crate) async fn publish_direct_step_invoke(
                 "direct invoke receipt key was reused with different immutable input",
             ));
         }
+        let invoked_run_id = direct_invoke_child_run_id(
+            &mut transaction,
+            &internal_id,
+            None,
+            &publication.target_function_id,
+        )
+        .await?;
+        record_direct_invoke_trace(
+            &mut transaction,
+            publication,
+            &event,
+            invoked_run_id.as_deref(),
+        )
+        .await?;
         transaction
             .commit()
             .await
@@ -1470,6 +1484,8 @@ pub(crate) async fn publish_direct_step_invoke(
         &mut transaction,
         &internal_id,
         &event,
+        &publication.account_id,
+        &publication.workspace_id,
         publication.receipt_at_ms,
     )
     .await?;
@@ -1534,7 +1550,15 @@ pub(crate) async fn publish_direct_step_invoke(
             timestamp_ms: finished_at_ms,
             sessions: Default::default(),
         };
-        insert_direct_event(&mut transaction, &failure_id, &finished, finished_at_ms).await?;
+        insert_direct_event(
+            &mut transaction,
+            &failure_id,
+            &finished,
+            &publication.account_id,
+            &publication.workspace_id,
+            finished_at_ms,
+        )
+        .await?;
         trigger_published(&mut transaction, &failure_id, &finished, finished_at_ms).await?;
     }
     trigger_published_except(
@@ -1545,11 +1569,88 @@ pub(crate) async fn publish_direct_step_invoke(
         invoked_target_id.as_deref(),
     )
     .await?;
+    let invoked_run_id = direct_invoke_child_run_id(
+        &mut transaction,
+        &internal_id,
+        invoked_target_id.as_deref(),
+        &publication.target_function_id,
+    )
+    .await?;
+    record_direct_invoke_trace(
+        &mut transaction,
+        publication,
+        &event,
+        invoked_run_id.as_deref(),
+    )
+    .await?;
     transaction
         .commit()
         .await
         .map_err(|_| error(500, "could not commit direct invoke publication"))?;
     Ok(InvokePublishOutcome::Published)
+}
+
+async fn direct_invoke_child_run_id(
+    connection: &mut SqliteConnection,
+    event_internal_id: &[u8; 16],
+    resolved_target_id: Option<&str>,
+    requested_target_id: &str,
+) -> Result<Option<String>, IntakeError> {
+    let rows = sqlx::query(
+        "SELECT fr.run_id
+         FROM function_runs fr
+         JOIN functions f ON f.id = fr.function_id
+         WHERE fr.event_id = ? AND (f.id = ? OR f.slug = ?)
+         ORDER BY fr.run_id LIMIT 2",
+    )
+    .bind(event_internal_id.as_slice())
+    .bind(resolved_target_id.unwrap_or(requested_target_id))
+    .bind(requested_target_id)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|_| error(500, "could not read direct invoke child run"))?;
+    if rows.len() > 1 {
+        return Err(error(409, "direct invoke child run is not unique"));
+    }
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let bytes: Vec<u8> = row
+        .try_get("run_id")
+        .map_err(|_| error(500, "direct invoke child run ID is invalid"))?;
+    let bytes: [u8; 16] = bytes
+        .try_into()
+        .map_err(|_| error(500, "direct invoke child run ID is invalid"))?;
+    Ok(Some(ulid_string(&bytes)))
+}
+
+async fn record_direct_invoke_trace(
+    connection: &mut SqliteConnection,
+    publication: &crate::executor::invoke_direct::InvokePublication,
+    event: &EventInput,
+    invoked_run_id: Option<&str>,
+) -> Result<(), IntakeError> {
+    let identity = crate::run_trace::RunIdentity {
+        run_id: publication.run_id.clone(),
+        account_id: publication.account_id.clone(),
+        workspace_id: publication.workspace_id.clone(),
+        app_id: publication.source_app_id.clone(),
+        function_id: publication.function_id.clone(),
+    };
+    crate::run_trace::record_invoke_waiting_in(
+        connection,
+        &identity,
+        &publication.step_id,
+        &publication.display_name,
+        &publication.correlation_id,
+        &publication.target_function_id,
+        publication.expires_at_ms,
+        &event.external_id,
+        invoked_run_id,
+        publication.receipt_at_ms,
+    )
+    .await
+    .map_err(|_| error(500, "could not persist direct invoke trace"))
 }
 
 struct RetainedParentScheduleSource {
@@ -1565,13 +1666,22 @@ async fn retained_parent_schedule_source(
     connection: &mut SqliteConnection,
     run_id: &str,
 ) -> Result<Option<RetainedParentScheduleSource>, IntakeError> {
+    let Some(run_bytes) = crate::run_status::ulid_bytes(run_id) else {
+        return Ok(None);
+    };
     let rows = sqlx::query(
-        "SELECT account_id, workspace_id, payload FROM native_outbox
-         WHERE kind = 'schedule_run'
-           AND CASE WHEN json_valid(payload)
-                    THEN json_extract(payload, '$.identity.runId') END = ?
-         ORDER BY id LIMIT 2",
+        "SELECT o.id, o.account_id, o.workspace_id, o.payload, n.function_id
+         FROM native_run_owners ro
+         JOIN native_outbox o ON o.id = ro.outbox_id
+         JOIN native_run_status n ON n.run_id = ?
+         WHERE ro.run_id = ? AND ro.owner = 'direct'
+           AND o.kind = 'schedule_run'
+           AND o.dedupe_key = 'schedule:' || ro.run_id
+           AND n.status IN ('queued', 'running')
+           AND n.blocked_reason IS NULL
+         ORDER BY o.id LIMIT 2",
     )
+    .bind(run_bytes.as_slice())
     .bind(run_id)
     .fetch_all(&mut *connection)
     .await
@@ -1588,6 +1698,9 @@ async fn retained_parent_schedule_source(
     let workspace_id = row
         .try_get::<String, _>("workspace_id")
         .map_err(|_| error(500, "invalid direct invoke parent workspace"))?;
+    let status_function_id = row
+        .try_get::<String, _>("function_id")
+        .map_err(|_| error(500, "invalid direct invoke parent status function"))?;
     let payload = row
         .try_get::<String, _>("payload")
         .map_err(|_| error(500, "invalid direct invoke parent payload"))?;
@@ -1600,6 +1713,7 @@ async fn retained_parent_schedule_source(
         || source.identity().run_id != run_id
         || source.identity().account_id != account_id
         || source.identity().env_id != workspace_id
+        || source.identity().function_id != status_function_id
     {
         return Err(error(500, "direct invoke parent source binding is invalid"));
     }
@@ -1614,6 +1728,8 @@ async fn insert_direct_event(
     transaction: &mut SqliteConnection,
     internal_id: &[u8; 16],
     event: &EventInput,
+    account_id: &str,
+    workspace_id: &str,
     received_at_ms: i64,
 ) -> Result<(), IntakeError> {
     let data_json = serde_json::to_string(&event.data)
@@ -1647,8 +1763,8 @@ async fn insert_direct_event(
         transaction,
         event_rowid.last_insert_rowid(),
         internal_id,
-        ACCOUNT_ID,
-        WORKSPACE_ID,
+        account_id,
+        workspace_id,
         received_at_ms,
         meta_json.as_deref(),
     )

@@ -1027,6 +1027,25 @@ where
     /// duplicate with different completion data means the event path won,
     /// while an identical timeout retry still enqueues after a prior save.
     pub async fn handle_pause_timeout(&self, item: &Item) -> Result<(), RunError> {
+        self.handle_pause_timeout_inner(item, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Direct timeout path. Invoke pauses stay durable until their trace update
+    /// commits; the caller deletes them after confirming this timeout won.
+    pub(crate) async fn handle_pause_timeout_retaining_invoke(
+        &self,
+        item: &Item,
+    ) -> Result<bool, RunError> {
+        self.handle_pause_timeout_inner(item, true).await
+    }
+
+    async fn handle_pause_timeout_inner(
+        &self,
+        item: &Item,
+        retain_invoke_pause: bool,
+    ) -> Result<bool, RunError> {
         if item.kind != KIND_PAUSE {
             return Err(failed(format!("not a pause timeout item: {}", item.kind)));
         }
@@ -1074,7 +1093,7 @@ where
             Ok(SavedStep::New { has_pending } | SavedStep::Idempotent { has_pending }) => {
                 has_pending
             }
-            Err(RunStateError::DuplicateResponse) => return Ok(()),
+            Err(RunStateError::DuplicateResponse) => return Ok(false),
             Err(error) => {
                 return Err(retry_always_message(format!(
                     "error saving timeout step: {error}"
@@ -1107,8 +1126,11 @@ where
         };
         self.enqueue_timeout_discovery(&run, &pause, mode, has_pending)
             .await?;
+        if retain_invoke_pause && pause.opcode.as_deref() == Some("InvokeFunction") {
+            return Ok(true);
+        }
         match self.pauses.delete(&pause).await {
-            Ok(()) | Err(PauseStoreError::NotInBuffer) => Ok(()),
+            Ok(()) | Err(PauseStoreError::NotInBuffer) => Ok(true),
             Err(error) => Err(retry_always_message(format!(
                 "error deleting timed-out pause: {error}"
             ))),
@@ -1316,6 +1338,50 @@ where
         completion: &invoke_direct::InvokeCompletion,
         now_ms: i64,
     ) -> Result<Option<String>, RunError> {
+        let Some((pause, _output)) = self
+            .prepare_invoke_completion(workspace_id, completion, now_ms, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match self.pauses.delete(&pause).await {
+            Ok(()) | Err(PauseStoreError::NotInBuffer) => {}
+            Err(error) => {
+                return Err(retry_always_message(format!(
+                    "error deleting completed invoke pause: {error}"
+                )));
+            }
+        }
+        Ok(Some(pause.identifier.run_id))
+    }
+
+    /// Direct delivery variant. It validates the exact owner identity and
+    /// leaves the pause in place until the SQL trace transition commits.
+    pub(crate) async fn handle_direct_invoke_completion(
+        &self,
+        run_id: &str,
+        function_id: &str,
+        account_id: &str,
+        workspace_id: &str,
+        completion: &invoke_direct::InvokeCompletion,
+        now_ms: i64,
+    ) -> Result<Option<(Pause, String)>, RunError> {
+        self.prepare_invoke_completion(
+            workspace_id,
+            completion,
+            now_ms,
+            Some((run_id, function_id, account_id)),
+        )
+        .await
+    }
+
+    async fn prepare_invoke_completion(
+        &self,
+        workspace_id: &str,
+        completion: &invoke_direct::InvokeCompletion,
+        now_ms: i64,
+        expected_identity: Option<(&str, &str, &str)>,
+    ) -> Result<Option<(Pause, String)>, RunError> {
         let event_name = completion.event.get("name").and_then(Value::as_str);
         let correlation_id = completion
             .event
@@ -1347,6 +1413,14 @@ where
         {
             return Ok(None);
         }
+        if let Some((run_id, function_id, account_id)) = expected_identity
+            && (pause.identifier.run_id != run_id
+                || pause.identifier.function_id != function_id
+                || pause.identifier.account_id != account_id
+                || correlation_id != format!("{}.{}", run_id, pause.data_key))
+        {
+            return Ok(None);
+        }
         let created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
             .map_err(|error| {
                 retry_always_message(format!("invalid invoke pause createdAt: {error}"))
@@ -1366,6 +1440,7 @@ where
 
         let output = crate::pause::resume_data("InvokeFunction", &completion.event);
         let output = serde_json::to_vec(&output).map_err(failed)?;
+        let output_text = String::from_utf8(output.clone()).map_err(failed)?;
         let metadata = match self.state.load_metadata(&pause.identifier.run_id).await {
             Ok(metadata) => metadata,
             Err(RunStateError::RunNotFound) => return Ok(None),
@@ -1399,15 +1474,7 @@ where
             self.enqueue_resume_discovery(&metadata, &pause, mode, now_ms)
                 .await?;
         }
-        match self.pauses.delete(&pause).await {
-            Ok(()) | Err(PauseStoreError::NotInBuffer) => {}
-            Err(error) => {
-                return Err(retry_always_message(format!(
-                    "error deleting completed invoke pause: {error}"
-                )));
-            }
-        }
-        Ok(Some(pause.identifier.run_id))
+        Ok(Some((pause, output_text)))
     }
 
     /// Go `ResumeSignal`: save the wrapped signal payload, wake the run, then

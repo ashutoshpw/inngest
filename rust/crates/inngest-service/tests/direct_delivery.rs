@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sqlx::sqlite::SqlitePoolOptions;
 use std::{
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -41,6 +41,9 @@ struct SdkState {
     event_calls: Arc<AtomicUsize>,
     signal_calls: Arc<AtomicUsize>,
     timeout_calls: Arc<AtomicUsize>,
+    invoke_parent_calls: Arc<AtomicUsize>,
+    invoke_child_calls: Arc<AtomicUsize>,
+    invoke_target: Arc<RwLock<Option<String>>>,
 }
 
 async fn event_sdk(State(state): State<SdkState>, method: Method, _body: Bytes) -> Response {
@@ -58,6 +61,66 @@ async fn timeout_sdk(State(state): State<SdkState>, method: Method, _body: Bytes
         r#"[{"id":"wait","op":"WaitForEvent","name":"direct/delivery.event.resume","opts":{"timeout":"250ms"}}]"#
     } else {
         r#"[{"op":"RunComplete","data":{"done":true}}]"#
+    };
+    Response::builder()
+        .status(if method == Method::GET {
+            StatusCode::OK
+        } else {
+            StatusCode::PARTIAL_CONTENT
+        })
+        .header("content-type", "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(axum::body::Body::from(response))
+        .unwrap()
+}
+
+async fn invoke_parent_sdk(
+    State(state): State<SdkState>,
+    method: Method,
+    _body: Bytes,
+) -> Response {
+    if method == Method::GET {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"ok":true}"#))
+            .unwrap();
+    }
+    let response = if state.invoke_parent_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        let target = state
+            .invoke_target
+            .read()
+            .unwrap()
+            .clone()
+            .expect("invoke target is set before the parent run starts");
+        json!([{
+            "id":"invoke", "op":"InvokeFunction", "name":"call child",
+            "opts":{
+                "function_id":target,
+                "payload":{"data":{"input":7}},
+                "timeout":"30s"
+            }
+        }])
+        .to_string()
+    } else {
+        r#"[{"op":"RunComplete","data":{"done":true}}]"#.into()
+    };
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header("content-type", "application/json")
+        .header("x-inngest-sdk", "inngest-js:v3.0.0")
+        .header("x-inngest-req-version", "2")
+        .body(axum::body::Body::from(response))
+        .unwrap()
+}
+
+async fn invoke_child_sdk(State(state): State<SdkState>, method: Method, _body: Bytes) -> Response {
+    let response = if method == Method::GET {
+        r#"{"ok":true}"#
+    } else {
+        state.invoke_child_calls.fetch_add(1, Ordering::SeqCst);
+        r#"[{"op":"RunComplete","data":{"result":42}}]"#
     };
     Response::builder()
         .status(if method == Method::GET {
@@ -106,6 +169,9 @@ struct Harness {
     event_calls: Arc<AtomicUsize>,
     signal_calls: Arc<AtomicUsize>,
     timeout_calls: Arc<AtomicUsize>,
+    invoke_parent_calls: Arc<AtomicUsize>,
+    invoke_child_calls: Arc<AtomicUsize>,
+    invoke_target: Arc<RwLock<Option<String>>>,
     stop: tokio::sync::oneshot::Sender<()>,
     service: JoinHandle<Result<(), String>>,
     sdk: JoinHandle<()>,
@@ -136,12 +202,18 @@ impl Harness {
         let event_calls = Arc::new(AtomicUsize::new(0));
         let signal_calls = Arc::new(AtomicUsize::new(0));
         let timeout_calls = Arc::new(AtomicUsize::new(0));
+        let invoke_parent_calls = Arc::new(AtomicUsize::new(0));
+        let invoke_child_calls = Arc::new(AtomicUsize::new(0));
+        let invoke_target = Arc::new(RwLock::new(None));
         let sdk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sdk_addr = sdk_listener.local_addr().unwrap();
         let sdk_state = SdkState {
             event_calls: event_calls.clone(),
             signal_calls: signal_calls.clone(),
             timeout_calls: timeout_calls.clone(),
+            invoke_parent_calls: invoke_parent_calls.clone(),
+            invoke_child_calls: invoke_child_calls.clone(),
+            invoke_target: invoke_target.clone(),
         };
         let sdk = tokio::spawn(async move {
             axum::serve(
@@ -150,6 +222,8 @@ impl Harness {
                     .route("/event", any(event_sdk))
                     .route("/signal", any(signal_sdk))
                     .route("/timeout", any(timeout_sdk))
+                    .route("/invoke-parent", any(invoke_parent_sdk))
+                    .route("/invoke-child", any(invoke_child_sdk))
                     .with_state(sdk_state),
             )
             .await
@@ -207,6 +281,9 @@ impl Harness {
             event_calls,
             signal_calls,
             timeout_calls,
+            invoke_parent_calls,
+            invoke_child_calls,
+            invoke_target,
             stop,
             service,
             sdk,
@@ -512,5 +589,103 @@ async fn direct_timeout_completes_the_wait_trace_after_saving_null() {
     assert_eq!(wait_trace.0, "Completed");
     assert_eq!(wait_attributes["step.timed_out"], true);
     assert_eq!(wait_trace.2, "null");
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn direct_invoke_completion_resumes_parent_and_finishes_its_trace() {
+    let harness = Harness::start().await;
+    const CHILD: &str = "10000000-0000-4000-b000-000000000104";
+    const PARENT: &str = "10000000-0000-4000-b000-000000000105";
+    let child_url = format!("http://{}/invoke-child", harness.sdk_addr);
+    let parent_url = format!("http://{}/invoke-parent", harness.sdk_addr);
+    let registered = post(
+        harness.addr,
+        "/fn/register",
+        json!({
+            "v":"1", "deployType":"ping", "sdk":"js:v3.0.0",
+            "framework":"test", "appName":"direct-delivery",
+            "functions":[
+                {
+                    "id":CHILD, "name":CHILD, "retries":0,
+                    "triggers":[{"event":"direct/delivery.invoke.child"}],
+                    "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":child_url}}}
+                },
+                {
+                    "id":PARENT, "name":PARENT, "retries":0,
+                    "triggers":[{"event":"direct/delivery.invoke.start"}],
+                    "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":parent_url}}}
+                }
+            ],
+            "headers":{}, "capabilities":{}
+        }),
+    )
+    .await;
+    assert!(registered.starts_with("HTTP/1.1 200"), "{registered}");
+    let child_function: String =
+        sqlx::query_scalar("SELECT id FROM functions WHERE name = ? ORDER BY id LIMIT 1")
+            .bind(CHILD)
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+    *harness.invoke_target.write().unwrap() = Some(child_function.clone());
+    let parent_function: String =
+        sqlx::query_scalar("SELECT id FROM functions WHERE name = ? ORDER BY id LIMIT 1")
+            .bind(PARENT)
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+
+    let started = post(
+        harness.addr,
+        &format!("/e/{EVENT_KEY}"),
+        json!({
+            "id":"direct-invoke-start",
+            "name":"direct/delivery.invoke.start",
+            "data":{}
+        }),
+    )
+    .await;
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+
+    let parent_run_id = harness.wait_completed(&parent_function).await;
+    let child_run_id = harness.wait_completed(&child_function).await;
+    assert_eq!(harness.invoke_parent_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(harness.invoke_child_calls.load(Ordering::SeqCst), 1);
+
+    let correlation_id = format!("{parent_run_id}.invoke");
+    let pauses = harness.pause_store().await;
+    assert!(
+        pauses
+            .by_invoke_correlation_id(WORKSPACE_ID, &correlation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let invoke_trace: (String, String, String) = sqlx::query_as(
+        r#"SELECT status, attributes, output FROM spans
+           WHERE run_id = ? AND json_extract(attributes, '$."step.op"') = 'InvokeFunction'"#,
+    )
+    .bind(&parent_run_id)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    let attributes: Value = serde_json::from_str(&invoke_trace.1).unwrap();
+    assert_eq!(invoke_trace.0, "Completed");
+    assert_eq!(attributes["dynamic.status"], "Completed");
+    assert_eq!(attributes["step.invoke.correlation_id"], correlation_id);
+    assert_eq!(attributes["step.invoke.function.id"], child_function);
+    assert_eq!(attributes["step.invoke.run.id"], child_run_id);
+    assert!(
+        !attributes["step.invoke.finish.event.id"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(attributes["step.wait.expired"], false);
+    assert_eq!(
+        serde_json::from_str::<Value>(&invoke_trace.2).unwrap(),
+        json!({"data":{"result":42}})
+    );
     harness.close().await;
 }

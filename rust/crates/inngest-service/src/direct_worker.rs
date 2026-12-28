@@ -611,6 +611,68 @@ where
         if self.current_claim(info).await?.is_none() {
             return Ok(());
         }
+        if pause.opcode.as_deref() == Some("InvokeFunction") {
+            let timeout_won = self
+                .executor
+                .handle_pause_timeout_retaining_invoke(item)
+                .await?;
+            if !timeout_won {
+                // A function.finished receipt saved a different response
+                // first; its event delivery owns the invoke trace transition.
+                return Ok(());
+            }
+            let saved = self
+                .executor
+                .state
+                .load_steps(&pause.identifier.function_id, &pause.identifier.run_id)
+                .await
+                .map_err(|error| {
+                    retry_always(format!("could not verify timed-out invoke output: {error}"))
+                })?;
+            let timeout_output = native_step_state::continuation::INVOKE_TIMEOUT_OUTPUT.as_bytes();
+            if saved.get(&pause.data_key).map(Vec::as_slice) != Some(timeout_output) {
+                return Ok(());
+            }
+            let correlation_id = pause
+                .invoke_correlation_id
+                .as_deref()
+                .ok_or_else(|| invariant("invoke timeout pause has no correlation ID"))?;
+            let output = std::str::from_utf8(timeout_output)
+                .map_err(|_| invariant("invoke timeout output is not valid UTF-8"))?;
+            let ended_at_ms = now_ms();
+            let mut connection = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|error| retry_always(error.to_string()))?;
+            let mut transaction = connection
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|error| retry_always(error.to_string()))?;
+            crate::run_trace::finish_invoke_step_in(
+                &mut transaction,
+                &pause.identifier.run_id,
+                &pause.data_key,
+                correlation_id,
+                ended_at_ms,
+                None,
+                None,
+                true,
+                true,
+                output,
+            )
+            .await
+            .map_err(|error| retry_always(error.to_string()))?;
+            transaction
+                .commit()
+                .await
+                .map_err(|error| retry_always(error.to_string()))?;
+            match self.executor.pauses.delete(&pause).await {
+                Ok(()) | Err(native_step_state::pause_store::PauseStoreError::NotInBuffer) => {}
+                Err(error) => return Err(retry_always(error.to_string())),
+            }
+            return Ok(());
+        }
         self.executor.handle_pause_timeout(item).await?;
         if matches!(
             pause.opcode.as_deref(),

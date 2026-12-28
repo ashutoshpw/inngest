@@ -972,6 +972,195 @@ pub(crate) async fn record_waiting_step(
     Ok(())
 }
 
+/// Persist an invoke span in the same SQL transaction as its accepted
+/// publication. The invoked event and child schedule are durable before the
+/// direct event consumer can observe a function.finished receipt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_invoke_waiting_in(
+    connection: &mut SqliteConnection,
+    identity: &RunIdentity,
+    step_id: &str,
+    step_name: &str,
+    correlation_id: &str,
+    target_function_id: &str,
+    expires_at_ms: i64,
+    triggering_event_id: &str,
+    invoked_run_id: Option<&str>,
+    started_at_ms: i64,
+) -> Result<(), sqlx::Error> {
+    let trace_id = trace_id(&identity.run_id);
+    let root_span_id = root_span_id(&identity.run_id);
+    let span_id = step_span_id(step_id, 0, false);
+    let attributes = serde_json::json!({
+        "dynamic.status": "Invoking",
+        "run.id": identity.run_id,
+        "function.id": identity.function_id,
+        "app.id": identity.app_id,
+        "account.id": identity.account_id,
+        "env.id": identity.workspace_id,
+        "step.id": step_id,
+        "step.name": step_name,
+        "step.op": "InvokeFunction",
+        "step.attempt": 0,
+        "started_at": started_at_ms,
+        "queued_at": started_at_ms,
+        "step.invoke.correlation_id": correlation_id,
+        "step.invoke.function.id": target_function_id,
+        "step.wait.expiry": expires_at_ms,
+        "step.invoke.trigger.event.id": triggering_event_id,
+        "step.invoke.run.id": invoked_run_id,
+        "step.wait.expired": false
+    })
+    .to_string();
+    sqlx::query(
+        "INSERT INTO spans
+         (span_id, trace_id, parent_span_id, name, start_time, end_time,
+          attributes, links, dynamic_span_id, account_id, app_id, function_id,
+          run_id, env_id, output, status, input, event_ids)
+         VALUES (?, ?, ?, 'executor.step', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'Invoking', NULL, NULL)
+         ON CONFLICT(trace_id, span_id) DO UPDATE SET
+           parent_span_id=excluded.parent_span_id,
+           name=excluded.name,
+           start_time=excluded.start_time,
+           end_time=excluded.end_time,
+           attributes=excluded.attributes,
+           dynamic_span_id=excluded.dynamic_span_id,
+           account_id=excluded.account_id,
+           app_id=excluded.app_id,
+           function_id=excluded.function_id,
+           run_id=excluded.run_id,
+           env_id=excluded.env_id,
+           output=NULL,
+           status='Invoking'
+         WHERE spans.status IN ('Queued','Invoking','Running')",
+    )
+    .bind(&span_id)
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .bind(sqlite_timestamp(started_at_ms))
+    .bind(sqlite_timestamp(started_at_ms))
+    .bind(attributes)
+    .bind(&span_id)
+    .bind(&identity.account_id)
+    .bind(&identity.app_id)
+    .bind(&identity.function_id)
+    .bind(&identity.run_id)
+    .bind(&identity.workspace_id)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// Finish a persisted invoke span only after SaveStep and its continuation are
+/// durable. A retry can apply the same completion again without changing a
+/// terminal span.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finish_invoke_step_in(
+    connection: &mut SqliteConnection,
+    run_id: &str,
+    step_id: &str,
+    correlation_id: &str,
+    ended_at_ms: i64,
+    return_event_id: Option<&str>,
+    invoked_run_id: Option<&str>,
+    timed_out: bool,
+    failed: bool,
+    output: &str,
+) -> Result<bool, sqlx::Error> {
+    let trace_id = trace_id(run_id);
+    let span_id = step_span_id(step_id, 0, false);
+    let Some(row) = sqlx::query(
+        "SELECT attributes, status, output FROM spans
+         WHERE run_id = ? AND trace_id = ? AND span_id = ? LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(&trace_id)
+    .bind(&span_id)
+    .fetch_optional(&mut *connection)
+    .await?
+    else {
+        return Err(sqlx::Error::Protocol(
+            "invoke trace span is missing for accepted completion".into(),
+        ));
+    };
+    let raw_attributes: String = row.try_get("attributes")?;
+    let mut attributes: serde_json::Value = serde_json::from_str(&raw_attributes)
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    if attributes
+        .get("step.op")
+        .and_then(serde_json::Value::as_str)
+        != Some("InvokeFunction")
+        || attributes
+            .get("step.invoke.correlation_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(correlation_id)
+    {
+        return Err(sqlx::Error::Protocol(
+            "invoke trace does not match the completion correlation".into(),
+        ));
+    }
+    let status: String = row.try_get("status")?;
+    let span_status = if timed_out { "TimedOut" } else { "Completed" };
+    let dynamic_status = if failed || timed_out {
+        "Errored"
+    } else {
+        "Completed"
+    };
+    if matches!(
+        status.as_str(),
+        "Completed" | "Failed" | "Cancelled" | "Skipped" | "TimedOut"
+    ) {
+        let current_output: Option<String> = row.try_get("output")?;
+        let current_dynamic_status = attributes
+            .get("dynamic.status")
+            .and_then(serde_json::Value::as_str);
+        if status != span_status
+            || current_dynamic_status != Some(dynamic_status)
+            || current_output.as_deref() != Some(output)
+        {
+            return Err(sqlx::Error::Protocol(
+                "invoke trace already has a conflicting terminal result".into(),
+            ));
+        }
+        return Ok(false);
+    }
+    let Some(values) = attributes.as_object_mut() else {
+        return Err(sqlx::Error::Protocol(
+            "invoke trace attributes are not an object".into(),
+        ));
+    };
+    values.insert("dynamic.status".into(), dynamic_status.into());
+    values.insert("ended_at".into(), ended_at_ms.into());
+    values.insert("step.wait.expired".into(), timed_out.into());
+    if let Some(event_id) = return_event_id {
+        values.insert("step.invoke.finish.event.id".into(), event_id.into());
+    }
+    if let Some(run_id) = invoked_run_id {
+        values.insert("step.invoke.run.id".into(), run_id.into());
+    }
+    values.insert("step.output".into(), output.into());
+    values.insert(
+        "output.id".into(),
+        span_output_id(run_id, &trace_id, &span_id).into(),
+    );
+    let updated = sqlx::query(
+        "UPDATE spans SET end_time = ?, attributes = ?, output = ?, status = ?
+         WHERE run_id = ? AND trace_id = ? AND span_id = ?
+           AND status IN ('Queued','Invoking','Running')",
+    )
+    .bind(sqlite_timestamp(ended_at_ms))
+    .bind(attributes.to_string())
+    .bind(output)
+    .bind(span_status)
+    .bind(run_id)
+    .bind(&trace_id)
+    .bind(&span_id)
+    .execute(&mut *connection)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
 /// Mark a persisted queued sleep/wait after its continuation has been
 /// confirmed. Failure leaves the durable queued trace row for replay or the
 /// terminal resume hook to repair.
@@ -1736,7 +1925,7 @@ pub(crate) fn sqlite_timestamp(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use sqlx::{Connection, sqlite::SqlitePoolOptions};
 
     #[test]
     fn deterministic_span_config_matches_go_tracing_vector() {
@@ -1849,6 +2038,151 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status, "Completed");
+    }
+
+    #[tokio::test]
+    async fn invoke_trace_finishes_once_with_separate_result_and_timeout_status() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        start_run(&db, &identity, started_at - 10, started_at)
+            .await
+            .unwrap();
+        let invoked_run_id = Ulid::new().to_string();
+        {
+            let mut connection = db.acquire().await.unwrap();
+            let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            record_invoke_waiting_in(
+                &mut transaction,
+                &identity,
+                "invoke-result",
+                "invoke child",
+                &format!("{run_id}.invoke-result"),
+                "child-function",
+                started_at + 30_000,
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                Some(&invoked_run_id),
+                started_at,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+        }
+        let output = r#"{"data":{"child":true}}"#;
+        {
+            let mut connection = db.acquire().await.unwrap();
+            let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            assert!(
+                finish_invoke_step_in(
+                    &mut transaction,
+                    &run_id,
+                    "invoke-result",
+                    &format!("{run_id}.invoke-result"),
+                    started_at + 500,
+                    Some("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                    Some(&invoked_run_id),
+                    false,
+                    false,
+                    output,
+                )
+                .await
+                .unwrap()
+            );
+            transaction.commit().await.unwrap();
+        }
+        {
+            let mut connection = db.acquire().await.unwrap();
+            let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            assert!(
+                !finish_invoke_step_in(
+                    &mut transaction,
+                    &run_id,
+                    "invoke-result",
+                    &format!("{run_id}.invoke-result"),
+                    started_at + 500,
+                    Some("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                    Some(&invoked_run_id),
+                    false,
+                    false,
+                    output,
+                )
+                .await
+                .unwrap()
+            );
+            transaction.commit().await.unwrap();
+        }
+        let completed: (String, String, String, String) = sqlx::query_as(
+            r#"SELECT status, output,
+                      json_extract(attributes, '$."dynamic.status"'),
+                      json_extract(attributes, '$."step.invoke.run.id"')
+               FROM spans WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = 'invoke-result'"#,
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(completed.0, "Completed");
+        assert_eq!(completed.1, output);
+        assert_eq!(completed.2, "Completed");
+        assert_eq!(completed.3, invoked_run_id);
+
+        {
+            let mut connection = db.acquire().await.unwrap();
+            let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            record_invoke_waiting_in(
+                &mut transaction,
+                &identity,
+                "invoke-timeout",
+                "invoke timeout",
+                &format!("{run_id}.invoke-timeout"),
+                "child-function",
+                started_at + 30_000,
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                None,
+                started_at + 1,
+            )
+            .await
+            .unwrap();
+            assert!(
+                finish_invoke_step_in(
+                    &mut transaction,
+                    &run_id,
+                    "invoke-timeout",
+                    &format!("{run_id}.invoke-timeout"),
+                    started_at + 30_000,
+                    None,
+                    None,
+                    true,
+                    true,
+                    r#"{"error":{"name":"InngestInvokeTimeoutError","message":"Timed out waiting for invoked function to complete"}}"#,
+                )
+                .await
+                .unwrap()
+            );
+            transaction.commit().await.unwrap();
+        }
+        let timeout: (String, String, i64) = sqlx::query_as(
+            r#"SELECT status, json_extract(attributes, '$."dynamic.status"'),
+                      json_extract(attributes, '$."step.wait.expired"')
+               FROM spans WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = 'invoke-timeout'"#,
+        )
+        .bind(&run_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(timeout, ("TimedOut".into(), "Errored".into(), 1));
     }
 
     #[tokio::test]

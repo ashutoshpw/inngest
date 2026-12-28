@@ -294,12 +294,81 @@ impl DirectEventDeliveryStore {
                 candidates.insert(run_id, binding);
             }
         }
+        // Invoke pauses are indexed by correlation ID in PauseStore, not in
+        // the event-name HVALS index. A function.finished receipt therefore
+        // needs this exact lookup before the same owner fence below can admit
+        // its parent run for completion handling.
+        if event_name == crate::executor::invoke_direct::FUNCTION_FINISHED
+            && let Some(correlation_id) = event
+                .event
+                .pointer("/data/correlation_id")
+                .and_then(Value::as_str)
+            && let Some(pause) = executor
+                .pauses
+                .by_invoke_correlation_id(&event.workspace_id, correlation_id)
+                .await
+                .map_err(DirectEventDeliveryError::Pause)?
+            && pause.workspace_id == event.workspace_id
+            && pause.event.as_deref() == Some(crate::executor::invoke_direct::FUNCTION_FINISHED)
+            && pause.opcode.as_deref() == Some("InvokeFunction")
+            && pause.invoke_correlation_id.as_deref() == Some(correlation_id)
+            && !pause.cancel
+            && !pause.on_timeout
+            && pause.signal_id.is_none()
+        {
+            let run_id = pause.identifier.run_id;
+            let binding = (pause.identifier.account_id, pause.identifier.function_id);
+            if let Some(existing) = candidates.get(&run_id) {
+                if existing != &binding {
+                    conflicting_bindings.insert(run_id);
+                }
+            } else {
+                candidates.insert(run_id, binding);
+            }
+        }
         for run_id in conflicting_bindings {
             candidates.remove(&run_id);
         }
         let direct_runs = self
             .direct_owned_runs(&event.account_id, &event.workspace_id, &candidates)
             .await?;
+
+        // function.finished can resume an InvokeFunction pause as well as
+        // ordinary event waits. Save/enqueue first, then commit the invoke
+        // span before deleting the pause or acknowledging this receipt.
+        let invoke_resume = if event_name == crate::executor::invoke_direct::FUNCTION_FINISHED {
+            let correlation_id = event
+                .event
+                .pointer("/data/correlation_id")
+                .and_then(Value::as_str);
+            if let Some((run_id, _step_id)) = correlation_id.and_then(|id| id.split_once('.')) {
+                if let Some((account_id, function_id)) = direct_runs.get(run_id) {
+                    let completion = crate::executor::invoke_direct::InvokeCompletion {
+                        event: event.event.clone(),
+                        internal_id: event.internal_id.clone(),
+                        received_at_ms: event.received_at_ms,
+                    };
+                    executor
+                        .handle_direct_invoke_completion(
+                            run_id,
+                            function_id,
+                            account_id,
+                            &event.workspace_id,
+                            &completion,
+                            now_ms,
+                        )
+                        .await
+                        .map_err(|error| DirectEventDeliveryError::Resume(format!("{error:?}")))?
+                        .map(|(pause, output)| (pause, completion, output))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         crate::pause::match_direct_cancellations(
             &self.pool,
             &event.account_id,
@@ -322,7 +391,7 @@ impl DirectEventDeliveryStore {
             )
             .await
             .map_err(|error| DirectEventDeliveryError::Resume(format!("{error:?}")))?;
-        if !resumed.is_empty() {
+        if !resumed.is_empty() || invoke_resume.is_some() {
             // Keep each matched pause until its Waiting span is projected.
             // If SQLite fails here, the event receipt and exact pause are both
             // still retryable, while SaveStep/enqueue are idempotent.
@@ -340,6 +409,29 @@ impl DirectEventDeliveryStore {
                 )
                 .await?;
             }
+            if let Some((pause, completion, invoke_output)) = &invoke_resume {
+                let returned_run_id = completion
+                    .event
+                    .pointer("/data/run_id")
+                    .and_then(Value::as_str)
+                    .and_then(|run_id| Ulid::from_string(run_id).ok().map(|id| id.to_string()));
+                let failed = completion.event.pointer("/data/error").is_some();
+                crate::run_trace::finish_invoke_step_in(
+                    &mut transaction,
+                    &pause.identifier.run_id,
+                    &pause.data_key,
+                    pause.invoke_correlation_id.as_deref().ok_or(
+                        DirectEventDeliveryError::Invalid("invoke pause has no correlation ID"),
+                    )?,
+                    now_ms,
+                    Some(&completion.internal_id),
+                    returned_run_id.as_deref(),
+                    false,
+                    failed,
+                    invoke_output,
+                )
+                .await?;
+            }
             transaction.commit().await?;
 
             for pause in &resumed {
@@ -348,8 +440,14 @@ impl DirectEventDeliveryStore {
                     Err(error) => return Err(DirectEventDeliveryError::Pause(error)),
                 }
             }
+            if let Some((pause, _, _)) = &invoke_resume {
+                match executor.pauses.delete(pause).await {
+                    Ok(()) | Err(PauseStoreError::NotInBuffer) => {}
+                    Err(error) => return Err(DirectEventDeliveryError::Pause(error)),
+                }
+            }
         }
-        Ok(resumed.len())
+        Ok(resumed.len() + if invoke_resume.is_some() { 1 } else { 0 })
     }
 
     async fn direct_owned_runs(
