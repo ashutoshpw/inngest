@@ -297,13 +297,17 @@ where
                 .halt_invariant(&claim, "rerun_parent_binding_mismatch")
                 .await;
         }
-        let cancel_pending = self.has_pending_direct_cancellation(&source).await?;
-        if cancel_only && !cancel_pending {
-            // A candidate changed after the SQL claim. Keep it out of the
-            // ordinary enqueue path; another owner or recovery pass can settle
-            // the exact receipt without this consumer creating run state.
-            return Ok(DirectScheduleOutcome::LostClaim);
-        }
+        // The cancel-only batch claim already selected this exact consumed
+        // pause while holding the SQLite write transaction. Re-running the
+        // same SQL probe here only serializes another read per cancellation;
+        // finish_unstarted revalidates the pause, owner, source, and terminal
+        // receipt before it can write any Valkey state. Ordinary claims still
+        // need the probe before creating run state.
+        let cancel_pending = if cancel_only {
+            true
+        } else {
+            self.has_pending_direct_cancellation(&source).await?
+        };
         if cancel_pending {
             let finalizer = crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer::new_with_keyspaces(
                 self.pool.clone(),
