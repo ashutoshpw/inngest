@@ -22,6 +22,7 @@ use rand::Rng;
 use redis::aio::ConnectionLike;
 use std::{
     future::Future,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -83,6 +84,27 @@ pub struct ConsumerOptions {
     pub scavenge_interval: Duration,
     /// A fixed retry delay (`--retry-interval`) instead of the backoff table.
     pub retry_interval: Option<Duration>,
+}
+
+/// Local clock used only while a leased item waits for its scheduled `at_ms`.
+/// Queue-store lease and ownership decisions continue using their existing
+/// time inputs; this seam never supplies timestamps to those operations.
+pub trait LocalScheduleClock: Send + Sync + 'static {
+    fn now_ms(&self) -> i64;
+
+    fn sleep<'a>(&'a self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+struct SystemLocalScheduleClock;
+
+impl LocalScheduleClock for SystemLocalScheduleClock {
+    fn now_ms(&self) -> i64 {
+        now_ms()
+    }
+
+    fn sleep<'a>(&'a self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(tokio::time::sleep(duration))
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +252,7 @@ struct Inner<C, F> {
     store: QueueStore<C>,
     options: ConsumerOptions,
     run: F,
+    local_schedule_clock: Arc<dyn LocalScheduleClock>,
     retry_wakeup_tx: Option<mpsc::Sender<(QueueItem, RetryWakeup)>>,
     workers: Arc<Semaphore>,
     partition_workers: Arc<Semaphore>,
@@ -275,7 +298,34 @@ where
     F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
     R: Future<Output = Result<(), RunError>> + Send + 'static,
 {
-    consume_inner(store, options, run, None, shutdown).await
+    consume_inner(
+        store,
+        options,
+        run,
+        None,
+        Arc::new(SystemLocalScheduleClock),
+        shutdown,
+    )
+    .await
+}
+
+/// Runs queue items like [`consume`], with an injected local clock for the
+/// worker's wait until an item reaches its scheduled `at_ms`. This clock does
+/// not change partition scans, Redis leases, server timestamps or ownership
+/// decisions; it only controls local sleeping before the callback starts.
+pub async fn consume_with_local_schedule_clock<C, F, R>(
+    store: QueueStore<C>,
+    options: ConsumerOptions,
+    run: F,
+    clock: Arc<dyn LocalScheduleClock>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), QueueError>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+    F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
+    R: Future<Output = Result<(), RunError>> + Send + 'static,
+{
+    consume_inner(store, options, run, None, clock, shutdown).await
 }
 
 /// Runs queue items like [`consume`], and reports capacity-limited retry items
@@ -292,7 +342,35 @@ where
     F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
     R: Future<Output = Result<(), RunError>> + Send + 'static,
 {
-    consume_inner(store, options, run, Some(retry_wakeup_tx), shutdown).await
+    consume_with_retry_wakeup_and_local_schedule_clock(
+        store,
+        options,
+        run,
+        retry_wakeup_tx,
+        Arc::new(SystemLocalScheduleClock),
+        shutdown,
+    )
+    .await
+}
+
+/// Runs queue items like [`consume_with_retry_wakeup`], with an injected local
+/// clock for waiting until an item's scheduled `at_ms`. The clock affects only
+/// that local wait; Redis lease and ownership decisions retain their existing
+/// time inputs.
+pub async fn consume_with_retry_wakeup_and_local_schedule_clock<C, F, R>(
+    store: QueueStore<C>,
+    options: ConsumerOptions,
+    run: F,
+    retry_wakeup_tx: mpsc::Sender<(QueueItem, RetryWakeup)>,
+    clock: Arc<dyn LocalScheduleClock>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), QueueError>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+    F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
+    R: Future<Output = Result<(), RunError>> + Send + 'static,
+{
+    consume_inner(store, options, run, Some(retry_wakeup_tx), clock, shutdown).await
 }
 
 async fn consume_inner<C, F, R>(
@@ -300,6 +378,7 @@ async fn consume_inner<C, F, R>(
     options: ConsumerOptions,
     run: F,
     retry_wakeup_tx: Option<mpsc::Sender<(QueueItem, RetryWakeup)>>,
+    local_schedule_clock: Arc<dyn LocalScheduleClock>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), QueueError>
 where
@@ -317,6 +396,7 @@ where
         store,
         options,
         run,
+        local_schedule_clock,
     });
     let (dispatch, mut leased) = mpsc::channel(workers);
     let (stop, stopped) = watch::channel(false);
@@ -640,7 +720,9 @@ where
             // its original deadline. The loop ends at `at_ms` even if no
             // marker arrives.
             loop {
-                let early = u64::try_from(at_ms.saturating_sub(now_ms())).unwrap_or(0);
+                let early =
+                    u64::try_from(at_ms.saturating_sub(inner.local_schedule_clock.now_ms()))
+                        .unwrap_or(0);
                 if early == 0 {
                     break;
                 }
@@ -651,7 +733,9 @@ where
                 {
                     Ok(true) => break,
                     Ok(false) => {
-                        tokio::time::sleep(Duration::from_millis(early.min(CANCEL_WAKE_POLL_MS)))
+                        inner
+                            .local_schedule_clock
+                            .sleep(Duration::from_millis(early.min(CANCEL_WAKE_POLL_MS)))
                             .await;
                     }
                     Err(error) => {

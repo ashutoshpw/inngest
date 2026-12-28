@@ -1,7 +1,10 @@
 //! Queue consumers over real Valkey: exclusive execution, lease renewal and
 //! recovery, retries, shutdown and fairness between partitions.
-use native_step_state::queue_consumer::{ConsumerOptions, Retry, RunError, RunInfo, consume};
-use native_step_state::queue_item::Item;
+use native_step_state::queue_consumer::{
+    ConsumerOptions, LocalScheduleClock, Retry, RetryWakeup, RunError, RunInfo, consume,
+    consume_with_retry_wakeup_and_local_schedule_clock,
+};
+use native_step_state::queue_item::{Item, QueueItem};
 use native_step_state::queue_store::{QueueKeys, QueueStore};
 use native_step_state::run_state::Identifier;
 use redis::aio::{ConnectionLike, MultiplexedConnection};
@@ -11,7 +14,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -28,6 +31,16 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+async fn wait_until(predicate: impl Fn() -> bool, message: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !predicate() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect(message);
 }
 
 fn function(index: u8) -> String {
@@ -85,12 +98,85 @@ impl Consumer {
         Self { stop, task }
     }
 
+    fn start_with_clock<C, F, R>(
+        store: &QueueStore<C>,
+        options: ConsumerOptions,
+        clock: Arc<dyn LocalScheduleClock>,
+        retry_wakeup_tx: tokio::sync::mpsc::Sender<(QueueItem, RetryWakeup)>,
+        run: F,
+    ) -> Self
+    where
+        C: ConnectionLike + Clone + Send + Sync + 'static,
+        F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
+        R: Future<Output = Result<(), RunError>> + Send + 'static,
+    {
+        let (stop, stopped) = oneshot::channel();
+        let store = store.clone();
+        let task = tokio::spawn(async move {
+            consume_with_retry_wakeup_and_local_schedule_clock(
+                store,
+                options,
+                run,
+                retry_wakeup_tx,
+                clock,
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+        Self { stop, task }
+    }
+
     async fn stop(self) {
         let _ = self.stop.send(());
         tokio::time::timeout(Duration::from_secs(5), self.task)
             .await
             .expect("consumer did not stop")
             .unwrap();
+    }
+}
+
+struct VirtualLocalScheduleClock {
+    now_ms: AtomicI64,
+    reads: Arc<AtomicUsize>,
+    sleeps: AtomicUsize,
+    wake: tokio::sync::Notify,
+}
+
+impl VirtualLocalScheduleClock {
+    fn new(epoch_ms: i64, reads: Arc<AtomicUsize>) -> Self {
+        Self {
+            now_ms: AtomicI64::new(epoch_ms),
+            reads,
+            sleeps: AtomicUsize::new(0),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn advance_to(&self, now_ms: i64) {
+        self.now_ms.store(now_ms, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    fn sleeping(&self) -> usize {
+        self.sleeps.load(Ordering::SeqCst)
+    }
+}
+
+impl LocalScheduleClock for VirtualLocalScheduleClock {
+    fn now_ms(&self) -> i64 {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.now_ms.load(Ordering::SeqCst)
+    }
+
+    fn sleep<'a>(
+        &'a self,
+        _duration: Duration,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.sleeps.fetch_add(1, Ordering::SeqCst);
+        Box::pin(self.wake.notified())
     }
 }
 
@@ -246,6 +332,234 @@ async fn a_long_job_keeps_its_lease() {
     one.stop().await;
     two.stop().await;
     assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn future_retry_replays_after_consumer_restart_with_a_stable_transcript() {
+    let mut valkey = valkey().await;
+    let store = QueueStore::new(valkey.connection.clone(), QueueKeys::default());
+    let epoch_ms = now_ms();
+    let due_ms = (epoch_ms.div_euclid(1_000) + 1) * 1_000;
+    let virtual_clock = Arc::new(VirtualLocalScheduleClock::new(
+        epoch_ms,
+        Arc::new(AtomicUsize::new(0)),
+    ));
+    let clock_reads = virtual_clock.reads.clone();
+    let clock: Arc<dyn LocalScheduleClock> = virtual_clock.clone();
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(4);
+    let run_id = Ulid::from_parts(1_700_000_000_000, 0).to_string();
+    let queued_item = store
+        .enqueue(
+            Item {
+                job_id: Some("r116-deterministic-job".into()),
+                kind: "edge".into(),
+                identifier: Identifier {
+                    run_id: run_id.clone(),
+                    function_id: function(1),
+                    account_id: "33333333-3333-4333-8333-333333333333".into(),
+                    ..Identifier::default()
+                },
+                ..Item::default()
+            },
+            due_ms,
+            epoch_ms,
+            None,
+        )
+        .await
+        .unwrap();
+    let job_id = queued_item.id;
+    let transcript = Arc::new(Mutex::new(vec![format!("queued:{job_id}:{run_id}")]));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (release_tx, release_rx) = oneshot::channel();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let retry_transcript = transcript.clone();
+    let retry_attempts = attempts.clone();
+    let retry_gate = release_rx.clone();
+    let retry_clock = clock.clone();
+    let first = Consumer::start_with_clock(
+        &store,
+        ConsumerOptions {
+            retry_interval: Some(Duration::ZERO),
+            ..options()
+        },
+        retry_clock,
+        wake_tx.clone(),
+        move |info, item| {
+            let transcript = retry_transcript.clone();
+            let attempts = retry_attempts.clone();
+            let gate = retry_gate.clone();
+            async move {
+                let attempt_index = attempts.fetch_add(1, Ordering::SeqCst);
+                transcript.lock().unwrap().push(format!(
+                    "dispatch:{}:{}:{}",
+                    info.job_id, item.identifier.run_id, item.attempt
+                ));
+                if attempt_index == 0 {
+                    let release = gate.lock().await.take().unwrap();
+                    let _ = release.await;
+                    transcript.lock().unwrap().push("reply:retry-always".into());
+                    Err(RunError::new(Retry::Always, "scripted retry"))
+                } else {
+                    transcript.lock().unwrap().push("reply:accepted".into());
+                    Ok(())
+                }
+            }
+        },
+    );
+
+    wait_until(
+        || clock_reads.load(Ordering::SeqCst) > 0,
+        "future item was not claimed",
+    )
+    .await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        0,
+        "callback ran before due time"
+    );
+
+    virtual_clock.advance_to(due_ms);
+    wait_until(
+        || attempts.load(Ordering::SeqCst) == 1,
+        "due item did not start",
+    )
+    .await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "due item did not start");
+
+    let Consumer { stop, task } = first;
+    let _ = stop.send(());
+    let _ = release_tx.send(());
+    task.await.unwrap();
+    assert_eq!(
+        queued(&mut valkey.connection).await,
+        1,
+        "retry was not durable"
+    );
+    assert!(wake_rx.try_recv().is_err(), "ordinary retry emitted a wake");
+
+    let success_transcript = transcript.clone();
+    let success_attempts = attempts.clone();
+    let restarted = Consumer::start_with_clock(
+        &store,
+        ConsumerOptions {
+            retry_interval: Some(Duration::ZERO),
+            ..options()
+        },
+        clock,
+        wake_tx,
+        move |info, item| {
+            let transcript = success_transcript.clone();
+            let attempts = success_attempts.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                transcript.lock().unwrap().push(format!(
+                    "dispatch:{}:{}:{}",
+                    info.job_id, item.identifier.run_id, item.attempt
+                ));
+                transcript.lock().unwrap().push("reply:accepted".into());
+                Ok(())
+            }
+        },
+    );
+    wait_until(
+        || attempts.load(Ordering::SeqCst) == 2,
+        "restart did not resume retry",
+    )
+    .await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "restart did not resume retry"
+    );
+    restarted.stop().await;
+    assert_eq!(
+        queued(&mut valkey.connection).await,
+        0,
+        "accepted retry remains queued"
+    );
+    assert_eq!(
+        *transcript.lock().unwrap(),
+        vec![
+            format!("queued:{job_id}:{run_id}"),
+            format!("dispatch:{job_id}:{run_id}:0"),
+            "reply:retry-always".into(),
+            format!("dispatch:{job_id}:{run_id}:0"),
+            "reply:accepted".into(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cancellation_wake_releases_a_future_item_without_advancing_its_deadline() {
+    let mut valkey = valkey().await;
+    let store = QueueStore::new(valkey.connection.clone(), QueueKeys::default());
+    let epoch_ms = now_ms();
+    let due_ms = (epoch_ms.div_euclid(1_000) + 1) * 1_000;
+    let virtual_clock = Arc::new(VirtualLocalScheduleClock::new(
+        epoch_ms,
+        Arc::new(AtomicUsize::new(0)),
+    ));
+    let clock: Arc<dyn LocalScheduleClock> = virtual_clock.clone();
+    let run_id = Ulid::from_parts(1_700_000_000_001, 0).to_string();
+    store
+        .enqueue(
+            Item {
+                job_id: Some("r116-cancel-wake-job".into()),
+                kind: "pause".into(),
+                identifier: Identifier {
+                    run_id: run_id.clone(),
+                    function_id: function(1),
+                    account_id: "33333333-3333-4333-8333-333333333333".into(),
+                    ..Identifier::default()
+                },
+                ..Item::default()
+            },
+            due_ms,
+            epoch_ms,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(1);
+    let callback_attempts = attempts.clone();
+    let callback_run_id = run_id.clone();
+    let consumer =
+        Consumer::start_with_clock(&store, options(), clock, wake_tx, move |_info, item| {
+            let attempts = callback_attempts.clone();
+            let run_id = callback_run_id.clone();
+            async move {
+                assert_eq!(item.identifier.run_id, run_id);
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+    wait_until(
+        || virtual_clock.sleeping() > 0,
+        "consumer did not wait for due time",
+    )
+    .await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+    store
+        .mark_run_fenced(&run_id, Duration::from_secs(30))
+        .await
+        .unwrap();
+    // Keep virtual time before due_ms; this notification represents a wake
+    // arriving between the marker check and sleeper registration.
+    virtual_clock.advance_to(epoch_ms);
+
+    wait_until(
+        || attempts.load(Ordering::SeqCst) == 1,
+        "cancel wake was missed",
+    )
+    .await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "cancel wake was missed");
+    consumer.stop().await;
+    assert_eq!(queued(&mut valkey.connection).await, 0);
+    assert!(wake_rx.try_recv().is_err());
 }
 
 #[tokio::test]
