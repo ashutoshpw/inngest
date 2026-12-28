@@ -269,6 +269,30 @@ impl Fixture {
     }
 }
 
+/// The corruption cases below need to represent states that production writes
+/// cannot create. Drop only this fixture database's guards before injecting
+/// those states; each fixture is discarded immediately after the read check.
+async fn disable_integrity_triggers(pool: &SqlitePool, tables: &[&str]) {
+    for table in tables {
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?",
+        )
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        for name in names {
+            let quoted_name = name.replace('"', "\"\"");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP TRIGGER \"{quoted_name}\""
+            )))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+}
+
 // Compare every persisted row, including the Go and native migration ledgers.
 // Type tags and hex preserve BLOBs, NULL and even deliberately invalid UTF-8.
 async fn database_rows(pool: &SqlitePool) -> BTreeMap<String, Vec<String>> {
@@ -606,6 +630,8 @@ async fn terminal_fixture(
             output: TerminalOutputV1::Text("fixture output".into()),
             error_json: None,
             pinned_ids: pins,
+            attempt: 0,
+            group_id: None,
         },
     )
     .unwrap();
@@ -873,6 +899,22 @@ async fn corrupt_associations_and_conflicting_projection_states_fail_closed() {
     ] {
         let fixture = Fixture::new().await;
         let source = fixture.intake(name).await;
+        disable_integrity_triggers(
+            &fixture.pool,
+            &[
+                "native_run_status",
+                "function_runs",
+                "native_outbox",
+                "native_run_owners",
+            ],
+        )
+        .await;
+        if name == "missing source is not adoption" {
+            sqlx::query("DELETE FROM native_run_owners")
+                .execute(&fixture.pool)
+                .await
+                .unwrap();
+        }
         sqlx::raw_sql(corruption)
             .execute(&fixture.pool)
             .await
@@ -880,6 +922,24 @@ async fn corrupt_associations_and_conflicting_projection_states_fail_closed() {
         fixture.unavailable(&source).await;
         fixture.close().await;
     }
+}
+
+#[tokio::test]
+async fn retained_source_cannot_be_deleted_while_owner_exists() {
+    let fixture = Fixture::new().await;
+    let source = fixture.intake("retained-write-guard").await;
+
+    let source_delete = sqlx::query("DELETE FROM native_outbox WHERE kind = 'schedule_run'")
+        .execute(&fixture.pool)
+        .await;
+    assert!(
+        source_delete.is_err(),
+        "direct owner source must be retained"
+    );
+
+    // The failed write leaves canonical rows intact and readable.
+    fixture.read(&source).await;
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -925,6 +985,11 @@ async fn retained_source_binding_corruption_fails_closed() {
     ] {
         let fixture = Fixture::new().await;
         let source = fixture.intake(case).await;
+        disable_integrity_triggers(&fixture.pool, &["native_outbox", "native_run_owners"]).await;
+        sqlx::query("DELETE FROM native_run_owners")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
         let mut retained = serde_json::to_value(&source).unwrap();
         match case {
             "run" => retained["identity"]["run_id"] = json!("01JQDAE4RQF8MBCR55T5AK4KXS"),
@@ -941,7 +1006,7 @@ async fn retained_source_binding_corruption_fails_closed() {
             retained.to_string()
         };
         // Corrupt retained read projections, not an alternate runtime writer.
-        // No operation references exist; immutable UPDATE guards stay installed.
+        // Integrity guards are disabled only in this throwaway read fixture.
         sqlx::query("DELETE FROM native_outbox")
             .execute(&fixture.pool)
             .await
@@ -1007,10 +1072,14 @@ async fn seeded_retry_rows_keep_the_original_schedule_source_bound() {
         dispatcher.dispatch_next().await.unwrap(),
         DispatchResult::Proven { outbox_id }
     );
-    assert!(matches!(
-        dispatcher.claim_next().await,
-        Ok(OperationDispatchResult::Confirmed { owner: Some(_), .. })
-    ));
+    let claimed = dispatcher.claim_next().await;
+    assert!(
+        matches!(
+            &claimed,
+            Ok(OperationDispatchResult::Confirmed { owner: Some(_), .. })
+        ),
+        "seeded retry claim should confirm an owner: {claimed:?}"
+    );
     drop(dispatcher);
     fixture.close().await;
 }
