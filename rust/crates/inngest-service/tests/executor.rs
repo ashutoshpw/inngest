@@ -238,7 +238,12 @@ async fn invoke_database() -> sqlx::SqlitePool {
          );
          CREATE TABLE native_run_status (
            run_id BLOB PRIMARY KEY NOT NULL, function_id TEXT NOT NULL,
+           event_internal_id BLOB NOT NULL,
            status TEXT NOT NULL, blocked_reason TEXT
+         );
+         CREATE TABLE native_pauses (
+           run_id TEXT NOT NULL, function_id TEXT NOT NULL, account_id TEXT NOT NULL,
+           cancel INTEGER NOT NULL, state TEXT NOT NULL
          );
          CREATE TABLE native_direct_event_deliveries (
            event_rowid INTEGER NOT NULL, event_internal_id BLOB NOT NULL,
@@ -321,7 +326,7 @@ async fn seed_invoke_parent_source(pool: &sqlx::SqlitePool, run: &Run) {
             priority_factor: None,
         },
         event: ScheduleEvent {
-            id: event_id,
+            id: event_id.clone(),
             name: "test/run".into(),
             data: json!({}),
             ts: timestamp,
@@ -348,6 +353,31 @@ async fn seed_invoke_parent_source(pool: &sqlx::SqlitePool, run: &Run) {
     .unwrap()
     .last_insert_rowid();
     let run_id_bytes = Ulid::from_string(&identifier.run_id).unwrap().to_bytes();
+    let event_id_bytes = Ulid::from_string(&event_id).unwrap().to_bytes();
+    let event_timestamp = chrono::DateTime::from_timestamp_millis(timestamp)
+        .unwrap()
+        .naive_utc()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
+    sqlx::query(
+        "INSERT INTO events
+         (internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts)
+         VALUES (?, ?, ?, 'test/run', '{}', '{}', NULL, ?)",
+    )
+    .bind(event_id_bytes.as_slice())
+    .bind(&event_timestamp)
+    .bind(&event_id)
+    .bind(&event_timestamp)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO function_runs (run_id, function_id, event_id) VALUES (?, ?, ?)")
+        .bind(run_id_bytes.as_slice())
+        .bind(&identifier.function_id)
+        .bind(event_id_bytes.as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO native_run_owners (run_id, outbox_id, owner) VALUES (?, ?, 'direct')")
         .bind(&identifier.run_id)
         .bind(outbox_id)
@@ -355,11 +385,13 @@ async fn seed_invoke_parent_source(pool: &sqlx::SqlitePool, run: &Run) {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO native_run_status (run_id, function_id, status, blocked_reason)
-         VALUES (?, ?, 'running', NULL)",
+        "INSERT INTO native_run_status
+         (run_id, function_id, event_internal_id, status, blocked_reason)
+         VALUES (?, ?, ?, 'running', NULL)",
     )
     .bind(run_id_bytes.as_slice())
     .bind(&identifier.function_id)
+    .bind(event_id_bytes.as_slice())
     .execute(pool)
     .await
     .unwrap();
