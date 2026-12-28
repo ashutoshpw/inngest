@@ -5,7 +5,7 @@ use native_step_state::schedule::*;
 use redis::Commands;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -150,6 +150,78 @@ fn source() -> ScheduleSourceV1 {
 }
 fn witness() -> PreparedScheduleV1 {
     prepare(&source(), 1_700_000_000_100).unwrap()
+}
+
+fn redis_cluster_slot(key: &str) -> u16 {
+    let bytes = key.as_bytes();
+    let hash_tag = bytes
+        .iter()
+        .position(|byte| *byte == b'{')
+        .and_then(|start| {
+            let rest = &bytes[start + 1..];
+            rest.iter()
+                .position(|byte| *byte == b'}')
+                .filter(|end| *end > 0)
+                .map(|end| &rest[..end])
+        })
+        .unwrap_or(bytes);
+
+    let mut crc = 0_u16;
+    for byte in hash_tag {
+        crc ^= u16::from(*byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 == 0 {
+                crc << 1
+            } else {
+                (crc << 1) ^ 0x1021
+            };
+        }
+    }
+    crc % 16_384
+}
+
+#[test]
+fn prepared_schedule_eval_spans_distinct_cluster_slots() {
+    // Redis hashes all 33 keys in one script; this is a known limitation, not
+    // cluster support. Keep the topology gate closed until this operation is
+    // split or every script key is deliberately brought into one slot.
+    assert_eq!(redis_cluster_slot("foo"), 12_182);
+    let prepared = witness();
+    assert_eq!(
+        prepared.keys().len(),
+        11,
+        "state/witness key inventory changed"
+    );
+    assert_eq!(
+        prepared.queue_keys().len(),
+        22,
+        "queue key inventory changed"
+    );
+
+    let state_slots: BTreeSet<_> = prepared
+        .keys()
+        .iter()
+        .map(|key| redis_cluster_slot(key))
+        .collect();
+    let queue_slots: BTreeSet<_> = prepared
+        .queue_keys()
+        .iter()
+        .map(|key| redis_cluster_slot(key))
+        .collect();
+    assert_eq!(state_slots.len(), 1, "run-state keys should share a slot");
+    assert_eq!(queue_slots.len(), 1, "queue keys should share a slot");
+    assert_ne!(
+        state_slots, queue_slots,
+        "state and queue tags unexpectedly co-located"
+    );
+
+    let all_slots: BTreeSet<_> = prepared
+        .keys()
+        .iter()
+        .chain(prepared.queue_keys())
+        .map(|key| redis_cluster_slot(key))
+        .collect();
+    assert_eq!(all_slots.len(), 2);
 }
 
 #[test]
