@@ -1644,6 +1644,7 @@ async fn record_direct_invoke_trace(
         &publication.display_name,
         &publication.correlation_id,
         &publication.target_function_id,
+        publication.function_attempt,
         publication.expires_at_ms,
         &event.external_id,
         invoked_run_id,
@@ -2481,6 +2482,7 @@ mod tests {
             .to_string(),
             run_id: "01JQDAE4RQF8MBCR55T5AK4KXS".into(),
             step_id: "invoke-child".into(),
+            function_attempt: 0,
             function_id: "10000000-0000-4000-8000-000000000001".into(),
             account_id: "10000000-0000-4000-8000-000000000002".into(),
             workspace_id: "10000000-0000-4000-8000-000000000003".into(),
@@ -2796,14 +2798,36 @@ mod tests {
             )
         }))
         .unwrap();
-        sqlx::query(
+        let outbox = sqlx::query(
             "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload)
              VALUES (?, ?, ?, 'schedule_run', ?)",
         )
         .bind(&publication.account_id)
         .bind(&publication.workspace_id)
-        .bind(format!("parent-run-{}", publication.run_id))
+        .bind(format!("schedule:{}", publication.run_id))
         .bind(payload)
+        .execute(pool)
+        .await
+        .unwrap();
+        let claimed = sqlx::query(
+            "UPDATE native_run_owners SET owner = 'direct'
+             WHERE run_id = ? AND outbox_id = ? AND owner = 'legacy'",
+        )
+        .bind(&publication.run_id)
+        .bind(outbox.last_insert_rowid())
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(claimed.rows_affected(), 1);
+        let run_bytes = crate::run_status::ulid_bytes(&publication.run_id)
+            .expect("invoke parent run ID is a ULID");
+        sqlx::query(
+            "INSERT INTO native_run_status (run_id, function_id, event_internal_id, status)
+             VALUES (?, ?, ?, 'running')",
+        )
+        .bind(run_bytes.as_slice())
+        .bind(&publication.function_id)
+        .bind(run_bytes.as_slice())
         .execute(pool)
         .await
         .unwrap();
@@ -2880,7 +2904,8 @@ mod tests {
     async fn direct_invoke_receipt_and_child_outbox_commit_once_and_validate_retries() {
         let (_directory, pool) = migrated_pool().await;
         seed_invoked_function(&pool, None, None, vec![]).await;
-        let request = publication();
+        let mut request = publication();
+        request.function_attempt = 1;
         seed_parent_source(&pool, &request).await;
 
         let (first, second) = tokio::join!(
@@ -2954,6 +2979,16 @@ mod tests {
         assert_eq!(scheduled_runs, 1);
         assert_eq!(scheduled_outbox, 1);
         assert_eq!(source_pauses, 0);
+        let invoke_attempt: i64 = sqlx::query_scalar(
+            "SELECT json_extract(attributes, '$.\"step.attempt\"')
+             FROM spans WHERE run_id = ? AND json_extract(attributes, '$.\"step.id\"') = ?",
+        )
+        .bind(&request.run_id)
+        .bind(&request.step_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(invoke_attempt, 1);
         let receipt: String =
             sqlx::query_scalar("SELECT received_at FROM events WHERE event_name = ?")
                 .bind(native_step_state::schedule::INVOKE_EVENT_NAME)

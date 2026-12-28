@@ -1038,6 +1038,8 @@ where
             dedupe_key: pause.id.clone(),
             run_id: identifier.run_id.clone(),
             step_id: op.id.clone(),
+            function_attempt: u32::try_from(run.item.attempt)
+                .map_err(|_| failed("invoke function attempt is outside its supported range"))?,
             function_id: identifier.function_id.clone(),
             account_id: identifier.account_id.clone(),
             workspace_id: identifier.env_id.clone(),

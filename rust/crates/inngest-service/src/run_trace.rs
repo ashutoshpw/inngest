@@ -1422,6 +1422,7 @@ pub(crate) async fn record_invoke_waiting_in(
     step_name: &str,
     correlation_id: &str,
     target_function_id: &str,
+    function_attempt: u32,
     expires_at_ms: i64,
     triggering_event_id: &str,
     invoked_run_id: Option<&str>,
@@ -1440,7 +1441,7 @@ pub(crate) async fn record_invoke_waiting_in(
         "step.id": step_id,
         "step.name": step_name,
         "step.op": "InvokeFunction",
-        "step.attempt": 0,
+        "step.attempt": function_attempt,
         "started_at": started_at_ms,
         "queued_at": started_at_ms,
         "step.invoke.correlation_id": correlation_id,
@@ -2606,6 +2607,7 @@ mod tests {
                 "invoke child",
                 &format!("{run_id}.invoke-result"),
                 "child-function",
+                1,
                 started_at + 30_000,
                 "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 Some(&invoked_run_id),
@@ -2658,10 +2660,11 @@ mod tests {
             );
             transaction.commit().await.unwrap();
         }
-        let completed: (String, String, String, String) = sqlx::query_as(
+        let completed: (String, String, String, String, i64) = sqlx::query_as(
             r#"SELECT status, output,
                       json_extract(attributes, '$."dynamic.status"'),
-                      json_extract(attributes, '$."step.invoke.run.id"')
+                      json_extract(attributes, '$."step.invoke.run.id"'),
+                      json_extract(attributes, '$."step.attempt"')
                FROM spans WHERE run_id = ? AND json_extract(attributes, '$."step.id"') = 'invoke-result'"#,
         )
         .bind(&run_id)
@@ -2672,6 +2675,7 @@ mod tests {
         assert_eq!(completed.1, output);
         assert_eq!(completed.2, "Completed");
         assert_eq!(completed.3, invoked_run_id);
+        assert_eq!(completed.4, 1);
 
         {
             let mut connection = db.acquire().await.unwrap();
@@ -2683,6 +2687,7 @@ mod tests {
                 "invoke timeout",
                 &format!("{run_id}.invoke-timeout"),
                 "child-function",
+                0,
                 started_at + 30_000,
                 "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 None,

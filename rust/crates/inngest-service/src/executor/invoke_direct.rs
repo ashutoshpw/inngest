@@ -20,6 +20,8 @@ pub struct InvokePublication {
     pub dedupe_key: String,
     pub run_id: String,
     pub step_id: String,
+    /// Zero-based function queue attempt on which the invoke step ran.
+    pub function_attempt: u32,
     pub function_id: String,
     pub account_id: String,
     pub workspace_id: String,

@@ -1810,7 +1810,7 @@ fn terminal_failure(
             let error = format!("{name}: {message}");
             let error_json = canonical_standard_error_json(&error, name, message, None);
             return (
-                TerminalOutputV1::RawJson("\"output_too_large\"".into()),
+                TerminalOutputV1::RawJson(format!("{{\"error\":{output_error}}}")),
                 error_json,
             );
         }
@@ -1840,6 +1840,14 @@ fn go_standard_error_json(error: &str, name: &str, message: &str, stack: Option<
         quote(error),
         quote(name),
         quote(message)
+            if let Some(message) = invalid_206_generator_response_message(failure) {
+                let output_error = go_standard_error_json(&message, "Error", &message, None);
+                let error_json = canonical_standard_error_json(&message, "Error", &message, None);
+                return (
+                    TerminalOutputV1::RawJson(format!("{{\"error\":{output_error}}}")),
+                    error_json,
+                );
+            }
     );
     if let Some(stack) = stack.filter(|stack| !stack.is_empty()) {
         encoded.push_str(&format!(",\"stack\":{}", quote(stack)));
@@ -1884,6 +1892,7 @@ pub(crate) fn sdk_failure_error_fields(
     };
     let parsed = failure.output.as_ref().and_then(|output| match output {
         ParsedOutput::Object(bytes) | ParsedOutput::RawJson(bytes) => {
+            let output_error = go_standard_error_json(&error, name, message, None);
             serde_json::from_slice::<serde_json::Value>(bytes).ok()
         }
         ParsedOutput::Text(text) => Some(serde_json::json!({"message": text})),
@@ -2008,6 +2017,25 @@ async fn dispatch_once(dispatcher: &Dispatcher) -> Result<(), DispatchError> {
 /// lease expires and is scavenged. Cancellation aborts in-flight items the
 /// same way.
 async fn worker_loop(
+fn invalid_206_generator_response_message(
+    failure: &sdk_transport::sdk_response::SdkResponseFailure,
+) -> Option<String> {
+    use sdk_transport::sdk_response::SdkResponseError;
+
+    if failure.source.status != 206 || !matches!(failure.error, SdkResponseError::InvalidGenerator)
+    {
+        return None;
+    }
+    let body = std::str::from_utf8(&failure.source.body).ok()?.trim_start();
+    match body.as_bytes().first() {
+        None => Some("no response data".to_owned()),
+        Some(b'{') | Some(b'[') => None,
+        Some(_) => Some(
+            "error reading generator opcode response: expected JSON object or array".to_owned(),
+        ),
+    }
+}
+
     shared: Arc<SharedDispatcher>,
     sdk: Arc<SdkExecutionConfig>,
     backoff_divisor: u32,
@@ -3684,10 +3712,8 @@ mod tests {
         use native_step_state::terminal::TerminalOutputV1;
 
         let (output, error_json) = terminal_failure(&DirectRunFailure::ResponseTooLarge);
-        assert_eq!(
-            output,
-            TerminalOutputV1::RawJson("\"output_too_large\"".into())
-        );
+        let expected_output = r#"{"error":{"error":"output_too_large: Your function's response body exceeds the maximum size limit","name":"output_too_large","message":"Your function's response body exceeds the maximum size limit"}}"#;
+        assert_eq!(output, TerminalOutputV1::RawJson(expected_output.into()));
         let error: serde_json::Value = serde_json::from_str(&error_json).unwrap();
         assert_eq!(
             error["error"],
@@ -3783,6 +3809,45 @@ mod tests {
             "00000000-0000-4000-8000-000000000011".into(),
             "00000000-0000-4000-8000-000000000001".into(),
             1_000,
+    #[test]
+    fn terminal_failure_wraps_non_sdk_206_body_shape_with_go_parser_error() {
+        use crate::direct_worker::DirectRunFailure;
+        use native_step_state::terminal::TerminalOutputV1;
+        use sdk_transport::{
+            sdk_http::SdkHttpResponse,
+            sdk_response::{SdkResponseError, SdkResponseFailure},
+        };
+
+        let message = "error reading generator opcode response: expected JSON object or array";
+        let failure = DirectRunFailure::Sdk(SdkResponseFailure {
+            source: Box::new(SdkHttpResponse {
+                status: 206,
+                body: b"<html>hi</html>".to_vec(),
+                sdk_version: None,
+                request_version: -1,
+                is_sdk: false,
+                no_retry: false,
+                retry_after: None,
+                retry_at_ms: None,
+                content_type: Some("text/html".into()),
+            }),
+            error: SdkResponseError::InvalidGenerator,
+            output: None,
+        });
+
+        let (output, error_json) = terminal_failure(&failure);
+        assert_eq!(
+            output,
+            TerminalOutputV1::RawJson(format!(
+                r#"{{"error":{{"error":"{message}","name":"Error","message":"{message}"}}}}"#
+            ))
+        );
+        assert_eq!(
+            error_json,
+            format!(r#"{{"error":"{message}","message":"{message}","name":"Error"}}"#)
+        );
+    }
+
         )
         .await
         .unwrap();
