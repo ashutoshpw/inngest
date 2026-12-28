@@ -2147,20 +2147,13 @@ fn dispatch_request_id(now: i64, job: &str, generation: u64) -> Result<String, O
 pub(super) async fn connect_state_reader(
     config: &ScheduleStoreConfig,
 ) -> Result<redis::aio::MultiplexedConnection, DispatchError> {
-    let info = config
-        .connection_info()
+    let target = config
+        .connection_target()
         .map_err(|_| DispatchError::Native)?;
-    let client = redis::Client::open(info).map_err(|_| DispatchError::Native)?;
-    let settings = redis::AsyncConnectionConfig::new()
-        .set_response_timeout(Some(Duration::from_secs(1)))
-        .set_connection_timeout(Some(Duration::from_secs(2)));
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        client.get_multiplexed_async_connection_with_config(&settings),
-    )
-    .await
-    .map_err(|_| DispatchError::Native)?
-    .map_err(|_| DispatchError::Native)
+    target
+        .connect(Duration::from_secs(2), Duration::from_secs(1))
+        .await
+        .map_err(|_| DispatchError::Native)
 }
 
 #[cfg(test)]
