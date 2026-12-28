@@ -4,7 +4,9 @@
 //! This module does not interpret source/witness versions or manufacture effect
 //! answers. The schedule coordinator validates them and verifies Valkey receipts.
 
-use sha2::{Digest, Sha256};
+use crate::schedule_authority::{
+    ScheduleAuthorityRepository, ScheduleClaimOwner as ClaimOwner, SqliteScheduleStore,
+};
 use sqlx::{Connection, Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
@@ -12,113 +14,16 @@ pub const CLAIM_WINDOW_MS: i64 = 30_000;
 /// Bound the number of already-cancelled direct schedules claimed in one
 /// SQLite transaction. Normal schedules continue to use the ordered single
 /// claim path below.
-pub(crate) const DIRECT_CANCEL_CLAIM_BATCH: usize = 8;
+// The service SQLite pool is intentionally single-connection. Keep at most
+// one cancel finalizer admitted per scheduler pass so it cannot queue a wave
+// of receipt settlements ahead of the ordered normal-claim progress path.
+pub(crate) const DIRECT_CANCEL_CLAIM_BATCH: usize = 1;
 
-#[derive(Debug)]
-pub enum StoreError {
-    Sqlite(sqlx::Error),
-    InvalidTime,
-    InvalidWitness,
-    InvalidSnapshot,
-    PendingOverflow,
-}
-
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Sqlite(error) => write!(f, "schedule SQLite error: {error}"),
-            Self::InvalidSnapshot => f.write_str("inconsistent pending schedule snapshot"),
-            Self::PendingOverflow => f.write_str("pending schedule inspection exceeds 32 rows"),
-            Self::InvalidTime => f.write_str("invalid sampled Valkey time"),
-            Self::InvalidWitness => f.write_str("invalid prepared schedule payload/hash pair"),
-        }
-    }
-}
-impl std::error::Error for StoreError {}
-impl From<sqlx::Error> for StoreError {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Sqlite(error)
-    }
-}
-
-/// Exact stored UTF-8 bytes and their lowercase SHA-256. Construction never
-/// deserializes/reserializes the witness, which would change its effect identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedWitness {
-    payload: String,
-    sha256: String,
-}
-
-impl PreparedWitness {
-    pub fn new(payload: String) -> Self {
-        let sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
-        Self { payload, sha256 }
-    }
-
-    pub fn payload(&self) -> &str {
-        &self.payload
-    }
-
-    pub fn sha256(&self) -> &str {
-        &self.sha256
-    }
-
-    pub(crate) fn from_stored(payload: String, sha256: String) -> Result<Self, StoreError> {
-        let witness = Self::new(payload);
-        if witness.sha256 != sha256 {
-            return Err(StoreError::InvalidWitness);
-        }
-        Ok(witness)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Claim {
-    pub id: i64,
-    /// Run identity fixed by `native_run_owners` for this outbox row.
-    pub run_id: String,
-    pub account_id: String,
-    pub workspace_id: String,
-    pub source_payload: String,
-    pub attempts: i64,
-    pub token: String,
-    pub deadline_ms: i64,
-    pub prepared: Option<PreparedWitness>,
-    owner: ClaimOwner,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CasResult {
-    Written,
-    /// Expired/replaced claim, terminal outcome, halt, or inadmissible evidence.
-    NotWritten,
-}
-
-impl CasResult {
-    fn from_rows(rows: u64) -> Self {
-        if rows == 1 {
-            Self::Written
-        } else {
-            Self::NotWritten
-        }
-    }
-}
-
-/// Evidence supplied by the effect owner, never inferred from mutable-state
-/// absence. Receipt variants require the hash of the verified matching witness.
-#[derive(Clone, Copy, Debug)]
-pub enum OutcomeEvidence<'a> {
-    AppliedReceipt {
-        prepared_sha256: &'a str,
-    },
-    SkippedReceipt {
-        prepared_sha256: &'a str,
-    },
-    /// Also used to block an unsupported source before any effect call.
-    KnownNoEffects {
-        reason: &'a str,
-    },
-}
+pub use crate::schedule_authority::{
+    PersistedScheduleWitness as PersistedPrepared, PreparedWitness, ScheduleCasResult as CasResult,
+    ScheduleClaim as Claim, ScheduleOutcomeEvidence as OutcomeEvidence,
+    ScheduleStoreError as StoreError,
+};
 
 fn validate_time(now_ms: i64) -> Result<(), StoreError> {
     // SQLite's supported UTC timestamp range, with room for the fixed deadline.
@@ -200,7 +105,6 @@ pub(crate) async fn claim_direct_cancelled_batch(
     .bind(limit)
     .fetch_all(&mut *transaction)
     .await?;
-
     let mut claims = Vec::with_capacity(candidates.len());
     for (candidate_id, run_id, candidate_owner) in candidates {
         if candidate_owner == "legacy" {
@@ -276,7 +180,7 @@ pub(crate) async fn claim_direct_cancelled_batch(
         };
         claims.push(Claim {
             id: row.try_get("id")?,
-            run_id,
+            run_id: run_id.clone(),
             account_id: row.try_get("account_id")?,
             workspace_id: row.try_get("workspace_id")?,
             source_payload: row.try_get("payload")?,
@@ -296,20 +200,6 @@ pub(crate) async fn claim_next_unprepared(
     now: i64,
 ) -> Result<Option<Claim>, StoreError> {
     claim_next_kind(pool, now, false, ClaimOwner::Legacy).await
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClaimOwner {
-    Legacy,
-    Direct,
-}
-impl ClaimOwner {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::Direct => "direct",
-        }
-    }
 }
 
 async fn claim_next_kind(
@@ -434,7 +324,7 @@ async fn claim_next_kind(
         };
         Some(Claim {
             id: row.try_get("id")?,
-            run_id,
+            run_id: run_id.clone(),
             account_id: row.try_get("account_id")?,
             workspace_id: row.try_get("workspace_id")?,
             source_payload: row.try_get("payload")?,
@@ -466,20 +356,6 @@ pub async fn persist_prepared(
             .await?
             .map(PersistedPrepared::into_witness),
     )
-}
-
-/// Only a confirmed INSERT of the previously absent pair establishes freshness.
-/// The commit acknowledgement is part of this result; cancellation grants none.
-pub enum PersistedPrepared {
-    Inserted(PreparedWitness),
-    Existing(PreparedWitness),
-}
-impl PersistedPrepared {
-    pub fn into_witness(self) -> PreparedWitness {
-        match self {
-            Self::Inserted(w) | Self::Existing(w) => w,
-        }
-    }
 }
 
 pub async fn persist_prepared_classified(
@@ -922,6 +798,93 @@ pub async fn block_resources(
     }
     transaction.commit().await?;
     Ok(())
+}
+
+impl ScheduleAuthorityRepository for SqliteScheduleStore {
+    async fn claim_next_direct(
+        &self,
+        sampled_valkey_time_ms: i64,
+    ) -> Result<Option<Claim>, StoreError> {
+        crate::schedule_store::claim_next_direct(&self.pool, sampled_valkey_time_ms).await
+    }
+
+    async fn persist_prepared(
+        &self,
+        claim: &Claim,
+        sampled_valkey_time_ms: i64,
+        candidate: &PreparedWitness,
+    ) -> Result<Option<PersistedPrepared>, StoreError> {
+        persist_prepared_classified(&self.pool, claim, sampled_valkey_time_ms, candidate).await
+    }
+
+    async fn settle_receipt(
+        &self,
+        claim: &Claim,
+        sampled_valkey_time_ms: i64,
+        prepared_sha256: &str,
+        source: &native_step_state::schedule::ScheduleSource,
+        skipped: bool,
+        history_fact: Option<&crate::history_store::HistoryFact>,
+    ) -> Result<CasResult, StoreError> {
+        validate_time(sampled_valkey_time_ms)?;
+        if !skipped && history_fact.is_none() {
+            return Err(StoreError::InvalidSnapshot);
+        }
+        let mut connection = self.pool.acquire().await?;
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+        let result = reconcile_receipt_in(
+            &mut transaction,
+            claim,
+            sampled_valkey_time_ms,
+            prepared_sha256,
+            source,
+            skipped,
+        )
+        .await?;
+        if result == CasResult::Written {
+            if !skipped {
+                let fact = history_fact.ok_or(StoreError::InvalidSnapshot)?;
+                let operation_key = format!("function-scheduled:{}", source.identity().run_id);
+                crate::history_store::write_history_in(&mut transaction, &operation_key, fact)
+                    .await
+                    .map_err(|error| StoreError::History(error.to_string()))?;
+            }
+            transaction.commit().await?;
+        } else {
+            transaction.rollback().await?;
+        }
+        Ok(result)
+    }
+
+    async fn record_outcome(
+        &self,
+        claim: &Claim,
+        sampled_valkey_time_ms: i64,
+        evidence: OutcomeEvidence<'_>,
+    ) -> Result<CasResult, StoreError> {
+        crate::schedule_store::record_outcome(&self.pool, claim, sampled_valkey_time_ms, evidence)
+            .await
+    }
+
+    async fn record_unknown(
+        &self,
+        claim: &Claim,
+        sampled_valkey_time_ms: i64,
+        diagnostic: &str,
+    ) -> Result<CasResult, StoreError> {
+        crate::schedule_store::record_unknown(&self.pool, claim, sampled_valkey_time_ms, diagnostic)
+            .await
+    }
+
+    async fn halt_recovery(
+        &self,
+        claim: &Claim,
+        sampled_valkey_time_ms: i64,
+        diagnostic: &str,
+    ) -> Result<CasResult, StoreError> {
+        crate::schedule_store::halt_recovery(&self.pool, claim, sampled_valkey_time_ms, diagnostic)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -1659,27 +1622,21 @@ mod tests {
             .await
             .unwrap();
 
-        let first = claim_direct_cancelled_batch(&pool, NOW, DIRECT_CANCEL_CLAIM_BATCH)
-            .await
-            .unwrap();
-        assert_eq!(first.len(), DIRECT_CANCEL_CLAIM_BATCH);
+        let mut claimed_ids = Vec::new();
+        loop {
+            let batch = claim_direct_cancelled_batch(&pool, NOW, DIRECT_CANCEL_CLAIM_BATCH)
+                .await
+                .unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            assert_eq!(batch.len(), 1, "cancel admission stays bounded to one");
+            assert!(batch.iter().all(|claim| claim.attempts == 1));
+            claimed_ids.extend(batch.into_iter().map(|claim| claim.id));
+        }
         assert_eq!(
-            first.iter().map(|claim| claim.id).collect::<Vec<_>>(),
-            cancelled_ids[..DIRECT_CANCEL_CLAIM_BATCH]
-        );
-        assert!(first.iter().all(|claim| claim.attempts == 1));
-
-        let second = claim_direct_cancelled_batch(&pool, NOW, DIRECT_CANCEL_CLAIM_BATCH)
-            .await
-            .unwrap();
-        assert_eq!(second.len(), 3);
-        assert_eq!(
-            second.iter().map(|claim| claim.id).collect::<Vec<_>>(),
-            [
-                cancelled_ids[DIRECT_CANCEL_CLAIM_BATCH..].to_vec(),
-                vec![adopted_legacy_id]
-            ]
-            .concat()
+            claimed_ids,
+            [cancelled_ids.clone(), vec![adopted_legacy_id]].concat()
         );
 
         let normal = claim_next_direct(&pool, NOW).await.unwrap().unwrap();

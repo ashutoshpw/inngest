@@ -394,7 +394,6 @@ pub(crate) async fn project_direct(
             .bind(run.as_slice())
             .fetch_optional(&mut *tx)
             .await?;
-    let already_projected = existing.is_some();
     let confirmed = if let Some(existing) = existing {
         if existing.as_bytes() != terminal.as_bytes() {
             return Err(StoreError::InvariantConflict);
@@ -412,7 +411,7 @@ pub(crate) async fn project_direct(
         .await?;
         receipt_in(&mut tx, terminal).await?
     };
-    let trace_created = if terminal.payload().status == TerminalStatus::Cancelled {
+    if terminal.payload().status == TerminalStatus::Cancelled {
         let retained = retained_source_in(&mut tx, run).await?;
         let identity = retained.source.identity();
         crate::run_trace::ensure_cancelled_run_trace_in(
@@ -428,17 +427,11 @@ pub(crate) async fn project_direct(
             terminal.payload().finished_at_ms,
             Some(terminal.payload().finish_output.as_bytes()),
         )
-        .await?
-    } else {
-        false
-    };
-    // First projection and cancellation-trace repair both mutate SQL. An
-    // already-projected terminal with a complete trace remains read-only.
-    if !already_projected || trace_created {
-        crate::terminal_retention::validate_storage(&mut tx)
-            .await
-            .map_err(|_| StoreError::InvalidSnapshot)?;
+        .await?;
     }
+    crate::terminal_retention::validate_receipt_storage(&mut tx, &run)
+        .await
+        .map_err(|_| StoreError::InvalidSnapshot)?;
     tx.commit().await?;
     Ok(confirmed)
 }

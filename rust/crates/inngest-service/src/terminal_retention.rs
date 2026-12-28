@@ -85,6 +85,88 @@ pub(crate) async fn validate_storage(tx: &mut Transaction<'_, Sqlite>) -> Result
     Ok(())
 }
 
+/// Validate the receipt a transaction just projected without rescanning every
+/// earlier terminal. `receipt_in` checks the payload and snapshots; this closes
+/// the run-local anchor, link, skipped-disposition, and physical-inventory
+/// invariants before the writer commits.
+pub(crate) async fn validate_receipt_storage(
+    tx: &mut Transaction<'_, Sqlite>,
+    run_id: &[u8; 16],
+) -> Result<(), String> {
+    let invalid: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM (
+          SELECT 'anchor_receipt' reason FROM native_finalizations r
+          LEFT JOIN native_terminal_anchors a
+            ON a.run_id = r.run_id AND a.receipt_rowid = r.rowid
+          WHERE r.run_id = ?
+            AND (a.run_id IS NULL OR a.legacy_unknown <> 0 OR a.sealed <> 1)
+          UNION ALL SELECT 'anchor_orphan' FROM native_terminal_anchors a
+            WHERE a.run_id = ? AND NOT EXISTS(
+              SELECT 1 FROM native_finalizations r
+              WHERE r.run_id = a.run_id AND r.rowid = a.receipt_rowid)
+          UNION ALL SELECT 'link_shape' FROM native_terminal_links l
+            WHERE l.receipt_run_id = ? AND NOT (
+              (l.kind = 'source' AND typeof(l.target_rowid) = 'integer'
+                AND l.target_rowid > 0 AND l.target_id IS NULL)
+              OR (l.kind = 'status' AND l.target_rowid IS NULL
+                AND typeof(l.target_id) = 'blob' AND length(l.target_id) = 16)
+              OR (l.kind IN ('run','event','finish')
+                AND typeof(l.target_rowid) = 'integer'
+                AND typeof(l.target_id) = 'blob' AND length(l.target_id) = 16))
+          UNION ALL SELECT 'link_binding' FROM native_terminal_invalid_associations
+            WHERE run_id = ?
+          UNION ALL SELECT 'snapshot_binding' FROM native_terminal_invalid_snapshots
+            WHERE run_id = ?
+          UNION ALL SELECT 'link_physical_row' FROM native_terminal_links l
+            WHERE l.receipt_run_id = ? AND l.target_rowid IS NOT NULL
+              AND NOT EXISTS(
+                SELECT 1 FROM native_terminal_physical_rows p
+                WHERE p.kind = l.kind AND p.target_rowid = l.target_rowid)
+          UNION ALL SELECT 'status_physical_row' FROM native_terminal_links l
+            WHERE l.receipt_run_id = ? AND l.kind = 'status'
+              AND NOT EXISTS(
+                SELECT 1 FROM native_run_status n WHERE n.run_id IS l.target_id)
+          UNION ALL SELECT 'inventory_physical_row' FROM native_terminal_links l
+            WHERE l.receipt_run_id = ? AND l.target_rowid IS NOT NULL
+              AND NOT EXISTS(
+                SELECT 1 FROM native_terminal_inventory i
+                JOIN native_terminal_physical_rows p
+                  ON p.kind = i.kind AND p.target_rowid = i.target_rowid
+                WHERE i.kind = l.kind AND i.target_rowid = l.target_rowid)
+          UNION ALL SELECT 'status_inventory' FROM native_terminal_links l
+            JOIN native_run_status n ON n.run_id IS l.target_id
+            WHERE l.receipt_run_id = ? AND l.kind = 'status'
+              AND NOT EXISTS(
+                SELECT 1 FROM native_terminal_inventory i
+                WHERE i.kind = 'status' AND i.target_rowid = n.rowid)
+          UNION ALL SELECT 'unexpected_skipped' FROM native_terminal_skipped d
+            WHERE d.receipt_run_id = ? AND NOT EXISTS(
+              SELECT 1 FROM native_terminal_matches m
+              WHERE m.run_id = d.receipt_run_id AND m.role = d.role
+                AND json_extract(m.item, '$.disposition.kind') = 'skipped')
+        ) LIMIT 1",
+    )
+    .bind(run_id.as_slice())
+    .bind(run_id.as_slice())
+    .bind(run_id.as_slice())
+    .bind(run_id.as_slice())
+    .bind(run_id.as_slice())
+    .bind(run_id.as_slice())
+    .bind(run_id.as_slice())
+    .bind(run_id.as_slice())
+    .bind(run_id.as_slice())
+    .bind(run_id.as_slice())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| format!("could not validate terminal receipt storage: {error}"))?;
+    if let Some(reason) = invalid {
+        return Err(format!(
+            "incomplete terminal receipt storage ({reason}); transaction must roll back"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -298,6 +380,44 @@ mod tests {
         assert_eq!(bytes(c).await, before, "{sql}");
         exec(c, "BEGIN IMMEDIATE; COMMIT;").await;
         assert_eq!(bytes(c).await, before, "after commit {sql}");
+    }
+
+    #[tokio::test]
+    async fn receipt_scoped_storage_validation_rejects_link_and_inventory_drift_and_rolls_back() {
+        let (_dir, pool) = db(true, true, true).await;
+        let mut c = pool.acquire().await.unwrap();
+        let evidence = fixture(&mut c, false).await;
+        seal(&mut c, &evidence).await.unwrap();
+        let run_id = [1u8; 16];
+
+        for (drop_trigger, mutation) in [
+            (
+                "DROP TRIGGER native_terminal_link_delete;",
+                "DELETE FROM native_terminal_links WHERE receipt_run_id = x'01010101010101010101010101010101' AND kind = 'event' AND role = 'parent';",
+            ),
+            (
+                "DROP TRIGGER native_terminal_inventory_delete;",
+                "DELETE FROM native_terminal_inventory WHERE kind = 'event' AND target_rowid = 1;",
+            ),
+        ] {
+            let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{drop_trigger} {mutation}")))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            assert!(
+                super::validate_receipt_storage(&mut tx, &run_id)
+                    .await
+                    .is_err()
+            );
+            tx.rollback().await.unwrap();
+
+            let mut verify = c.begin().await.unwrap();
+            super::validate_receipt_storage(&mut verify, &run_id)
+                .await
+                .unwrap();
+            verify.commit().await.unwrap();
+        }
     }
 
     #[tokio::test]

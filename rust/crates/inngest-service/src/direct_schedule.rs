@@ -6,6 +6,7 @@
 //! cutover moves those admissions to Valkey. Do not run this beside the legacy
 //! schedule effect dispatcher for the same outbox rows.
 
+use crate::schedule_authority::{ScheduleAuthorityRepository, SqliteScheduleStore};
 use crate::schedule_store::{self, Claim, OutcomeEvidence, PreparedWitness};
 use native_step_state::{
     pause_store::PauseKeys,
@@ -101,6 +102,7 @@ pub enum DirectScheduleOutcome {
 #[derive(Clone)]
 pub struct DirectScheduleConsumer<C> {
     pool: SqlitePool,
+    authority: SqliteScheduleStore,
     clock: C,
     state: RunStateStore<C>,
     queue: QueueStore<C>,
@@ -148,6 +150,7 @@ where
         queue_keys: QueueKeys,
     ) -> Self {
         Self {
+            authority: SqliteScheduleStore::new(pool.clone()),
             pool,
             clock: connection.clone(),
             state: RunStateStore::new_direct(connection.clone(), state_keys.clone()),
@@ -161,9 +164,11 @@ where
     /// the exact source identity through idempotent native stores.
     pub async fn dispatch_next(&self) -> Result<DirectScheduleOutcome, DirectScheduleError> {
         let now = self.server_time_ms().await?;
-        let claim = match sql(schedule_store::claim_next_direct(&self.pool, now)).await? {
+        let claim = match sql(self.authority.claim_next_direct(now)).await? {
             Some(claim) => claim,
-            None => return Ok(DirectScheduleOutcome::Idle),
+            None => {
+                return Ok(DirectScheduleOutcome::Idle);
+            }
         };
         self.dispatch_claim(claim, false).await
     }
@@ -255,16 +260,14 @@ where
                     .map_err(|_| DirectScheduleError::InvalidWitness)?,
             );
             let now = self.server_time_ms().await?;
-            let Some(stored) = sql(schedule_store::persist_prepared_classified(
-                &self.pool, &claim, now, &candidate,
-            ))
-            .await?
+            let Some(stored) =
+                sql(self.authority.persist_prepared(&claim, now, &candidate)).await?
             else {
                 return Ok(DirectScheduleOutcome::LostClaim);
             };
             match stored {
-                schedule_store::PersistedPrepared::Inserted(stored)
-                | schedule_store::PersistedPrepared::Existing(stored) => stored,
+                crate::schedule_authority::PersistedScheduleWitness::Inserted(stored)
+                | crate::schedule_authority::PersistedScheduleWitness::Existing(stored) => stored,
             }
         };
         let witness =
@@ -460,53 +463,20 @@ where
         skipped: bool,
     ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
         let now = self.server_time_ms().await?;
-        let result = tokio::time::timeout(SQL_DEADLINE, async {
-            let mut connection = self
-                .pool
-                .acquire()
-                .await
-                .map_err(schedule_store::StoreError::Sqlite)
-                .map_err(DirectScheduleError::Sql)?;
-            let mut tx = connection
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(schedule_store::StoreError::Sqlite)
-                .map_err(DirectScheduleError::Sql)?;
-            let result = schedule_store::reconcile_receipt_in(
-                &mut tx,
-                claim,
-                now,
-                witness.digest(),
-                source,
-                skipped,
-            )
-            .await
-            .map_err(DirectScheduleError::Sql)?;
-            if result == schedule_store::CasResult::Written && !skipped {
-                let fact = scheduled_history_fact(source, witness)?;
-                crate::history_store::write_history_in(
-                    &mut tx,
-                    &format!("function-scheduled:{}", source.identity().run_id),
-                    &fact,
-                )
-                .await
-                .map_err(|error| DirectScheduleError::History(error.to_string()))?;
-            }
-            if result == schedule_store::CasResult::Written {
-                tx.commit()
-                    .await
-                    .map_err(schedule_store::StoreError::Sqlite)
-                    .map_err(DirectScheduleError::Sql)?;
-            } else {
-                tx.rollback()
-                    .await
-                    .map_err(schedule_store::StoreError::Sqlite)
-                    .map_err(DirectScheduleError::Sql)?;
-            }
-            Ok::<_, DirectScheduleError>(result)
-        })
-        .await
-        .map_err(|_| DirectScheduleError::SqlDeadline)??;
+        let fact = if skipped {
+            None
+        } else {
+            Some(scheduled_history_fact(source, witness)?)
+        };
+        let result = sql(self.authority.settle_receipt(
+            claim,
+            now,
+            witness.digest(),
+            source,
+            skipped,
+            fact.as_ref(),
+        ))
+        .await?;
         match result {
             schedule_store::CasResult::Written if skipped => Ok(DirectScheduleOutcome::Skipped {
                 outbox_id: claim.id,
@@ -524,8 +494,7 @@ where
         reason: &'static str,
     ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
         let now = self.server_time_ms().await?;
-        match sql(schedule_store::record_outcome(
-            &self.pool,
+        match sql(self.authority.record_outcome(
             claim,
             now,
             OutcomeEvidence::KnownNoEffects { reason },
@@ -545,11 +514,7 @@ where
         diagnostic: &'static str,
     ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
         let now = self.server_time_ms().await?;
-        match sql(schedule_store::record_unknown(
-            &self.pool, claim, now, diagnostic,
-        ))
-        .await?
-        {
+        match sql(self.authority.record_unknown(claim, now, diagnostic)).await? {
             schedule_store::CasResult::Written => Ok(DirectScheduleOutcome::Unresolved {
                 outbox_id: claim.id,
             }),
@@ -563,11 +528,7 @@ where
         diagnostic: &'static str,
     ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
         let now = self.server_time_ms().await?;
-        match sql(schedule_store::halt_recovery(
-            &self.pool, claim, now, diagnostic,
-        ))
-        .await?
-        {
+        match sql(self.authority.halt_recovery(claim, now, diagnostic)).await? {
             schedule_store::CasResult::Written => Err(DirectScheduleError::Invariant),
             schedule_store::CasResult::NotWritten => Ok(DirectScheduleOutcome::LostClaim),
         }

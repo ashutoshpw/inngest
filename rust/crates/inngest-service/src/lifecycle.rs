@@ -1137,27 +1137,46 @@ async fn direct_dispatch_loop(
                         return;
                     }
                     let mut progressed = false;
-                    let schedule_result = scheduler.dispatch_next().await;
-                    match schedule_result {
-                        Ok(
-                            crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
-                                ..
-                            }
-                            | crate::schedule_dispatch::direct::DirectScheduleOutcome::Skipped {
-                                ..
-                            },
-                        ) => {
-                            progressed = true;
+                    match scheduler.dispatch_cancelled_batch().await {
+                        Ok(outcomes) => {
+                            progressed |= outcomes.iter().any(|outcome| {
+                                matches!(
+                                    outcome,
+                                    crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied { .. }
+                                        | crate::schedule_dispatch::direct::DirectScheduleOutcome::Skipped { .. }
+                                )
+                            });
                         }
-                        Ok(
-                            crate::schedule_dispatch::direct::DirectScheduleOutcome::NeedsClaim {
-                                ..
-                            },
-                        ) => {}
-                        Ok(_) => {}
                         Err(error) => {
-                            eprintln!("inngest-service: direct schedule dispatch: {error}");
+                            eprintln!(
+                                "inngest-service: direct cancellation schedule dispatch: {error}"
+                            );
                             reconnect = true;
+                        }
+                    }
+                    if !reconnect {
+                        let schedule_result = scheduler.dispatch_next().await;
+                        match schedule_result {
+                            Ok(
+                                crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
+                                    ..
+                                }
+                                | crate::schedule_dispatch::direct::DirectScheduleOutcome::Skipped {
+                                    ..
+                                },
+                            ) => {
+                                progressed = true;
+                            }
+                            Ok(
+                                crate::schedule_dispatch::direct::DirectScheduleOutcome::NeedsClaim {
+                                    ..
+                                },
+                            ) => {}
+                            Ok(_) => {}
+                            Err(error) => {
+                                eprintln!("inngest-service: direct schedule dispatch: {error}");
+                                reconnect = true;
+                            }
                         }
                     }
                     if !reconnect {
