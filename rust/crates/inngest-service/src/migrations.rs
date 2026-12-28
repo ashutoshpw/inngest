@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 23] = [
+const NATIVE_MIGRATIONS: [Migration; 24] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -122,6 +122,10 @@ const NATIVE_MIGRATIONS: [Migration; 23] = [
     Migration {
         version: 23,
         source: include_str!("../native_migrations/000023_native_outbox_lookup_indexes.sql"),
+    },
+    Migration {
+        version: 24,
+        source: include_str!("../native_migrations/000024_history_store_idempotency.sql"),
     },
 ];
 
@@ -694,6 +698,7 @@ mod tests {
             native_before,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24,
             ]
         );
         assert_eq!(
@@ -1066,6 +1071,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24,
             ]
         );
         let existing: (String, String, String) = sqlx::query_as(
@@ -1176,7 +1182,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, 24);
         for table in [
             "native_direct_event_deliveries",
             "native_direct_signal_receipts",
@@ -1483,7 +1489,7 @@ mod tests {
                 "native_operation_intents",
             ),
             (
-                "INSERT INTO native_schema_version (version) VALUES (24)",
+                "INSERT INTO native_schema_version (version) VALUES (25)",
                 "newer than this binary",
             ),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
@@ -1614,7 +1620,11 @@ mod tests {
             INSERT INTO native_outbox (account_id,workspace_id,dedupe_key,kind,payload,attempts,claim_token,claim_until,claim_until_ms,had_unknown,last_error)
             VALUES ('a','w','old','schedule_run',' {\"raw\": 1e0 } ',7,'preserved-token','2031-01-01',1800000030000,1,'prior diagnostic');
             INSERT INTO native_finalizations (run_id,payload,match_evidence) VALUES (x'01010101010101010101010101010101','exact terminal bytes','exact old evidence');
-            INSERT INTO native_recovery_blocks (resource_key,reason) VALUES ('old resource','old reason');").execute(&pool).await.unwrap();
+            INSERT INTO native_recovery_blocks (resource_key,reason) VALUES ('old resource','old reason');
+            INSERT INTO history (id, function_version, run_id, event_id, idempotency_key, type, attempt)
+            VALUES (x'03030303030303030303030303030303', 1,
+                    x'01010101010101010101010101010101', x'02020202020202020202020202020202',
+                    'existing-history', 'FunctionStarted', 0);").execute(&pool).await.unwrap();
         // Nonempty opaque native-3 witness bytes are a migration fixture,
         // not native authority; the existing migrator checks their exact hash.
         sqlx::query("UPDATE native_outbox SET prepared_payload = ?, prepared_sha256 = ?")
@@ -1648,7 +1658,7 @@ mod tests {
             );
             queries.push(query);
         }
-        let schema_before: Vec<(String,String)> = sqlx::query_as("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name").fetch_all(&pool).await.unwrap();
+        let schema_before: Vec<(String,String)> = sqlx::query_as("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name <> 'history' ORDER BY name").fetch_all(&pool).await.unwrap();
         let native_before: Vec<(i64, String)> =
             sqlx::query_as("SELECT version,applied_at FROM native_schema_version ORDER BY version")
                 .fetch_all(&pool)
@@ -1671,6 +1681,35 @@ mod tests {
                     .unwrap();
             assert_eq!(current, original_sql);
         }
+        let preserved_history: (
+            Vec<u8>,
+            i64,
+            Vec<u8>,
+            Vec<u8>,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT id, function_version, run_id, event_id, idempotency_key, type, attempt,
+                    account_id, workspace_id, operation_key
+             FROM history WHERE idempotency_key = 'existing-history'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(preserved_history.0, vec![3; 16]);
+        assert_eq!(preserved_history.1, 1);
+        assert_eq!(preserved_history.2, vec![1; 16]);
+        assert_eq!(preserved_history.3, vec![2; 16]);
+        assert_eq!(preserved_history.4, "existing-history");
+        assert_eq!(preserved_history.5, "FunctionStarted");
+        assert_eq!(preserved_history.6, 0);
+        assert_eq!(preserved_history.7, None);
+        assert_eq!(preserved_history.8, None);
+        assert_eq!(preserved_history.9, None);
         let native_after: Vec<(i64, String)> =
             sqlx::query_as("SELECT version,applied_at FROM native_schema_version ORDER BY version")
                 .fetch_all(&pool)
@@ -1681,6 +1720,7 @@ mod tests {
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24,
             ]
         );
         assert_eq!(
@@ -1978,6 +2018,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24,
             ]
         );
         let owner: (String, i64, String) = sqlx::query_as(

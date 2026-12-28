@@ -22,6 +22,7 @@ mod flow;
 pub mod gcra;
 mod go_url;
 mod graphql;
+pub mod history_store;
 mod inbound;
 mod intake;
 pub mod internal_child;
