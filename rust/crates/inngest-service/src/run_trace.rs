@@ -877,7 +877,9 @@ async fn validate_trace_receipt(
     }
     let status_matches_op = matches!(
         (receipt.status.as_str(), step_op),
-        ("Completed", "Step" | "StepRun") | ("Errored", "StepError") | ("Failed", "StepFailed")
+        ("Completed", "Step" | "StepRun" | "Gateway" | "AIGateway")
+            | ("Errored", "StepError" | "Gateway" | "AIGateway")
+            | ("Failed", "StepFailed" | "Gateway" | "AIGateway")
     );
     if !status_matches_op {
         return Err(sqlx::Error::Protocol(
@@ -2930,6 +2932,101 @@ mod tests {
         assert_eq!(rows[2].1, "Completed");
         assert!(rows.iter().all(|row| row.2 == "retry-step"));
         assert!(rows.iter().all(|row| row.3 == group_id));
+    }
+
+    #[tokio::test]
+    async fn gateway_receipts_project_completed_retry_and_failed_statuses() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let run_id = Ulid::new().to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        let started_at = 1_800_000_000_000;
+        start_run(&db, &identity, started_at - 10, started_at)
+            .await
+            .unwrap();
+
+        enqueue_step_run_trace_receipt(
+            &db,
+            &identity,
+            Some("gateway-group"),
+            "gateway-success",
+            "gateway success",
+            "Gateway",
+            0,
+            started_at + 1,
+            started_at + 2,
+            Some(r#"{"data":{"status_code":200,"body":"{}"}}"#),
+        )
+        .await
+        .unwrap();
+        enqueue_step_error_trace_receipt(
+            &db,
+            &identity,
+            Some("gateway-group"),
+            "gateway-retry",
+            "gateway retry",
+            "AIGateway",
+            0,
+            started_at + 3,
+            started_at + 4,
+            StepErrorStatus::Errored,
+            r#"{"error":{"name":"AIGatewayError","message":"retry"}}"#,
+        )
+        .await
+        .unwrap();
+        enqueue_step_error_trace_receipt(
+            &db,
+            &identity,
+            Some("gateway-group"),
+            "gateway-failed",
+            "gateway failed",
+            "Gateway",
+            1,
+            started_at + 5,
+            started_at + 6,
+            StepErrorStatus::Failed,
+            r#"{"error":{"name":"GatewayError","message":"failed"}}"#,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            project_pending_trace_receipts(&db, &run_id).await.unwrap(),
+            3
+        );
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            r#"SELECT status,
+                      json_extract(attributes, '$."step.op"'),
+                      json_extract(attributes, '$."step.id"')
+               FROM spans WHERE run_id = ? AND parent_span_id IS NOT NULL
+               ORDER BY start_time, span_id"#,
+        )
+        .bind(&run_id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Completed".into(),
+                    "Gateway".into(),
+                    "gateway-success".into()
+                ),
+                ("Errored".into(), "AIGateway".into(), "gateway-retry".into()),
+                ("Failed".into(), "Gateway".into(), "gateway-failed".into()),
+            ]
+        );
     }
 
     #[tokio::test]

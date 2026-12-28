@@ -2,6 +2,7 @@
 //! queue consumer and answered with decoded SDK responses.
 use inngest_service::executor::{
     Executor, Handled, Reply, Run,
+    gateway::{GatewayClient, GatewayKind, GatewayRequest, GatewayResponse, GatewayTransportError},
     invoke_direct::{InvokeCompletionBridge, SqliteInvokeCompletionBridge, SqliteInvokePublisher},
 };
 use native_step_state::pause_store::{PauseKeys, PauseStore};
@@ -20,7 +21,10 @@ use sdk_transport::sdk_http::SdkHttpResponse;
 use sdk_transport::sdk_response::{self, GeneratorOpcode, SdkDisposition};
 use serde_json::{Value, json, value::RawValue};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::oneshot;
@@ -36,6 +40,102 @@ const ACCOUNT: &str = "33333333-3333-4333-8333-333333333333";
 const ENV: &str = "44444444-4444-4444-8444-444444444444";
 const APP: &str = "55555555-5555-4555-8555-555555555555";
 const MAX_RESUME_DATA: usize = 65_000;
+
+struct FixedGatewayClient {
+    calls: AtomicUsize,
+}
+
+struct PendingGatewayClient {
+    calls: AtomicUsize,
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+struct MixedGatewayClient {
+    calls: AtomicUsize,
+}
+
+struct BoundedGatewayClient {
+    started: tokio::sync::mpsc::UnboundedSender<String>,
+    release: Arc<tokio::sync::Semaphore>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+impl GatewayClient for PendingGatewayClient {
+    async fn send(
+        &self,
+        _request: GatewayRequest,
+    ) -> Result<GatewayResponse, GatewayTransportError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _ = self.started.send(());
+        std::future::pending().await
+    }
+}
+
+impl GatewayClient for FixedGatewayClient {
+    async fn send(
+        &self,
+        request: GatewayRequest,
+    ) -> Result<GatewayResponse, GatewayTransportError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(request.kind, GatewayKind::Gateway);
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.url, "https://provider.test/api");
+        assert_eq!(request.body, br#"{"prompt":"hello"}"#);
+        assert_eq!(
+            request.headers.get("Authorization").map(String::as_str),
+            Some("Bearer private-token")
+        );
+        Ok(GatewayResponse {
+            status: 201,
+            headers: std::collections::BTreeMap::from([(
+                "Content-Type".into(),
+                "application/json".into(),
+            )]),
+            body: br#"{"accepted":true}"#.to_vec(),
+        })
+    }
+}
+
+impl GatewayClient for MixedGatewayClient {
+    async fn send(
+        &self,
+        request: GatewayRequest,
+    ) -> Result<GatewayResponse, GatewayTransportError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if request.url.ends_with("/fail") {
+            return Err(GatewayTransportError::RequestFailed);
+        }
+        Ok(GatewayResponse {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            body: br#"{"ok":true}"#.to_vec(),
+        })
+    }
+}
+
+impl GatewayClient for BoundedGatewayClient {
+    async fn send(
+        &self,
+        request: GatewayRequest,
+    ) -> Result<GatewayResponse, GatewayTransportError> {
+        let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+        let _ = self.started.send(request.url);
+        let permit = self
+            .release
+            .acquire()
+            .await
+            .map_err(|_| GatewayTransportError::RequestFailed)?;
+        drop(permit);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(GatewayResponse {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            body: br#"{"ok":true}"#.to_vec(),
+        })
+    }
+}
 
 type Exec = Executor<MultiplexedConnection>;
 
@@ -313,6 +413,16 @@ fn unchecked_op(op: &str, id: &str) -> GeneratorOpcode {
     }
 }
 
+fn gateway_op(id: &str, url: &str) -> GeneratorOpcode {
+    let mut op = unchecked_op("Gateway", id);
+    op.name = id.to_owned();
+    op.opts = Some(
+        RawValue::from_string(json!({"url": url, "method": "POST", "body": "{}"}).to_string())
+            .unwrap(),
+    );
+    op
+}
+
 async fn prepare(executor: &Exec, item: Item) -> Run {
     executor.prepare(item, "step", 4).await.unwrap().unwrap()
 }
@@ -320,6 +430,277 @@ async fn prepare(executor: &Exec, item: Item) -> Run {
 /// The queued item with this unhashed job ID.
 async fn queued(executor: &Exec, job_id: &str) -> Item {
     executor.queue.load(&hash_id(job_id)).await.unwrap().data
+}
+
+#[tokio::test]
+async fn gateway_opcode_dispatches_once_and_saves_go_wrapped_output() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let run = prepare(&executor, start(&executor).await).await;
+    let pool = invoke_database().await;
+    let opts = RawValue::from_string(
+        r#"{"url":"https://provider.test/api","method":"POST","headers":{"Authorization":"Bearer private-token"},"body":"{\"prompt\":\"hello\"}"}"#.to_owned(),
+    )
+    .unwrap();
+    let op = GeneratorOpcode {
+        op: "Gateway".into(),
+        id: "gateway-step".into(),
+        name: "gateway step".into(),
+        display_name: None,
+        data: None,
+        opts: Some(opts),
+        error: None,
+        raw: RawValue::from_string(r#"{"op":"Gateway","id":"gateway-step"}"#.to_owned()).unwrap(),
+    };
+    let ops = vec![op];
+    let client = FixedGatewayClient {
+        calls: AtomicUsize::new(0),
+    };
+    let handled = executor
+        .handle_response_with_gateways(
+            &run,
+            Reply {
+                ops: &ops,
+                request_version: 2,
+                no_retry: false,
+                retry_at_ms: None,
+            },
+            &SqliteInvokePublisher::new(pool),
+            &client,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(handled, Handled::Continued);
+    assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+
+    let outputs = executor
+        .state
+        .load_step_outputs(
+            &run.metadata.identifier.function_id,
+            &run.metadata.identifier.run_id,
+        )
+        .await
+        .unwrap();
+    let output = outputs.get("gateway-step").unwrap();
+    let output: Value = serde_json::from_slice(output).unwrap();
+    assert_eq!(output["data"]["status_code"], 201);
+    assert_eq!(output["data"]["body"], "{\"accepted\":true}");
+    assert!(
+        !serde_json::to_string(&output)
+            .unwrap()
+            .contains("private-token")
+    );
+}
+
+#[tokio::test]
+async fn cancelled_gateway_dispatch_drops_the_provider_future_without_saving_output() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let run = prepare(&executor, start(&executor).await).await;
+    let pool = invoke_database().await;
+    let op = GeneratorOpcode {
+        op: "Gateway".into(),
+        id: "gateway-step".into(),
+        name: "gateway step".into(),
+        display_name: None,
+        data: None,
+        opts: Some(
+            RawValue::from_string(
+                r#"{"url":"https://provider.test/api","method":"POST","body":"{}"}"#.to_owned(),
+            )
+            .unwrap(),
+        ),
+        error: None,
+        raw: RawValue::from_string(r#"{"op":"Gateway","id":"gateway-step"}"#.to_owned()).unwrap(),
+    };
+    let ops = vec![op];
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = PendingGatewayClient {
+        calls: AtomicUsize::new(0),
+        started: started_tx,
+    };
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let publisher = SqliteInvokePublisher::new(pool);
+    let operation = executor.handle_response_with_gateways(
+        &run,
+        Reply {
+            ops: &ops,
+            request_version: 2,
+            no_retry: false,
+            retry_at_ms: None,
+        },
+        &publisher,
+        &client,
+        async move {
+            let _ = cancel_rx.await;
+        },
+    );
+    tokio::pin!(operation);
+    tokio::select! {
+        _ = started_rx.recv() => {}
+        result = &mut operation => panic!("Gateway dispatch completed before cancellation: {result:?}"),
+    }
+    cancel_tx.send(()).unwrap();
+    let error = operation.await.unwrap_err();
+    assert_eq!(error.retry, Retry::Always);
+    assert_eq!(
+        error.message,
+        inngest_service::executor::gateway::DIRECT_GATEWAY_REQUEST_CANCELLED
+    );
+    assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        executor
+            .state
+            .load_step_outputs(
+                &run.metadata.identifier.function_id,
+                &run.metadata.identifier.run_id
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn mixed_gateway_batch_reports_only_the_failed_gateway_and_keeps_successes() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let run = prepare(&executor, start(&executor).await).await;
+    let pool = invoke_database().await;
+    let mut planned = unchecked_op("StepPlanned", "planned-step");
+    planned.name = "planned-step".into();
+    let ops = vec![
+        gateway_op("gateway-fail", "https://provider.test/fail"),
+        gateway_op("gateway-ok", "https://provider.test/ok"),
+        planned,
+    ];
+    let client = MixedGatewayClient {
+        calls: AtomicUsize::new(0),
+    };
+
+    let report = executor
+        .handle_response_with_gateway_report(
+            &run,
+            reply(&ops),
+            &SqliteInvokePublisher::new(pool),
+            &client,
+            std::future::pending(),
+        )
+        .await;
+
+    assert!(report.result.is_err());
+    assert_eq!(report.gateway_failures.len(), 1);
+    assert_eq!(report.gateway_failures[0].op_index, 0);
+    let accepted: std::collections::BTreeSet<_> = report.accepted_op_indices.into_iter().collect();
+    assert_eq!(accepted, std::collections::BTreeSet::from([1, 2]));
+    assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+
+    let outputs = executor
+        .state
+        .load_step_outputs(
+            &run.metadata.identifier.function_id,
+            &run.metadata.identifier.run_id,
+        )
+        .await
+        .unwrap();
+    assert!(outputs.contains_key("gateway-ok"));
+    assert!(!outputs.contains_key("gateway-fail"));
+    let planned = queued(
+        &executor,
+        &format!(
+            "{}:{}-planned-step-plan",
+            FUNCTION, run.metadata.identifier.run_id
+        ),
+    )
+    .await;
+    assert_eq!(planned.kind, KIND_EDGE);
+}
+
+#[tokio::test]
+async fn gateway_batch_fanout_is_bounded_to_32_in_flight() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let run = prepare(&executor, start(&executor).await).await;
+    let pool = invoke_database().await;
+    let ops: Vec<_> = (0..33)
+        .map(|index| {
+            gateway_op(
+                &format!("gateway-{index}"),
+                &format!("https://provider.test/{index}"),
+            )
+        })
+        .collect();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let client = BoundedGatewayClient {
+        started: started_tx,
+        release: release.clone(),
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+    };
+    let publisher = SqliteInvokePublisher::new(pool);
+    let operation = executor.handle_response_with_gateway_report(
+        &run,
+        reply(&ops),
+        &publisher,
+        &client,
+        std::future::pending(),
+    );
+    tokio::pin!(operation);
+
+    let mut first_wave = std::collections::BTreeSet::new();
+    for _ in 0..32 {
+        first_wave.insert(
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    started = started_rx.recv() => started,
+                    report = &mut operation => panic!(
+                        "provider batch returned before filling its first wave: {:?}",
+                        report.result.err().map(|error| error.message)
+                    ),
+                }
+            })
+            .await
+            .expect("provider fanout did not start 32 operations")
+            .expect("provider start channel closed"),
+        );
+    }
+    assert_eq!(first_wave.len(), 32);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), async {
+            tokio::select! {
+                started = started_rx.recv() => Some(started),
+                report = &mut operation => panic!(
+                    "provider batch returned before slot release: {:?}",
+                    report.result.err().map(|error| error.message)
+                ),
+            }
+        })
+        .await
+        .is_err(),
+        "33rd provider operation started before a slot was released"
+    );
+
+    release.add_permits(1);
+    let last = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            started = started_rx.recv() => started,
+            report = &mut operation => panic!(
+                "provider batch returned before refilling the released slot: {:?}",
+                report.result.err().map(|error| error.message)
+            ),
+        }
+    })
+    .await
+    .expect("provider fanout did not refill the released slot")
+    .expect("provider start channel closed");
+    assert!(!first_wave.contains(&last));
+    release.add_permits(32);
+
+    let report = operation.await;
+    assert!(report.result.is_ok());
+    assert_eq!(client.max_in_flight.load(Ordering::SeqCst), 32);
 }
 
 async fn queue_size(valkey: &Valkey) -> usize {

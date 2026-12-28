@@ -43,7 +43,7 @@ pub enum SdkDisposition {
     RunComplete(ParsedOutput),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GeneratorOpcode {
     pub op: String,
     pub id: String,
@@ -59,7 +59,7 @@ pub struct GeneratorOpcode {
 
 /// Field order and omitempty match Go's UserError. Raw data/cause never pass
 /// through Value, which would round numbers or discard duplicate fields.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct UserError {
     pub name: String,
     pub message: String,
@@ -238,7 +238,7 @@ fn decode_inner(
             // a 206 body. Go executor.handleGeneratorFunctionFinished finalizes
             // the run with the opcode data as the function output.
             if op.op == "RunComplete" {
-                admit_ordinary(&op)?;
+                admit_ordinary(&op, false)?;
                 let data = op.data.as_ref().map_or("null", |raw| raw.get());
                 if data.len() > MAX_M2_OUTPUT_SIZE {
                     return Err(SdkResponseError::ProfileSizeLimit);
@@ -250,11 +250,14 @@ fn decode_inner(
                 }));
             }
             if op.op == "DiscoveryRequest" && allow_direct_checkpoint_ops {
-                admit_ordinary(&op)?;
+                admit_ordinary(&op, true)?;
                 return Ok(SdkDisposition::Parallel(vec![op]));
             }
             let direct_step = allow_direct_checkpoint_ops && op.op == "Step";
+            let direct_gateway =
+                allow_direct_checkpoint_ops && matches!(op.op.as_str(), "Gateway" | "AIGateway");
             if !direct_step
+                && !direct_gateway
                 && !matches!(
                     op.op.as_str(),
                     "StepRun"
@@ -268,7 +271,10 @@ fn decode_inner(
             {
                 return Err(SdkResponseError::UnsupportedOpcode(op.op));
             }
-            admit_step(&op)?;
+            admit_step_with_profile(&op, allow_direct_checkpoint_ops)?;
+            if direct_gateway {
+                return Ok(SdkDisposition::Parallel(vec![op]));
+            }
             return Ok(match op.op.as_str() {
                 "Sleep" => SdkDisposition::Sleep(op),
                 "WaitForEvent" => SdkDisposition::WaitForEvent(op),
@@ -598,7 +604,10 @@ fn parse_generator(body: &[u8], no_retry: bool) -> Result<Vec<GeneratorOpcode>, 
     }
     Ok(ops)
 }
-fn admit_ordinary(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
+fn admit_ordinary(
+    op: &GeneratorOpcode,
+    allow_direct_parallel_race: bool,
+) -> Result<(), SdkResponseError> {
     let f = fields(&op.raw)?;
     if let Some(metadata) = f.get("metadata").filter(|v| v.get() != "null")
         && !serde_json::from_str::<Vec<Box<RawValue>>>(metadata.get())
@@ -614,11 +623,13 @@ fn admit_ordinary(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
     }
     if let Some(opts) = op.opts.as_ref().filter(|v| v.get().starts_with('{')) {
         let opts = fields(opts)?;
-        // "wait" is the default discovery gate; "race" is not implemented.
-        if opts
-            .get("parallelmode")
-            .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("race"))
+        // "wait" is the default discovery gate. Direct mode implements Go's
+        // race semantics: each branch completion gets its own discovery item.
+        if !allow_direct_parallel_race
+            && opts
+                .get("parallelmode")
+                .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("race"))
         {
             return Err(SdkResponseError::UnsupportedParallel);
         }
@@ -635,8 +646,11 @@ fn admit_ordinary(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
     }
     Ok(())
 }
-fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
-    admit_ordinary(op)?;
+fn admit_step_with_profile(
+    op: &GeneratorOpcode,
+    allow_direct_parallel_race: bool,
+) -> Result<(), SdkResponseError> {
+    admit_ordinary(op, allow_direct_parallel_race)?;
     let now_ms = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -682,8 +696,10 @@ fn admit_step(op: &GeneratorOpcode) -> Result<(), SdkResponseError> {
     Ok(())
 }
 /// Go HandleGeneratorResponse's multi-opcode case. The legacy profile admits
-/// planned steps, sleeps, waits and invokes. Direct checkpoint decoding also
-/// admits discovery requests and buffered result/error steps for SDK fallback.
+/// planned steps, sleeps, waits and invokes. Direct decoding also admits race
+/// mode and checkpoint discovery/results. Repeated, byte-identical StepPlanned
+/// opcodes are safe in direct mode because every plan uses the same durable
+/// run/step queue ID; other same-ID shapes remain ambiguous and fail closed.
 fn decode_parallel(
     ops: Vec<GeneratorOpcode>,
     allow_direct_checkpoint_ops: bool,
@@ -691,7 +707,7 @@ fn decode_parallel(
     if ops.len() > MAX_PARALLEL_OPS {
         return Err(SdkResponseError::ProfileSizeLimit);
     }
-    let mut ids = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeMap::<&str, &GeneratorOpcode>::new();
     for op in &ops {
         let standard_parallel_op = matches!(
             op.op.as_str(),
@@ -702,21 +718,35 @@ fn decode_parallel(
                 | "InvokeFunction"
                 | "DiscoveryRequest"
         );
+        let direct_gateway =
+            allow_direct_checkpoint_ops && matches!(op.op.as_str(), "Gateway" | "AIGateway");
         let direct_checkpoint_result = allow_direct_checkpoint_ops
             && matches!(
                 op.op.as_str(),
                 "Step" | "StepRun" | "StepError" | "StepFailed"
             );
-        if (!standard_parallel_op && !direct_checkpoint_result)
-            || op.id.is_empty()
-            || !ids.insert(op.id.as_str())
-        {
+        if !standard_parallel_op && !direct_checkpoint_result && !direct_gateway {
             return Err(SdkResponseError::UnsupportedParallel);
+        }
+        if op.id.is_empty() && op.op != "DiscoveryRequest" {
+            return Err(SdkResponseError::UnsupportedParallel);
+        }
+        if let Some(previous) = ids.get(op.id.as_str()) {
+            let identical_direct_plan = allow_direct_checkpoint_ops
+                && !op.id.is_empty()
+                && previous.op == "StepPlanned"
+                && op.op == "StepPlanned"
+                && previous.raw.get() == op.raw.get();
+            if !identical_direct_plan {
+                return Err(SdkResponseError::UnsupportedParallel);
+            }
+        } else if !op.id.is_empty() {
+            ids.insert(op.id.as_str(), op);
         }
         if op.op == "DiscoveryRequest" && !allow_direct_checkpoint_ops {
             return Err(SdkResponseError::UnsupportedParallel);
         }
-        admit_step(op)?;
+        admit_step_with_profile(op, allow_direct_checkpoint_ops)?;
     }
     Ok(SdkDisposition::Parallel(ops))
 }

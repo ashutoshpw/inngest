@@ -626,10 +626,11 @@ where
             return Ok(DirectRunOutcome::Completed { run, output });
         }
         let handled_at_ms = now_ms();
+        let gateway_started_at_ms = handled_at_ms;
         let ops = disposition_ops(disposition);
-        let response_result = self
+        let response_handling = self
             .executor
-            .handle_response_with_invoke_publisher(
+            .handle_response_with_gateway_report(
                 &run,
                 Reply {
                     ops: &ops,
@@ -638,15 +639,71 @@ where
                     retry_at_ms: response.retry_at_ms,
                 },
                 &crate::executor::invoke_direct::SqliteInvokePublisher::new(self.pool.clone()),
+                &crate::executor::gateway::ReqwestGatewayClient::new(self.address_policy),
+                self.wait_for_direct_cancel(&source),
             )
             .await;
-        let handled = match response_result {
+        let gateway_finished_at_ms = now_ms();
+        let accepted_op_indices = response_handling.accepted_op_indices;
+        let accepted_ops = accepted_op_indices
+            .iter()
+            .filter_map(|index| ops.get(*index))
+            .collect::<Vec<_>>();
+        let gateway_failures = response_handling.gateway_failures;
+        let handled = match response_handling.result {
+            Err(error)
+                if error.message == crate::executor::gateway::DIRECT_GATEWAY_REQUEST_CANCELLED =>
+            {
+                if let Err(trace_error) = record_response_trace(
+                    &self.pool,
+                    &trace_identity,
+                    &run.item.group_id,
+                    &accepted_ops,
+                    attempt,
+                    request_started_at_ms,
+                    handled_at_ms,
+                    configured_attempts,
+                    false,
+                )
+                .await
+                {
+                    eprintln!(
+                        "inngest-service: run {}: persist accepted sibling traces before cancellation: {}",
+                        trace_identity.run_id, trace_error.message
+                    );
+                }
+                if let Some(trace_error) = self
+                    .record_gateway_success_traces(
+                        &trace_identity,
+                        &run,
+                        &accepted_ops,
+                        attempt,
+                        gateway_started_at_ms,
+                        gateway_finished_at_ms,
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "inngest-service: run {}: persist accepted Gateway trace before cancellation: {trace_error}",
+                        trace_identity.run_id
+                    );
+                }
+                self.record_gateway_failure_traces(
+                    &trace_identity,
+                    &run.item.group_id,
+                    &ops,
+                    &gateway_failures,
+                    attempt,
+                )
+                .await;
+                return Ok(DirectRunOutcome::Cancelled);
+            }
             Err(error) if error.message == crate::executor::STEP_ERROR_RETRY_REASON => {
                 if let Err(trace_error) = record_response_trace(
                     &self.pool,
                     &trace_identity,
                     &run.item.group_id,
-                    &ops,
+                    &accepted_ops,
                     attempt,
                     request_started_at_ms,
                     handled_at_ms,
@@ -660,6 +717,30 @@ where
                         trace_identity.run_id, trace_error.message
                     );
                 }
+                if let Some(trace_error) = self
+                    .record_gateway_success_traces(
+                        &trace_identity,
+                        &run,
+                        &accepted_ops,
+                        attempt,
+                        gateway_started_at_ms,
+                        gateway_finished_at_ms,
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "inngest-service: run {}: persist accepted direct Gateway trace: {trace_error}",
+                        trace_identity.run_id
+                    );
+                }
+                self.record_gateway_failure_traces(
+                    &trace_identity,
+                    &run.item.group_id,
+                    &ops,
+                    &gateway_failures,
+                    attempt,
+                )
+                .await;
                 for opcode in ops.iter().filter(|opcode| {
                     opcode.op == "StepError"
                         && opcode.step_error_action(attempt, configured_attempts)
@@ -729,14 +810,78 @@ where
                 }
                 return Err(error);
             }
-            result => result?,
+            Err(error) => {
+                let retryable = error.retry != Retry::Never;
+                if let Err(trace_error) = record_response_trace(
+                    &self.pool,
+                    &trace_identity,
+                    &run.item.group_id,
+                    &accepted_ops,
+                    attempt,
+                    request_started_at_ms,
+                    handled_at_ms,
+                    configured_attempts,
+                    false,
+                )
+                .await
+                {
+                    eprintln!(
+                        "inngest-service: run {}: persist accepted sibling traces: {}",
+                        trace_identity.run_id, trace_error.message
+                    );
+                }
+                if let Some(trace_error) = self
+                    .record_gateway_success_traces(
+                        &trace_identity,
+                        &run,
+                        &accepted_ops,
+                        attempt,
+                        gateway_started_at_ms,
+                        gateway_finished_at_ms,
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "inngest-service: run {}: persist accepted direct Gateway trace: {trace_error}",
+                        trace_identity.run_id
+                    );
+                }
+                self.record_gateway_failure_traces(
+                    &trace_identity,
+                    &run.item.group_id,
+                    &ops,
+                    &gateway_failures,
+                    attempt,
+                )
+                .await;
+                self.record_execution_attempt_trace(
+                    &trace_identity,
+                    &trace_carrier,
+                    &run.item.group_id,
+                    attempt,
+                    execution_started_at_ms,
+                    handled_at_ms.max(gateway_finished_at_ms),
+                    if retryable {
+                        crate::run_trace::ExecutionAttemptStatus::Errored
+                    } else {
+                        crate::run_trace::ExecutionAttemptStatus::Failed
+                    },
+                    None,
+                    retryable,
+                    Some(response.status),
+                    response.body.len(),
+                )
+                .await;
+                return Err(error);
+            }
+            Ok(handled) => handled,
         };
         let trace_updates = match &handled {
             Handled::Continued => match record_response_trace(
                 &self.pool,
                 &trace_identity,
                 &run.item.group_id,
-                &ops,
+                &accepted_ops,
                 attempt,
                 request_started_at_ms,
                 handled_at_ms,
@@ -745,7 +890,25 @@ where
             )
             .await
             {
-                Ok(updates) => updates,
+                Ok(updates) => {
+                    if let Some(gateway_trace_error) = self
+                        .record_gateway_success_traces(
+                            &trace_identity,
+                            &run,
+                            &accepted_ops,
+                            attempt,
+                            gateway_started_at_ms,
+                            gateway_finished_at_ms,
+                        )
+                        .await
+                    {
+                        eprintln!(
+                            "inngest-service: run {}: persist accepted direct Gateway trace: {gateway_trace_error}",
+                            trace_identity.run_id
+                        );
+                    }
+                    updates
+                }
                 Err(error) => {
                     // Executor effects are already durable. A projector
                     // failure leaves its exact receipt for the next request or
@@ -1430,6 +1593,166 @@ where
         })
     }
 
+    async fn record_gateway_failure_traces(
+        &self,
+        identity: &crate::run_trace::RunIdentity,
+        group_id: &str,
+        ops: &[GeneratorOpcode],
+        failures: &[crate::executor::GatewayOperationFailure],
+        attempt: u32,
+    ) {
+        for failure in failures {
+            let Some(opcode) = ops.get(failure.op_index) else {
+                eprintln!(
+                    "inngest-service: run {}: gateway failure trace index was out of range",
+                    identity.run_id
+                );
+                continue;
+            };
+            let (name, prefix) = if opcode.op == "AIGateway" {
+                ("AIGatewayError", "Error making AI request")
+            } else {
+                ("GatewayError", "Error making gateway request")
+            };
+            let output = match crate::executor::gateway::gateway_error_output(
+                name,
+                &format!("{prefix}: {}", failure.message),
+                None,
+            ) {
+                Ok(output) => match std::str::from_utf8(&output) {
+                    Ok(output) => output.to_owned(),
+                    Err(_) => {
+                        eprintln!(
+                            "inngest-service: run {} step {}: gateway trace output is not UTF-8",
+                            identity.run_id, opcode.id
+                        );
+                        continue;
+                    }
+                },
+                Err(_) => {
+                    eprintln!(
+                        "inngest-service: run {} step {}: could not format gateway trace output",
+                        identity.run_id, opcode.id
+                    );
+                    continue;
+                }
+            };
+            if let Err(error) = crate::run_trace::enqueue_step_error_trace_receipt(
+                &self.pool,
+                identity,
+                Some(group_id),
+                &opcode.id,
+                opcode.display_name.as_deref().unwrap_or(&opcode.name),
+                &opcode.op,
+                attempt,
+                failure.started_at_ms,
+                failure.finished_at_ms,
+                crate::run_trace::StepErrorStatus::Errored,
+                &output,
+            )
+            .await
+            {
+                eprintln!(
+                    "inngest-service: run {} step {}: persist retry gateway trace: {error}",
+                    identity.run_id, opcode.id
+                );
+            }
+        }
+    }
+
+    async fn record_gateway_success_traces(
+        &self,
+        identity: &crate::run_trace::RunIdentity,
+        run: &Run,
+        ops: &[&GeneratorOpcode],
+        attempt: u32,
+        started_at_ms: i64,
+        ended_at_ms: i64,
+    ) -> Option<String> {
+        let gateway_ops: Vec<_> = ops
+            .iter()
+            .filter(|opcode| matches!(opcode.op.as_str(), "Gateway" | "AIGateway"))
+            .collect();
+        if gateway_ops.is_empty() {
+            return None;
+        }
+        let ids: Vec<_> = gateway_ops.iter().map(|opcode| opcode.id.clone()).collect();
+        let outputs = match self
+            .executor
+            .state
+            .load_steps_with_ids(&identity.function_id, &identity.run_id, &ids)
+            .await
+        {
+            Ok(outputs) => outputs,
+            Err(error) => return Some(format!("could not load accepted Gateway outputs: {error}")),
+        };
+
+        let mut first_error = None;
+        for opcode in gateway_ops {
+            let Some(output) = outputs.get(&opcode.id) else {
+                first_error.get_or_insert_with(|| {
+                    format!("accepted Gateway output is missing for step {}", opcode.id)
+                });
+                continue;
+            };
+            let output = match std::str::from_utf8(output) {
+                Ok(output) => output,
+                Err(_) => {
+                    first_error.get_or_insert_with(|| {
+                        format!(
+                            "accepted Gateway output is not UTF-8 for step {}",
+                            opcode.id
+                        )
+                    });
+                    continue;
+                }
+            };
+            let is_error = serde_json::from_str::<serde_json::Value>(output)
+                .ok()
+                .and_then(|value| value.get("error").cloned())
+                .is_some();
+            let result = if is_error {
+                crate::run_trace::enqueue_step_error_trace_receipt(
+                    &self.pool,
+                    identity,
+                    Some(&run.item.group_id),
+                    &opcode.id,
+                    opcode.display_name.as_deref().unwrap_or(&opcode.name),
+                    &opcode.op,
+                    attempt,
+                    started_at_ms,
+                    ended_at_ms,
+                    crate::run_trace::StepErrorStatus::Failed,
+                    output,
+                )
+                .await
+            } else {
+                crate::run_trace::enqueue_step_run_trace_receipt(
+                    &self.pool,
+                    identity,
+                    Some(&run.item.group_id),
+                    &opcode.id,
+                    opcode.display_name.as_deref().unwrap_or(&opcode.name),
+                    &opcode.op,
+                    attempt,
+                    started_at_ms,
+                    ended_at_ms,
+                    Some(output),
+                )
+                .await
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert_with(|| {
+                    format!(
+                        "could not enqueue accepted Gateway trace for step {}: {error}",
+                        opcode.id
+                    )
+                });
+            }
+        }
+        first_error
+    }
+
     #[allow(clippy::too_many_arguments)] // Keeps each accepted HTTP response's exact trace facts together.
     async fn record_execution_attempt_trace(
         &self,
@@ -1563,7 +1886,7 @@ async fn record_response_trace(
     pool: &SqlitePool,
     identity: &crate::run_trace::RunIdentity,
     group_id: &str,
-    ops: &[GeneratorOpcode],
+    ops: &[&GeneratorOpcode],
     attempt: u32,
     started_at_ms: i64,
     handled_at_ms: i64,
@@ -1647,7 +1970,7 @@ async fn record_response_trace(
                     ))
                 })?;
             }
-            "InvokeFunction" | "None" | "DiscoveryRequest" => {}
+            "InvokeFunction" | "Gateway" | "AIGateway" | "None" | "DiscoveryRequest" => {}
             _ => return Err(invariant("unsupported opcode for direct trace")),
         }
     }

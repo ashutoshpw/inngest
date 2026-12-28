@@ -2,7 +2,7 @@ use sdk_transport::{
     sdk_http::{MAX_SDK_RESPONSE_BODY_SIZE, SdkHttpResponse},
     sdk_response::{
         FailureClass, MAX_M2_OUTPUT_SIZE, ParsedOutput, SdkDisposition, SdkResponseError,
-        StepErrorAction, decode,
+        StepErrorAction, decode, decode_direct,
     },
 };
 use serde::Deserialize;
@@ -676,6 +676,41 @@ fn parallel_batches_admit_planned_sleep_wait_signal_and_invoke_opcodes_only() {
     );
 }
 
+#[test]
+fn direct_gateway_requests_keep_legacy_rejection_and_parallel_in_direct_mode() {
+    for op in ["Gateway", "AIGateway"] {
+        let body = format!(
+            "{{\"op\":\"{op}\",\"id\":\"gateway-step\",\"opts\":{{\"url\":\"https://provider.test\",\"body\":\"{{}}\"}}}}"
+        );
+        assert_eq!(
+            decode(response(206, body.as_bytes())).unwrap_err().error,
+            SdkResponseError::UnsupportedOpcode(op.to_owned())
+        );
+        let decoded = decode_direct(response(206, body.as_bytes())).unwrap();
+        let SdkDisposition::Parallel(ops) = decoded.disposition else {
+            panic!("direct {op} response did not route as a single operation");
+        };
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].op, op);
+    }
+
+    let parallel_body = br#"[{"op":"Gateway","id":"gateway-step","opts":{"url":"https://provider.test"}},{"op":"AIGateway","id":"ai-step","opts":{"url":"https://provider.test"}},{"op":"StepPlanned","id":"next"}]"#;
+    assert_eq!(
+        decode(response(206, parallel_body)).unwrap_err().error,
+        SdkResponseError::UnsupportedParallel
+    );
+    let SdkDisposition::Parallel(ops) = decode_direct(response(206, parallel_body))
+        .unwrap()
+        .disposition
+    else {
+        panic!("expected direct parallel Gateway operations");
+    };
+    assert_eq!(
+        ops.iter().map(|op| op.op.as_str()).collect::<Vec<_>>(),
+        ["Gateway", "AIGateway", "StepPlanned",]
+    );
+}
+
 // Go handleGeneratorWaitForSignal: a single WaitForSignal opcode; an empty
 // signal, bad opts or a bad timeout fail the request (retried).
 #[test]
@@ -832,6 +867,45 @@ fn direct_checkpoint_decoder_admits_yield_and_fallback_results_only() {
             .unwrap_err()
             .error,
         SdkResponseError::ProfileSizeLimit
+    );
+}
+
+#[test]
+fn direct_parallel_decoder_admits_go_race_mode_and_dedupes_identical_plans() {
+    let race = br#"[{"op":"StepPlanned","id":"branch-a","name":"a","opts":{"parallelMode":"race"}},{"op":"StepPlanned","id":"branch-b","name":"b","opts":{"parallelMode":"race"}}]"#;
+    assert_eq!(
+        decode(response(206, race)).unwrap_err().error,
+        SdkResponseError::UnsupportedParallel
+    );
+    let SdkDisposition::Parallel(ops) =
+        sdk_transport::sdk_response::decode_direct(response(206, race))
+            .unwrap()
+            .disposition
+    else {
+        panic!("expected direct race-mode plan batch")
+    };
+    assert_eq!(ops.len(), 2);
+
+    let duplicate = br#"[{"op":"StepPlanned","id":"same","name":"same","opts":{"parallelMode":"race"}},{"op":"StepPlanned","id":"same","name":"same","opts":{"parallelMode":"race"}}]"#;
+    assert_eq!(
+        decode(response(206, duplicate)).unwrap_err().error,
+        SdkResponseError::UnsupportedParallel
+    );
+    let SdkDisposition::Parallel(ops) =
+        sdk_transport::sdk_response::decode_direct(response(206, duplicate))
+            .unwrap()
+            .disposition
+    else {
+        panic!("expected an identical duplicate plan to be admitted")
+    };
+    assert_eq!(ops.len(), 2);
+
+    let ambiguous = br#"[{"op":"StepPlanned","id":"same","name":"first"},{"op":"StepPlanned","id":"same","name":"second"}]"#;
+    assert_eq!(
+        sdk_transport::sdk_response::decode_direct(response(206, ambiguous))
+            .unwrap_err()
+            .error,
+        SdkResponseError::UnsupportedParallel
     );
 }
 

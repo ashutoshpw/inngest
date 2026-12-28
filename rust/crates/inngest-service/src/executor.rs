@@ -3,17 +3,15 @@
 //! `pkg/execution/executor/{executor,util,force_step_plan}.go` (`Execute`,
 //! `HandleGeneratorResponse`, `maybeEnqueueDiscoveryStep` and their job IDs).
 //!
-//! The worker does not run on this yet (backlog R008). Ordinary WaitForEvent
-//! pause, event/signal resumption and timeout handling are available to direct
-//! callers. Invoke pauses also have a direct publisher and durable completion
-//! bridge; the worker is not switched to this executor. Cancellation,
-//! lifecycles, spans, run validation, cancellation checks and eager timeouts
-//! are not. A failed or completed run is returned to the caller, which ends it
-//! with `finalize`.
+//! The direct request adapter uses this executor for validated SDK response
+//! operations. It keeps SDK dispatch, cancellation and terminal ownership at
+//! the adapter boundary; this module handles run-state effects and enqueues.
+//! Legacy owned-SDK execution remains on its separate path.
 //!
 //! The direct wait and invoke paths have no SDK-call OpenTelemetry carrier, so
 //! their pause metadata is null and invoke events omit Go's `tc` trace field.
 
+use futures_util::StreamExt;
 use native_step_state::pause_store::{Pause, PauseIdentifier, PauseStore, PauseStoreError};
 use native_step_state::queue_consumer::{Retry, RunError};
 use native_step_state::queue_item::{
@@ -36,6 +34,7 @@ use uuid::Uuid;
 use xxhash_rust::xxh64::Xxh64;
 
 pub mod direct_cancel;
+pub mod gateway;
 pub mod invoke_direct;
 
 /// Go `inngest.TriggerName`.
@@ -44,6 +43,7 @@ const TRIGGER: &str = "$trigger";
 const DEFAULT_MAX_ATTEMPTS: i64 = 4;
 /// Go `consts.DefaultMaxStepLimit`.
 pub(crate) const MAX_STEPS: usize = 1_000;
+const MAX_PARALLEL_OPS_IN_FLIGHT: usize = 32;
 /// Go `consts.DefaultMaxStateSizeLimit`.
 const MAX_STATE_SIZE: usize = native_step_state::DEFAULT_MAX_STATE;
 /// Go `consts.MaxStepOutputSize` (4 MiB), applied to wrapped direct resumes.
@@ -96,6 +96,23 @@ pub enum Handled {
     },
 }
 
+/// Direct caller facts needed to trace only operations that actually finished
+/// before a sibling failed or the queue cancellation signal won.
+#[doc(hidden)]
+pub struct ResponseHandling {
+    pub result: Result<Handled, RunError>,
+    pub accepted_op_indices: Vec<usize>,
+    pub gateway_failures: Vec<GatewayOperationFailure>,
+}
+
+#[doc(hidden)]
+pub struct GatewayOperationFailure {
+    pub op_index: usize,
+    pub message: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+}
+
 /// Why a response was not fully handled.
 enum Abort {
     Fail {
@@ -107,6 +124,11 @@ enum Abort {
         name: &'static str,
         message: String,
         stack: String,
+    },
+    GatewayRetry {
+        error: RunError,
+        started_at_ms: i64,
+        finished_at_ms: i64,
     },
     Error(RunError),
 }
@@ -370,7 +392,73 @@ where
         reply: Reply<'_>,
         publisher: &P,
     ) -> Result<Handled, RunError> {
-        match self.handle_ops(run, reply, publisher).await {
+        self.handle_response_with_gateways(
+            run,
+            reply,
+            publisher,
+            &gateway::UnavailableGatewayClient,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    /// Handles provider-backed Gateway operations through an explicit client.
+    /// The caller also supplies queue cancellation; provider requests are
+    /// dropped as soon as the lease or consumed cancellation is lost.
+    pub async fn handle_response_with_gateways<
+        P: invoke_direct::InvokePublisher,
+        G: gateway::GatewayClient,
+        F: std::future::Future<Output = ()> + Send,
+    >(
+        &self,
+        run: &Run,
+        reply: Reply<'_>,
+        publisher: &P,
+        gateway_client: &G,
+        cancellation: F,
+    ) -> Result<Handled, RunError> {
+        self.handle_response_with_gateway_report(
+            run,
+            reply,
+            publisher,
+            gateway_client,
+            cancellation,
+        )
+        .await
+        .result
+    }
+
+    /// Like `handle_response_with_gateways`, with per-op completion facts for
+    /// callers that persist traces after a mixed batch partially succeeds.
+    #[doc(hidden)]
+    pub async fn handle_response_with_gateway_report<
+        P: invoke_direct::InvokePublisher,
+        G: gateway::GatewayClient,
+        F: std::future::Future<Output = ()> + Send,
+    >(
+        &self,
+        run: &Run,
+        reply: Reply<'_>,
+        publisher: &P,
+        gateway_client: &G,
+        cancellation: F,
+    ) -> ResponseHandling {
+        let mut cancellation: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
+            Box::pin(cancellation);
+        let mut accepted_op_indices = Vec::new();
+        let mut gateway_failures = Vec::new();
+        let handled = match self
+            .handle_ops(
+                run,
+                reply,
+                publisher,
+                gateway_client,
+                &mut cancellation,
+                &mut accepted_op_indices,
+                &mut gateway_failures,
+            )
+            .await
+        {
             Ok(()) => Ok(Handled::Continued),
             Err(Abort::Fail { name, message }) => Ok(Handled::Failed { name, message }),
             Err(Abort::FailStandard {
@@ -384,15 +472,24 @@ where
                 message,
                 stack,
             }),
-            Err(Abort::Error(error)) => Err(error),
+            Err(Abort::GatewayRetry { error, .. } | Abort::Error(error)) => Err(error),
+        };
+        ResponseHandling {
+            result: handled,
+            accepted_op_indices,
+            gateway_failures,
         }
     }
 
-    async fn handle_ops<P: invoke_direct::InvokePublisher>(
+    async fn handle_ops<P: invoke_direct::InvokePublisher, G: gateway::GatewayClient>(
         &self,
         run: &Run,
         reply: Reply<'_>,
         publisher: &P,
+        gateway_client: &G,
+        cancellation: &mut std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>,
+        accepted_op_indices: &mut Vec<usize>,
+        gateway_failures: &mut Vec<GatewayOperationFailure>,
     ) -> Result<(), Abort> {
         let ops = reply.ops;
         // Checked before any write, so an unsupported batch changes nothing.
@@ -410,6 +507,8 @@ where
                     | "WaitForSignal"
                     | "InvokeFunction"
                     | "DiscoveryRequest"
+                    | "Gateway"
+                    | "AIGateway"
             )
         }) {
             return Err(failed(format!("unsupported opcode: {}", op.op)).into());
@@ -465,7 +564,13 @@ where
             && ops.iter().any(|op| {
                 matches!(
                     op.op.as_str(),
-                    "StepPlanned" | "Sleep" | "WaitForEvent" | "WaitForSignal" | "InvokeFunction"
+                    "StepPlanned"
+                        | "Sleep"
+                        | "WaitForEvent"
+                        | "WaitForSignal"
+                        | "InvokeFunction"
+                        | "Gateway"
+                        | "AIGateway"
                 )
             })
         {
@@ -477,14 +582,51 @@ where
                 .await?;
         }
 
-        // Go runs a batch concurrently and reports its first error.
+        // Go runs a batch concurrently and reports its first error. Keep a
+        // local cap so one response cannot open hundreds of provider sockets.
         let mut first = None;
-        for op in ops {
-            if let Err(error) = self
-                .handle_op(run, op, coalesce.as_deref(), publisher)
-                .await
-            {
-                first.get_or_insert(error);
+        let coalesce = coalesce.as_deref();
+        let no_retry = reply.no_retry;
+        let mut operations = futures_util::stream::iter(ops.iter().cloned().enumerate())
+            .map(|(op_index, op)| async move {
+                let result = self
+                    .handle_op(run, &op, coalesce, publisher, gateway_client, no_retry)
+                    .await;
+                (op_index, result)
+            })
+            .buffer_unordered(MAX_PARALLEL_OPS_IN_FLIGHT);
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancellation.as_mut() => {
+                    return Err(RunError::new(
+                        Retry::Always,
+                        gateway::DIRECT_GATEWAY_REQUEST_CANCELLED,
+                    ).into());
+                }
+                result = operations.next() => result,
+            };
+            let Some((op_index, result)) = next else {
+                break;
+            };
+            match result {
+                Ok(()) => accepted_op_indices.push(op_index),
+                Err(Abort::GatewayRetry {
+                    error,
+                    started_at_ms,
+                    finished_at_ms,
+                }) => {
+                    gateway_failures.push(GatewayOperationFailure {
+                        op_index,
+                        message: error.message.clone(),
+                        started_at_ms,
+                        finished_at_ms,
+                    });
+                    first.get_or_insert(Abort::Error(error));
+                }
+                Err(error) => {
+                    first.get_or_insert(error);
+                }
             }
         }
         match first {
@@ -503,12 +645,14 @@ where
         }
     }
 
-    async fn handle_op(
+    async fn handle_op<G: gateway::GatewayClient>(
         &self,
         run: &Run,
         op: &GeneratorOpcode,
         coalesce: Option<&str>,
         publisher: &impl invoke_direct::InvokePublisher,
+        gateway_client: &G,
+        no_retry: bool,
     ) -> Result<(), Abort> {
         match op.op.as_str() {
             "Step" | "StepRun" => self.step(run, op).await,
@@ -532,9 +676,174 @@ where
                 .await?;
                 Ok(())
             }
+            "Gateway" => {
+                self.gateway_step(
+                    run,
+                    op,
+                    gateway::GatewayKind::Gateway,
+                    coalesce,
+                    gateway_client,
+                    no_retry,
+                )
+                .await
+            }
+            "AIGateway" => {
+                self.gateway_step(
+                    run,
+                    op,
+                    gateway::GatewayKind::AiGateway,
+                    coalesce,
+                    gateway_client,
+                    no_retry,
+                )
+                .await
+            }
             // OpcodeNone ends this branch of a parallel run.
             _ => Ok(()),
         }
+    }
+
+    async fn gateway_step<G: gateway::GatewayClient>(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+        kind: gateway::GatewayKind,
+        coalesce: Option<&str>,
+        gateway_client: &G,
+        no_retry: bool,
+    ) -> Result<(), Abort> {
+        let request = gateway::request_from_opcode(op, kind).map_err(|error| {
+            Abort::Error(failed(format!("error creating gateway request: {error}")))
+        })?;
+        let output_request_url = request.url.clone();
+        let started_at_ms = now_ms();
+        let result = gateway_client.send(request).await;
+        let finished_at_ms = now_ms();
+        let response = match result {
+            Ok(response) => response,
+            Err(error)
+                if !no_retry && run.item.attempt.saturating_add(1) < max_attempts(&run.item) =>
+            {
+                return Err(Abort::GatewayRetry {
+                    error: failed(error),
+                    started_at_ms,
+                    finished_at_ms,
+                });
+            }
+            Err(error) => {
+                let name = match kind {
+                    gateway::GatewayKind::Gateway => "GatewayError",
+                    gateway::GatewayKind::AiGateway => "AIGatewayError",
+                };
+                let prefix = match kind {
+                    gateway::GatewayKind::Gateway => "Error making gateway request",
+                    gateway::GatewayKind::AiGateway => "Error making AI request",
+                };
+                let message = format!("{prefix}: {error}");
+                return self
+                    .save_gateway_error(run, op, name, &message, None, coalesce)
+                    .await;
+            }
+        };
+        if kind == gateway::GatewayKind::AiGateway && response.status > 299 {
+            if !no_retry && run.item.attempt.saturating_add(1) < max_attempts(&run.item) {
+                return Err(Abort::GatewayRetry {
+                    error: failed(format!("unsuccessful status code: {}", response.status)),
+                    started_at_ms,
+                    finished_at_ms,
+                });
+            }
+            let message = format!(
+                "Error making AI request: unsuccessful status code: {}",
+                response.status
+            );
+            let response_body = if response.body.is_empty() {
+                br#"{"error":"Error making AI request"}"#.to_vec()
+            } else {
+                response.body
+            };
+            return self
+                .save_gateway_error(
+                    run,
+                    op,
+                    "AIGatewayError",
+                    &message,
+                    Some(response_body),
+                    coalesce,
+                )
+                .await;
+        }
+
+        let output = match kind {
+            gateway::GatewayKind::Gateway => {
+                gateway::gateway_response_output(&output_request_url, &response)
+                    .map_err(|error| Abort::Error(failed(error)))?
+            }
+            gateway::GatewayKind::AiGateway => gateway::ai_gateway_response_output(&response.body)
+                .map_err(|error| Abort::Error(failed(error)))?,
+        };
+        self.save_gateway_output(run, op, output, coalesce).await
+    }
+
+    async fn save_gateway_error(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+        name: &str,
+        message: &str,
+        response_body: Option<Vec<u8>>,
+        coalesce: Option<&str>,
+    ) -> Result<(), Abort> {
+        let output = gateway::gateway_error_output(name, message, response_body.as_deref())
+            .map_err(|error| Abort::Error(failed(error)))?;
+        self.save_gateway_output(run, op, output, coalesce).await
+    }
+
+    async fn save_gateway_output(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+        output: Vec<u8>,
+        coalesce: Option<&str>,
+    ) -> Result<(), Abort> {
+        let size = output
+            .len()
+            .saturating_add(usize::try_from(run.metadata.state_size).unwrap_or(usize::MAX));
+        if size > MAX_STATE_SIZE {
+            return Err(Abort::Fail {
+                name: "InngestErrStateOverflowed",
+                message: format!(
+                    "The function run exceeded the state size limit of {MAX_STATE_SIZE} bytes."
+                ),
+            });
+        }
+        let identifier = &run.metadata.identifier;
+        let has_pending = match self
+            .state
+            .save_step(
+                &identifier.function_id,
+                &identifier.run_id,
+                &op.id,
+                &output,
+                0,
+            )
+            .await
+        {
+            Ok(SavedStep::New { has_pending } | SavedStep::Idempotent { has_pending }) => {
+                has_pending
+            }
+            Err(RunStateError::DuplicateResponse) => false,
+            Err(error) => return Err(error.into()),
+        };
+        self.enqueue_discovery(
+            run,
+            &op.id,
+            parallel_mode(op),
+            has_pending,
+            coalesce.or(run.item.parallel_coalesce_key.as_deref()),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Catch signal conflicts before response metadata or pending steps are
