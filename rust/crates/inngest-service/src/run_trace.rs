@@ -1144,7 +1144,7 @@ fn execution_attempt_trace_receipt(
     })
 }
 
-fn execution_attempt_span_id(group_id: &str, attempt: u32) -> String {
+pub(crate) fn execution_attempt_span_id(group_id: &str, attempt: u32) -> String {
     deterministic_span_config(format!("executor.execution:{group_id}:{attempt}").as_bytes()).1
 }
 
