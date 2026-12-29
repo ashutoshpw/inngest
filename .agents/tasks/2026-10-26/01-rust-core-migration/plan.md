@@ -81,18 +81,21 @@ Detail and current status are in the [roadmap](references/full-rust-backend-road
 An empty migrated store starts direct and writes the durable marker in the same
 immediate SQLite transaction that acquires the service lease. A marked store
 restarts direct. An unmarked store with any existing application or workflow
-rows, including a fully drained Go-only store, remains legacy until an operator
-explicitly requests `--direct-worker`. Active legacy leases and unfinished
-legacy work also keep automatic startup on legacy. Marker/owner inconsistencies
-fail closed. The transactional classification and operator-facing inspector are
+rows, including a fully drained Go-only store, remains legacy automatically and
+refuses `--direct-worker`. Active legacy leases and unfinished legacy work also
+keep automatic startup on legacy. Existing populated stores require the
+reviewed, explicit `inngest store transition` offline command, which rechecks
+blockers, creates and verifies a no-clobber backup, syncs its directory, and
+writes the marker before a direct restart. Marker/owner inconsistencies fail
+closed. The transactional classification and operator-facing inspector are
 documented in [Rust worker mode](../../../../docs/RUST_WORKER_MODE.md).
 
-Both mode flags remain available for explicit operation: `--legacy-worker`
-selects the compatibility dispatcher for an unmarked store, and
-`--direct-worker` requests a validated one-way transition. The flags cannot be
-combined. A direct marker is durable; downgrading after direct writes requires
-stopping service processes and restoring the matching pre-transition SQLite and
-Valkey backups as a pair.
+Both mode flags remain available for startup: `--legacy-worker` selects the
+compatibility dispatcher for an unmarked store, and `--direct-worker` starts a
+fresh unmarked store or restarts a marked one. The flags cannot be combined. A
+direct marker is durable; downgrading after direct writes requires stopping
+service processes and restoring the matching pre-transition SQLite and Valkey
+backups as a pair.
 
 The no-flag default is verified by a clean isolated release binary against the
 default Go and TypeScript SDK suites. The exact binary fingerprint and dirty

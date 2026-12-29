@@ -67,6 +67,8 @@ struct StoreArgs {
 enum StoreCommand {
     /// Report worker mode, active leases, and blockers for an existing store.
     Mode(StoreModeArgs),
+    /// Review or explicitly transition an existing store from legacy to direct.
+    Transition(StoreTransitionArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -77,12 +79,28 @@ struct StoreModeArgs {
 }
 
 #[derive(Debug, clap::Args)]
+struct StoreTransitionArgs {
+    /// Existing SQLite database file to transition. This command never creates it.
+    #[arg(long, required = true)]
+    sqlite_path: PathBuf,
+    /// New backup file path. Required with --apply and never overwritten.
+    #[arg(long)]
+    backup_path: Option<PathBuf>,
+    /// Apply the durable direct marker after rechecking blockers and verifying the backup.
+    #[arg(long)]
+    apply: bool,
+    /// Assert all Go/Rust legacy workers are stopped and external legacy Valkey work is drained.
+    #[arg(long)]
+    confirm_legacy_drained: bool,
+}
+
+#[derive(Debug, clap::Args)]
 struct DevArgs {
     /// Force the isolated native worker for this dev server instance.
     #[arg(
         long,
         conflicts_with = "legacy_worker",
-        help = "Force the isolated native worker (the default selects a mode from store ownership)"
+        help = "Start the native worker; existing unmarked data requires `store transition`"
     )]
     direct_worker: bool,
     /// Force the legacy dispatcher for this dev server instance.
@@ -138,7 +156,7 @@ struct StartArgs {
     #[arg(
         long,
         conflicts_with = "legacy_worker",
-        help = "Force the isolated native worker (the default selects a mode from store ownership)"
+        help = "Start the native worker; existing unmarked data requires `store transition`"
     )]
     direct_worker: bool,
     /// Force the legacy dispatcher for this server instance.
@@ -202,7 +220,17 @@ pub struct CliInvocation {
 
 pub enum CliAction {
     Server(CliInvocation),
-    InspectStoreMode { path: PathBuf, json: bool },
+    InspectStoreMode {
+        path: PathBuf,
+        json: bool,
+    },
+    TransitionStore {
+        path: PathBuf,
+        backup_path: Option<PathBuf>,
+        apply: bool,
+        confirm_legacy_drained: bool,
+        json: bool,
+    },
 }
 
 /// Parse the CLI and resolve config, environment, and flags before a runtime is built.
@@ -230,12 +258,32 @@ pub fn parse() -> Result<Option<CliAction>, String> {
                 path: args.sqlite_path,
                 json: cli.json,
             })),
+            StoreCommand::Transition(args) => {
+                validate_store_transition_args(&args)?;
+                Ok(Some(CliAction::TransitionStore {
+                    path: args.sqlite_path,
+                    backup_path: args.backup_path,
+                    apply: args.apply,
+                    confirm_legacy_drained: args.confirm_legacy_drained,
+                    json: cli.json,
+                }))
+            }
         },
         Command::Dev(args) => prepare_dev(args).map(|invocation| invocation.map(CliAction::Server)),
         Command::Start(args) => {
             prepare_start(args).map(|invocation| invocation.map(CliAction::Server))
         }
     }
+}
+
+fn validate_store_transition_args(args: &StoreTransitionArgs) -> Result<(), String> {
+    if args.apply && args.backup_path.is_none() {
+        return Err("Error: store transition --apply requires --backup-path".to_owned());
+    }
+    if args.apply && !args.confirm_legacy_drained {
+        return Err("Error: store transition --apply requires --confirm-legacy-drained".to_owned());
+    }
+    Ok(())
 }
 
 fn prepare_dev(args: DevArgs) -> Result<Option<CliInvocation>, String> {
@@ -742,11 +790,66 @@ mod tests {
         let Some(Command::Store(args)) = cli.command else {
             panic!("expected store command");
         };
-        let StoreCommand::Mode(args) = args.command;
+        let StoreCommand::Mode(args) = args.command else {
+            panic!("expected store mode command");
+        };
         assert_eq!(args.sqlite_path, PathBuf::from("/var/lib/inngest/main.db"));
         assert!(json);
 
         assert!(Cli::try_parse_from(["inngest", "store", "mode"]).is_err());
+    }
+
+    #[test]
+    fn store_transition_is_dry_run_unless_apply_and_confirmation_are_explicit() {
+        use super::validate_store_transition_args;
+        let cli = Cli::try_parse_from([
+            "inngest",
+            "store",
+            "transition",
+            "--sqlite-path",
+            "/var/lib/inngest/main.db",
+            "--backup-path",
+            "/var/lib/inngest/main.before-direct.db",
+        ])
+        .unwrap();
+        let Some(Command::Store(args)) = cli.command else {
+            panic!("expected store command");
+        };
+        let StoreCommand::Transition(args) = args.command else {
+            panic!("expected store transition command");
+        };
+        assert_eq!(args.sqlite_path, PathBuf::from("/var/lib/inngest/main.db"));
+        assert_eq!(
+            args.backup_path,
+            Some(PathBuf::from("/var/lib/inngest/main.before-direct.db"))
+        );
+        assert!(!args.apply);
+        assert!(!args.confirm_legacy_drained);
+        assert!(validate_store_transition_args(&args).is_ok());
+
+        assert!(Cli::try_parse_from(["inngest", "store", "transition"]).is_err());
+        let incomplete = Cli::try_parse_from([
+            "inngest",
+            "store",
+            "transition",
+            "--sqlite-path",
+            "/var/lib/inngest/main.db",
+            "--apply",
+            "--backup-path",
+            "/var/lib/inngest/main.before-direct.db",
+        ])
+        .unwrap();
+        let Some(Command::Store(args)) = incomplete.command else {
+            panic!("expected store command");
+        };
+        let StoreCommand::Transition(args) = args.command else {
+            panic!("expected transition command");
+        };
+        assert!(
+            validate_store_transition_args(&args)
+                .unwrap_err()
+                .contains("--confirm-legacy-drained")
+        );
     }
 
     #[test]
@@ -829,6 +932,17 @@ mod tests {
             Cli::try_parse_from(["inngest", "start", "--direct-worker", "--legacy-worker"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn direct_worker_help_points_existing_stores_to_offline_transition() {
+        for command in ["dev", "start"] {
+            let error = match Cli::try_parse_from(["inngest", command, "--help"]) {
+                Ok(_) => panic!("--help unexpectedly returned a command"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("store transition"));
+        }
     }
 
     #[test]

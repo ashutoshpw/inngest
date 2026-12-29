@@ -1202,3 +1202,71 @@ environment option exposes the divisor; the test harness may use a larger
 divisor for bounded retry regressions. A valid Retry-After value is never
 scaled by this seam. Production runs in the Go/TypeScript gates used the
 default divisor and original deadlines.
+
+## 2026-12-29: offline transition startup safeguard review fixes
+
+Explicit `--direct-worker` startup now applies Auto's application/workflow
+data classification in the immediate SQLite ownership transaction. Populated
+unmarked stores stay legacy under Auto and refuse direct startup even after
+work drains; active legacy lease/run/schedule checks remain in force. The
+inspector reports the offline transition blocker, and CLI help and rollout
+docs direct operators to `inngest store transition`.
+
+The transition keeps the reviewed apply path: a no-clobber Unix backup created
+with mode `0600`, online-backup verification, backup-file sync, parent-directory
+sync, then the direct marker. A directory-sync error or unsupported platform
+aborts before marker installation and returns the verified backup path. TempDir
+coverage verifies permissions, refusal without marker or lease mutation, and
+offline transition followed by direct restart; the earlier blocker and
+serialization proofs remain.
+
+Validation used an export of `HEAD` plus only the offline transition source,
+manifest/lock, docs, lifecycle, plan, and status files, with Rust 1.94.0 and
+`flock /tmp/inngest-rust-core-01-cargo.lock`: `store_mode` filter 11/11,
+`lifecycle::tests::` 28/28, `cli::tests::` 11/11, and `cargo fmt --all -- --check`
+passed. The repository plan checker still reports its unrelated preexisting
+invalid status `Implemented — pending staging review` in
+`run-ai-debugging.md`.
+
+## 2026-12-29: offline transition ledger and backup preflight review fixes
+
+The transition now reads the Goose ledger in row order and uses the same
+effective per-version state as startup migration validation. It rejects
+invalid/future entries, missing applied versions, a missing initial version,
+and a non-current ledger without applying migrations. Backup preflight now
+requires the main path and its `-wal`, `-shm`, and `-journal` siblings to be
+absent; dangling symlinks count as existing paths and metadata errors fail
+closed. Apply builds and verifies the backup in a private staging directory,
+publishes it with no-clobber semantics, and cleans only known staging files;
+cleanup errors and unexpected staging entries are reported.
+
+TempDir regressions cover a missing Goose version with intact schema in both
+dry-run and apply, each preexisting backup sidecar in both modes, a dangling
+sidecar symlink, and unexpected staging-file preservation. Validation used an
+isolated alternate Git index rooted at `HEAD` with only the offline transition
+files exported (excluding the concurrent `migrations.rs` and
+`compact_terminal_evidence.rs` edits): `cargo +1.94.0 fmt --all -- --check`
+passed; `store_mode` passed 15/15, `lifecycle` passed 33/33 matching tests, and
+`cli` passed 18/18 matching tests. All Cargo test runs used
+`flock /tmp/inngest-rust-core-01-cargo.lock` with `--locked --offline`, and the
+exported index passed `git diff --cached --check`.
+
+## 2026-12-29: offline transition source/backup path overlap fix
+
+Backup preflight now compares the canonical source database and its `-wal`,
+`-shm`, and `-journal` artifact paths against the canonical destination and its
+sidecars before opening SQLite. It rejects overlaps even when the source
+sidecar is absent, preventing a DELETE-mode marker commit from consuming a
+backup published at the source's rollback-journal path. TempDir regressions
+cover all three absent source sidecars in both dry-run and apply, verify the
+source bytes and absent direct marker remain unchanged, and cover symlinked
+source and parent aliases. The successful apply test asserts SQLite is in
+DELETE mode and verifies the distinct backup survives marker commit.
+
+Validation used an isolated Git index rooted at `HEAD` with only offline
+transition files exported, excluding the concurrent `migrations.rs` and
+`compact_terminal_evidence.rs` edits. `cargo +1.94.0 fmt --all -- --check`
+passed; `store_mode` passed 17/17, `lifecycle` passed 28/28 matching tests, and
+`cli` passed 11/11 matching tests. All Cargo runs used
+`flock /tmp/inngest-rust-core-01-cargo.lock` with `--locked --offline`, and the
+isolated index passed `git diff --cached --check`.

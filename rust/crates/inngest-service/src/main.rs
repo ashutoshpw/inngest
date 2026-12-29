@@ -28,6 +28,21 @@ fn main() -> ExitCode {
     let invocation = match action {
         CliAction::Server(invocation) => invocation,
         CliAction::InspectStoreMode { path, json } => return inspect_store_mode(&path, json),
+        CliAction::TransitionStore {
+            path,
+            backup_path,
+            apply,
+            confirm_legacy_drained,
+            json,
+        } => {
+            return transition_store(
+                &path,
+                backup_path.as_deref(),
+                apply,
+                confirm_legacy_drained,
+                json,
+            );
+        }
     };
     let context = ShutdownContext::new();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -133,6 +148,50 @@ fn inspect_store_mode(path: &std::path::Path, json: bool) -> ExitCode {
         }
         Err(error) => {
             eprintln!("inngest store mode: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn transition_store(
+    path: &std::path::Path,
+    backup_path: Option<&std::path::Path>,
+    apply: bool,
+    confirm_legacy_drained: bool,
+    json: bool,
+) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("inngest: could not build runtime for store transition");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(store_mode::transition_path(
+        path,
+        backup_path,
+        apply,
+        confirm_legacy_drained,
+    )) {
+        Ok(report) if json => match serde_json::to_string_pretty(&report) {
+            Ok(output) => {
+                println!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("inngest: could not encode store transition report");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(report) => {
+            print!("{}", store_mode::render_transition_human(&report));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("inngest store transition: {error}");
             ExitCode::FAILURE
         }
     }

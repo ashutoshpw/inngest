@@ -1647,6 +1647,7 @@ dependencies = [
  "hmac 0.12.1",
  "icu_casemap",
  "jsonwebtoken",
+ "libsqlite3-sys",
  "multer",
  "native-step-state",
  "percent-encoding",

@@ -25,17 +25,19 @@ transaction, before it records the service lease or starts dispatch:
 This means a fresh or empty migrated store starts directly. A legacy deployment
 keeps its legacy worker while assigned work is active, and continues to select
 legacy automatically after draining. An operator must explicitly choose
-`--direct-worker` to transition an existing store; the mode inspector reports
-that distinction before the irreversible marker is written.
+the offline transition command to move an existing store to direct mode. The
+automatic selector never changes a drained historical store's mode.
 
 ## Explicit mode flags
 
 - --legacy-worker keeps an unmarked store on the legacy dispatcher. It
   cannot start a store that has a direct marker.
-- --direct-worker requests direct mode immediately. Startup rejects the
-  request while a legacy service lease, active legacy run, or unfinished
-  legacy schedule remains. Pristine legacy schedules are not silently claimed
-  during this initial transition.
+- --direct-worker starts a fresh unmarked store or restarts a direct-marked
+  store. It refuses an unmarked store with any application or workflow rows,
+  even after work has drained. Use the offline `store transition` command for
+  that one-way change. Startup also refuses a live legacy service lease, active
+  legacy run, or unfinished legacy schedule; pristine legacy schedules are not
+  silently claimed during startup.
 
 The two flags cannot be combined. Worker-count validation applies to automatic
 and explicit direct startup before SQLite ownership is written.
@@ -53,17 +55,58 @@ report is point-in-time; startup repeats the ownership checks transactionally.
 
 For an unmarked store with pending legacy work, keep or start the legacy
 dispatcher, allow the work to finish, stop the legacy process, and inspect
-again. If the store is empty, the next automatic start selects direct. If it
-contains any application or workflow rows, automatic startup remains legacy;
-after reviewing the report and taking a consistent backup, use `--direct-worker`
-for the explicit transition. For a store with a direct marker, restart without
-an override or with `--direct-worker`; a legacy start is refused.
+again. The inspector cannot see an older Go worker's external Valkey backlog;
+the operator must drain that queue and stop every Go and Rust legacy process
+before applying a transition.
+
+First review the dry run:
+
+    inngest store transition --sqlite-path /path/to/inngest.db \
+      --backup-path /path/to/inngest.before-direct.db
+
+The dry run is read-only and does not create the backup. It checks the current
+schema, active leases/runs, pending schedules, unresolved operations and
+finalizations, recovery blocks, pauses, and direct receipts. It refuses to
+apply a partial or mismatched schema. Existing Go-only application/history
+rows are not a blocker once work is drained; the report still labels the store
+legacy, reports that direct startup is blocked, and directs the operator to
+apply the transition. `--direct-worker` does not bypass this requirement.
+
+After resolving blockers, stopping all legacy workers, and draining external
+legacy Valkey work, apply the transition with a new backup path:
+
+    inngest store transition --sqlite-path /path/to/inngest.db \
+      --backup-path /path/to/inngest.before-direct.db \
+      --apply --confirm-legacy-drained
+
+Apply rechecks SQLite blockers under `BEGIN IMMEDIATE`, creates a new SQLite
+backup with Unix mode `0600` without overwriting an existing file, validates
+the backup with `integrity_check` and a matching store-mode snapshot, syncs the
+backup directory, then writes the durable direct marker in the same
+transaction. It does not run schema migrations, start workers, or create a
+service lease. A concurrent Rust startup is serialized against the same
+ownership lock; a live legacy lease causes the transition to fail. The
+confirmation flag is necessary because an older Go process and its Valkey work
+cannot be fenced by the SQLite marker. Directory fsync must be supported by the
+host; a sync failure or unsupported platform aborts before the marker and
+reports the verified backup path. The destination and its `-wal`, `-shm`, and
+`-journal` siblings must all be absent; even a dangling symlink blocks the
+transition. None of those destination paths may overlap the source database or
+its sidecars, including sidecars that do not currently exist. This protects the
+verified backup from SQLite's rollback-journal writes during the marker commit.
+The backup is staged privately and published without clobbering an existing
+path.
+
+After a successful transition, start with no mode flag or with
+`--direct-worker`. A legacy start is refused. A direct marker selects direct
+mode, subject to the normal live ownership checks.
 
 ## Rollback
 
-A direct marker is durable and there is no automatic downgrade. Before the
-first direct start of an existing store, take a consistent SQLite backup. To
-return to the legacy release, stop all service processes and restore that
-pre-transition backup together with its matching Valkey snapshot. Do not
-delete the marker or rewrite owner rows to force a legacy start; those actions
-can make durable run state unreachable.
+A direct marker is durable and there is no automatic downgrade. The transition
+command retains its pre-marker SQLite backup at the path supplied by the
+operator. To return to the legacy release, stop all service processes and
+restore that backup together with its matching Valkey snapshot. This rollback
+is only valid before relying on direct-mode writes; SQLite and Valkey snapshots
+cannot be merged automatically. Do not delete the marker or rewrite owner rows
+to force a legacy start; those actions can make durable run state unreachable.

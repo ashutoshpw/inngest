@@ -234,6 +234,12 @@ impl SessionLease {
                             Some(existing) => (existing, true),
                             None => {
                                 assert_no_legacy_runs(&mut transaction, false).await?;
+                                if crate::store_mode::has_application_data(&mut transaction).await? {
+                                    return Err(
+                                        "unmarked SQLite store contains application or workflow data; review and apply the offline store transition command (`inngest store transition`) before starting with --direct-worker"
+                                            .to_owned(),
+                                    );
+                                }
                                 uuid::Uuid::parse_str(&proposed_store_id)
                                     .map_err(|_| "direct store identity is malformed".to_owned())?;
                                 sqlx::query(
@@ -343,10 +349,12 @@ impl SessionMode {
     }
 }
 
-/// Resolves automatic startup under the caller's immediate transaction lock.
-/// A durable direct marker is authoritative. Without one, active legacy leases
-/// or unfinished legacy-owned work keep the store in legacy mode. A missing
-/// marker alongside direct ownership is corruption and must fail closed.
+/// Resolves startup under the caller's immediate transaction lock. A durable
+/// direct marker is authoritative. Without one, active legacy leases,
+/// unfinished legacy-owned work, or existing application/workflow rows keep
+/// automatic mode on legacy. Explicit direct startup also refuses populated
+/// unmarked stores; they must pass through the offline transition command.
+/// A missing marker alongside direct ownership is corruption and must fail closed.
 async fn resolve_session_mode(
     transaction: &mut Transaction<'_, Sqlite>,
     requested: SessionMode,
@@ -4494,7 +4502,13 @@ mod tests {
         assert_eq!(before.legacy_schedule_assignments, 1);
         assert_eq!(before.pending_legacy_schedule_assignments, 0);
         assert!(before.application_data_present);
-        assert!(before.direct_start_ready);
+        assert!(!before.direct_start_ready);
+        assert!(
+            before
+                .direct_start_blocker
+                .as_deref()
+                .is_some_and(|blocker| { blocker.contains("offline store transition") })
+        );
         let (automatic, keyspace) = SessionLease::acquire_with_ids(
             &pool,
             SessionMode::Auto,
@@ -4508,17 +4522,112 @@ mod tests {
         assert!(keyspace.is_none());
         automatic.release().await.unwrap();
 
-        let (explicit_direct, keyspace) = SessionLease::acquire_with_ids(
+        let explicit_direct = SessionLease::acquire_with_ids(
             &pool,
             SessionMode::Direct,
             "00000000-0000-4000-8000-000000000068".into(),
             "00000000-0000-4000-8000-000000000069".into(),
             4_001,
         )
+        .await;
+        let explicit_direct = match explicit_direct {
+            Err(error) => error,
+            Ok((lease, _)) => {
+                lease.release().await.unwrap();
+                panic!("direct startup admitted an unmarked store with history");
+            }
+        };
+        assert!(explicit_direct.contains("offline store transition"));
+        let direct_marker_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_direct_store")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let session_count: i64 = sqlx::query_scalar("SELECT count(*) FROM native_service_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(direct_marker_count, 0);
+        assert_eq!(session_count, 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn populated_store_requires_offline_transition_before_direct_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy.db");
+        let backup = directory.path().join("before-direct.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO events(
+                internal_id, account_id, workspace_id, event_id, event_name,
+                event_data, event_user, event_ts
+             ) VALUES (zeroblob(16), 'account', 'workspace',
+                       '01J7Y9W6GQ0000000000000002', 'example.event', '{}', '{}',
+                       '2026-12-28 00:00:00.000')",
+        )
+        .execute(&pool)
         .await
         .unwrap();
+
+        let (automatic, keyspace) = SessionLease::acquire(&pool, SessionMode::Auto)
+            .await
+            .unwrap();
+        assert_eq!(automatic.mode, SessionMode::Legacy);
+        assert!(keyspace.is_none());
+        automatic.release().await.unwrap();
+
+        let direct = SessionLease::acquire(&pool, SessionMode::Direct).await;
+        let error = match direct {
+            Err(error) => error,
+            Ok((lease, _)) => {
+                lease.release().await.unwrap();
+                panic!("direct startup admitted an unmarked store with application data");
+            }
+        };
+        assert!(error.contains("offline store transition"));
+        let direct_marker_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_direct_store")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let session_count: i64 = sqlx::query_scalar("SELECT count(*) FROM native_service_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(direct_marker_count, 0);
+        assert_eq!(session_count, 0);
+        pool.close().await;
+
+        let transition = crate::store_mode::transition_path(&path, Some(&backup), true, true)
+            .await
+            .unwrap();
+        assert!(transition.applied);
+        assert_eq!(transition.store.mode, crate::store_mode::StoreMode::Direct);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(false),
+            )
+            .await
+            .unwrap();
+        let (restarted, keyspace) = SessionLease::acquire(&pool, SessionMode::Direct)
+            .await
+            .unwrap();
         assert!(keyspace.is_some());
-        explicit_direct.release().await.unwrap();
+        restarted.release().await.unwrap();
         pool.close().await;
     }
 
