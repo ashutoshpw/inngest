@@ -1,7 +1,6 @@
 //! Inspection and explicitly confirmed transition of SQLite worker ownership.
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row, Sqlite, SqlitePool, Transaction, sqlite::SqlitePoolOptions};
 use std::{
     collections::BTreeMap,
@@ -78,8 +77,6 @@ pub struct StoreTransitionReport {
 }
 
 const TRANSITION_CONFIRMATION: &str = "--confirm-legacy-drained is required to assert that all Go and Rust legacy workers are stopped and their external Valkey work is drained";
-// Keep this aligned with the shared Goose migration list in migrations.rs.
-const LATEST_SHARED_GOOSE_VERSION: i64 = 5;
 static BACKUP_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct BackupStaging {
@@ -662,7 +659,7 @@ fn publish_backup(staging: &BackupStaging, destination: &Path) -> Result<(), Str
 async fn transition_storage_blockers(
     transaction: &mut Transaction<'_, Sqlite>,
 ) -> Result<Vec<String>, String> {
-    let latest_goose = LATEST_SHARED_GOOSE_VERSION;
+    let latest_goose = crate::migrations::latest_goose_version();
     let latest_native = crate::migrations::latest_native_version();
     let goose_rows = sqlx::query("SELECT version_id, is_applied FROM goose_db_version ORDER BY id")
         .fetch_all(&mut **transaction)
@@ -739,7 +736,7 @@ async fn transition_storage_blockers(
         )]);
     }
     let mut blockers = Vec::new();
-    if let Err(error) = validate_transition_native_storage(transaction).await {
+    if let Err(error) = crate::migrations::validate_native_storage(transaction).await {
         // Continue collecting row-count blockers below. On a current schema,
         // these read-only queries remain safe even when the shared validator
         // finds malformed retained work, and give the operator a useful list
@@ -847,53 +844,6 @@ async fn transition_storage_blockers(
         }
     }
     Ok(blockers)
-}
-
-async fn validate_transition_native_storage(
-    transaction: &mut Transaction<'_, Sqlite>,
-) -> Result<(), String> {
-    // Keep the same retained-work checks used by startup migration validation;
-    // this command runs them under its own immediate transition transaction.
-    crate::terminal_retention::validate_storage(transaction).await?;
-    validate_prepared_outbox_witnesses(transaction).await?;
-    crate::operation_store::validate_stored_operations(transaction)
-        .await
-        .map_err(|error| {
-            format!("invalid native operation storage; offline repair is required: {error}")
-        })
-}
-
-async fn validate_prepared_outbox_witnesses(
-    transaction: &mut Transaction<'_, Sqlite>,
-) -> Result<(), String> {
-    let mut after: Option<i64> = None;
-    loop {
-        let row: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT id, prepared_payload, prepared_sha256 FROM native_outbox
-             WHERE (? IS NULL OR id > ?) AND (prepared_payload IS NOT NULL OR prepared_sha256 IS NOT NULL)
-             ORDER BY id LIMIT 1",
-        )
-        .bind(after)
-        .bind(after)
-        .fetch_optional(&mut **transaction)
-        .await
-        .map_err(|_| "could not validate prepared SQLite witnesses".to_owned())?;
-        let Some((id, payload, hash)) = row else {
-            return Ok(());
-        };
-        let valid = match (payload, hash) {
-            (Some(payload), Some(hash)) => {
-                format!("{:x}", Sha256::digest(payload.as_bytes())) == hash
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err(format!(
-                "native outbox {id} has an invalid prepared payload/SHA-256 pair; offline repair is required"
-            ));
-        }
-        after = Some(id);
-    }
 }
 
 async fn verify_backup(
@@ -2071,6 +2021,55 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("gap at version 3"), "{error}");
         assert!(!apply_backup.exists());
+        let report = inspect_path(&path).await.unwrap();
+        assert_eq!(report.mode, StoreMode::Legacy);
+        assert_eq!(report.direct_store_id, None);
+    }
+
+    #[tokio::test]
+    async fn transition_reports_malformed_prepared_witness_without_mutating_store() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("malformed-witness.db");
+        let dry_run_backup = directory.path().join("dry-run-backup.db");
+        let apply_backup = directory.path().join("apply-backup.db");
+        let pool = migrated_pool(&path).await;
+        sqlx::query(
+            "INSERT INTO native_outbox(
+                account_id, workspace_id, dedupe_key, kind, payload,
+                outcome, completed_at, prepared_payload, prepared_sha256
+             ) VALUES ('account', 'workspace', 'schedule:malformed-witness', 'schedule_run', '{}',
+                       'applied', '2026-12-28 00:00:00', '{}', ?)",
+        )
+        .bind("0".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let bytes_before = fs::read(&path).unwrap();
+        let dry_run = transition_path(&path, Some(&dry_run_backup), false, false)
+            .await
+            .unwrap();
+        assert!(!dry_run.ready);
+        assert!(!dry_run.applied);
+        assert!(
+            dry_run
+                .blockers
+                .iter()
+                .any(|blocker| { blocker.contains("invalid prepared payload/SHA-256 pair") })
+        );
+        assert!(!dry_run_backup.exists());
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+
+        let error = transition_path(&path, Some(&apply_backup), true, true)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("invalid prepared payload/SHA-256 pair"),
+            "{error}"
+        );
+        assert!(!apply_backup.exists());
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
         let report = inspect_path(&path).await.unwrap();
         assert_eq!(report.mode, StoreMode::Legacy);
         assert_eq!(report.direct_store_id, None);

@@ -408,7 +408,7 @@ async fn migrate_native_locked(
         }
     }
 
-    validate_schema(transaction, 5, Some(latest)).await?;
+    validate_schema(transaction, latest_goose_version(), Some(latest)).await?;
 
     for migration in NATIVE_MIGRATIONS
         .iter()
@@ -429,14 +429,13 @@ async fn migrate_native_locked(
                 )
             })?;
     }
-    validate_schema(transaction, 5, Some(latest_native_version())).await?;
-    crate::terminal_retention::validate_storage(transaction).await?;
-    validate_prepared_witnesses(transaction).await?;
-    crate::operation_store::validate_stored_operations(transaction)
-        .await
-        .map_err(|error| {
-            format!("invalid native operation storage; offline repair is required: {error}")
-        })
+    validate_schema(
+        transaction,
+        latest_goose_version(),
+        Some(latest_native_version()),
+    )
+    .await?;
+    validate_native_storage(transaction).await
 }
 
 /// The newest native migration version this binary applies.
@@ -445,6 +444,29 @@ pub(crate) fn latest_native_version() -> i64 {
         .last()
         .expect("nonempty native migrations")
         .version
+}
+
+/// The newest shared Go-schema migration this binary applies.
+pub(crate) fn latest_goose_version() -> i64 {
+    MIGRATIONS
+        .last()
+        .expect("nonempty Goose migrations")
+        .version
+}
+
+/// Rechecks persisted native data after schema validation without applying or
+/// changing migrations. Offline transitions call this under a read-only
+/// snapshot for dry runs and a `BEGIN IMMEDIATE` transaction when applying.
+pub(crate) async fn validate_native_storage(
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+) -> Result<(), String> {
+    crate::terminal_retention::validate_storage(transaction).await?;
+    validate_prepared_witnesses(transaction).await?;
+    crate::operation_store::validate_stored_operations(transaction)
+        .await
+        .map_err(|error| {
+            format!("invalid native operation storage; offline repair is required: {error}")
+        })
 }
 
 // Compare the actual schema against an independently constructed database at
