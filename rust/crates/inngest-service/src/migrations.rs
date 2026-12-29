@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 30] = [
+const NATIVE_MIGRATIONS: [Migration; 31] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -152,6 +152,10 @@ const NATIVE_MIGRATIONS: [Migration; 30] = [
         source: include_str!(
             "../native_migrations/000030_internal_batch_schedule_lookup_index.sql"
         ),
+    },
+    Migration {
+        version: 31,
+        source: include_str!("../native_migrations/000031_terminal_compact_v2_manifest.sql"),
     },
 ];
 
@@ -724,7 +728,7 @@ mod tests {
             native_before,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30,
+                24, 25, 26, 27, 28, 29, 30, 31,
             ]
         );
         assert_eq!(
@@ -1174,7 +1178,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30,
+                24, 25, 26, 27, 28, 29, 30, 31,
             ]
         );
         let existing: (String, String, String) = sqlx::query_as(
@@ -1276,7 +1280,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 30);
+        assert_eq!(version, 31);
         pool.close().await;
     }
 
@@ -1362,7 +1366,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 30);
+        assert_eq!(version, 31);
         for table in [
             "native_direct_event_deliveries",
             "native_direct_signal_receipts",
@@ -1901,7 +1905,7 @@ mod tests {
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30,
+                24, 25, 26, 27, 28, 29, 30, 31,
             ]
         );
         assert_eq!(
@@ -2199,7 +2203,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30,
+                24, 25, 26, 27, 28, 29, 30, 31,
             ]
         );
         let owner: (String, i64, String) = sqlx::query_as(

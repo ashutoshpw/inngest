@@ -18,7 +18,9 @@ pub(crate) async fn validate_storage(tx: &mut Transaction<'_, Sqlite>) -> Result
             OR (kind='status' AND target_rowid IS NULL AND typeof(target_id)='blob' AND length(target_id)=16)
             OR (kind IN ('run','event','finish') AND typeof(target_rowid)='integer' AND typeof(target_id)='blob' AND length(target_id)=16))
           UNION ALL SELECT 1 FROM native_terminal_invalid_associations x
-            JOIN native_terminal_anchors a ON a.run_id=x.run_id WHERE a.legacy_unknown=0 AND a.sealed=1
+            JOIN native_terminal_anchors a ON a.run_id=x.run_id
+            JOIN native_finalizations f ON f.run_id=x.run_id
+            WHERE a.legacy_unknown=0 AND a.sealed=1 AND json_extract(f.payload,'$.v')=1
           UNION ALL SELECT 1 FROM native_terminal_documents d
             JOIN native_terminal_anchors a ON a.run_id=d.run_id
             WHERE a.legacy_unknown=0 AND a.sealed=1 AND NOT EXISTS(
@@ -55,7 +57,9 @@ pub(crate) async fn validate_storage(tx: &mut Transaction<'_, Sqlite>) -> Result
                   AND o.payload IS json_extract(m.item,'$.disposition.scheduled.outbox.payload'))
           UNION ALL SELECT 1 FROM native_terminal_snapshots s
             JOIN native_terminal_anchors a ON a.run_id=s.run_id
-            WHERE a.legacy_unknown=0 AND a.sealed=1 AND s.kind='run' AND NOT EXISTS(
+            JOIN native_finalizations f ON f.run_id=s.run_id
+            WHERE a.legacy_unknown=0 AND a.sealed=1 AND json_extract(f.payload,'$.v')=1
+              AND s.kind='run' AND NOT EXISTS(
               SELECT 1 FROM native_terminal_links st JOIN native_run_status n ON n.run_id IS st.target_id
               JOIN native_terminal_links ev ON ev.receipt_run_id=s.run_id AND ev.kind='event' AND ev.target_id IS n.event_internal_id
               WHERE st.receipt_run_id=s.run_id AND st.kind='status' AND st.role=s.role
@@ -64,7 +68,9 @@ pub(crate) async fn validate_storage(tx: &mut Transaction<'_, Sqlite>) -> Result
                   SELECT json_extract(m.item,'$.generated_index') FROM native_terminal_matches m WHERE m.run_id=s.run_id AND m.role=s.role) END)
           UNION ALL SELECT 1 FROM native_terminal_invalid_snapshots s
             JOIN native_terminal_anchors a ON a.run_id=s.run_id
-            WHERE a.legacy_unknown=0 AND a.sealed=1 AND NOT (s.kind='run' AND EXISTS(
+            JOIN native_finalizations f ON f.run_id=s.run_id
+            WHERE a.legacy_unknown=0 AND a.sealed=1 AND json_extract(f.payload,'$.v')=1
+              AND NOT (s.kind='run' AND EXISTS(
               SELECT 1 FROM native_terminal_skipped d WHERE d.receipt_run_id=s.run_id AND d.role=s.role))
           UNION ALL SELECT 1 FROM native_terminal_links l WHERE kind='finish'
             AND (SELECT count(*) FROM function_finishes WHERE run_id IS l.target_id)<>1
@@ -94,6 +100,33 @@ pub(crate) async fn validate_storage(tx: &mut Transaction<'_, Sqlite>) -> Result
         return Err(
             "incomplete terminal retention storage; explicit offline repair is required".to_owned(),
         );
+    }
+    let has_v2: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='native_terminal_evidence_v2_invalid')",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| "could not inspect compact terminal evidence storage".to_owned())?;
+    if has_v2 != 0 {
+        let invalid_v2: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+               SELECT 1 FROM native_terminal_evidence_v2_invalid
+               UNION ALL SELECT 1 FROM native_terminal_evidence_v2 e WHERE NOT EXISTS(
+                 SELECT 1 FROM native_finalizations d JOIN native_terminal_anchors a
+                   ON a.run_id=d.run_id AND a.receipt_rowid=d.rowid
+                 WHERE d.run_id=e.run_id AND json_valid(d.payload)
+                   AND json_extract(d.payload,'$.v')=2 AND d.match_evidence IS NULL
+                   AND a.legacy_unknown=0 AND a.sealed=1))",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| "could not validate compact terminal evidence storage".to_owned())?;
+        if invalid_v2 != 0 {
+            return Err(
+                "incomplete compact terminal evidence storage; explicit offline repair is required"
+                    .to_owned(),
+            );
+        }
     }
     Ok(())
 }
@@ -126,10 +159,12 @@ pub(crate) async fn validate_receipt_storage(
               OR (l.kind IN ('run','event','finish')
                 AND typeof(l.target_rowid) = 'integer'
                 AND typeof(l.target_id) = 'blob' AND length(l.target_id) = 16))
-          UNION ALL SELECT 'link_binding' FROM native_terminal_invalid_associations
-            WHERE run_id = ?
-          UNION ALL SELECT 'snapshot_binding' FROM native_terminal_invalid_snapshots
-            WHERE run_id = ?
+          UNION ALL SELECT 'link_binding' FROM native_terminal_invalid_associations x
+            JOIN native_finalizations f ON f.run_id=x.run_id
+            WHERE x.run_id = ? AND json_extract(f.payload,'$.v')=1
+          UNION ALL SELECT 'snapshot_binding' FROM native_terminal_invalid_snapshots s
+            JOIN native_finalizations f ON f.run_id=s.run_id
+            WHERE s.run_id = ? AND json_extract(f.payload,'$.v')=1
           UNION ALL SELECT 'link_physical_row' FROM native_terminal_links l
             WHERE l.receipt_run_id = ? AND l.target_rowid IS NOT NULL
               AND NOT EXISTS(
@@ -189,6 +224,43 @@ pub(crate) async fn validate_receipt_storage(
         return Err(format!(
             "incomplete terminal receipt storage ({reason}); transaction must roll back"
         ));
+    }
+    let has_v2: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='native_terminal_evidence_v2_invalid')",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| format!("could not inspect compact terminal evidence storage: {error}"))?;
+    if has_v2 != 0 {
+        let invalid_v2: Option<String> = sqlx::query_scalar(
+            "SELECT reason FROM (
+               SELECT 'v2_manifest' reason FROM native_terminal_evidence_v2_invalid WHERE run_id=?
+               UNION ALL SELECT 'v2_orphan' FROM native_terminal_evidence_v2 e
+                 WHERE e.run_id=? AND NOT EXISTS(
+                   SELECT 1 FROM native_finalizations d WHERE d.run_id=e.run_id
+                     AND json_valid(d.payload) AND json_extract(d.payload,'$.v')=2
+                     AND d.match_evidence IS NULL)
+               UNION ALL SELECT 'v2_required' FROM native_finalizations d
+                 WHERE d.run_id=? AND json_valid(d.payload)
+                   AND json_extract(d.payload,'$.v')=2
+                   AND NOT EXISTS(SELECT 1 FROM native_terminal_evidence_v2 e WHERE e.run_id=d.run_id)
+               UNION ALL SELECT 'v1_v2_mixed' FROM native_finalizations d
+                 WHERE d.run_id=? AND d.match_evidence IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM native_terminal_evidence_v2 e WHERE e.run_id=d.run_id)
+             ) LIMIT 1",
+        )
+        .bind(run_id.as_slice())
+        .bind(run_id.as_slice())
+        .bind(run_id.as_slice())
+        .bind(run_id.as_slice())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| format!("could not validate compact terminal evidence: {error}"))?;
+        if let Some(reason) = invalid_v2 {
+            return Err(format!(
+                "incomplete terminal receipt storage ({reason}); transaction must roll back"
+            ));
+        }
     }
     Ok(())
 }
@@ -253,7 +325,7 @@ mod tests {
         (dir, pool)
     }
 
-    async fn batch_seal_db() -> (TempDir, SqlitePool) {
+    async fn v29_seal_db() -> (TempDir, SqlitePool) {
         let (dir, pool) = db(true, false, false).await;
         let mut c = pool.acquire().await.unwrap();
         for source in [
@@ -264,6 +336,23 @@ mod tests {
         ] {
             exec(&mut c, source).await;
         }
+        drop(c);
+        (dir, pool)
+    }
+
+    async fn batch_seal_db() -> (TempDir, SqlitePool) {
+        let (dir, pool) = v29_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        exec(
+            &mut c,
+            include_str!("../native_migrations/000030_internal_batch_schedule_lookup_index.sql"),
+        )
+        .await;
+        exec(
+            &mut c,
+            include_str!("../native_migrations/000031_terminal_compact_v2_manifest.sql"),
+        )
+        .await;
         drop(c);
         (dir, pool)
     }
@@ -547,6 +636,118 @@ mod tests {
         }
         json!({"v":1,"terminal_sha256":"1".repeat(64),"parent_run":run_snapshot(false),"parent_event":event_snapshot(false),"finish":{"rowid":1,"run_id":vec![1;16],"status":status,"completed_step_count":0,"created_at":"2030-01-01T00:00:00.000Z","output":output},"generated_events":if generated_event {vec![event_snapshot(true)]} else {vec![]},"matches":matches})
     }
+
+    async fn compact_v2_fixture(c: &mut SqliteConnection) -> Value {
+        compact_v2_fixture_with_projection(
+            c,
+            json!([{
+                "input_index": 0,
+                "kind": "finished",
+                "external_id": "generated",
+                "internal_id": "pinned"
+            }]),
+            json!([]),
+        )
+        .await
+    }
+
+    async fn compact_v2_fixture_with_projection(
+        c: &mut SqliteConnection,
+        lifecycle: Value,
+        deferred_events: Value,
+    ) -> Value {
+        exec(c,&format!("INSERT INTO events(rowid,internal_id,received_at,event_id,event_name,event_data,event_user,event_ts) VALUES(1,{EVENT},'received raw time','external','input','{{}}','null','event raw time');
+          INSERT INTO function_runs(rowid,run_id,run_started_at,function_id,function_version,event_id,workspace_id) VALUES(1,{RUN},'run raw time','parent',7,{EVENT},'w');
+          INSERT INTO native_run_status(rowid,run_id,function_id,event_internal_id,status) VALUES(1,{RUN},'parent',{EVENT},'queued');
+          INSERT INTO events(rowid,internal_id,received_at,event_id,event_name,event_data,event_user,event_ts) VALUES(2,{GENERATED},'generated received','generated','inngest/function.finished','{{}}','null','generated ts');")).await;
+        sqlx::query("INSERT INTO native_outbox(id,account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256) VALUES(1,'a','w','parent','schedule_run','source','witness',?)")
+            .bind("0".repeat(64))
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        let payload = json!({
+            "v": 2,
+            "source": {
+                "authority": {"kind":"schedule", "outbox_id":1},
+                "run_id": vec![1u8; 16],
+                "source_payload": "source",
+                "source_sha256": "5".repeat(64),
+                "schedule_sha256": "0".repeat(64)
+            },
+            "metadata_identifier":"{}",
+            "status":"Completed",
+            "completed_step_count":0,
+            "finished_at_ms":1893456000000i64,
+            "finished_at":"2030-01-01T00:00:00.000Z",
+            "output":{"representation":"Text","value":"raw text <>&"},
+            "error_json":null,
+            "finish_output":"raw text <>&",
+            "compact_projection": {
+                "v":2,
+                "status":"Completed",
+                "finished_at_ms":1893456000000i64,
+                "function_slug":"parent",
+                "parent_run_id":ulid::Ulid::from_bytes([1;16]).to_string(),
+                "input_events":[{"id":"external","name":"input","data":{},"ts":1,"user":null,"meta":null,"v":null}],
+                "output":{"representation":"Text","value":"raw text <>&"},
+                "error_json":null,
+                "lifecycle":lifecycle,
+                "deferred_events":deferred_events
+            }
+        });
+        sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
+            .bind(vec![1u8; 16])
+            .bind(payload.to_string())
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO function_finishes(rowid,run_id,status,output,completed_step_count,created_at) VALUES(1,?,'Completed','raw text <>&',0,'2030-01-01T00:00:00.000Z')")
+            .bind(vec![1u8;16])
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_run_status SET status='completed' WHERE run_id=?")
+            .bind(vec![1u8; 16])
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        exec(c,&format!("INSERT INTO native_terminal_links VALUES({RUN},'source','parent',1,NULL),({RUN},'status','parent',NULL,{RUN}),({RUN},'run','parent',1,{RUN}),({RUN},'event','parent',1,{EVENT}),({RUN},'finish','finish',1,{RUN}),({RUN},'event','generated:0',2,{GENERATED});")).await;
+        json!({
+            "v":2,
+            "terminal_sha256":"1".repeat(64),
+            "parent_run": {
+                "rowid":1,
+                "run_id":vec![1u8;16],
+                "event_id":vec![2u8;16],
+                "function_id":"parent",
+                "function_version":7,
+                "workspace_id":"w",
+                "row_sha256":"2".repeat(64)
+            },
+            "parent_event": {
+                "rowid":1,
+                "internal_id":vec![2u8;16],
+                "event_id":"external",
+                "row_sha256":"3".repeat(64)
+            },
+            "finish": {
+                "rowid":1,
+                "run_id":vec![1u8;16],
+                "status":"Completed",
+                "completed_step_count":0,
+                "created_at":"2030-01-01T00:00:00.000Z",
+                "output_sha256":"4".repeat(64)
+            },
+            "generated_events":[{
+                "generated_index":0,
+                "rowid":2,
+                "internal_id":vec![4u8;16],
+                "external_id":"generated",
+                "event_sha256":"5".repeat(64)
+            }],
+            "matches":[]
+        })
+    }
     async fn seal(
         c: &mut SqliteConnection,
         e: &Value,
@@ -570,7 +771,18 @@ mod tests {
             "native_terminal_links",
             "native_terminal_inventory",
             "native_terminal_skipped",
+            "native_terminal_evidence_v2",
         ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?",
+            )
+            .bind(table)
+            .fetch_one(&mut *c)
+            .await
+            .unwrap();
+            if exists == 0 {
+                continue;
+            }
             let names: Vec<String> =
                 sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
                     .bind(table)
@@ -610,6 +822,305 @@ mod tests {
         assert_eq!(bytes(c).await, before, "{sql}");
         exec(c, "BEGIN IMMEDIATE; COMMIT;").await;
         assert_eq!(bytes(c).await, before, "after commit {sql}");
+    }
+
+    async fn insert_v2(c: &mut SqliteConnection, evidence: &Value) -> Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO native_terminal_evidence_v2(run_id,evidence) VALUES(?,?)")
+            .bind(vec![1u8; 16])
+            .bind(evidence.to_string())
+            .execute(c)
+            .await
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn v31_preserves_sealed_v1_bytes_and_rejects_a_mixed_sidecar() {
+        let (_dir, pool) = v29_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        let evidence = fixture(&mut c, false).await;
+        seal(&mut c, &evidence).await.unwrap();
+        let before: (String, String, i64) = sqlx::query_as(
+            "SELECT f.payload,f.match_evidence,a.sealed
+             FROM native_finalizations f JOIN native_terminal_anchors a ON a.run_id=f.run_id
+             WHERE f.run_id=?",
+        )
+        .bind(vec![1u8; 16])
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+        assert_eq!(before.2, 1);
+
+        exec(
+            &mut c,
+            include_str!("../native_migrations/000030_internal_batch_schedule_lookup_index.sql"),
+        )
+        .await;
+        exec(
+            &mut c,
+            include_str!("../native_migrations/000031_terminal_compact_v2_manifest.sql"),
+        )
+        .await;
+        let after: (String, String, i64) = sqlx::query_as(
+            "SELECT f.payload,f.match_evidence,a.sealed
+             FROM native_finalizations f JOIN native_terminal_anchors a ON a.run_id=f.run_id
+             WHERE f.run_id=?",
+        )
+        .bind(vec![1u8; 16])
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+        assert_eq!(
+            after, before,
+            "forward migration must preserve exact V1 bytes"
+        );
+        assert!(
+            insert_v2(&mut c, &json!({"v":2,"matches":[]}))
+                .await
+                .is_err(),
+            "V1 and V2 evidence must not coexist"
+        );
+        let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        super::validate_storage(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_v2_empty_manifest_seals_atomically_and_stays_separate_from_v1() {
+        let (_dir, pool) = batch_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        let evidence = compact_v2_fixture(&mut c).await;
+
+        // Force the AFTER INSERT anchor seal to fail. The sidecar insertion
+        // and anchor transition must roll back as one SQLite statement.
+        exec(
+            &mut c,
+            "CREATE TRIGGER test_reject_v2_anchor BEFORE UPDATE ON native_terminal_anchors
+             BEGIN SELECT RAISE(ABORT,'forced v2 anchor rollback'); END;",
+        )
+        .await;
+        let before = bytes(&mut c).await;
+        let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let error =
+            sqlx::query("INSERT INTO native_terminal_evidence_v2(run_id,evidence) VALUES(?,?)")
+                .bind(vec![1u8; 16])
+                .bind(evidence.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("forced v2 anchor rollback"));
+        assert_eq!(
+            bytes(&mut tx).await,
+            before,
+            "failed anchor seal left a sidecar"
+        );
+        tx.rollback().await.unwrap();
+        exec(&mut c, "DROP TRIGGER test_reject_v2_anchor").await;
+
+        insert_v2(&mut c, &evidence).await.unwrap();
+
+        let (sealed, match_evidence, evidence_bytes): (i64, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT a.sealed,f.match_evidence,e.evidence
+                 FROM native_terminal_anchors a
+                 JOIN native_finalizations f ON f.run_id=a.run_id
+                 JOIN native_terminal_evidence_v2 e ON e.run_id=a.run_id
+                 WHERE a.run_id=?",
+            )
+            .bind(vec![1u8; 16])
+            .fetch_one(&mut *c)
+            .await
+            .unwrap();
+        assert_eq!(sealed, 1);
+        assert_eq!(
+            match_evidence, None,
+            "V2 must not rewrite V1 evidence bytes"
+        );
+        assert_eq!(evidence_bytes, evidence.to_string());
+
+        let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        super::validate_receipt_storage(&mut tx, &[1; 16])
+            .await
+            .unwrap();
+        super::validate_storage(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        for (sql, diagnostic) in [
+            (
+                "UPDATE native_finalizations SET payload='{}' WHERE run_id=x'01010101010101010101010101010101'",
+                "receipt identity",
+            ),
+            (
+                "UPDATE native_finalizations SET match_evidence='{}' WHERE run_id=x'01010101010101010101010101010101'",
+                "receipt identity",
+            ),
+            (
+                "UPDATE native_terminal_evidence_v2 SET evidence='{}' WHERE run_id=x'01010101010101010101010101010101'",
+                "compact terminal evidence is immutable",
+            ),
+            (
+                "DELETE FROM native_terminal_evidence_v2 WHERE run_id=x'01010101010101010101010101010101'",
+                "compact terminal evidence is retained",
+            ),
+        ] {
+            denied(&mut c, sql, diagnostic).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_v2_rejects_nonempty_or_mismatched_manifest_without_partial_anchor() {
+        let (_dir, pool) = batch_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        let base = compact_v2_fixture(&mut c).await;
+
+        let mut cases = Vec::new();
+        let mut nonempty = base.clone();
+        nonempty["matches"] = json!([{"generated_index":0,"function_id":"child"}]);
+        cases.push(nonempty);
+        let mut wrong_index = base.clone();
+        wrong_index["generated_events"][0]["generated_index"] = json!(1);
+        cases.push(wrong_index);
+        let mut wrong_row = base.clone();
+        wrong_row["generated_events"][0]["rowid"] = json!(99);
+        cases.push(wrong_row);
+        let mut wrong_internal = base.clone();
+        wrong_internal["generated_events"][0]["internal_id"] = json!(vec![9; 16]);
+        cases.push(wrong_internal);
+        let mut wrong_external = base.clone();
+        wrong_external["generated_events"][0]["external_id"] = json!("other");
+        cases.push(wrong_external);
+        let mut wrong_parent = base.clone();
+        wrong_parent["parent_run"]["function_id"] = json!("wrong-function");
+        cases.push(wrong_parent);
+
+        for evidence in cases {
+            let before = bytes(&mut c).await;
+            let error = insert_v2(&mut c, &evidence).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid compact terminal evidence"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(bytes(&mut c).await, before);
+            let (sealed, sidecars): (i64, i64) = sqlx::query_as(
+                "SELECT a.sealed,(SELECT count(*) FROM native_terminal_evidence_v2 e WHERE e.run_id=a.run_id)
+                 FROM native_terminal_anchors a WHERE a.run_id=?",
+            )
+            .bind(vec![1u8; 16])
+            .fetch_one(&mut *c)
+            .await
+            .unwrap();
+            assert_eq!((sealed, sidecars), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_v2_rejects_projection_and_evidence_over_bounds() {
+        let lifecycle_one = json!([{
+            "input_index": 0,
+            "kind": "finished",
+            "external_id": "generated",
+            "internal_id": "pinned"
+        }]);
+        let lifecycle_many = json!(vec![
+            json!({
+                "input_index": 0,
+                "kind": "finished",
+                "external_id": "generated",
+                "internal_id": "pinned"
+            });
+            2001
+        ]);
+        for (lifecycle, deferred_events) in [
+            (lifecycle_many, json!([])),
+            (lifecycle_one, json!(vec![json!({}); 21])),
+        ] {
+            let (_dir, pool) = batch_seal_db().await;
+            let mut c = pool.acquire().await.unwrap();
+            let evidence =
+                compact_v2_fixture_with_projection(&mut c, lifecycle, deferred_events).await;
+            let error = insert_v2(&mut c, &evidence).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid compact terminal evidence manifest"),
+                "projection bound was not the rejecting invariant: {error}"
+            );
+            let sidecars: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM native_terminal_evidence_v2 WHERE run_id=?",
+            )
+            .bind(vec![1u8; 16])
+            .fetch_one(&mut *c)
+            .await
+            .unwrap();
+            assert_eq!(sidecars, 0);
+        }
+
+        let (_dir, pool) = batch_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        let mut oversized = compact_v2_fixture(&mut c).await;
+        oversized["padding"] = json!("x".repeat(4_194_305));
+        let error = insert_v2(&mut c, &oversized).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid compact terminal evidence manifest"),
+            "evidence byte bound was not the rejecting invariant: {error}"
+        );
+        let sidecars: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(vec![1u8; 16])
+                .fetch_one(&mut *c)
+                .await
+                .unwrap();
+        assert_eq!(sidecars, 0);
+    }
+
+    #[tokio::test]
+    async fn compact_v2_anchor_cannot_bypass_v1_seal_or_mix_evidence_formats() {
+        let (_dir, pool) = batch_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        let v2 = compact_v2_fixture(&mut c).await;
+        let v1 = json!({
+            "v":1,
+            "terminal_sha256":"1".repeat(64),
+            "parent_run":run_snapshot(false),
+            "parent_event":event_snapshot(false),
+            "finish":{"rowid":1,"run_id":vec![1;16],"status":"Completed","completed_step_count":0,"created_at":"2030-01-01T00:00:00.000Z","output":"raw text <>&"},
+            "generated_events":[],
+            "matches":[]
+        });
+        let error = seal(&mut c, &v1).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mismatched terminal retention seal")
+        );
+        let sealed: i64 =
+            sqlx::query_scalar("SELECT sealed FROM native_terminal_anchors WHERE run_id=?")
+                .bind(vec![1u8; 16])
+                .fetch_one(&mut *c)
+                .await
+                .unwrap();
+        assert_eq!(sealed, 0, "V1 trigger must reject a v2 terminal payload");
+
+        // Restore the valid V2 payload and use its sidecar. V1 evidence stays
+        // NULL, so the two seal paths cannot be combined.
+        insert_v2(&mut c, &v2).await.unwrap();
+        assert!(
+            seal(&mut c, &v1).await.is_err(),
+            "sealed V2 accepted V1 evidence"
+        );
+        let (sealed, match_evidence): (i64, Option<String>) = sqlx::query_as(
+            "SELECT a.sealed,f.match_evidence FROM native_terminal_anchors a
+             JOIN native_finalizations f ON f.run_id=a.run_id WHERE a.run_id=?",
+        )
+        .bind(vec![1u8; 16])
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+        assert_eq!(sealed, 1);
+        assert_eq!(match_evidence, None);
     }
 
     #[tokio::test]
