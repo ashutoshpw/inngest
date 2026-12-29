@@ -2566,6 +2566,51 @@ mod tests {
     };
     use serde_json::{Value, json};
     use sqlx::sqlite::SqlitePoolOptions;
+    use std::collections::VecDeque;
+
+    struct FixedVersionedClock(VecDeque<i64>);
+
+    impl FixedVersionedClock {
+        fn new(times: impl IntoIterator<Item = i64>) -> Self {
+            Self(times.into_iter().collect())
+        }
+    }
+
+    impl crate::schedule_dispatch::VersionedPreparationClock for FixedVersionedClock {
+        async fn sampled_valkey_time_ms(
+            &mut self,
+        ) -> Result<i64, crate::schedule_dispatch::PrepareError> {
+            Ok(self.0.pop_front().expect("test clock sample"))
+        }
+    }
+
+    async fn claim_versioned_public_source(
+        source_payload: &str,
+    ) -> (sqlx::SqlitePool, crate::schedule_store::Claim) {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        let source = ScheduleSourceV1::from_bytes(source_payload.as_bytes()).unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+             VALUES(?,?,?,'schedule_run',?)",
+        )
+        .bind(&source.identity.account_id)
+        .bind(&source.identity.env_id)
+        .bind(format!("schedule:{}", source.identity.run_id))
+        .bind(source_payload)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let claim = crate::schedule_store::claim_next(&pool, 1_900_000_000_000)
+            .await
+            .unwrap()
+            .expect("public schedule row should be claimable");
+        (pool, claim)
+    }
 
     fn terminal(output: &str) -> (TerminalPayload, TerminalPayloadView) {
         let fixture: Value = serde_json::from_str(include_str!(
@@ -4932,6 +4977,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inactive_versioned_outbox_preparation_v2_index_256_retries_stored_bytes() {
+        const CLAIM_TIME_MS: i64 = 1_900_000_000_000;
+        let (pool, terminal, _child_run_id) = seed_v32_internal_child_fixture().await;
+        set_v32_parent_direct_owner(&pool, &terminal).await;
+        let payload: String = sqlx::query_scalar("SELECT payload FROM native_outbox WHERE id=2")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let source: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(source["v"], 2);
+        assert_eq!(source["provenance"]["generated_index"], 256);
+
+        sqlx::query("DROP TRIGGER native_outbox_prepared_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE native_outbox SET prepared_payload=NULL,prepared_sha256=NULL WHERE id=2",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let claim = crate::schedule_store::claim_next(&pool, CLAIM_TIME_MS)
+            .await
+            .unwrap()
+            .expect("versioned child should be claimable");
+        assert_eq!(claim.id, 2);
+        let mut first_clock = FixedVersionedClock::new([
+            claim.deadline_ms - 3,
+            claim.deadline_ms - 2,
+            claim.deadline_ms - 1,
+        ]);
+        let first = match crate::schedule_dispatch::prepare_claim_versioned(
+            &pool,
+            claim.clone(),
+            &mut first_clock,
+        )
+        .await
+        .unwrap()
+        {
+            crate::schedule_dispatch::VersionedPrepareResult::Ready(ready) => ready,
+            _ => panic!("expected a persisted versioned witness"),
+        };
+        assert!(first.inserted());
+        let stored_bytes: String =
+            sqlx::query_scalar("SELECT prepared_payload FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(first.witness().as_bytes(), stored_bytes.as_bytes());
+
+        let retry_claim = crate::schedule_store::claim_next(&pool, claim.deadline_ms)
+            .await
+            .unwrap()
+            .expect("expired prepared claim should be reclaimable");
+        assert_eq!(retry_claim.id, 2);
+        let mut retry_clock = FixedVersionedClock::new([retry_claim.deadline_ms - 1]);
+        let retry = match crate::schedule_dispatch::prepare_claim_versioned(
+            &pool,
+            retry_claim,
+            &mut retry_clock,
+        )
+        .await
+        .unwrap()
+        {
+            crate::schedule_dispatch::VersionedPrepareResult::Ready(ready) => ready,
+            _ => panic!("stored witness should remain ready on retry"),
+        };
+        assert!(!retry.inserted());
+        assert_eq!(retry.witness().as_bytes(), stored_bytes.as_bytes());
+        assert_eq!(retry.witness().source_digest(), sha256(payload.as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn inactive_versioned_outbox_preparation_lost_claim_returns_no_witness() {
+        const CLAIM_TIME_MS: i64 = 1_900_000_000_000;
+        let (pool, terminal, _child_run_id) = seed_v32_internal_child_fixture().await;
+        set_v32_parent_direct_owner(&pool, &terminal).await;
+        sqlx::query("DROP TRIGGER native_outbox_prepared_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE native_outbox SET prepared_payload=NULL,prepared_sha256=NULL WHERE id=2",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let claim = crate::schedule_store::claim_next(&pool, CLAIM_TIME_MS)
+            .await
+            .unwrap()
+            .expect("versioned child should be claimable");
+        assert_eq!(claim.id, 2);
+        let mut clock = FixedVersionedClock::new([claim.deadline_ms - 1, claim.deadline_ms + 1]);
+        assert!(matches!(
+            crate::schedule_dispatch::prepare_claim_versioned(&pool, claim, &mut clock)
+                .await
+                .unwrap(),
+            crate::schedule_dispatch::VersionedPrepareResult::LostClaim
+        ));
+        let prepared: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(prepared, (None, None));
+    }
+
+    #[tokio::test]
+    async fn inactive_versioned_outbox_preparation_rejects_source_and_tenant_mismatch() {
+        let (source, _, _, _, _) = v31_source_fixture(V31FixtureMutation::None, 1);
+        let source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+
+        let (pool, mut claim) = claim_versioned_public_source(&source_payload).await;
+        let mut changed_source =
+            ScheduleSourceV1::from_bytes(claim.source_payload.as_bytes()).unwrap();
+        changed_source.identity.run_id = Ulid::from_parts(1_700_000_000_000, 991).to_string();
+        claim.source_payload = String::from_utf8(changed_source.to_bytes().unwrap()).unwrap();
+        let mut source_clock = FixedVersionedClock::new([claim.deadline_ms - 1]);
+        assert!(matches!(
+            crate::schedule_dispatch::prepare_claim_versioned(&pool, claim, &mut source_clock)
+                .await,
+            Err(crate::schedule_dispatch::PrepareError::Invariant)
+        ));
+        let halted: Option<String> = sqlx::query_scalar("SELECT recovery_halt FROM native_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(halted.as_deref(), Some("schedule_source_binding_mismatch"));
+
+        let (pool, mut claim) = claim_versioned_public_source(&source_payload).await;
+        claim.account_id = "wrong-account".to_owned();
+        claim.workspace_id = "wrong-workspace".to_owned();
+        let mut tenant_clock = FixedVersionedClock::new([claim.deadline_ms - 1]);
+        assert!(matches!(
+            crate::schedule_dispatch::prepare_claim_versioned(&pool, claim, &mut tenant_clock)
+                .await,
+            Err(crate::schedule_dispatch::PrepareError::Invariant)
+        ));
+        let halted: Option<String> = sqlx::query_scalar("SELECT recovery_halt FROM native_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(halted.as_deref(), Some("schedule_source_binding_mismatch"));
+    }
+
+    #[tokio::test]
     async fn inactive_versioned_lookup_rejects_v2_child_rowid_tampering() {
         let (pool, terminal, child_run_id) =
             seed_v32_internal_child_fixture_with_provenance_rowid_tampering(true).await;
@@ -4970,6 +5162,25 @@ mod tests {
                 .await
                 .is_err(),
             "the compact commitment must match the current physical event row"
+        );
+        let claim = crate::schedule_store::claim_next(&pool, 1_900_000_000_000)
+            .await
+            .unwrap()
+            .expect("tampered versioned child should still be claimed for inspection");
+        assert_eq!(claim.id, 2);
+        let mut halt_clock = FixedVersionedClock::new([claim.deadline_ms - 1]);
+        assert!(matches!(
+            crate::schedule_dispatch::prepare_claim_versioned(&pool, claim, &mut halt_clock).await,
+            Err(crate::schedule_dispatch::PrepareError::Invariant)
+        ));
+        let recovery_halt: Option<String> =
+            sqlx::query_scalar("SELECT recovery_halt FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            recovery_halt.as_deref(),
+            Some("versioned_internal_source_evidence_mismatch")
         );
     }
 
@@ -5507,6 +5718,41 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+
+        assert!(source.members.iter().any(|member| matches!(
+            member.provenance.as_ref(),
+            Some(TerminalProvenanceWire::V1(_))
+        )));
+        assert!(source.members.iter().any(|member| matches!(
+            member.provenance.as_ref(),
+            Some(TerminalProvenanceWire::V2(_))
+        )));
+        let claim = crate::schedule_store::claim_next(&pool, 1_900_000_000_000)
+            .await
+            .unwrap()
+            .expect("mixed V4 child should be claimable");
+        assert_eq!(claim.id, outbox.id);
+        let stored_bytes = claim
+            .prepared
+            .as_ref()
+            .expect("fixture has a persisted versioned witness")
+            .payload()
+            .as_bytes()
+            .to_vec();
+        let mut confirm_clock = FixedVersionedClock::new([claim.deadline_ms - 1]);
+        let prepared = match crate::schedule_dispatch::prepare_claim_versioned(
+            &pool,
+            claim,
+            &mut confirm_clock,
+        )
+        .await
+        .unwrap()
+        {
+            crate::schedule_dispatch::VersionedPrepareResult::Ready(ready) => ready,
+            _ => panic!("mixed V4 stored witness should be ready"),
+        };
+        assert!(!prepared.inserted());
+        assert_eq!(prepared.witness().as_bytes(), stored_bytes.as_slice());
 
         assert!(
             ScheduleSource::from_bytes(source_payload.as_bytes()).is_err(),

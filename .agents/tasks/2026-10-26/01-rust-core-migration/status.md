@@ -1416,3 +1416,24 @@ step capacity, and stale reservations. The protocol is enabled only by test
 helpers; production admission does not select it. The direct-admission priority
 race remains unresolved, and a mixed-worker rollout fence is required before
 any production activation.
+
+## 2026-12-29: inactive versioned outbox preparation
+
+Added an opt-in version-aware outbox preparer that persists and revalidates the
+stored witness, checks canonical source and tenant bindings, validates V2
+internal-source evidence, and returns no witness after a lost claim. The active
+legacy dispatcher and writer remain unchanged. Unit coverage includes generated
+index 256 retrying the exact stored witness bytes, claim loss, source and tenant
+mismatch, and mixed V1/V2 V4 sibling replay. Versioned end-to-end replay remains
+pending.
+
+Validation uses the exact staged candidate exported from an alternate Git index
+rooted at `HEAD`; `git diff --cached --check` and
+`cargo +1.94.0 fmt --all -- --check` pass. From that export's `rust/` directory,
+`cargo +1.94.0 test --locked --offline -p inngest-service --lib
+inactive_versioned_outbox_preparation -- --test-threads=1` passes 3/3, and
+`cargo +1.94.0 test --locked --offline -p inngest-service --lib
+inactive_versioned_lookup_replays -- --test-threads=1` passes 3/3. These tests
+exercise `schedule_dispatch::prepare_claim_versioned`. Both commands use
+`NATIVE_SCHEDULE_VALKEY=/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server`
+and `flock /tmp/inngest-rust-core-01-cargo.lock`.
