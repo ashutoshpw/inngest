@@ -128,6 +128,31 @@ fn compact_case(fixture: &OracleFixture, case: &OracleCase) -> CompactProjection
     .unwrap()
 }
 
+#[test]
+fn compact_projection_rejects_an_unproduced_deferred_event_version() {
+    let fixture = fixture();
+    let mut projection = compact_case(&fixture, &fixture.cases[0]);
+    let deferred = projection
+        .deferred_events
+        .first_mut()
+        .expect("the finalize fixture includes a deferred event");
+    let event: Value = serde_json::from_str(&deferred.delivery_event_json).unwrap();
+    let event_json = format!(
+        "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{},\"v\":\"fabricated\"}}",
+        serde_json::to_string(event["id"].as_str().unwrap()).unwrap(),
+        serde_json::to_string(event["name"].as_str().unwrap()).unwrap(),
+        go_json(&event["data"]).unwrap(),
+        event["ts"].as_i64().unwrap(),
+    );
+    deferred.publication_json = format!(
+        "{{\"internal_id\":{},\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{event_json}}}",
+        serde_json::to_string(&deferred.internal_id).unwrap(),
+    );
+    deferred.delivery_event_json = event_json;
+
+    assert!(projection.as_bytes().is_err());
+}
+
 fn compact_deferred_events(
     fixture: &OracleFixture,
     case: &OracleCase,

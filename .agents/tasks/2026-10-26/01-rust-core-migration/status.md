@@ -11,7 +11,7 @@
 
 - **Inactive V2 child verification, 2026-12-29.** Terminal replay now verifies a durable internal child source, its witness status, run/outbox associations, and child links; generated index 256 is covered, while deferred index 32 remains pending. The strengthened test exercises a due batch through `fire_due` with no currently registered function, confirms no run is scheduled and the batch and items are consumed, then confirms the terminal receipt still replays. The inactive version-aware reader now also covers a mixed V1/V2 V4 sibling replay and tampered primary binding below; SQL activation and the production writer remain pending.
 
-- **Inactive compact terminal V32 provenance compatibility, 2026-12-29.** Added an opt-in version-aware provenance codec for the existing V2 single and V4 batch source envelopes, plus read-only versioned schedule and prepared-witness adapters. The legacy dispatch parser and writer remain unchanged, and no service path selects the adapter, so V32 rows remain inactive. Projection coverage now proves generated index 256 from a real compact projection; the earlier 2019 case exercised codec addressing only. Remaining V32 work is service and SQL activation. Validation used an isolated alternate-index export rooted at `HEAD`: `cargo +1.94.0 fmt --all -- --check` passed, `schedule` passed 23/23, and `terminal_codec` passed 26/26 with `NATIVE_SCHEDULE_VALKEY` set and the shared Cargo lock. `git diff --cached --check` passed.
+- **Inactive compact terminal V32 provenance compatibility, 2026-12-29.** Added an opt-in version-aware provenance codec for the existing V2 single and V4 batch source envelopes, plus read-only versioned schedule and prepared-witness adapters. The legacy dispatch parser and writer remain unchanged, and no service path selects the adapter, so V32 rows remain inactive. Projection coverage proves generated index 256 from a real compact projection. The V32 SQL seal and generated-event shape checks are now integrated as an unregistered migration draft; V31 remains the latest registered migration. Remaining work is writer/reader activation and proving replay does not rematch registrations. Validation for the integrated SQL and producer changes is recorded in the final V32 entry below.
 
 - **Read-only compact terminal cursor, 2026-12-29.** `CompactProjectionV2::generated_cursor` streams the validated lifecycle-then-deferred sequence in order, materializing at most one generated event per pull and reusing the reflected input-event array. Terminal binding preserves the exact stored event JSON bytes for single internal V2 receipts; coverage includes compact and mixed-version receipts, mismatched source bindings, and exact V2 output bytes. This changes projection reads only; V32 service/SQL activation and production writes remain disabled.
 
@@ -1361,3 +1361,32 @@ public/generated members in append order. Coverage includes generated index
 item when an older batch starts on size overflow. The legacy V1 entry point
 and timeout scheduler still use V1. The versioned helper is opt-in and unused
 in production; versioned batch scheduling remains pending.
+
+## 2026-12-29: inactive compact terminal V32 provenance, metadata, and batch proofs
+
+Integrated the approved V32 SQL seal and generated-event shape validation. The
+seal binds each generated lifecycle/deferred event to its exact event row and
+rejects an unproduced event version. Single and V4 scheduled-child checks bind
+the current generated member to its event JSON and V2 provenance. Batch checks
+cover the primary schedule event, unique primary and sibling IDs, mixed V1/V2
+sibling provenance, and per-member generated indexes. Started-and-held receipts
+require a distinct prior scheduled batch and run; held batch metadata must match
+the generated event's `id`, `name`, `data`, `ts`, optional resolved
+`meta.sessions`, and the producer-added empty `user`, with no fabricated `v`.
+Producer regressions confirm lifecycle/deferred event version is not inherited
+from input events and only resolved deferred sessions are emitted.
+
+V32 remains inactive: the SQL file is still an unregistered migration draft,
+the legacy dispatch parser/writer and production source loader are unchanged,
+and V31 remains the latest registered/applied migration. Validation used an
+isolated alternate-index export rooted at `HEAD`.
+`cargo +1.94.0 fmt --all -- --check` passed. Cargo tests ran from `rust/` with `--locked --offline`,
+`NATIVE_SCHEDULE_VALKEY=/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server`,
+and `flock /tmp/inngest-rust-core-01-cargo.lock`:
+
+- `cargo +1.94.0 test --locked --offline -p inngest-service --lib compact_terminal -- --test-threads=1`: 52/52, including the deferred-event producer check.
+- `cargo +1.94.0 test --locked --offline -p inngest-service --lib migrations::tests -- --test-threads=1`: 17/17.
+- `cargo +1.94.0 test --locked --offline -p native-step-state --test compact_projection compact_projection_rejects_an_unproduced_deferred_event_version -- --test-threads=1`: 1/1.
+- `cargo +1.94.0 test --locked --offline -p native-step-state --test terminal_codec generated_lifecycle_events_omit_the_input_event_version -- --test-threads=1`: 1/1.
+
+The isolated index passed `git diff --cached --check`.

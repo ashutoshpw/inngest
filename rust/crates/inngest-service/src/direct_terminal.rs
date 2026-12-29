@@ -1559,8 +1559,9 @@ mod tests {
         pause_store::PauseKeys,
         queue_item::hash_id,
         queue_store::{QueueKeys, QueueStore},
-        run_state::{RunStateKeys, RunStateStore},
+        run_state::{DeferStatus, DeferredRun, RunStateKeys, RunStateStore},
         schedule::{PreparedScheduleV1, ScheduleSource, prepare_source},
+        terminal::ProjectionEventV1,
     };
     use serde_json::json;
 
@@ -1591,6 +1592,83 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn compact_terminal_deferred_event_producer_omits_version_and_only_maps_resolved_sessions() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../native-step-state/tests/fixtures/terminal-v1/binding.json"
+        ))
+        .unwrap();
+        let source = ScheduleSource::from_bytes(
+            fixture["source"]["source_payload"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        for (meta, has_sessions) in [
+            (None, false),
+            (
+                Some(br#"{"sessions":{"account":"authentic-session"}}"#.to_vec()),
+                true,
+            ),
+        ] {
+            let hashed_id = "fixture-defer".to_owned();
+            let deferred = DeferredRun {
+                fn_slug: "handler".into(),
+                hashed_id: hashed_id.clone(),
+                schedule_status: DeferStatus::AfterRun,
+                input: Some(br#"{"order_id":"order-42"}"#.to_vec()),
+                meta,
+            };
+            let generated = build_deferred_events(
+                &source,
+                &BTreeMap::from([(hashed_id, deferred)]),
+                1_700_000_001_000,
+                0,
+            );
+            assert_eq!(generated.len(), 1);
+
+            let event: serde_json::Value =
+                serde_json::from_str(&generated[0].delivery_event_json).unwrap();
+            let mut expected_event_fields =
+                std::collections::BTreeSet::from(["data", "id", "name", "ts"]);
+            if has_sessions {
+                expected_event_fields.insert("meta");
+            }
+            let event_fields = event
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(event_fields, expected_event_fields);
+            assert!(event.get("v").is_none());
+
+            let projection =
+                ProjectionEventV1::from_json(&generated[0].delivery_event_json).unwrap();
+            let mapped: serde_json::Value =
+                serde_json::from_str(&projection.map_json().unwrap()).unwrap();
+            let mut expected_map_fields =
+                std::collections::BTreeSet::from(["data", "id", "name", "ts", "user"]);
+            if has_sessions {
+                expected_map_fields.insert("meta");
+                assert_eq!(
+                    mapped["meta"]["sessions"],
+                    serde_json::json!({"account": "authentic-session"})
+                );
+            }
+            let mapped_fields = mapped
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(mapped_fields, expected_map_fields);
+            assert!(mapped.get("v").is_none());
+        }
     }
 
     #[tokio::test]

@@ -1618,6 +1618,11 @@ fn generated_event_map(
     generated: &TerminalGeneratedEventView,
 ) -> Result<Value, crate::operation_store::StoreError> {
     let invalid = || crate::operation_store::StoreError::InvalidSnapshot;
+    let delivery: Value =
+        serde_json::from_str(&generated.delivery_event_json).map_err(|_| invalid())?;
+    if delivery.get("v").is_some() {
+        return Err(invalid());
+    }
     let projection =
         native_step_state::terminal::ProjectionEventV1::from_json(&generated.delivery_event_json)
             .map_err(|_| invalid())?;
@@ -2414,6 +2419,9 @@ fn validate_event_row(
     let delivery_object = delivery_json
         .as_object_mut()
         .ok_or(CompactEvidenceError::Invalid)?;
+    if delivery_object.contains_key("v") {
+        return Err(CompactEvidenceError::Invalid);
+    }
     if delivery_object.get("user").is_some_and(|user| {
         !user.is_null() && !user.as_object().is_some_and(serde_json::Map::is_empty)
     }) {

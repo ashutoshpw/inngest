@@ -234,6 +234,25 @@ fn actual_go_finalize_reflection_publication_receiver_and_sql_literals() {
         );
     }
 }
+
+#[test]
+fn generated_lifecycle_events_omit_the_input_event_version() {
+    let mut projection_input = input(&literals()[0]);
+    projection_input.event.v = "input-version".into();
+
+    let generated = project(&projection_input).unwrap().generated_events;
+    assert_eq!(generated.len(), 1);
+    let event: Value = serde_json::from_str(&generated[0].delivery_event_json).unwrap();
+    let fields = event
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(fields, ["data", "id", "name", "ts"]);
+    assert!(event.get("v").is_none());
+}
+
 #[test]
 fn independent_canonical_payload_vectors_reload_and_bind_data() {
     let binding = binding();

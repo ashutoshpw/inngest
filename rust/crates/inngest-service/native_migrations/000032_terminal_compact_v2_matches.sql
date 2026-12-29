@@ -94,6 +94,14 @@ WHERE json_extract(CASE WHEN json_valid(d.payload) THEN d.payload ELSE '{}' END,
    OR coalesce(json_array_length(CASE WHEN json_valid(d.payload) THEN d.payload ELSE '{}' END,'$.compact_projection.deferred_events'),0)>20
    OR json_array_length(CASE WHEN json_valid(d.payload) THEN d.payload ELSE '{}' END,'$.compact_projection.lifecycle')+
       coalesce(json_array_length(CASE WHEN json_valid(d.payload) THEN d.payload ELSE '{}' END,'$.compact_projection.deferred_events'),0)>2020
+   OR EXISTS(SELECT 1 FROM json_each(
+        CASE WHEN json_valid(d.payload) THEN d.payload ELSE '{}' END,
+        '$.compact_projection.deferred_events') de
+      WHERE json_type(de.value,'$.delivery_event_json') IS 'text'
+        AND json_type(CASE
+          WHEN json_valid(json_extract(de.value,'$.delivery_event_json'))
+            THEN json_extract(de.value,'$.delivery_event_json')
+          ELSE '{}' END,'$.v') IS NOT NULL)
    OR NOT json_valid(e.evidence)
    OR length(CAST(e.evidence AS BLOB))>4194304
    OR json_type(CASE WHEN json_valid(e.evidence) THEN e.evidence ELSE '{}' END) IS NOT 'object'
@@ -635,8 +643,19 @@ BEGIN
    FROM parent
  ), generated AS (
    SELECT g.generated_index, g.external_id, g.internal_id,
-          json_extract(NEW.evidence,'$.generated_events['||g.generated_index||'].rowid') AS rowid
-   FROM native_terminal_v2_expected_generated g WHERE g.run_id=NEW.run_id
+          json_extract(NEW.evidence,'$.generated_events['||g.generated_index||'].rowid') AS rowid,
+          CASE WHEN g.generated_index<coalesce(
+              json_array_length(p.payload,'$.compact_projection.lifecycle'),0)
+            THEN '{"id":'||json_quote(g.external_id)||',"name":'||json_quote(ev.event_name)||
+              ',"data":'||ev.event_data||',"ts":'||p.finished_at_ms||'}'
+            ELSE json_extract(p.payload,'$.compact_projection.deferred_events['||
+              (g.generated_index-coalesce(
+                json_array_length(p.payload,'$.compact_projection.lifecycle'),0))||
+              '].delivery_event_json') END AS event_json
+   FROM native_terminal_v2_expected_generated g
+   JOIN events ev ON ev.rowid=json_extract(NEW.evidence,'$.generated_events['||g.generated_index||'].rowid')
+   CROSS JOIN parent p
+   WHERE g.run_id=NEW.run_id
  ), registration_stats AS (
    SELECT count(*) AS registration_count,
           coalesce(sum(length(CAST(id AS BLOB)) + coalesce(length(CAST(app_id AS BLOB)),0)
@@ -647,6 +666,8 @@ BEGIN
    (SELECT registration_count FROM registration_stats)>32768
    OR (SELECT registration_bytes FROM registration_stats)>4194304
    OR (SELECT count(*) FROM matches)<>(SELECT count(*) FROM generated)*(SELECT registration_count FROM registration_stats)
+   OR EXISTS(SELECT 1 FROM generated g
+      WHERE json_type(CASE WHEN json_valid(g.event_json) THEN g.event_json ELSE '{}' END,'$.v') IS NOT NULL)
    OR json_array_length(NEW.evidence,'$.matches')>32768
    OR EXISTS(SELECT 1 FROM matches m WHERE
       json_type(m.item) IS NOT 'object'
@@ -850,7 +871,8 @@ BEGIN
             AND o.kind IS json_extract(m.scheduled_json,'$.outbox.kind')
             AND o.kind='schedule_run'
             AND o.account_id IS p.account_id AND o.workspace_id IS p.workspace_id
-            AND json_type(o.payload)='text' AND json_valid(o.payload)
+            AND typeof(o.payload)='text' AND json_valid(o.payload)
+            AND json_type(o.payload,'$.v') IS 'integer'
             AND json_extract(o.payload,'$.v') IN (2,4)
             AND o.dedupe_key IS 'schedule:'||CASE json_extract(o.payload,'$.v')
               WHEN 2 THEN json_extract(o.payload,'$.identity.runId')
@@ -871,10 +893,10 @@ BEGIN
               WHEN 2 THEN json_extract(o.payload,'$.function.version')
               WHEN 4 THEN json_extract(o.payload,'$.schedule.function.version') END IS json_extract(m.item,'$.function_version')
             AND CASE json_extract(o.payload,'$.v')
-              WHEN 2 THEN json_extract(o.payload,'$.function.id')
-              WHEN 4 THEN json_extract(o.payload,'$.schedule.function.id') END IS m.function_id
-            AND json_type(o.prepared_payload)='text' AND json_valid(o.prepared_payload)
-            AND json_type(o.prepared_sha256)='text' AND length(o.prepared_sha256)=64
+              WHEN 2 THEN json_extract(o.payload,'$.identity.functionId')
+              WHEN 4 THEN json_extract(o.payload,'$.schedule.identity.functionId') END IS m.function_id
+            AND typeof(o.prepared_payload)='text' AND json_valid(o.prepared_payload)
+            AND typeof(o.prepared_sha256)='text' AND length(o.prepared_sha256)=64
             AND o.prepared_sha256 NOT GLOB '*[^0-9a-f]*'
             AND json(json_extract(o.prepared_payload,'$.source')) IS json(o.payload)
             AND json_extract(o.prepared_payload,'$.source_sha256') IS json_extract(m.scheduled_json,'$.source_sha256')
@@ -901,18 +923,22 @@ BEGIN
             AND ((m.disposition_kind='scheduled' AND json_extract(o.payload,'$.v')=2
                     AND f.batch_id IS NULL
                     AND json_extract(o.payload,'$.internal_event_id') IS g.internal_id
+                    AND json_type(o.payload,'$.event_json') IS 'text'
+                    AND json_extract(o.payload,'$.event_json') IS g.event_json
                     AND json_valid(json_extract(o.payload,'$.event_json'))
                     AND json_extract(json_extract(o.payload,'$.event_json'),'$.id') IS g.external_id
                     AND json_extract(json_extract(o.payload,'$.event_json'),'$.name') IS ev.event_name
                     AND json(json_extract(json_extract(o.payload,'$.event_json'),'$.data')) IS json(ev.event_data)
                     AND (SELECT count(*) FROM json_each(o.payload,'$.provenance'))=11
-                    AND json_extract(o.payload,'$.provenance.v') IS 1
+                    AND json_type(o.payload,'$.provenance.v') IS 'integer'
+                    AND json_extract(o.payload,'$.provenance.v') IS 2
                     AND json_extract(o.payload,'$.provenance.parent_run_id') IS p.run_id
                     AND json_extract(o.payload,'$.provenance.parent_outbox_id') IS (SELECT outbox_id FROM parent)
                     AND json_extract(o.payload,'$.provenance.parent_source_sha256') IS (SELECT source_sha256 FROM parent)
                     AND json_extract(o.payload,'$.provenance.parent_schedule_sha256') IS (SELECT schedule_sha256 FROM parent)
                     AND json_extract(o.payload,'$.provenance.terminal_sha256') IS (SELECT terminal_sha256 FROM parent)
                     AND json_extract(o.payload,'$.provenance.status') IS (SELECT status FROM parent)
+                    AND json_type(o.payload,'$.provenance.generated_index') IS 'integer'
                     AND json_extract(o.payload,'$.provenance.generated_index') IS m.generated_index
                     AND json_extract(o.payload,'$.provenance.event_rowid') IS g.rowid
                     AND json_extract(o.payload,'$.provenance.external_event_id') IS g.external_id
@@ -924,39 +950,68 @@ BEGIN
                     AND json_type(o.payload,'$.schedule.batch.events') IS 'array'
                     AND json_type(o.payload,'$.members') IS 'array'
                     AND json_array_length(o.payload,'$.members')=json_array_length(o.payload,'$.schedule.batch.events')+1
+                    AND json_type(o.payload,'$.schedule.internal_event_id') IS 'text'
+                    AND json_type(o.payload,'$.schedule.event.id') IS 'text'
+                    AND NOT EXISTS(
+                      SELECT 1 FROM json_each(o.payload,'$.schedule.batch.events') be
+                      WHERE json_type(be.value,'$.internal_event_id') IS NOT 'text'
+                         OR json_type(be.value,'$.event.id') IS NOT 'text')
+                    AND (SELECT count(DISTINCT internal_event_id) FROM (
+                      SELECT json_extract(o.payload,'$.schedule.internal_event_id') AS internal_event_id
+                      UNION ALL
+                      SELECT json_extract(be.value,'$.internal_event_id')
+                      FROM json_each(o.payload,'$.schedule.batch.events') be
+                    ))=json_array_length(o.payload,'$.schedule.batch.events')+1
+                    AND (SELECT count(DISTINCT event_id) FROM (
+                      SELECT json_extract(o.payload,'$.schedule.event.id') AS event_id
+                      UNION ALL
+                      SELECT json_extract(be.value,'$.event.id')
+                      FROM json_each(o.payload,'$.schedule.batch.events') be
+                    ))=json_array_length(o.payload,'$.schedule.batch.events')+1
                     AND json_extract(o.payload,'$.schedule.batch.id') IS m.scheduled_batch_id))
-            AND (m.disposition_kind<>'batch_scheduled' OR EXISTS(
-                 SELECT 1 FROM json_each(o.payload,'$.schedule.batch.events') be
-                 WHERE json_extract(be.value,'$.internal_event_id') IS
-                       g.internal_id
-                   AND json_extract(be.value,'$.event.id') IS
-                       g.external_id
-                   AND json_type(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance') IS 'object'
-                   AND (SELECT count(*) FROM json_each(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance'))=11
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].event_json') IS
-                       (SELECT json_extract(ev2.value,'$.event_json')
-                        FROM json_each(o.payload,'$.members') ev2 WHERE ev2.key=CAST(be.key AS INTEGER)+1)
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.v') IS 1
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.parent_run_id') IS
+            AND (m.disposition_kind<>'batch_scheduled' OR
+                 (SELECT count(*) FROM json_each(o.payload,'$.members') bm
+                 WHERE (
+                   (CAST(bm.key AS INTEGER)=0
+                    AND json_extract(o.payload,'$.schedule.internal_event_id') IS g.internal_id
+                    AND json_extract(o.payload,'$.schedule.event.id') IS g.external_id)
+                   OR EXISTS(
+                     SELECT 1 FROM json_each(o.payload,'$.schedule.batch.events') be
+                     WHERE CAST(be.key AS INTEGER)+1=CAST(bm.key AS INTEGER)
+                       AND json_extract(be.value,'$.internal_event_id') IS g.internal_id
+                       AND json_extract(be.value,'$.event.id') IS g.external_id))
+                   AND json_type(bm.value,'$.event_json') IS 'text'
+                   AND json_extract(bm.value,'$.event_json') IS g.event_json
+                   AND json_type(bm.value,'$.provenance') IS 'object'
+                   AND (SELECT count(*) FROM json_each(bm.value,'$.provenance'))=11
+                   AND json_type(bm.value,'$.provenance.v') IS 'integer'
+                   AND json_extract(bm.value,'$.provenance.v') IS 2
+                   AND json_extract(bm.value,'$.provenance.parent_run_id') IS
                        (SELECT run_id FROM parent_identity)
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.parent_outbox_id') IS
+                   AND json_extract(bm.value,'$.provenance.parent_outbox_id') IS
                        (SELECT outbox_id FROM parent)
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.parent_source_sha256') IS
+                   AND json_extract(bm.value,'$.provenance.parent_source_sha256') IS
                        (SELECT source_sha256 FROM parent)
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.parent_schedule_sha256') IS
+                   AND json_extract(bm.value,'$.provenance.parent_schedule_sha256') IS
                        (SELECT schedule_sha256 FROM parent)
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.terminal_sha256') IS
+                   AND json_extract(bm.value,'$.provenance.terminal_sha256') IS
                        (SELECT terminal_sha256 FROM parent)
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.status') IS
+                   AND json_extract(bm.value,'$.provenance.status') IS
                        (SELECT status FROM parent)
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.generated_index') IS m.generated_index
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.event_rowid') IS
-                       g.rowid
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.external_event_id') IS g.external_id
-                   AND json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].provenance.internal_event_id') IS g.internal_id
-                   AND json_extract(json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].event_json'),'$.id') IS g.external_id
-                   AND json_extract(json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].event_json'),'$.name') IS ev.event_name
-                   AND json(json_extract(json_extract(o.payload,'$.members['||(CAST(be.key AS INTEGER)+1)||'].event_json'),'$.data')) IS json(ev.event_data)))
+                   AND json_type(bm.value,'$.provenance.generated_index') IS 'integer'
+                   AND json_extract(bm.value,'$.provenance.generated_index') IS m.generated_index
+                   AND json_extract(bm.value,'$.provenance.event_rowid') IS g.rowid
+                   AND json_extract(bm.value,'$.provenance.external_event_id') IS g.external_id
+                   AND json_extract(bm.value,'$.provenance.internal_event_id') IS g.internal_id
+                   AND json_extract(json_extract(bm.value,'$.event_json'),'$.id') IS g.external_id
+                   AND json_extract(json_extract(bm.value,'$.event_json'),'$.name') IS ev.event_name
+                   AND json(json_extract(json_extract(bm.value,'$.event_json'),'$.data')) IS json(ev.event_data))=1)
+            -- A started-and-held receipt names the prior batch and run; the
+            -- current generated event is validated against the held member below.
+            AND (m.disposition_kind<>'batch_started_and_held' OR
+                 (m.scheduled_batch_id IS NOT m.held_batch_id
+                  AND json_extract(m.scheduled_json,'$.run.run_id') IS NOT
+                      json_extract(NEW.evidence,'$.parent_run.run_id')))
             AND (m.disposition_kind<>'scheduled' OR EXISTS(
                  SELECT 1 FROM native_function_event_dedupe r
                  WHERE r.account_id IS json_extract(m.scheduled_json,'$.reservation.account_id')
@@ -982,24 +1037,52 @@ BEGIN
           WHERE b.batch_id IS m.held_batch_id AND b.function_id IS m.function_id
             AND bi.event_id IS g.external_id
             AND bi.event_internal_id IS ev.internal_id
-            AND json_valid(bi.event) AND json_extract(bi.event,'$.id') IS g.external_id
+            AND typeof(bi.event)='text' AND json_valid(bi.event)
+            AND json_type(bi.event) IS 'object'
+            -- Event.Map adds user and may add only nonempty meta.sessions here.
+            -- Terminal lifecycle and deferred producers never set the event v.
+            AND json_type(bi.event,'$.v') IS NULL
+            AND json_type(g.event_json,'$.v') IS NULL
+            AND (SELECT count(*) FROM json_each(bi.event))=
+                5+CASE WHEN json_type(g.event_json,'$.meta.sessions') IS 'object' THEN 1 ELSE 0 END
+            AND json_extract(bi.event,'$.id') IS g.external_id
             AND json_extract(bi.event,'$.name') IS ev.event_name
             AND json(json_extract(bi.event,'$.data')) IS json(ev.event_data)
-            AND json_valid(bi.source_provenance)
+            AND json_extract(bi.event,'$.id') IS json_extract(g.event_json,'$.id')
+            AND json_extract(bi.event,'$.name') IS json_extract(g.event_json,'$.name')
+            AND json(json_extract(bi.event,'$.data')) IS
+                json(json_extract(g.event_json,'$.data'))
+            AND json_type(bi.event,'$.ts') IS 'integer'
+            AND json_extract(bi.event,'$.ts') IS (SELECT finished_at_ms FROM parent)
+            AND json_extract(bi.event,'$.ts') IS json_extract(g.event_json,'$.ts')
+            AND json_type(bi.event,'$.user') IS 'object'
+            AND (SELECT count(*) FROM json_each(bi.event,'$.user'))=0
+            AND ((json_type(g.event_json,'$.meta.sessions') IS 'object'
+                  AND json_type(bi.event,'$.meta') IS 'object'
+                  AND (SELECT count(*) FROM json_each(bi.event,'$.meta'))=1
+                  AND json_type(bi.event,'$.meta.sessions') IS 'object'
+                  AND json(json_extract(bi.event,'$.meta.sessions')) IS
+                      json(json_extract(g.event_json,'$.meta.sessions')))
+                 OR (json_type(g.event_json,'$.meta.sessions') IS NOT 'object'
+                     AND json_type(bi.event,'$.meta') IS NULL))
+            AND typeof(bi.source_provenance)='text' AND json_valid(bi.source_provenance)
             AND (SELECT count(*) FROM json_each(bi.source_provenance))=2
             AND json_type(bi.source_provenance,'$.event_json') IS 'text'
+            AND json_extract(bi.source_provenance,'$.event_json') IS g.event_json
             AND json_valid(json_extract(bi.source_provenance,'$.event_json'))
             AND json_extract(json_extract(bi.source_provenance,'$.event_json'),'$.id') IS g.external_id
             AND json_extract(json_extract(bi.source_provenance,'$.event_json'),'$.name') IS ev.event_name
             AND json(json_extract(json_extract(bi.source_provenance,'$.event_json'),'$.data')) IS json(ev.event_data)
             AND (SELECT count(*) FROM json_each(bi.source_provenance,'$.provenance'))=11
-            AND json_extract(bi.source_provenance,'$.provenance.v') IS 1
+            AND json_type(bi.source_provenance,'$.provenance.v') IS 'integer'
+            AND json_extract(bi.source_provenance,'$.provenance.v') IS 2
             AND json_extract(bi.source_provenance,'$.provenance.parent_run_id') IS (SELECT run_id FROM parent_identity)
             AND json_extract(bi.source_provenance,'$.provenance.parent_outbox_id') IS (SELECT outbox_id FROM parent)
             AND json_extract(bi.source_provenance,'$.provenance.parent_source_sha256') IS (SELECT source_sha256 FROM parent)
             AND json_extract(bi.source_provenance,'$.provenance.parent_schedule_sha256') IS (SELECT schedule_sha256 FROM parent)
             AND json_extract(bi.source_provenance,'$.provenance.terminal_sha256') IS (SELECT terminal_sha256 FROM parent)
             AND json_extract(bi.source_provenance,'$.provenance.status') IS (SELECT status FROM parent)
+            AND json_type(bi.source_provenance,'$.provenance.generated_index') IS 'integer'
             AND json_extract(bi.source_provenance,'$.provenance.generated_index') IS m.generated_index
             AND json_extract(bi.source_provenance,'$.provenance.event_rowid') IS g.rowid
             AND json_extract(bi.source_provenance,'$.provenance.external_event_id') IS g.external_id

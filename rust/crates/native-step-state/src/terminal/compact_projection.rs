@@ -856,6 +856,12 @@ impl Write for CompareWriter<'_> {
 }
 
 fn canonical_event_json(event: &Value) -> Result<String, TerminalError> {
+    // Terminal lifecycle and deferred producers never set Event.V. The shared
+    // ProjectionEventV1 parser accepts it for ordinary input events, but a
+    // generated terminal event must retain the producer's narrower shape.
+    if event.get("v").is_some() {
+        return Err(TerminalError::InvalidData);
+    }
     let id = event
         .get("id")
         .and_then(Value::as_str)
@@ -876,11 +882,6 @@ fn canonical_event_json(event: &Value) -> Result<String, TerminalError> {
         projection::encode(data)?,
         ts
     );
-    if let Some(version) = event.get("v").and_then(Value::as_str)
-        && !version.is_empty()
-    {
-        out.push_str(&format!(",\"v\":{}", projection::quote(version)?));
-    }
     if let Some(meta) = event.get("meta")
         && meta.as_object().is_some_and(|fields| !fields.is_empty())
     {
