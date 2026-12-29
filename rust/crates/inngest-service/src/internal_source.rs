@@ -6,7 +6,10 @@ use native_step_state::{
     operation::{self, OperationKind},
     operation_inspect::{OperationInspection, OperationInspector, OperationProof},
     schedule::{PreparedScheduleV1, ScheduleEvent, ScheduleSource},
-    terminal::{InternalSourceV2, TerminalBinding, TerminalPayload},
+    terminal::{
+        InternalSourceV2, InternalSourceVersionedV2, TerminalBinding, TerminalPayload,
+        TerminalPayloadView, TerminalProvenanceWire,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, sqlite::SqliteRow};
@@ -1216,6 +1219,407 @@ pub(crate) async fn load_source(
     }
 }
 
+/// Opt-in, read-only loader for versioned internal source envelopes. It keeps
+/// the active legacy loader unchanged while inspecting V2 singles and mixed
+/// V1/V2 V4 members. Top-level public V1 and rerun V3 sources remain unsupported
+/// here; public V4 members are skipped as in the active batch loader. It never
+/// writes, rematches, or consults registrations.
+pub(crate) async fn load_source_versioned(
+    c: &mut SqliteConnection,
+    payload: &str,
+    outbox_id: i64,
+) -> Result<InternalSourceSnapshot, StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let versioned = ScheduleSource::from_bytes_versioned(payload.as_bytes()).map_err(|_| bad())?;
+    if versioned.to_bytes().map_err(|_| bad())?.as_slice() != payload.as_bytes() {
+        return Err(bad());
+    }
+    let wire: serde_json::Value = serde_json::from_slice(payload.as_bytes()).map_err(|_| bad())?;
+    match wire.get("v").and_then(serde_json::Value::as_u64) {
+        Some(2) => {
+            let source =
+                InternalSourceVersionedV2::from_bytes(payload.as_bytes(), &sha(payload.as_bytes()))
+                    .map_err(|_| bad())?;
+            load_member_versioned(c, &source, payload, outbox_id, None, None).await
+        }
+        Some(4) => {
+            let source = native_step_state::terminal::InternalScheduleBatchVersionedV4::from_bytes(
+                payload.as_bytes(),
+                &sha(payload.as_bytes()),
+            )
+            .map_err(|_| bad())?;
+            load_batch_versioned(c, &source, payload, outbox_id).await
+        }
+        _ => Err(bad()),
+    }
+}
+
+async fn validate_versioned_schedule_outbox(
+    c: &mut SqliteConnection,
+    identity: &native_step_state::RunIdentity,
+    payload: &str,
+    outbox_id: i64,
+) -> Result<(), StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let shape = sqlx::query(
+        "SELECT typeof(payload) AS payload_type,
+                octet_length(payload) AS payload_bytes,
+                typeof(prepared_payload) AS witness_type,
+                octet_length(prepared_payload) AS witness_bytes,
+                typeof(account_id) AS account_type,
+                octet_length(account_id) AS account_bytes,
+                typeof(workspace_id) AS workspace_type,
+                octet_length(workspace_id) AS workspace_bytes,
+                typeof(dedupe_key) AS dedupe_type,
+                octet_length(dedupe_key) AS dedupe_bytes,
+                typeof(kind) AS kind_type,
+                octet_length(kind) AS kind_bytes,
+                octet_length(prepared_sha256) AS hash_bytes
+         FROM native_outbox WHERE id=? LIMIT 2",
+    )
+    .bind(outbox_id)
+    .fetch_all(&mut *c)
+    .await?;
+    if shape.len() != 1
+        || shape[0].try_get::<String, _>("payload_type")? != "text"
+        || shape[0].try_get::<i64, _>("payload_bytes")? != payload.len() as i64
+        || shape[0].try_get::<String, _>("witness_type")? != "text"
+        || !((1..=native_step_state::terminal::MAX_INTERNAL_WITNESS_BYTES as i64)
+            .contains(&shape[0].try_get::<i64, _>("witness_bytes")?))
+        || shape[0].try_get::<String, _>("account_type")? != "text"
+        || shape[0].try_get::<Option<i64>, _>("account_bytes")? != Some(36)
+        || shape[0].try_get::<String, _>("workspace_type")? != "text"
+        || shape[0].try_get::<Option<i64>, _>("workspace_bytes")? != Some(36)
+        || shape[0].try_get::<String, _>("dedupe_type")? != "text"
+        || shape[0].try_get::<Option<i64>, _>("dedupe_bytes")? != Some(35)
+        || shape[0].try_get::<String, _>("kind_type")? != "text"
+        || shape[0].try_get::<Option<i64>, _>("kind_bytes")? != Some(12)
+        || shape[0].try_get::<Option<i64>, _>("hash_bytes")? != Some(64)
+    {
+        return Err(bad());
+    }
+    let rows = sqlx::query(
+        "SELECT account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256
+         FROM native_outbox WHERE id=? AND kind='schedule_run' LIMIT 2",
+    )
+    .bind(outbox_id)
+    .fetch_all(&mut *c)
+    .await?;
+    if rows.len() != 1
+        || rows[0].try_get::<String, _>("account_id")? != identity.account_id
+        || rows[0].try_get::<String, _>("workspace_id")? != identity.env_id
+        || rows[0].try_get::<String, _>("dedupe_key")? != format!("schedule:{}", identity.run_id)
+        || rows[0].try_get::<String, _>("payload")? != payload
+    {
+        return Err(bad());
+    }
+    let prepared_payload: String = rows[0].try_get("prepared_payload")?;
+    let prepared_sha256: String = rows[0].try_get("prepared_sha256")?;
+    let witness =
+        PreparedScheduleV1::from_bytes_versioned(prepared_payload.as_bytes(), &prepared_sha256)
+            .map_err(|_| bad())?;
+    let versioned = ScheduleSource::from_bytes_versioned(payload.as_bytes()).map_err(|_| bad())?;
+    if versioned.to_bytes().map_err(|_| bad())?.as_slice() != payload.as_bytes()
+        || witness.source_digest() != sha(payload.as_bytes())
+        || witness.run_id() != identity.run_id
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+async fn load_member_versioned(
+    c: &mut SqliteConnection,
+    source: &InternalSourceVersionedV2,
+    payload: &str,
+    outbox_id: i64,
+    batch: Option<&BatchMemberContext<'_>>,
+    validated_parent: Option<&ValidatedCompactParentV2>,
+) -> Result<InternalSourceSnapshot, StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let provenance = match &source.provenance {
+        TerminalProvenanceWire::V2(provenance) if provenance.v == 2 => provenance,
+        _ => return Err(bad()),
+    };
+    let parent_run = crate::run_status::ulid_bytes(&provenance.parent_run_id).ok_or_else(bad)?;
+    let child_run = crate::run_status::ulid_bytes(&source.identity.run_id).ok_or_else(bad)?;
+    let child_event = crate::run_status::ulid_bytes(&source.internal_event_id).ok_or_else(bad)?;
+    let child_payload_matches = if let Some(batch) = batch {
+        batch.identity.run_id == source.identity.run_id
+            && batch.identity.function_id == source.identity.function_id
+            && batch.identity.account_id == source.identity.account_id
+            && batch.identity.env_id == source.identity.env_id
+            && batch.identity.app_id == source.identity.app_id
+            && batch.function_version == source.function.version
+            && batch.member_internal_event_id == source.internal_event_id
+            && batch.member_event_json == source.event_json
+            && batch.member_parent_run_id == provenance.parent_run_id
+            && batch.member_generated_index == provenance.generated_index
+            && batch.member_provenance_internal_event_id == provenance.internal_event_id
+    } else {
+        source.to_bytes().map_err(|_| bad())?.as_slice() == payload.as_bytes()
+    };
+    if !child_payload_matches {
+        return Err(bad());
+    }
+
+    validate_versioned_schedule_outbox(c, &source.identity, payload, outbox_id).await?;
+
+    let owned_parent = if validated_parent.is_none() {
+        Some(load_compact_parent_v2(c, &source.identity, provenance).await?)
+    } else {
+        None
+    };
+    let parent = validated_parent.or(owned_parent.as_ref()).ok_or_else(bad)?;
+    if parent.run_id != parent_run {
+        return Err(bad());
+    }
+    crate::compact_terminal_evidence::verify_v32_selected_match_provenance(
+        &parent.terminal,
+        &parent.receipt,
+        provenance.generated_index,
+        &source.identity.function_id,
+        &source.provenance,
+    )?;
+    let selected = crate::compact_terminal_evidence::verify_v32_selected_match_in(
+        c,
+        &parent.terminal,
+        &parent.receipt,
+        provenance.generated_index,
+        &source.identity.function_id,
+    )
+    .await?;
+    let scheduled = match (&batch, &selected.decision.disposition) {
+        (
+            None,
+            crate::compact_terminal_evidence::CompactMatchDispositionV2::Scheduled { scheduled },
+        ) => Some(scheduled),
+        (
+            Some(batch),
+            crate::compact_terminal_evidence::CompactMatchDispositionV2::BatchScheduled {
+                scheduled,
+            },
+        ) if scheduled.batch_id == batch.batch_id => Some(&scheduled.scheduled),
+        (
+            Some(batch),
+            crate::compact_terminal_evidence::CompactMatchDispositionV2::BatchHeld { batch_id },
+        ) if batch_id == batch.batch_id => None,
+        (
+            Some(batch),
+            crate::compact_terminal_evidence::CompactMatchDispositionV2::BatchStartedAndHeld {
+                held_batch_id,
+                ..
+            },
+        ) if held_batch_id == batch.batch_id => None,
+        _ => return Err(bad()),
+    };
+    let scheduled_event = match batch {
+        // A batched run is associated with its primary event; provenance still
+        // binds the selected generated member below.
+        Some(batch) => {
+            crate::run_status::ulid_bytes(batch.primary_internal_event_id).ok_or_else(bad)?
+        }
+        None => child_event,
+    };
+    if selected.decision.app_id.as_deref() != Some(source.identity.app_id.as_str())
+        || selected.decision.function_version != Some(source.function.version)
+        || scheduled.is_some_and(|scheduled| {
+            scheduled.run.run_id != child_run
+                || scheduled.internal_event_id != scheduled_event
+                || scheduled.outbox.id != outbox_id
+                || scheduled.source_sha256 != sha(payload.as_bytes())
+        })
+        || selected.generated.generated_index != provenance.generated_index
+        || selected.generated.internal_id != source.internal_event_id
+        || selected.generated.internal_id != provenance.internal_event_id
+        || selected.generated.external_id != provenance.external_event_id
+        || selected.generated.delivery_event_json != source.event_json
+        || selected.commitment.rowid != provenance.event_rowid
+        || selected.commitment.internal_id != child_event
+        || selected.commitment.external_id != provenance.external_event_id
+    {
+        return Err(bad());
+    }
+
+    let original = load_original_terminal_proof(
+        c,
+        &parent.run_id,
+        parent.terminal.source(),
+        parent.terminal.as_bytes(),
+        parent.terminal.digest(),
+        parent.terminal.finished_at_ms(),
+    )
+    .await?;
+    Ok(InternalSourceSnapshot {
+        originals: original.into_iter().collect(),
+    })
+}
+
+async fn load_compact_parent_v2(
+    c: &mut SqliteConnection,
+    child_identity: &native_step_state::RunIdentity,
+    provenance: &native_step_state::terminal::TerminalProvenanceV2,
+) -> Result<ValidatedCompactParentV2, StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let parent_run = crate::run_status::ulid_bytes(&provenance.parent_run_id).ok_or_else(bad)?;
+    let finals = sqlx::query(
+        "SELECT f.rowid, typeof(f.payload) AS payload_type,
+                octet_length(f.payload) AS payload_bytes,
+                a.receipt_rowid, a.legacy_unknown, a.sealed
+         FROM native_finalizations f
+         LEFT JOIN native_terminal_anchors a ON a.run_id=f.run_id
+         WHERE f.run_id=? LIMIT 2",
+    )
+    .bind(parent_run.as_slice())
+    .fetch_all(&mut *c)
+    .await?;
+    if finals.len() != 1
+        || finals[0].try_get::<String, _>("payload_type")? != "text"
+        || !((1..=native_step_state::terminal::MAX_TERMINAL_BYTES as i64)
+            .contains(&finals[0].try_get::<i64, _>("payload_bytes")?))
+        || finals[0].try_get::<Option<i64>, _>("receipt_rowid")?
+            != Some(finals[0].try_get::<i64, _>("rowid")?)
+        || finals[0].try_get::<Option<i64>, _>("legacy_unknown")? != Some(0)
+        || finals[0].try_get::<Option<i64>, _>("sealed")? != Some(1)
+    {
+        return Err(bad());
+    }
+    let receipt_rowid: i64 = finals[0].try_get("rowid")?;
+    let terminal_bytes: String =
+        sqlx::query_scalar("SELECT payload FROM native_finalizations WHERE rowid=? AND run_id=?")
+            .bind(receipt_rowid)
+            .bind(parent_run.as_slice())
+            .fetch_one(&mut *c)
+            .await?;
+    let terminal_json: serde_json::Value =
+        serde_json::from_str(&terminal_bytes).map_err(|_| bad())?;
+    let facts: operation::SourceFacts =
+        serde_json::from_value(terminal_json.get("source").cloned().ok_or_else(bad)?)
+            .map_err(|_| bad())?;
+    if facts.run_id != parent_run
+        || !matches!(
+            &facts.authority,
+            operation::SourceAuthority::Schedule { outbox_id }
+                if *outbox_id == provenance.parent_outbox_id
+        )
+        || facts.source_sha256 != sha(facts.source_payload.as_bytes())
+        || facts.source_sha256 != provenance.parent_source_sha256
+        || facts.schedule_sha256 != provenance.parent_schedule_sha256
+    {
+        return Err(bad());
+    }
+    let parent_source =
+        ScheduleSource::from_bytes_versioned(facts.source_payload.as_bytes()).map_err(|_| bad())?;
+    if parent_source.to_bytes().map_err(|_| bad())?.as_slice() != facts.source_payload.as_bytes() {
+        return Err(bad());
+    }
+    let parent_source_version =
+        serde_json::from_slice::<serde_json::Value>(facts.source_payload.as_bytes())
+            .map_err(|_| bad())?
+            .get("v")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(bad)?;
+    if matches!(parent_source_version, 2 | 4) {
+        // Lifecycle sources cannot parent another lifecycle child. This also
+        // keeps the compact reader from recursively invoking this loader.
+        return Err(bad());
+    }
+    let parent_witness_limit = if parent_source_version == 1 {
+        native_step_state::schedule::MAX_WITNESS_BYTES
+    } else {
+        native_step_state::terminal::MAX_INTERNAL_WITNESS_BYTES
+    };
+    if parent_source.identity().run_id != provenance.parent_run_id
+        || parent_source.identity().account_id != child_identity.account_id
+        || parent_source.identity().env_id != child_identity.env_id
+    {
+        return Err(bad());
+    }
+
+    let parent_outbox = sqlx::query(
+        "SELECT
+                typeof(payload) AS payload_type,
+                octet_length(payload) AS payload_bytes,
+                typeof(prepared_payload) AS witness_type,
+                octet_length(prepared_payload) AS witness_bytes,
+                octet_length(account_id) AS account_bytes,
+                octet_length(workspace_id) AS workspace_bytes,
+                octet_length(prepared_sha256) AS hash_bytes
+         FROM native_outbox WHERE id=? AND kind='schedule_run' LIMIT 2",
+    )
+    .bind(provenance.parent_outbox_id)
+    .fetch_all(&mut *c)
+    .await?;
+    if parent_outbox.len() != 1
+        || parent_outbox[0].try_get::<String, _>("payload_type")? != "text"
+        || parent_outbox[0].try_get::<i64, _>("payload_bytes")? != facts.source_payload.len() as i64
+        || parent_outbox[0].try_get::<String, _>("witness_type")? != "text"
+        || !((1..=parent_witness_limit as i64)
+            .contains(&parent_outbox[0].try_get::<i64, _>("witness_bytes")?))
+        || parent_outbox[0].try_get::<Option<i64>, _>("account_bytes")? != Some(36)
+        || parent_outbox[0].try_get::<Option<i64>, _>("workspace_bytes")? != Some(36)
+        || parent_outbox[0].try_get::<Option<i64>, _>("hash_bytes")? != Some(64)
+    {
+        return Err(bad());
+    }
+    let parent_outbox = sqlx::query(
+        "SELECT account_id,workspace_id,payload,prepared_payload,prepared_sha256
+         FROM native_outbox WHERE id=? AND kind='schedule_run' LIMIT 2",
+    )
+    .bind(provenance.parent_outbox_id)
+    .fetch_all(&mut *c)
+    .await?;
+    if parent_outbox.len() != 1
+        || parent_outbox[0].try_get::<String, _>("account_id")? != child_identity.account_id
+        || parent_outbox[0].try_get::<String, _>("workspace_id")? != child_identity.env_id
+        || parent_outbox[0].try_get::<String, _>("payload")? != facts.source_payload
+        || parent_outbox[0].try_get::<String, _>("prepared_sha256")?
+            != provenance.parent_schedule_sha256
+    {
+        return Err(bad());
+    }
+    let prepared_payload: String = parent_outbox[0].try_get("prepared_payload")?;
+    let prepared_sha256: String = parent_outbox[0].try_get("prepared_sha256")?;
+    let witness =
+        PreparedScheduleV1::from_bytes_versioned(prepared_payload.as_bytes(), &prepared_sha256)
+            .map_err(|_| bad())?;
+    if witness.source_digest() != sha(facts.source_payload.as_bytes())
+        || witness.source_digest() != facts.source_sha256
+        || witness.run_id() != parent_source.identity().run_id
+    {
+        return Err(bad());
+    }
+    let binding =
+        TerminalBinding::from_data(facts, witness.metadata().get("id").ok_or_else(bad)?.clone())
+            .map_err(|_| bad())?;
+    let terminal = TerminalPayloadView::from_bytes(
+        terminal_bytes.as_bytes(),
+        &provenance.terminal_sha256,
+        &binding,
+    )
+    .map_err(|_| bad())?;
+    if terminal.version() != 2
+        || terminal.source().run_id != parent_run
+        || terminal.source().source_sha256 != provenance.parent_source_sha256
+        || terminal.source().schedule_sha256 != provenance.parent_schedule_sha256
+        || !matches!(
+            &terminal.source().authority,
+            operation::SourceAuthority::Schedule { outbox_id }
+                if *outbox_id == provenance.parent_outbox_id
+        )
+        || terminal.status() != provenance.status
+    {
+        return Err(bad());
+    }
+    let receipt =
+        crate::compact_terminal_evidence::validate_v32_compact_receipt_in(c, &terminal).await?;
+    Ok(ValidatedCompactParentV2 {
+        run_id: parent_run,
+        terminal,
+        receipt,
+    })
+}
+
 pub(crate) async fn load_batch(
     c: &mut SqliteConnection,
     source: &native_step_state::terminal::InternalScheduleBatchV4,
@@ -1223,7 +1627,7 @@ pub(crate) async fn load_batch(
     outbox_id: i64,
 ) -> Result<InternalSourceSnapshot, StoreError> {
     let bad = || StoreError::InvalidSource;
-    let validated_batch = ValidatedInternalBatch::new(source, payload)?;
+    let _validated_batch = ValidatedInternalBatch::new(source, payload)?;
     let batch = source.schedule.batch.as_ref().ok_or_else(bad)?;
     let child_id =
         crate::run_status::ulid_bytes(&source.schedule.identity.run_id).ok_or_else(bad)?;
@@ -1297,29 +1701,163 @@ pub(crate) async fn load_batch(
             scheduled_at_ms: source.schedule.scheduled_at_ms,
             provenance: provenance.clone(),
         };
-        let loaded = load_member(
-            c,
-            &single,
-            payload,
-            outbox_id,
-            Some((&validated_batch, member)),
-        )
-        .await?;
+        let batch_context = BatchMemberContext {
+            identity: &source.schedule.identity,
+            function_version: source.schedule.function.version,
+            batch_id: &batch.id,
+            primary_internal_event_id: &source.schedule.internal_event_id,
+            member_internal_event_id: internal_event_id,
+            member_event_json: event_json,
+            member_parent_run_id: &provenance.parent_run_id,
+            member_generated_index: u16::from(provenance.generated_index),
+            member_provenance_internal_event_id: &provenance.internal_event_id,
+        };
+        let loaded = load_member(c, &single, payload, outbox_id, Some(&batch_context)).await?;
         originals.extend(loaded.originals);
     }
     Ok(InternalSourceSnapshot { originals })
 }
 
-/// A batch reference that has been bound to the exact canonical payload. Keep
-/// this token private so per-member validation can reuse the parsed batch
-/// without reopening and rescanning the same payload for every member.
-struct ValidatedInternalBatch<'a> {
-    source: &'a native_step_state::terminal::InternalScheduleBatchV4,
+async fn load_batch_versioned(
+    c: &mut SqliteConnection,
+    source: &native_step_state::terminal::InternalScheduleBatchVersionedV4,
+    payload: &str,
+    outbox_id: i64,
+) -> Result<InternalSourceSnapshot, StoreError> {
+    let bad = || StoreError::InvalidSource;
+    if source.to_bytes().map_err(|_| bad())?.as_slice() != payload.as_bytes() {
+        return Err(bad());
+    }
+    let batch = source.schedule.batch.as_ref().ok_or_else(bad)?;
+    let child_id =
+        crate::run_status::ulid_bytes(&source.schedule.identity.run_id).ok_or_else(bad)?;
+    let primary_event =
+        crate::run_status::ulid_bytes(&source.schedule.internal_event_id).ok_or_else(bad)?;
+    let batch_id = crate::run_status::ulid_bytes(&batch.id).ok_or_else(bad)?;
+    validate_versioned_schedule_outbox(c, &source.schedule.identity, payload, outbox_id).await?;
+    let child_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM function_runs WHERE run_id=? AND event_id=? AND batch_id=?",
+    )
+    .bind(child_id.as_slice())
+    .bind(primary_event.as_slice())
+    .bind(batch_id.as_slice())
+    .fetch_one(&mut *c)
+    .await?;
+    if child_rows != 1 {
+        return Err(bad());
+    }
+
+    let mut originals = Vec::new();
+    let mut compact_parents = HashMap::<[u8; 16], ValidatedCompactParentV2>::new();
+    for (index, member) in source.members.iter().enumerate() {
+        let member_internal_event_id = if index == 0 {
+            source.schedule.internal_event_id.as_str()
+        } else {
+            batch
+                .events
+                .get(index - 1)
+                .ok_or_else(bad)?
+                .internal_event_id
+                .as_str()
+        };
+        let (Some(event_json), Some(provenance)) = (&member.event_json, &member.provenance) else {
+            if member.event_json.is_some() || member.provenance.is_some() {
+                return Err(bad());
+            }
+            continue;
+        };
+        let (parent_run_id, generated_index, provenance_internal_event_id) = match provenance {
+            TerminalProvenanceWire::V1(provenance) => (
+                provenance.parent_run_id.as_str(),
+                u16::from(provenance.generated_index),
+                provenance.internal_event_id.as_str(),
+            ),
+            TerminalProvenanceWire::V2(provenance) => (
+                provenance.parent_run_id.as_str(),
+                provenance.generated_index,
+                provenance.internal_event_id.as_str(),
+            ),
+        };
+        let context = BatchMemberContext {
+            identity: &source.schedule.identity,
+            function_version: source.schedule.function.version,
+            batch_id: &batch.id,
+            primary_internal_event_id: &source.schedule.internal_event_id,
+            member_internal_event_id,
+            member_event_json: event_json,
+            member_parent_run_id: parent_run_id,
+            member_generated_index: generated_index,
+            member_provenance_internal_event_id: provenance_internal_event_id,
+        };
+        let loaded = match provenance {
+            TerminalProvenanceWire::V1(provenance) => {
+                let single = InternalSourceV2 {
+                    v: 2,
+                    identity: source.schedule.identity.clone(),
+                    internal_event_id: member_internal_event_id.to_owned(),
+                    function: source.schedule.function.clone(),
+                    event_json: event_json.clone(),
+                    received_at_ms: source.schedule.received_at_ms,
+                    scheduled_at_ms: source.schedule.scheduled_at_ms,
+                    provenance: provenance.clone(),
+                };
+                load_member(c, &single, payload, outbox_id, Some(&context)).await?
+            }
+            TerminalProvenanceWire::V2(provenance) => {
+                let single = InternalSourceVersionedV2 {
+                    v: 2,
+                    identity: source.schedule.identity.clone(),
+                    internal_event_id: member_internal_event_id.to_owned(),
+                    function: source.schedule.function.clone(),
+                    event_json: event_json.clone(),
+                    received_at_ms: source.schedule.received_at_ms,
+                    scheduled_at_ms: source.schedule.scheduled_at_ms,
+                    provenance: TerminalProvenanceWire::V2(provenance.clone()),
+                };
+                let parent_id =
+                    crate::run_status::ulid_bytes(&provenance.parent_run_id).ok_or_else(bad)?;
+                if !compact_parents.contains_key(&parent_id) {
+                    let validated =
+                        load_compact_parent_v2(c, &source.schedule.identity, provenance).await?;
+                    compact_parents.insert(parent_id, validated);
+                }
+                let parent = compact_parents.get(&parent_id).ok_or_else(bad)?;
+                load_member_versioned(c, &single, payload, outbox_id, Some(&context), Some(parent))
+                    .await?
+            }
+        };
+        originals.extend(loaded.originals);
+    }
+    Ok(InternalSourceSnapshot { originals })
 }
 
-impl<'a> ValidatedInternalBatch<'a> {
+/// A legacy V4 envelope whose parsed value re-encodes to its exact payload.
+struct ValidatedInternalBatch;
+
+/// A member already bound to its exact canonical single or V4 source payload.
+/// Keep only the identity needed by the legacy V1 parent verifier.
+#[derive(Clone, Copy)]
+struct BatchMemberContext<'a> {
+    identity: &'a native_step_state::RunIdentity,
+    function_version: u32,
+    batch_id: &'a str,
+    primary_internal_event_id: &'a str,
+    member_internal_event_id: &'a str,
+    member_event_json: &'a str,
+    member_parent_run_id: &'a str,
+    member_generated_index: u16,
+    member_provenance_internal_event_id: &'a str,
+}
+
+struct ValidatedCompactParentV2 {
+    run_id: [u8; 16],
+    terminal: TerminalPayloadView,
+    receipt: crate::compact_terminal_evidence::ValidatedCompactReceipt,
+}
+
+impl ValidatedInternalBatch {
     fn new(
-        source: &'a native_step_state::terminal::InternalScheduleBatchV4,
+        source: &native_step_state::terminal::InternalScheduleBatchV4,
         payload: &str,
     ) -> Result<Self, StoreError> {
         let canonical = ScheduleSource::InternalBatchV4(source.clone())
@@ -1328,7 +1866,7 @@ impl<'a> ValidatedInternalBatch<'a> {
         if source.v != 4 || canonical.as_slice() != payload.as_bytes() {
             return Err(StoreError::InvalidSource);
         }
-        Ok(Self { source })
+        Ok(Self)
     }
 }
 
@@ -1338,7 +1876,7 @@ fn valid_batch_schedule_receipt(
     identity: &native_step_state::RunIdentity,
     payload: &str,
     outbox_id: i64,
-    batch: Option<&native_step_state::terminal::InternalScheduleBatchV4>,
+    batch: Option<&BatchMemberContext<'_>>,
 ) -> bool {
     let Some(scheduled) = validated_batch_schedule_receipt_source(receipt) else {
         return false;
@@ -1346,11 +1884,7 @@ fn valid_batch_schedule_receipt(
     let Some(batch) = batch else {
         return false;
     };
-    let Some(events) = batch.schedule.batch.as_ref() else {
-        return false;
-    };
-    let Some(primary_event) = crate::run_status::ulid_bytes(&batch.schedule.internal_event_id)
-    else {
+    let Some(primary_event) = crate::run_status::ulid_bytes(batch.primary_internal_event_id) else {
         return false;
     };
     scheduled.identity().run_id == identity.run_id
@@ -1358,12 +1892,12 @@ fn valid_batch_schedule_receipt(
         && scheduled.identity().account_id == identity.account_id
         && scheduled.identity().env_id == identity.env_id
         && scheduled.identity().app_id == identity.app_id
-        && scheduled.batch_id() == Some(events.id.as_str())
-        && receipt.batch_id == events.id
+        && scheduled.batch_id() == Some(batch.batch_id)
+        && receipt.batch_id == batch.batch_id
         && receipt.run_association.run_id == child
         && receipt.run_association.event_id == primary_event
         && receipt.run_association.function_id == identity.function_id
-        && receipt.run_association.function_version == i64::from(batch.schedule.function.version)
+        && receipt.run_association.function_version == i64::from(batch.function_version)
         && receipt.run_association.workspace_id == identity.env_id
         && receipt.run_association.trigger_type == "event"
         && receipt.internal_event_id == primary_event
@@ -1414,6 +1948,25 @@ fn valid_batch_started_and_held(
         .and_then(|source| source.schedule.batch.as_ref())
         .map(|batch| batch.id.as_str())
     else {
+        return false;
+    };
+    valid_batch_started_and_held_for_id(
+        held_batch_id,
+        scheduled,
+        current_child,
+        current_identity,
+        Some(current_batch_id),
+    )
+}
+
+fn valid_batch_started_and_held_for_id(
+    held_batch_id: &str,
+    scheduled: Option<&BatchScheduleReceipt>,
+    current_child: [u8; 16],
+    current_identity: &native_step_state::RunIdentity,
+    current_batch_id: Option<&str>,
+) -> bool {
+    let Some(current_batch_id) = current_batch_id else {
         return false;
     };
     current_batch_id == held_batch_id
@@ -1587,10 +2140,7 @@ async fn load_member(
     s: &InternalSourceV2,
     payload: &str,
     outbox_id: i64,
-    batch: Option<(
-        &ValidatedInternalBatch<'_>,
-        &native_step_state::terminal::InternalBatchMemberV1,
-    )>,
+    batch: Option<&BatchMemberContext<'_>>,
 ) -> Result<InternalSourceSnapshot, StoreError> {
     let bad = || StoreError::InvalidSource;
     let p = &s.provenance;
@@ -1709,21 +2259,18 @@ async fn load_member(
         .all_generated_events()
         .nth(usize::from(p.generated_index))
         .ok_or_else(bad)?;
-    let child_payload_matches = if let Some((batch, member)) = batch {
-        let outer = batch.source;
-        let member_matches = member.event_json.as_deref() == Some(s.event_json.as_str())
-            && member.provenance.as_ref().is_some_and(|p| {
-                p.parent_run_id == s.provenance.parent_run_id
-                    && p.generated_index == s.provenance.generated_index
-                    && p.internal_event_id == s.provenance.internal_event_id
-            });
-        outer.schedule.identity.run_id == s.identity.run_id
-            && outer.schedule.identity.function_id == s.identity.function_id
-            && outer.schedule.identity.account_id == s.identity.account_id
-            && outer.schedule.identity.env_id == s.identity.env_id
-            && outer.schedule.function.version == s.function.version
-            && outer.schedule.batch.is_some()
-            && member_matches
+    let child_payload_matches = if let Some(batch) = batch {
+        batch.identity.run_id == s.identity.run_id
+            && batch.identity.function_id == s.identity.function_id
+            && batch.identity.account_id == s.identity.account_id
+            && batch.identity.env_id == s.identity.env_id
+            && batch.identity.app_id == s.identity.app_id
+            && batch.function_version == s.function.version
+            && batch.member_internal_event_id == s.internal_event_id
+            && batch.member_event_json == s.event_json
+            && batch.member_parent_run_id == s.provenance.parent_run_id
+            && batch.member_generated_index == u16::from(s.provenance.generated_index)
+            && batch.member_provenance_internal_event_id == s.provenance.internal_event_id
     } else {
         sha(payload.as_bytes()) == sha(&s.to_bytes().map_err(|_| bad())?)
     };
@@ -1809,10 +2356,7 @@ async fn load_member(
     {
         return Err(bad());
     }
-    let batch_source = batch.map(|(validated, _)| validated.source);
-    let batch_id = batch_source
-        .and_then(|source| source.schedule.batch.as_ref())
-        .map(|batch| batch.id.as_str());
+    let batch_id = batch.map(|batch| batch.batch_id);
     match &matching.disposition {
         MatchDisposition::Scheduled {
             reservation,
@@ -1859,19 +2403,19 @@ async fn load_member(
                     &s.identity,
                     payload,
                     outbox_id,
-                    batch_source,
+                    batch,
                 ) => {}
         MatchDisposition::BatchStartedAndHeld {
             held_batch_id,
             scheduled,
         } if batch.is_some()
             && Some(held_batch_id.as_str()) == batch_id
-            && valid_batch_started_and_held(
+            && valid_batch_started_and_held_for_id(
                 held_batch_id,
                 scheduled.as_deref(),
                 child,
                 &s.identity,
-                batch_source,
+                batch_id,
             ) => {}
         _ => return Err(bad()),
     }
@@ -1889,25 +2433,53 @@ async fn load_member(
             return Err(bad());
         }
     }
+    let original = load_original_terminal_proof(
+        c,
+        &parent,
+        &t.source,
+        raw.as_bytes(),
+        terminal.digest(),
+        t.finished_at_ms,
+    )
+    .await?;
+    Ok(InternalSourceSnapshot {
+        originals: original.into_iter().collect(),
+    })
+}
+
+fn sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+async fn load_original_terminal_proof(
+    c: &mut SqliteConnection,
+    parent_run: &[u8; 16],
+    source: &operation::SourceFacts,
+    terminal_payload: &[u8],
+    terminal_sha256: &str,
+    finished_at_ms: i64,
+) -> Result<Option<OriginalTerminalProof>, StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let outbox_id = match &source.authority {
+        operation::SourceAuthority::Schedule { outbox_id } if *outbox_id > 0 => *outbox_id,
+        _ => return Err(bad()),
+    };
     let owner: Option<String> = sqlx::query_scalar(
         "SELECT owner FROM native_run_owners WHERE run_id = ? AND outbox_id = ?",
     )
-    .bind(&p.parent_run_id)
-    .bind(p.parent_outbox_id)
+    .bind(crate::intake::ulid_string(parent_run))
+    .bind(outbox_id)
     .fetch_optional(&mut *c)
     .await?;
     let original = match owner.as_deref() {
         Some("direct") => {
-            // Direct terminal projection is authorized by the queue-slot
-            // receipt before this immutable SQL projection is written. Its
-            // sealed terminal evidence, generated-event snapshots, source
-            // links, and exact owner/outbox binding above replace the legacy
-            // terminal_intent journal proof; a direct parent must not also
-            // carry a journal authority.
+            // Direct terminal projection carries its owner and sealed receipt
+            // as authority, so it must not also claim a journal intent.
             let unexpected_intent: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM native_operation_intents WHERE run_id = ?)",
             )
-            .bind(parent.as_slice())
+            .bind(parent_run.as_slice())
             .fetch_one(&mut *c)
             .await?;
             if unexpected_intent != 0 {
@@ -1921,7 +2493,7 @@ async fn load_member(
                  WHERE run_id = ? AND kind = 'terminal_intent'
                  ORDER BY operation_id LIMIT 2",
             )
-            .bind(parent.as_slice())
+            .bind(parent_run.as_slice())
             .fetch_all(&mut *c)
             .await?;
             if ids.len() != 1 {
@@ -1930,15 +2502,16 @@ async fn load_member(
             let original = operation_store::load_snapshot(c, &ids[0])
                 .await?
                 .ok_or_else(bad)?;
-            let e = original.operation().envelope();
+            let envelope = original.operation().envelope();
             let mutation: serde_json::Value =
-                serde_json::from_str(&e.semantic.mutation).map_err(|_| bad())?;
+                serde_json::from_str(&envelope.semantic.mutation).map_err(|_| bad())?;
             if original.state() != operation_store::OperationState::Proven
                 || original.revision() != 1
-                || e.kind != OperationKind::TerminalIntent
-                || e.source != t.source
-                || mutation["terminal"]["payload"].as_str() != Some(raw.as_str())
-                || mutation["terminal"]["sha256"].as_str() != Some(terminal.digest())
+                || envelope.kind != OperationKind::TerminalIntent
+                || envelope.source != *source
+                || mutation["terminal"]["payload"].as_str()
+                    != std::str::from_utf8(terminal_payload).ok()
+                || mutation["terminal"]["sha256"].as_str() != Some(terminal_sha256)
             {
                 return Err(bad());
             }
@@ -1946,21 +2519,11 @@ async fn load_member(
         }
         _ => return Err(bad()),
     };
-    Ok(InternalSourceSnapshot {
-        originals: original
-            .into_iter()
-            .map(|original| OriginalTerminalProof {
-                original,
-                terminal_sha256: terminal.digest().into(),
-                finished_at_ms: t.finished_at_ms,
-            })
-            .collect(),
-    })
-}
-
-fn sha(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    Ok(original.map(|original| OriginalTerminalProof {
+        original,
+        terminal_sha256: terminal_sha256.to_owned(),
+        finished_at_ms,
+    }))
 }
 
 // TerminalPayload has already checked the exact Go receiver Event wire. Its

@@ -1301,6 +1301,19 @@ included its SQL regression module only under `cfg(test)`. The focused
 inactive. Activation gates remain: child V2 provenance and positive-case
 coverage, the V2 writer, and proof that replay does not rematch registrations.
 
+## 2026-12-29: inactive version-aware V2 member lookup
+
+Added opt-in, read-only `internal_source::load_source_versioned` for V2
+internal singles and V4 batch envelopes. It validates canonical bytes, child
+outbox and witness binding, V32 parent source and receipt, and the selected
+generated-row commitment. Every V2 batch member is rechecked even when its
+compact parent is already cached; coverage rejects second-member provenance
+tampering after cache population for held and started-and-held batches. Tests
+also cover a single V2 child at generated index 256 and a V4 child with a V2
+member. Positive replay coverage for a mixed V1/V2 V4 batch remains pending.
+The legacy loader, dispatch path, and writer remain unchanged; this does not
+activate V32 or select the new loader in production.
+
 ## 2026-12-29: direct singleton cancellation fairness
 
 The direct schedule lane finalizes one exact, source-bound consumed
