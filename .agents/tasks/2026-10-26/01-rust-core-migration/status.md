@@ -1407,3 +1407,12 @@ schedule Lua operation. Tests cover legacy/versioned public witness identity,
 versioned source loading, and idempotent Valkey apply. The service has no active
 routing to this seam. The V4 schedule Lua `PREFLIGHT` behavior remains; this
 change does not make V4 apply active.
+
+## 2026-12-29: test-only direct admission priority handoff
+
+Added an opt-in test protocol and Valkey regression coverage for registered
+priority waiter handoff, bounded scan resumption, changed multi-bucket plans,
+step capacity, and stale reservations. The protocol is enabled only by test
+helpers; production admission does not select it. The direct-admission priority
+race remains unresolved, and a mixed-worker rollout fence is required before
+any production activation.

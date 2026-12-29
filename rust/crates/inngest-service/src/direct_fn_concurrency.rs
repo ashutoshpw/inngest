@@ -186,6 +186,8 @@ pub(crate) struct DirectFnConcurrency<C> {
     connection: C,
     queue_keys: QueueKeys,
     faults: DirectFnConcurrencyFaults,
+    #[cfg(test)]
+    priority_handoff: bool,
 }
 
 impl<C> DirectFnConcurrency<C>
@@ -198,13 +200,62 @@ where
             connection,
             queue_keys,
             faults: DirectFnConcurrencyFaults::default(),
+            #[cfg(test)]
+            priority_handoff: false,
         }
+    }
+
+    #[cfg(test)]
+    /// Enables the inactive handoff protocol for deterministic Valkey tests.
+    /// Production use requires an explicit mixed-worker rollout fence.
+    pub(crate) fn with_priority_handoff_for_test(mut self) -> Self {
+        self.priority_handoff = true;
+        self
     }
 
     #[cfg(test)]
     pub(crate) fn with_faults(mut self, faults: DirectFnConcurrencyFaults) -> Self {
         self.faults = faults;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_once_for_test(&self, point: DirectFnConcurrencyFaultPoint) {
+        self.faults.fail_once(point);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn acquire_record_for_test(
+        &self,
+        run_id: &str,
+        hold: crate::direct_admission::FunctionHold,
+    ) -> Result<AcquireOutcome, DirectFnConcurrencyError> {
+        let record = normalized_hold(
+            &hold.account_id,
+            &hold.function_id,
+            hold.buckets
+                .into_iter()
+                .map(|bucket| Bucket {
+                    usage: bucket.usage,
+                    capacity: bucket.capacity,
+                    limit: bucket.limit,
+                    weight: bucket.weight,
+                })
+                .collect(),
+        )?;
+        self.acquire_record(run_id, &record).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn release_record_for_test(
+        &self,
+        run_id: &str,
+        account_id: &str,
+        function_id: &str,
+        terminal_bytes: &[u8],
+    ) -> Result<ReleaseOutcome, DirectFnConcurrencyError> {
+        self.release_record(run_id, account_id, function_id, terminal_bytes)
+            .await
     }
 
     /// Synchronizes the fn-scoped capacities from the just-stored function
@@ -476,12 +527,35 @@ where
             .flat_map(|hold| &hold.buckets)
             .map(|bucket| admission.capacity_generation_key(&bucket.usage))
             .collect::<Vec<_>>();
+        #[cfg(test)]
+        let waiter_keys = hold
+            .as_ref()
+            .into_iter()
+            .flat_map(|hold| &hold.buckets)
+            .map(|bucket| admission.handoff_release_keys_for_test(&bucket.usage))
+            .collect::<Vec<_>>();
+        #[cfg(test)]
+        let admission = if self.priority_handoff {
+            admission.with_priority_handoff_for_test()
+        } else {
+            admission
+        };
         let mut script = RELEASE.prepare_invoke();
         script
             .key(self.state_key())
             .key(self.terminal_receipts_key());
         for key in &generation_keys {
             script.key(key);
+        }
+        #[cfg(test)]
+        if self.priority_handoff {
+            for (waiters, pending, reservation, cursor) in &waiter_keys {
+                script
+                    .key(waiters)
+                    .key(pending)
+                    .key(reservation)
+                    .key(cursor);
+            }
         }
         script
             .arg(run_field(run_id))
@@ -490,6 +564,10 @@ where
             .arg(function_id)
             .arg(terminal_bytes)
             .arg(raw_hold.as_deref().unwrap_or(""));
+        #[cfg(test)]
+        if self.priority_handoff {
+            script.arg("1");
+        }
         let mut connection = self.connection.clone();
         let result: String = script.invoke_async(&mut connection).await?;
         let outcome = match result.as_str() {

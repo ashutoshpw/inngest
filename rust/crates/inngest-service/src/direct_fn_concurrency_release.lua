@@ -8,6 +8,7 @@ local account_id = ARGV[3]
 local function_id = ARGV[4]
 local expected_terminal = ARGV[5]
 local expected_hold = ARGV[6]
+local handoff = ARGV[7] == '1'
 local start_field = 'start:' .. run_id
 
 local receipt = redis.call('HGET', terminal_receipts, run_id)
@@ -28,7 +29,13 @@ end
 if held.account_id ~= account_id or held.function_id ~= function_id then
   return 'BINDING_MISMATCH'
 end
-if #KEYS ~= 2 + #held.buckets then return 'INVALID_RECORD' end
+if #KEYS ~= 2 + #held.buckets * (handoff and 5 or 1) then return 'INVALID_RECORD' end
+
+local function key_has_type(key, expected_type)
+  local actual_type = redis.call('TYPE', key)
+  if type(actual_type) == 'table' then actual_type = actual_type.ok end
+  return actual_type == 'none' or actual_type == expected_type
+end
 
 for i, bucket in ipairs(held.buckets) do
   if type(bucket) ~= 'table' or type(bucket.usage) ~= 'string'
@@ -37,6 +44,20 @@ for i, bucket in ipairs(held.buckets) do
     return 'INVALID_RECORD'
   end
   local generation_key = KEYS[i + 2]
+  if handoff then
+    local handoff_offset = 2 + #held.buckets + (i - 1) * 4
+    if not key_has_type(generation_key, 'string')
+        or not key_has_type(KEYS[handoff_offset + 1], 'zset')
+        or not key_has_type(KEYS[handoff_offset + 2], 'string')
+        or not key_has_type(KEYS[handoff_offset + 3], 'string')
+        or not key_has_type(KEYS[handoff_offset + 4], 'string') then
+      return 'INVALID_RECORD'
+    end
+    if redis.call('ZCARD', KEYS[handoff_offset + 1]) > 0
+        and redis.call('EXISTS', generation_key) == 0 then
+      return 'INVALID_RECORD'
+    end
+  end
   if redis.call('EXISTS', generation_key) == 1 then
     local generation = tonumber(redis.call('GET', generation_key))
     if not generation or generation < 0 or generation ~= math.floor(generation) then
@@ -53,8 +74,21 @@ for i, bucket in ipairs(held.buckets) do
   else redis.call('HSET', state, bucket.usage, tostring(next_used)) end
   local generation_key = KEYS[i + 2]
   if redis.call('EXISTS', generation_key) == 1 then
-    redis.call('INCR', generation_key)
+    local next_generation = redis.call('INCR', generation_key)
     redis.call('EXPIRE', generation_key, 60)
+    if handoff then
+      local handoff_offset = 2 + #held.buckets + (i - 1) * 4
+      local waiters = KEYS[handoff_offset + 1]
+      local pending = KEYS[handoff_offset + 2]
+      local reservation = KEYS[handoff_offset + 3]
+      local cursor = KEYS[handoff_offset + 4]
+      if redis.call('ZCARD', waiters) > 0 then
+        redis.call('SET', pending, tostring(next_generation), 'EX', 60)
+      else
+        redis.call('DEL', pending)
+      end
+      redis.call('DEL', reservation, cursor)
+    end
   end
 end
 redis.call('HDEL', state, run_field)

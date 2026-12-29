@@ -69,16 +69,35 @@ if function_hold ~= cjson.null and function_hold ~= nil
     and type(function_hold) == 'table' and type(function_hold.buckets) == 'table' then
   function_count = #function_hold.buckets
 end
-if #KEYS ~= 5 + 5 * step_count + 4 * function_count then return 'INVALID_PLAN' end
+local handoff = plan.priority_handoff == true
+local resource_count = step_count + function_count
+local base_key_count = 5 + 5 * step_count + 4 * function_count
+if #KEYS ~= base_key_count + (handoff and (4 * resource_count + 1) or 0) then
+  return 'INVALID_PLAN'
+end
+local manifest_key = handoff and KEYS[base_key_count + 4 * resource_count + 1] or nil
+
+local function handoff_keys(kind, i)
+  if not handoff then return nil, nil, nil, nil end
+  local resource_index = kind == 'STEP' and i or step_count + i
+  local eligibility_base = base_key_count
+  return KEYS[eligibility_base + resource_index],
+      KEYS[eligibility_base + resource_count + resource_index],
+      KEYS[eligibility_base + 2 * resource_count + resource_index],
+      KEYS[eligibility_base + 3 * resource_count + resource_index]
+end
 
 local function waiter_keys(kind, i)
+  local eligibility, pending, reservation, cursor = handoff_keys(kind, i)
   if kind == 'STEP' then
     return KEYS[4 + step_count + i], KEYS[4 + 2 * step_count + i],
-        KEYS[4 + 3 * step_count + i], KEYS[4 + 4 * step_count + i]
+        KEYS[4 + 3 * step_count + i], KEYS[4 + 4 * step_count + i],
+        eligibility, pending, reservation, cursor
   end
   return KEYS[4 + 5 * step_count + i], KEYS[4 + 5 * step_count + function_count + i],
       KEYS[4 + 5 * step_count + 2 * function_count + i],
-      KEYS[4 + 5 * step_count + 3 * function_count + i]
+      KEYS[4 + 5 * step_count + 3 * function_count + i],
+      eligibility, pending, reservation, cursor
 end
 
 local function key_has_type(key, expected)
@@ -135,44 +154,91 @@ if not key_has_type(state, 'hash') or not key_has_type(terminal_receipts, 'hash'
 end
 for i = 1, step_count do
   if not key_has_type(KEYS[4 + i], 'zset') then return 'CORRUPT_STATE' end
-  local waiters, priority, metadata, generation = waiter_keys('STEP', i)
+  local waiters, priority, metadata, generation, eligibility, pending, reservation, cursor =
+      waiter_keys('STEP', i)
   if not key_has_type(waiters, 'zset') or not key_has_type(priority, 'zset')
       or not key_has_type(metadata, 'hash') or not key_has_type(generation, 'string') then
     return 'CORRUPT_STATE'
   end
+  if handoff and (not key_has_type(eligibility, 'hash')
+      or not key_has_type(pending, 'string') or not key_has_type(reservation, 'string')
+      or not key_has_type(cursor, 'string')) then
+    return 'CORRUPT_STATE'
+  end
 end
 for i = 1, function_count do
-  local waiters, priority, metadata, generation = waiter_keys('FUNCTION', i)
+  local waiters, priority, metadata, generation, eligibility, pending, reservation, cursor =
+      waiter_keys('FUNCTION', i)
   if not key_has_type(waiters, 'zset') or not key_has_type(priority, 'zset')
       or not key_has_type(metadata, 'hash') or not key_has_type(generation, 'string') then
+    return 'CORRUPT_STATE'
+  end
+  if handoff and (not key_has_type(eligibility, 'hash')
+      or not key_has_type(pending, 'string') or not key_has_type(reservation, 'string')
+      or not key_has_type(cursor, 'string')) then
     return 'CORRUPT_STATE'
   end
 end
 local throttle_enabled = plan.start and throttle ~= cjson.null and throttle ~= nil
     and throttle.period_ms > 0
-if throttle_enabled and not key_has_type(KEYS[#KEYS], 'string') then
+if throttle_enabled and not key_has_type(KEYS[base_key_count], 'string') then
   return 'CORRUPT_STATE'
+end
+if handoff and not key_has_type(manifest_key, 'string') then return 'CORRUPT_STATE' end
+
+local handoff_requirements = {}
+
+local function reservation_belongs_to_plan(reservation_key)
+  if not handoff then return true end
+  local raw_reservation = redis.call('GET', reservation_key)
+  if not raw_reservation then return true end
+  local reservation_ok, held = pcall(cjson.decode, raw_reservation)
+  return reservation_ok and type(held) == 'table' and held.version == 1
+      and held.job_id == plan.job_id and held.run_id == plan.run_id
+      and held.queue_generation == plan.generation_id and held.score == plan.queue_score
 end
 
 local function clear_waiters()
   for i = 1, step_count do
-    local waiters, priority, metadata, generation = waiter_keys('STEP', i)
+    local waiters, priority, metadata, generation, eligibility, pending, reservation, cursor =
+        waiter_keys('STEP', i)
     redis.call('ZREM', waiters, plan.job_id)
     redis.call('ZREM', priority, plan.job_id)
     redis.call('HDEL', metadata, plan.job_id)
-    if redis.call('ZCARD', waiters) == 0 then redis.call('DEL', generation) end
+    if handoff then redis.call('HDEL', eligibility, plan.job_id) end
+    if redis.call('ZCARD', waiters) == 0 then
+      if handoff then
+        if reservation_belongs_to_plan(reservation) then
+          redis.call('DEL', generation, pending, reservation, cursor)
+        end
+      else
+        redis.call('DEL', generation)
+      end
+    end
   end
   for i = 1, function_count do
-    local waiters, priority, metadata, generation = waiter_keys('FUNCTION', i)
+    local waiters, priority, metadata, generation, eligibility, pending, reservation, cursor =
+        waiter_keys('FUNCTION', i)
     redis.call('ZREM', waiters, plan.job_id)
     redis.call('ZREM', priority, plan.job_id)
     redis.call('HDEL', metadata, plan.job_id)
-    if redis.call('ZCARD', waiters) == 0 then redis.call('DEL', generation) end
+    if handoff then redis.call('HDEL', eligibility, plan.job_id) end
+    if redis.call('ZCARD', waiters) == 0 then
+      if handoff then
+        if reservation_belongs_to_plan(reservation) then
+          redis.call('DEL', generation, pending, reservation, cursor)
+        end
+      else
+        redis.call('DEL', generation)
+      end
+    end
   end
+  if handoff then redis.call('DEL', manifest_key) end
 end
 
 local function register_waiter(kind, i, usage)
-  local waiters, priority, metadata, generation_key = waiter_keys(kind, i)
+  local waiters, priority, metadata, generation_key, eligibility, pending, reservation, cursor =
+      waiter_keys(kind, i)
   redis.call('SET', generation_key, '0', 'NX', 'EX', 60)
   redis.call('EXPIRE', generation_key, 60)
   local generation = redis.call('GET', generation_key)
@@ -181,9 +247,25 @@ local function register_waiter(kind, i, usage)
   redis.call('ZADD', priority, plan.queue_score, plan.job_id)
   redis.call('HSET', metadata, plan.job_id,
       plan.run_id .. '|' .. tostring(plan.generation_id + 1) .. '|' .. generation)
+  if handoff then
+    local waiter_metadata = plan.run_id .. '|' .. tostring(plan.generation_id + 1) .. '|' .. generation
+    redis.call('HSET', eligibility, plan.job_id,
+        cjson.encode({version = 1, requirements = handoff_requirements}))
+    redis.call('SET', manifest_key, cjson.encode({
+      version = 1,
+      job_id = plan.job_id,
+      run_id = plan.run_id,
+      queue_generation = plan.generation_id + 1,
+      score = plan.queue_score,
+      metadata = waiter_metadata,
+      requirements = handoff_requirements,
+    }), 'EX', 60)
+    if redis.call('EXISTS', reservation) == 0 then redis.call('DEL', cursor) end
+  end
   redis.call('EXPIRE', waiters, 60)
   redis.call('EXPIRE', priority, 60)
   redis.call('EXPIRE', metadata, 60)
+  if handoff then redis.call('EXPIRE', eligibility, 60) end
   return generation
 end
 
@@ -228,6 +310,188 @@ if function_hold ~= cjson.null and function_hold ~= nil then
   end
 end
 
+handoff_requirements = {}
+if handoff then
+  for i, bucket in ipairs(plan.buckets) do
+    local waiters, priority, metadata, generation, eligibility, pending, reservation, cursor =
+        waiter_keys('STEP', i)
+    table.insert(handoff_requirements, {
+      usage = bucket.usage,
+      limit = bucket.limit,
+      weight = bucket.weight,
+      capacity = '',
+      waiters = waiters,
+      priority = priority,
+      metadata = metadata,
+      generation = generation,
+      eligibility = eligibility,
+      pending = pending,
+      reservation = reservation,
+      cursor = cursor,
+    })
+  end
+  if function_hold ~= cjson.null and function_hold ~= nil then
+    for i, bucket in ipairs(function_hold.buckets) do
+      local waiters, priority, metadata, generation, eligibility, pending, reservation, cursor =
+          waiter_keys('FUNCTION', i)
+      table.insert(handoff_requirements, {
+        usage = bucket.usage,
+        limit = bucket.limit,
+        weight = new_run_hold and bucket.weight or 0,
+        capacity = bucket.capacity,
+        waiters = waiters,
+        priority = priority,
+        metadata = metadata,
+        generation = generation,
+        eligibility = eligibility,
+        pending = pending,
+        reservation = reservation,
+        cursor = cursor,
+      })
+    end
+  end
+end
+
+local requirement_fields = {
+  'usage', 'limit', 'weight', 'capacity', 'waiters', 'priority', 'metadata',
+  'generation', 'eligibility', 'pending', 'reservation', 'cursor',
+}
+
+local function requirements_equal(left, right)
+  if type(left) ~= 'table' or type(right) ~= 'table' or #left ~= #right then
+    return false
+  end
+  for index, requirement in ipairs(left) do
+    local other = right[index]
+    if type(requirement) ~= 'table' or type(other) ~= 'table' then return false end
+    for _, field in ipairs(requirement_fields) do
+      if requirement[field] ~= other[field] then return false end
+    end
+  end
+  return true
+end
+
+local function valid_handoff_requirement(requirement)
+  return type(requirement) == 'table' and type(requirement.usage) == 'string'
+      and type(requirement.limit) == 'number' and requirement.limit >= 1
+      and requirement.limit <= 2147483647 and requirement.limit == math.floor(requirement.limit)
+      and type(requirement.weight) == 'number' and requirement.weight >= 0
+      and requirement.weight <= 2147483647 and requirement.weight == math.floor(requirement.weight)
+      and type(requirement.capacity) == 'string' and type(requirement.waiters) == 'string'
+      and type(requirement.priority) == 'string' and type(requirement.metadata) == 'string'
+      and type(requirement.generation) == 'string' and type(requirement.eligibility) == 'string'
+      and type(requirement.pending) == 'string' and type(requirement.reservation) == 'string'
+      and type(requirement.cursor) == 'string'
+end
+
+local function same_handoff_identity(left, right)
+  return type(left) == 'table' and type(right) == 'table'
+      and left.version == 1 and right.version == 1
+      and left.job_id == right.job_id and left.run_id == right.run_id
+      and left.queue_generation == right.queue_generation and left.score == right.score
+      and left.metadata == right.metadata
+      and requirements_equal(left.requirements, right.requirements)
+end
+
+local function clear_changed_manifest()
+  if not handoff then return true end
+  local raw_manifest = redis.call('GET', manifest_key)
+  if not raw_manifest then return true end
+  local manifest_ok, manifest = pcall(cjson.decode, raw_manifest)
+  if not manifest_ok or type(manifest) ~= 'table' or manifest.version ~= 1
+      or type(manifest.job_id) ~= 'string' or type(manifest.run_id) ~= 'string'
+      or type(manifest.queue_generation) ~= 'number' or type(manifest.score) ~= 'number'
+      or type(manifest.metadata) ~= 'string' or type(manifest.requirements) ~= 'table'
+      or #manifest.requirements < 1 or #manifest.requirements > 16 then
+    return false
+  end
+  if manifest.job_id == plan.job_id and manifest.run_id == plan.run_id
+      and (manifest.queue_generation == plan.generation_id
+          or manifest.queue_generation == plan.generation_id + 1)
+      and manifest.score == plan.queue_score
+      and requirements_equal(manifest.requirements, handoff_requirements) then
+    return true
+  end
+
+  local cleanup = {}
+  for _, requirement in ipairs(manifest.requirements) do
+    if not valid_handoff_requirement(requirement)
+        or not key_has_type(requirement.waiters, 'zset')
+        or not key_has_type(requirement.priority, 'zset')
+        or not key_has_type(requirement.metadata, 'hash')
+        or not key_has_type(requirement.generation, 'string')
+        or not key_has_type(requirement.eligibility, 'hash')
+        or not key_has_type(requirement.pending, 'string')
+        or not key_has_type(requirement.reservation, 'string')
+        or not key_has_type(requirement.cursor, 'string') then
+      return false
+    end
+    local current_metadata = redis.call('HGET', requirement.metadata, manifest.job_id)
+    local raw_reservation = redis.call('GET', requirement.reservation)
+    local matches = false
+    if raw_reservation then
+      local reservation_ok, held = pcall(cjson.decode, raw_reservation)
+      if not reservation_ok or type(held) ~= 'table' then return false end
+      matches = same_handoff_identity(held, manifest)
+    end
+    local generation = redis.call('GET', requirement.generation)
+    if generation and not parse_bounded_uint(generation, '9007199254740991') then return false end
+    table.insert(cleanup, {
+      requirement = requirement,
+      current_metadata = current_metadata,
+      matches = matches,
+    })
+  end
+
+  for _, entry in ipairs(cleanup) do
+    local requirement = entry.requirement
+    if entry.current_metadata == manifest.metadata then
+      redis.call('ZREM', requirement.waiters, manifest.job_id)
+      redis.call('ZREM', requirement.priority, manifest.job_id)
+      redis.call('HDEL', requirement.metadata, manifest.job_id)
+      redis.call('HDEL', requirement.eligibility, manifest.job_id)
+      redis.call('DEL', requirement.cursor)
+    end
+    if entry.matches then
+      redis.call('DEL', requirement.reservation, requirement.cursor)
+      if redis.call('ZCARD', requirement.waiters) > 0 then
+        local generation = redis.call('GET', requirement.generation) or '0'
+        redis.call('SET', requirement.pending, generation, 'EX', 60)
+      else
+        redis.call('DEL', requirement.pending, requirement.generation)
+      end
+    elseif redis.call('ZCARD', requirement.waiters) == 0
+        and redis.call('EXISTS', requirement.reservation) == 0 then
+      redis.call('DEL', requirement.pending, requirement.generation, requirement.cursor)
+    end
+  end
+  redis.call('DEL', manifest_key)
+  return true
+end
+
+if handoff and not clear_changed_manifest() then return 'CORRUPT_STATE' end
+
+local function reservation_matches(kind, i)
+  if not handoff then return true end
+  local _, priority, metadata, generation, _, pending, reservation = waiter_keys(kind, i)
+  local pending_generation = redis.call('GET', pending)
+  if not pending_generation then return true end
+  local raw_reservation = redis.call('GET', reservation)
+  if not raw_reservation then return false end
+  local reservation_ok, held = pcall(cjson.decode, raw_reservation)
+  if not reservation_ok or type(held) ~= 'table' or held.version ~= 1 then return false end
+  local raw_metadata = redis.call('HGET', metadata, plan.job_id)
+  local indexed_score = redis.call('ZSCORE', priority, plan.job_id)
+  local current_generation = redis.call('GET', generation)
+  return held.job_id == plan.job_id and held.run_id == plan.run_id
+      and held.queue_generation == plan.generation_id and held.score == plan.queue_score
+      and held.metadata == raw_metadata and indexed_score
+      and tonumber(indexed_score) == plan.queue_score
+      and requirements_equal(held.requirements, handoff_requirements)
+      and tonumber(held.capacity_generation) == tonumber(pending_generation)
+      and current_generation == pending_generation
+end
+
 -- A retry of a start that was already admitted does not consume another
 -- throttle token. It still must obtain its current step lease below.
 local remove_expired_holder = false
@@ -268,7 +532,7 @@ if old_holder then
 end
 
 local old_throttle = nil
-local throttle_key = KEYS[#KEYS]
+local throttle_key = KEYS[base_key_count]
 throttle_enabled = throttle_enabled and not start_marked
 if throttle_enabled then
   old_throttle = redis.call('GET', throttle_key)
@@ -363,10 +627,27 @@ for i, bucket in ipairs(plan.buckets) do
     else redis.call('HSET', state, bucket.usage, tostring(used)) end
     if checked.signal_generation then
       local generation_key = select(4, waiter_keys('STEP', i))
-      redis.call('INCR', generation_key)
+      local next_generation = redis.call('INCR', generation_key)
       redis.call('EXPIRE', generation_key, 60)
+      if handoff then
+        local waiters, _, _, _, _, pending, reservation, cursor = waiter_keys('STEP', i)
+        if redis.call('ZCARD', waiters) > 0 then
+          redis.call('SET', pending, tostring(next_generation), 'EX', 60)
+        else
+          redis.call('DEL', pending)
+        end
+        redis.call('DEL', reservation, cursor)
+      end
       table.insert(pruned_buckets, i)
     end
+  end
+  local _, _, _, _, _, pending = waiter_keys('STEP', i)
+  if handoff and redis.call('EXISTS', pending) == 1
+      and not reservation_matches('STEP', i) then
+    clear_waiters()
+    local generation = register_waiter('STEP', i, bucket.usage)
+    if not generation then return with_pruned_buckets('CORRUPT_STATE') end
+    return with_pruned_buckets('LIMITED:STEP:' .. tostring(i) .. ':' .. tostring(generation))
   end
   if #checked.expired > prune_limit then
     clear_waiters()
@@ -401,6 +682,14 @@ if new_run_hold then
     end
     if used < 0 or used ~= math.floor(used) then
       return with_pruned_buckets('CORRUPT_STATE')
+    end
+    local _, _, _, _, _, pending = waiter_keys('FUNCTION', i)
+    if handoff and redis.call('EXISTS', pending) == 1
+        and not reservation_matches('FUNCTION', i) then
+      clear_waiters()
+      local generation = register_waiter('FUNCTION', i, bucket.usage)
+      if not generation then return with_pruned_buckets('CORRUPT_STATE') end
+      return with_pruned_buckets('LIMITED:FUNCTION:' .. tostring(i) .. ':' .. tostring(generation))
     end
     if used + bucket.weight > capacity then
       clear_waiters()
@@ -440,6 +729,26 @@ end
 
 -- All checks passed. The following writes are one Redis transaction.
 clear_waiters()
+if handoff then
+  for _, requirement in ipairs(handoff_requirements) do
+    local raw_reservation = redis.call('GET', requirement.reservation)
+    if raw_reservation then
+      local reservation_ok, held = pcall(cjson.decode, raw_reservation)
+      if reservation_ok and type(held) == 'table' and held.version == 1
+          and held.job_id == plan.job_id and held.run_id == plan.run_id
+          and held.queue_generation == plan.generation_id and held.score == plan.queue_score then
+        redis.call('DEL', requirement.reservation)
+        if redis.call('ZCARD', requirement.waiters) > 0 then
+          local generation = redis.call('GET', requirement.generation) or '0'
+          redis.call('SET', requirement.pending, generation, 'EX', 60)
+          redis.call('DEL', requirement.cursor)
+        else
+          redis.call('DEL', requirement.pending, requirement.cursor)
+        end
+      end
+    end
+  end
+end
 if new_run_hold then
   for _, bucket in ipairs(function_hold.buckets) do
     redis.call('HINCRBY', state, bucket.usage, bucket.weight)

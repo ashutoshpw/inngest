@@ -22,6 +22,8 @@ use ulid::Ulid;
 const MAX_BUCKETS: usize = 8;
 const MAX_CAPACITY: i64 = i32::MAX as i64;
 const WAITER_SCAN_LIMIT: isize = 31;
+#[cfg(test)]
+const MAX_HANDOFF_SCAN_PAGES: usize = 128;
 
 static ACQUIRE: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("direct_admission_acquire.lua")));
@@ -31,6 +33,9 @@ static RELEASE: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("direct_admission_release.lua")));
 static REMOVE_WAITER: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("direct_admission_waiter_remove.lua")));
+#[cfg(test)]
+static RESERVE_WAITER: LazyLock<Script> =
+    LazyLock::new(|| Script::new(include_str!("direct_admission_handoff_scan.lua")));
 
 /// Same wire shape as the persistent `RunHold` used by direct fn concurrency.
 /// Keeping the shape identical lets the terminal recovery/release path consume
@@ -116,6 +121,8 @@ pub(crate) struct DirectAdmission<C> {
     pool: SqlitePool,
     connection: C,
     queue_keys: QueueKeys,
+    #[cfg(test)]
+    priority_handoff: bool,
 }
 
 impl<C> DirectAdmission<C>
@@ -127,7 +134,17 @@ where
             pool,
             connection,
             queue_keys,
+            #[cfg(test)]
+            priority_handoff: false,
         }
+    }
+
+    #[cfg(test)]
+    /// Enables the inactive handoff protocol for deterministic Valkey tests.
+    /// Production use requires an explicit mixed-worker rollout fence.
+    pub(crate) fn with_priority_handoff_for_test(mut self) -> Self {
+        self.priority_handoff = true;
+        self
     }
 
     /// Validates a live queue claim and direct SQL owner, then atomically
@@ -232,6 +249,8 @@ where
             function_hold,
             buckets,
             throttle,
+            #[cfg(test)]
+            priority_handoff: self.priority_handoff,
         };
         let outcome = self.execute_plan(&plan).await?;
         let after = info
@@ -423,6 +442,12 @@ where
             .iter()
             .map(|bucket| self.waiter_keys(&bucket.usage).generation)
             .collect::<Vec<_>>();
+        #[cfg(test)]
+        let waiter_keys = record
+            .buckets
+            .iter()
+            .map(|bucket| self.waiter_keys(&bucket.usage))
+            .collect::<Vec<_>>();
         let mut connection = self.connection.clone();
         let mut script = RELEASE.prepare_invoke();
         script.key(self.state_key()).key(self.holds_key());
@@ -432,7 +457,21 @@ where
         for key in &generation_keys {
             script.key(key);
         }
+        #[cfg(test)]
+        if self.priority_handoff {
+            for keys in &waiter_keys {
+                script
+                    .key(&keys.waiters)
+                    .key(&keys.pending)
+                    .key(&keys.reservation)
+                    .key(&keys.cursor);
+            }
+        }
         script.arg(holder).arg(raw).arg(token);
+        #[cfg(test)]
+        if self.priority_handoff {
+            script.arg("1");
+        }
         let result: String = script.invoke_async(&mut connection).await?;
         match result.as_str() {
             "RELEASED" => {
@@ -466,6 +505,36 @@ where
     }
 
     async fn execute_plan(&self, plan: &AdmissionPlan) -> Result<AdmissionOutcome, AdmissionError> {
+        #[cfg(test)]
+        if self.priority_handoff {
+            let mut usages = plan
+                .buckets
+                .iter()
+                .map(|bucket| bucket.usage.as_str())
+                .collect::<Vec<_>>();
+            if let Some(hold) = &plan.function_hold {
+                usages.extend(hold.buckets.iter().map(|bucket| bucket.usage.as_str()));
+            }
+            usages.sort_unstable();
+            usages.dedup();
+            for usage in usages {
+                if let Err(error) = self.wake_priority_handoff_waiter(usage).await {
+                    // Pending reservations block lower-priority admission even
+                    // when recovery fails. A later admission resumes the cursor.
+                    eprintln!(
+                        "direct admission: on-demand capacity waiter recovery failed: {error}"
+                    );
+                }
+            }
+        }
+        #[cfg(test)]
+        let encoded = {
+            let mut encoded_plan = plan.clone();
+            encoded_plan.priority_handoff = self.priority_handoff;
+            serde_json::to_string(&encoded_plan)
+        }
+        .map_err(|_| AdmissionError::Invalid("admission plan could not be encoded"))?;
+        #[cfg(not(test))]
         let encoded = serde_json::to_string(plan)
             .map_err(|_| AdmissionError::Invalid("admission plan could not be encoded"))?;
         let mut connection = self.connection.clone();
@@ -518,7 +587,28 @@ where
             || self.state_key(),
             |throttle| self.throttle_key(&plan.account_id, &throttle.key),
         );
-        script.key(throttle_key).arg(encoded);
+        script.key(throttle_key);
+        #[cfg(test)]
+        if self.priority_handoff {
+            let all_waiters = step_waiters
+                .iter()
+                .chain(function_waiters.iter())
+                .collect::<Vec<_>>();
+            for keys in &all_waiters {
+                script.key(&keys.eligibility);
+            }
+            for keys in &all_waiters {
+                script.key(&keys.pending);
+            }
+            for keys in &all_waiters {
+                script.key(&keys.reservation);
+            }
+            for keys in &all_waiters {
+                script.key(&keys.cursor);
+            }
+            script.key(&self.handoff_manifest_key(&plan.job_id));
+        }
+        script.arg(encoded);
         let raw_result: String = script.invoke_async(&mut connection).await?;
         let (result, pruned_buckets) = match raw_result.strip_prefix("PRUNED:") {
             Some(pruned) => {
@@ -700,11 +790,37 @@ where
             priority: format!("{prefix}:priority"),
             metadata: format!("{prefix}:meta"),
             generation: format!("{prefix}:generation"),
+            #[cfg(test)]
+            eligibility: format!("{prefix}:eligible"),
+            #[cfg(test)]
+            pending: format!("{prefix}:pending"),
+            #[cfg(test)]
+            reservation: format!("{prefix}:reservation"),
+            #[cfg(test)]
+            cursor: format!("{prefix}:cursor"),
         }
+    }
+
+    #[cfg(test)]
+    fn handoff_manifest_key(&self, job_id: &str) -> String {
+        format!(
+            "{{{}}}:direct:admission-waiter-plan:{}",
+            self.queue_keys.prefix,
+            digest(job_id)
+        )
     }
 
     pub(crate) fn capacity_generation_key(&self, usage: &str) -> String {
         self.waiter_keys(usage).generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handoff_release_keys_for_test(
+        &self,
+        usage: &str,
+    ) -> (String, String, String, String) {
+        let keys = self.waiter_keys(usage);
+        (keys.waiters, keys.pending, keys.reservation, keys.cursor)
     }
 
     /// Called only after a requeued item is durably stored. If capacity was
@@ -715,6 +831,10 @@ where
         item: &QueueItem,
         wakeup: &CapacityWakeup,
     ) -> Result<bool, AdmissionError> {
+        #[cfg(test)]
+        if self.priority_handoff {
+            return self.wake_priority_handoff_waiter(&wakeup.usage).await;
+        }
         self.wake_exact_waiter(
             &item.id,
             &item.data.identifier.run_id,
@@ -725,6 +845,10 @@ where
     }
 
     pub(crate) async fn wake_waiters_for_usage(&self, usage: &str) -> Result<bool, AdmissionError> {
+        #[cfg(test)]
+        if self.priority_handoff {
+            return self.wake_priority_handoff_waiter(usage).await;
+        }
         let keys = self.waiter_keys(usage);
         let mut connection = self.connection.clone();
         let expired: Vec<String> = redis::cmd("ZRANGEBYSCORE")
@@ -877,6 +1001,70 @@ where
         }
     }
 
+    #[cfg(test)]
+    async fn wake_priority_handoff_waiter(&self, usage: &str) -> Result<bool, AdmissionError> {
+        let keys = self.waiter_keys(usage);
+        let queue = QueueStore::new(self.connection.clone(), self.queue_keys.clone());
+        for _ in 0..MAX_HANDOFF_SCAN_PAGES {
+            let mut connection = self.connection.clone();
+            let mut script = RESERVE_WAITER.prepare_invoke();
+            script
+                .key(self.state_key())
+                .key(self.terminal_receipts_key())
+                .key(self.queue_keys.queue_item())
+                .key(&keys.waiters)
+                .key(&keys.priority)
+                .key(&keys.metadata)
+                .key(&keys.generation)
+                .key(&keys.eligibility)
+                .key(&keys.pending)
+                .key(&keys.reservation)
+                .key(&keys.cursor);
+            let raw: String = script.invoke_async(&mut connection).await?;
+            let response: HandoffScanResponse = serde_json::from_str(&raw)
+                .map_err(|_| AdmissionError::Script("handoff scan response is malformed"))?;
+            match response.status.as_str() {
+                "NO_PENDING" | "DONE" => return Ok(false),
+                "CONTINUE" => continue,
+                "CORRUPT" => {
+                    return Err(AdmissionError::Script(
+                        "handoff scan found malformed capacity state",
+                    ));
+                }
+                "RESERVED" => {
+                    if response.settled != Some(true) {
+                        return Ok(false);
+                    }
+                    let job_id = response
+                        .job_id
+                        .as_deref()
+                        .ok_or(AdmissionError::Script("handoff reservation has no job ID"))?;
+                    let run_id = response
+                        .run_id
+                        .as_deref()
+                        .ok_or(AdmissionError::Script("handoff reservation has no run ID"))?;
+                    let queue_generation = response.queue_generation.ok_or(
+                        AdmissionError::Script("handoff reservation has no queue generation"),
+                    )?;
+                    let outcome = queue
+                        .wake_requeued_if(job_id, run_id, queue_generation, now_ms())
+                        .await?;
+                    match outcome {
+                        WakeRequeueOutcome::Woken => return Ok(true),
+                        WakeRequeueOutcome::Leased => return Ok(false),
+                        WakeRequeueOutcome::Missing | WakeRequeueOutcome::Stale => continue,
+                    }
+                }
+                _ => {
+                    return Err(AdmissionError::Script(
+                        "handoff scan returned an unknown result",
+                    ));
+                }
+            }
+        }
+        Ok(false)
+    }
+
     async fn wake_exact_waiter(
         &self,
         job_id: &str,
@@ -954,6 +1142,10 @@ where
             .key(&keys.generation)
             .arg(job_id)
             .arg(expected_metadata);
+        #[cfg(test)]
+        if self.priority_handoff {
+            script.key(&keys.eligibility).key(&keys.cursor).arg("1");
+        }
         let _: String = script.invoke_async(&mut connection).await?;
         Ok(())
     }
@@ -972,6 +1164,10 @@ where
             .key(&keys.generation)
             .arg(job_id)
             .arg("");
+        #[cfg(test)]
+        if self.priority_handoff {
+            script.key(&keys.eligibility).key(&keys.cursor).arg("1");
+        }
         let _: String = script.invoke_async(&mut connection).await?;
         Ok(())
     }
@@ -1097,6 +1293,8 @@ struct AdmissionPlan {
     function_hold: Option<FunctionHold>,
     buckets: Vec<StepBucket>,
     throttle: Option<ThrottleInput>,
+    #[cfg(test)]
+    priority_handoff: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1105,6 +1303,24 @@ struct WaiterKeys {
     priority: String,
     metadata: String,
     generation: String,
+    #[cfg(test)]
+    eligibility: String,
+    #[cfg(test)]
+    pending: String,
+    #[cfg(test)]
+    reservation: String,
+    #[cfg(test)]
+    cursor: String,
+}
+
+#[cfg(test)]
+#[derive(Deserialize)]
+struct HandoffScanResponse {
+    status: String,
+    job_id: Option<String>,
+    run_id: Option<String>,
+    queue_generation: Option<i64>,
+    settled: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -2774,6 +2990,8 @@ mod tests {
             function_hold,
             buckets,
             throttle,
+            #[cfg(test)]
+            priority_handoff: false,
         }
     }
 
@@ -2844,6 +3062,1059 @@ mod tests {
     ) -> Result<AdmissionOutcome, AdmissionError> {
         seed_test_queue_claim(admission, plan).await?;
         admission.execute_plan(plan).await
+    }
+
+    type PriorityFixture = (
+        TestValkey,
+        DirectAdmission<redis::aio::MultiplexedConnection>,
+        crate::direct_fn_concurrency::DirectFnConcurrency<redis::aio::MultiplexedConnection>,
+        QueueStore<redis::aio::MultiplexedConnection>,
+    );
+
+    async fn priority_fixture(prefix: &str) -> PriorityFixture {
+        let valkey = TestValkey::start().await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let keys = QueueKeys {
+            prefix: prefix.into(),
+        };
+        let connection = valkey.connection().await.unwrap();
+        let admission = DirectAdmission::new(pool.clone(), connection.clone(), keys.clone())
+            .with_priority_handoff_for_test();
+        let function_concurrency = crate::direct_fn_concurrency::DirectFnConcurrency::new(
+            pool,
+            connection.clone(),
+            keys.clone(),
+        )
+        .with_priority_handoff_for_test();
+        let queue = QueueStore::new(connection, keys);
+        (valkey, admission, function_concurrency, queue)
+    }
+
+    fn priority_start_item(job_id: &str, run_id: &str, factor: i64) -> Item {
+        Item {
+            job_id: Some(job_id.into()),
+            kind: KIND_START.into(),
+            env_id: "workspace-a".into(),
+            priority_factor: Some(factor),
+            identifier: native_step_state::run_state::Identifier {
+                run_id: run_id.into(),
+                account_id: "account-a".into(),
+                function_id: "function-a".into(),
+                app_id: "app-a".into(),
+                function_version: 1,
+                event_id: "01JTEST00000000000000000006".into(),
+                env_id: "workspace-a".into(),
+                ..native_step_state::run_state::Identifier::default()
+            },
+            ..Item::default()
+        }
+    }
+
+    async fn enqueue_priority_start(
+        queue: &QueueStore<redis::aio::MultiplexedConnection>,
+        now: i64,
+        job_id: &str,
+        run_id: &str,
+        factor: i64,
+    ) -> QueueItem {
+        queue
+            .enqueue(priority_start_item(job_id, run_id, factor), now, now, None)
+            .await
+            .unwrap()
+    }
+
+    async fn lease_priority_start(
+        queue: &QueueStore<redis::aio::MultiplexedConnection>,
+        item: &QueueItem,
+        now: i64,
+    ) -> QueueItem {
+        queue
+            .lease(item, Duration::from_secs(30), now)
+            .await
+            .unwrap();
+        queue.load(&item.id).await.unwrap()
+    }
+
+    fn priority_admission_plan(claim: &QueueItem, hold: FunctionHold, now: i64) -> AdmissionPlan {
+        let lease_id = claim.lease_id.as_deref().unwrap();
+        let until = Ulid::from_string(lease_id).unwrap().timestamp_ms() as i64;
+        let mut plan = test_plan(
+            &claim.data.identifier.run_id,
+            &claim.id,
+            &format!("item:{}:{}", claim.data.identifier.run_id, claim.id),
+            lease_id,
+            until,
+            Vec::new(),
+            Some(hold),
+            None,
+            true,
+        );
+        plan.account_id = claim.data.identifier.account_id.clone();
+        plan.function_id = claim.data.identifier.function_id.clone();
+        plan.app_id = claim.data.identifier.app_id.clone();
+        plan.function_version = claim.data.identifier.function_version;
+        plan.event_id = claim.data.identifier.event_id.clone();
+        plan.env_id = claim.data.identifier.env_id.clone();
+        plan.generation_id = claim.generation_id;
+        plan.queue_score = claim.score(now);
+        plan
+    }
+
+    fn priority_step_admission_plan(
+        claim: &QueueItem,
+        bucket: StepBucket,
+        now: i64,
+    ) -> AdmissionPlan {
+        let lease_id = claim.lease_id.as_deref().unwrap();
+        let until = Ulid::from_string(lease_id).unwrap().timestamp_ms() as i64;
+        let mut plan = test_plan(
+            &claim.data.identifier.run_id,
+            &claim.id,
+            &format!("item:{}:{}", claim.data.identifier.run_id, claim.id),
+            lease_id,
+            until,
+            vec![bucket],
+            None,
+            None,
+            true,
+        );
+        plan.account_id = claim.data.identifier.account_id.clone();
+        plan.function_id = claim.data.identifier.function_id.clone();
+        plan.app_id = claim.data.identifier.app_id.clone();
+        plan.function_version = claim.data.identifier.function_version;
+        plan.event_id = claim.data.identifier.event_id.clone();
+        plan.env_id = claim.data.identifier.env_id.clone();
+        plan.generation_id = claim.generation_id;
+        plan.queue_score = claim.score(now);
+        plan
+    }
+
+    async fn admit_priority_claim(
+        admission: &DirectAdmission<redis::aio::MultiplexedConnection>,
+        claim: &QueueItem,
+        hold: FunctionHold,
+        now: i64,
+    ) -> (AdmissionOutcome, AdmissionPlan) {
+        let plan = priority_admission_plan(claim, hold, now);
+        let outcome = admission.execute_plan(&plan).await.unwrap();
+        (outcome, plan)
+    }
+
+    async fn admit_priority_step_claim(
+        admission: &DirectAdmission<redis::aio::MultiplexedConnection>,
+        claim: &QueueItem,
+        bucket: StepBucket,
+        now: i64,
+    ) -> (AdmissionOutcome, AdmissionPlan) {
+        let plan = priority_step_admission_plan(claim, bucket, now);
+        let outcome = admission.execute_plan(&plan).await.unwrap();
+        (outcome, plan)
+    }
+
+    async fn occupy_function_slot(
+        owner: &crate::direct_fn_concurrency::DirectFnConcurrency<
+            redis::aio::MultiplexedConnection,
+        >,
+        holder_run: &str,
+        hold: &FunctionHold,
+    ) {
+        owner
+            .sync_registration(
+                "account-a",
+                "function-a",
+                1,
+                &serde_json::json!({"concurrency": {"fn": [{"limit": 1}]}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            owner
+                .acquire_record_for_test(holder_run, hold.clone())
+                .await
+                .unwrap(),
+            crate::direct_fn_concurrency::AcquireOutcome::Acquired
+        );
+    }
+
+    async fn terminally_release_function_slot(
+        admission: &DirectAdmission<redis::aio::MultiplexedConnection>,
+        owner: &crate::direct_fn_concurrency::DirectFnConcurrency<
+            redis::aio::MultiplexedConnection,
+        >,
+        prefix: &str,
+        holder_run: &str,
+        fail_after_write: bool,
+    ) -> Result<
+        crate::direct_fn_concurrency::ReleaseOutcome,
+        crate::direct_fn_concurrency::DirectFnConcurrencyError,
+    > {
+        let receipt = format!("terminal-receipt:{holder_run}");
+        let mut connection = admission.connection.clone();
+        let _: () = redis::cmd("HSET")
+            .arg(format!("{{{prefix}}}:direct:terminal:receipts"))
+            .arg(holder_run)
+            .arg(&receipt)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        if fail_after_write {
+            owner.fail_once_for_test(
+                crate::direct_fn_concurrency::DirectFnConcurrencyFaultPoint::AfterReleaseWrite,
+            );
+        }
+        owner
+            .release_record_for_test(holder_run, "account-a", "function-a", receipt.as_bytes())
+            .await
+    }
+
+    fn trace_priority(phase: &str, detail: serde_json::Value) {
+        eprintln!(
+            "priority-inversion-trace {phase} {}",
+            serde_json::to_string(&detail).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_inversion_registered_waiter_release_before_scan() {
+        let hold = function_hold();
+        let (valkey, admission, owner, queue) = priority_fixture("priority-inversion-main").await;
+        let now = now_ms();
+        let holder_run = Ulid::from_parts((now - 10) as u64, 1).to_string();
+        occupy_function_slot(&owner, &holder_run, &hold).await;
+
+        let high_run = Ulid::from_parts((now - 1_000) as u64, 2).to_string();
+        let low_run = Ulid::from_parts((now - 900) as u64, 3).to_string();
+        let high_item =
+            enqueue_priority_start(&queue, now, "priority-main-high", &high_run, 600).await;
+        let low_item = enqueue_priority_start(&queue, now, "priority-main-low", &low_run, 0).await;
+        let high_score = high_item.score(now);
+        let low_score = low_item.score(now);
+        assert!(
+            high_score < low_score,
+            "high item must have the better queue score"
+        );
+
+        let high_claim = lease_priority_start(&queue, &high_item, now).await;
+        let (high_first, _high_plan) =
+            admit_priority_claim(&admission, &high_claim, hold.clone(), now).await;
+        let high_wakeup = match high_first {
+            AdmissionOutcome::Limited {
+                capacity_wakeup: Some(wakeup),
+                ..
+            } => wakeup,
+            other => panic!("expected high start to register as a capacity waiter: {other:?}"),
+        };
+        let high_waiting = queue
+            .requeue(high_claim.clone(), now + 60_000, now)
+            .await
+            .unwrap();
+        let waiter_keys = admission.waiter_keys(&high_wakeup.usage);
+        let mut connection = valkey.connection().await.unwrap();
+        let waiter_metadata: Option<String> = redis::cmd("HGET")
+            .arg(&waiter_keys.metadata)
+            .arg(&high_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let expected_metadata = format!(
+            "{}|{}|{}",
+            high_run, high_waiting.generation_id, high_wakeup.generation
+        );
+        assert_eq!(waiter_metadata.as_deref(), Some(expected_metadata.as_str()));
+
+        // The lower priority start is already leased while its admission call
+        // is still pending. Release then stops at the injected post-write seam.
+        let low_claim = lease_priority_start(&queue, &low_item, now).await;
+        assert!(low_claim.lease_id.is_some());
+        let release = terminally_release_function_slot(
+            &admission,
+            &owner,
+            "priority-inversion-main",
+            &holder_run,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            &release,
+            Err(
+                crate::direct_fn_concurrency::DirectFnConcurrencyError::Injected(
+                    crate::direct_fn_concurrency::DirectFnConcurrencyFaultPoint::AfterReleaseWrite
+                )
+            )
+        ));
+        let generation_after_release: Option<String> = redis::cmd("GET")
+            .arg(&waiter_keys.generation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let pending_after_release: Option<String> = redis::cmd("GET")
+            .arg(&waiter_keys.pending)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let usage_after_release: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&hold.buckets[0].usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let high_ready_score: Option<f64> = redis::cmd("ZSCORE")
+            .arg(admission.queue_keys.ready_queue("function-a"))
+            .arg(&high_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        trace_priority(
+            "after_release_write_before_scan",
+            serde_json::json!({
+                "holder_run": holder_run,
+                "high_run": high_run,
+                "high_job": high_waiting.id,
+                "high_queue_generation": high_waiting.generation_id,
+                "high_capacity_generation": high_wakeup.generation,
+                "high_waiter_metadata": waiter_metadata,
+                "high_score": high_score,
+                "low_run": low_run,
+                "low_job": low_claim.id,
+                "low_queue_generation": low_claim.generation_id,
+                "low_score": low_score,
+                "release": format!("{release:?}"),
+                "usage_after_release": usage_after_release,
+                "generation_after_release": generation_after_release,
+                "pending_after_release": pending_after_release,
+                "high_ready_score_before_scan": high_ready_score,
+                "scan_called_by_release": false,
+            }),
+        );
+        assert_eq!(generation_after_release.as_deref(), Some("1"));
+        assert_eq!(pending_after_release.as_deref(), Some("1"));
+        assert_eq!(usage_after_release, None);
+        assert!(
+            high_ready_score.is_some_and(|score| score > now as f64),
+            "the fault must leave high delayed until a waiter scan"
+        );
+
+        let (low_outcome, low_plan) =
+            admit_priority_claim(&admission, &low_claim, hold.clone(), now).await;
+        trace_priority(
+            "low_admission_triggers_recovery",
+            serde_json::json!({
+                "run": low_plan.run_id,
+                "job": low_plan.job_id,
+                "generation": low_plan.generation_id,
+                "score": low_plan.queue_score,
+                "outcome": format!("{low_outcome:?}"),
+            }),
+        );
+
+        if matches!(&low_outcome, AdmissionOutcome::Limited { .. }) {
+            let _ = queue
+                .requeue(low_claim.clone(), now + 60_000, now)
+                .await
+                .unwrap();
+        }
+        let high_ready = queue.load(&high_waiting.id).await.unwrap();
+        let wake_result = high_ready.at_ms <= now;
+        assert!(
+            wake_result,
+            "the next admission must recover the interrupted release"
+        );
+        let high_retry_claim = lease_priority_start(&queue, &high_ready, now).await;
+        let reservation_raw: Option<String> = redis::cmd("GET")
+            .arg(&waiter_keys.reservation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let reservation: serde_json::Value = serde_json::from_str(
+            reservation_raw
+                .as_deref()
+                .expect("high waiter reservation was not written"),
+        )
+        .unwrap();
+        assert_eq!(reservation["job_id"], high_waiting.id);
+        assert_eq!(reservation["run_id"], high_run);
+        assert_eq!(reservation["queue_generation"], high_waiting.generation_id);
+        assert_eq!(reservation["score"], high_score);
+        assert_eq!(reservation["capacity_generation"], 1);
+        let (high_retry, high_retry_plan) =
+            admit_priority_claim(&admission, &high_retry_claim, hold.clone(), now).await;
+        trace_priority(
+            "post_scan_high_retry",
+            serde_json::json!({
+                "run": high_retry_plan.run_id,
+                "job": high_retry_plan.job_id,
+                "generation": high_retry_plan.generation_id,
+                "score": high_retry_plan.queue_score,
+                "wake_returned": wake_result,
+                "outcome": format!("{high_retry:?}"),
+            }),
+        );
+
+        // Control 1: a higher priority item that is only ready, not registered
+        // as a waiter, cannot reserve capacity from the already leased low item.
+        let (_control_valkey, control_admission, control_owner, control_queue) =
+            priority_fixture("priority-inversion-unregistered").await;
+        let control_now = now_ms();
+        let control_hold = function_hold();
+        let control_holder = Ulid::from_parts((control_now - 10) as u64, 11).to_string();
+        occupy_function_slot(&control_owner, &control_holder, &control_hold).await;
+        let control_low_run = Ulid::from_parts((control_now - 900) as u64, 12).to_string();
+        let control_high_run = Ulid::from_parts((control_now - 1_000) as u64, 13).to_string();
+        let control_low = enqueue_priority_start(
+            &control_queue,
+            control_now,
+            "priority-unregistered-low",
+            &control_low_run,
+            0,
+        )
+        .await;
+        let control_low_claim =
+            lease_priority_start(&control_queue, &control_low, control_now).await;
+        let control_high = enqueue_priority_start(
+            &control_queue,
+            control_now,
+            "priority-unregistered-high",
+            &control_high_run,
+            600,
+        )
+        .await;
+        let control_release = terminally_release_function_slot(
+            &control_admission,
+            &control_owner,
+            "priority-inversion-unregistered",
+            &control_holder,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            &control_release,
+            Err(
+                crate::direct_fn_concurrency::DirectFnConcurrencyError::Injected(
+                    crate::direct_fn_concurrency::DirectFnConcurrencyFaultPoint::AfterReleaseWrite
+                )
+            )
+        ));
+        let (control_low_outcome, control_low_plan) = admit_priority_claim(
+            &control_admission,
+            &control_low_claim,
+            control_hold.clone(),
+            control_now,
+        )
+        .await;
+        let control_waiter_keys = control_admission.waiter_keys(&control_hold.buckets[0].usage);
+        let mut control_connection = control_admission.connection.clone();
+        let control_waiter_count: i64 = redis::cmd("ZCARD")
+            .arg(&control_waiter_keys.waiters)
+            .query_async(&mut control_connection)
+            .await
+            .unwrap();
+        let control_high_ready: Option<f64> = redis::cmd("ZSCORE")
+            .arg(control_admission.queue_keys.ready_queue("function-a"))
+            .arg(&control_high.id)
+            .query_async(&mut control_connection)
+            .await
+            .unwrap();
+        trace_priority(
+            "ready_but_unregistered_control",
+            serde_json::json!({
+                "high_run": control_high_run,
+                "high_job": control_high.id,
+                "high_score": control_high.score(control_now),
+                "high_waiter_count": control_waiter_count,
+                "high_ready_score": control_high_ready,
+                "low_run": control_low_plan.run_id,
+                "low_job": control_low_plan.job_id,
+                "low_generation": control_low_plan.generation_id,
+                "low_score": control_low_plan.queue_score,
+                "low_outcome": format!("{control_low_outcome:?}"),
+            }),
+        );
+
+        // Control 2 reverses the contested order: the normal release scans and
+        // wakes registered high before low is leased, so high claims the slot.
+        let (_inverse_valkey, inverse_admission, inverse_owner, inverse_queue) =
+            priority_fixture("priority-inversion-scan-first").await;
+        let inverse_now = now_ms();
+        let inverse_hold = function_hold();
+        let inverse_holder = Ulid::from_parts((inverse_now - 10) as u64, 21).to_string();
+        occupy_function_slot(&inverse_owner, &inverse_holder, &inverse_hold).await;
+        let inverse_high_run = Ulid::from_parts((inverse_now - 1_000) as u64, 22).to_string();
+        let inverse_low_run = Ulid::from_parts((inverse_now - 900) as u64, 23).to_string();
+        let inverse_high = enqueue_priority_start(
+            &inverse_queue,
+            inverse_now,
+            "priority-scan-first-high",
+            &inverse_high_run,
+            600,
+        )
+        .await;
+        let inverse_low = enqueue_priority_start(
+            &inverse_queue,
+            inverse_now,
+            "priority-scan-first-low",
+            &inverse_low_run,
+            0,
+        )
+        .await;
+        let inverse_high_claim =
+            lease_priority_start(&inverse_queue, &inverse_high, inverse_now).await;
+        let (inverse_wait_outcome, _) = admit_priority_claim(
+            &inverse_admission,
+            &inverse_high_claim,
+            inverse_hold.clone(),
+            inverse_now,
+        )
+        .await;
+        assert!(matches!(
+            inverse_wait_outcome,
+            AdmissionOutcome::Limited { .. }
+        ));
+        let inverse_high_waiting = inverse_queue
+            .requeue(inverse_high_claim, inverse_now + 60_000, inverse_now)
+            .await
+            .unwrap();
+        let inverse_release = terminally_release_function_slot(
+            &inverse_admission,
+            &inverse_owner,
+            "priority-inversion-scan-first",
+            &inverse_holder,
+            false,
+        )
+        .await;
+        assert_eq!(
+            inverse_release.unwrap(),
+            crate::direct_fn_concurrency::ReleaseOutcome::Released
+        );
+        let mut inverse_connection = inverse_admission.connection.clone();
+        let inverse_ready: Vec<String> = redis::cmd("ZRANGE")
+            .arg(inverse_admission.queue_keys.ready_queue("function-a"))
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut inverse_connection)
+            .await
+            .unwrap();
+        assert_eq!(inverse_ready.first(), Some(&inverse_high.id));
+        assert!(inverse_ready.contains(&inverse_low.id));
+        let inverse_high_ready = inverse_queue.load(&inverse_high_waiting.id).await.unwrap();
+        let inverse_high_claim =
+            lease_priority_start(&inverse_queue, &inverse_high_ready, inverse_now).await;
+        let (inverse_high_outcome, inverse_high_plan) = admit_priority_claim(
+            &inverse_admission,
+            &inverse_high_claim,
+            inverse_hold.clone(),
+            inverse_now,
+        )
+        .await;
+        trace_priority(
+            "scan_first_control",
+            serde_json::json!({
+                "high_run": inverse_high_run,
+                "high_job": inverse_high.id,
+                "high_generation": inverse_high_plan.generation_id,
+                "high_score": inverse_high_plan.queue_score,
+                "low_run": inverse_low_run,
+                "low_job": inverse_low.id,
+                "low_score": inverse_low.score(inverse_now),
+                "ready_order": inverse_ready,
+                "release": "Released; release path completed waiter scan",
+                "high_outcome": format!("{inverse_high_outcome:?}"),
+            }),
+        );
+
+        assert!(
+            matches!(low_outcome, AdmissionOutcome::Limited { .. }),
+            "registered high-priority waiter must reserve the released slot; low returned {low_outcome:?}"
+        );
+        assert_eq!(high_retry, AdmissionOutcome::Admitted);
+        assert_eq!(control_low_outcome, AdmissionOutcome::Admitted);
+        assert_eq!(inverse_high_outcome, AdmissionOutcome::Admitted);
+    }
+
+    #[tokio::test]
+    async fn priority_handoff_resumes_an_exhausted_scan_on_next_admission() {
+        let hold = function_hold();
+        let (_valkey, admission, owner, queue) = priority_fixture("priority-page-resume").await;
+        let now = now_ms();
+        let holder_run = Ulid::from_parts((now - 10) as u64, 61).to_string();
+        occupy_function_slot(&owner, &holder_run, &hold).await;
+        let high_run = Ulid::from_parts((now - 1_000) as u64, 62).to_string();
+        let low_run = Ulid::from_parts((now - 900) as u64, 63).to_string();
+        let high = enqueue_priority_start(&queue, now, "priority-pages-high", &high_run, 600).await;
+        let low = enqueue_priority_start(&queue, now, "priority-pages-low", &low_run, 0).await;
+        let high_claim = lease_priority_start(&queue, &high, now).await;
+        let (limited, _) = admit_priority_claim(&admission, &high_claim, hold.clone(), now).await;
+        assert!(matches!(limited, AdmissionOutcome::Limited { .. }));
+        let high_waiting = queue.requeue(high_claim, now + 60_000, now).await.unwrap();
+        let low_claim = lease_priority_start(&queue, &low, now).await;
+
+        let keys = admission.waiter_keys(&hold.buckets[0].usage);
+        let stale_count = MAX_HANDOFF_SCAN_PAGES * 31 + 32;
+        let mut connection = admission.connection.clone();
+        let mut waiter_add = redis::cmd("ZADD");
+        waiter_add.arg(&keys.waiters);
+        let mut priority_add = redis::cmd("ZADD");
+        priority_add.arg(&keys.priority);
+        for index in 0..stale_count {
+            let stale_job = format!("priority-page-stale-{index:04}");
+            waiter_add.arg(now + 60_000).arg(&stale_job);
+            priority_add
+                .arg(high.score(now) - 100_000 + index as i64)
+                .arg(stale_job);
+        }
+        let _: i64 = waiter_add.query_async(&mut connection).await.unwrap();
+        let _: i64 = priority_add.query_async(&mut connection).await.unwrap();
+
+        assert_eq!(
+            terminally_release_function_slot(
+                &admission,
+                &owner,
+                "priority-page-resume",
+                &holder_run,
+                false,
+            )
+            .await
+            .unwrap(),
+            crate::direct_fn_concurrency::ReleaseOutcome::Released
+        );
+        let pending_after_bounded_release: Option<String> = redis::cmd("GET")
+            .arg(&keys.pending)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let cursor_after_bounded_release: Option<String> = redis::cmd("GET")
+            .arg(&keys.cursor)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(pending_after_bounded_release.as_deref(), Some("1"));
+        assert_eq!(cursor_after_bounded_release.as_deref(), Some("1|0"));
+        let stale_left_after_release: i64 = redis::cmd("ZCARD")
+            .arg(&keys.priority)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(stale_left_after_release, 33);
+
+        let (low_outcome, _) =
+            admit_priority_claim(&admission, &low_claim, hold.clone(), now).await;
+        assert!(
+            matches!(low_outcome, AdmissionOutcome::Limited { .. }),
+            "admission must resume the persisted page cursor and reserve for high"
+        );
+        let high_ready = queue.load(&high_waiting.id).await.unwrap();
+        assert!(high_ready.at_ms <= now);
+        let high_retry_claim = lease_priority_start(&queue, &high_ready, now).await;
+        let (high_retry, _) = admit_priority_claim(&admission, &high_retry_claim, hold, now).await;
+        assert_eq!(high_retry, AdmissionOutcome::Admitted);
+    }
+
+    #[tokio::test]
+    async fn priority_handoff_preserves_waiter_before_retry_settles() {
+        let hold = function_hold();
+        let (_valkey, admission, owner, queue) = priority_fixture("priority-pre-settle").await;
+        let now = now_ms();
+        let holder_run = Ulid::from_parts((now - 10) as u64, 51).to_string();
+        occupy_function_slot(&owner, &holder_run, &hold).await;
+        let high_run = Ulid::from_parts((now - 1_000) as u64, 52).to_string();
+        let low_run = Ulid::from_parts((now - 900) as u64, 53).to_string();
+        let high = enqueue_priority_start(&queue, now, "priority-pre-high", &high_run, 600).await;
+        let low = enqueue_priority_start(&queue, now, "priority-pre-low", &low_run, 0).await;
+        let high_claim = lease_priority_start(&queue, &high, now).await;
+        let (limited, plan) =
+            admit_priority_claim(&admission, &high_claim, hold.clone(), now).await;
+        let wakeup = match limited {
+            AdmissionOutcome::Limited {
+                capacity_wakeup: Some(wakeup),
+                ..
+            } => wakeup,
+            other => panic!("expected a registered high waiter, got {other:?}"),
+        };
+        let low_claim = lease_priority_start(&queue, &low, now).await;
+        let release = terminally_release_function_slot(
+            &admission,
+            &owner,
+            "priority-pre-settle",
+            &holder_run,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            release,
+            Err(
+                crate::direct_fn_concurrency::DirectFnConcurrencyError::Injected(
+                    crate::direct_fn_concurrency::DirectFnConcurrencyFaultPoint::AfterReleaseWrite
+                )
+            )
+        ));
+
+        let keys = admission.waiter_keys(&wakeup.usage);
+        assert!(
+            !admission
+                .wake_waiters_for_usage(&wakeup.usage)
+                .await
+                .unwrap(),
+            "a pre-settle reservation must not wake a still-leased queue row"
+        );
+        let row_while_leased = queue.load(&high_claim.id).await.unwrap();
+        assert_eq!(row_while_leased.generation_id, high_claim.generation_id);
+        assert!(row_while_leased.lease_id.is_some());
+        let mut connection = admission.connection.clone();
+        let reservation_raw: String = redis::cmd("GET")
+            .arg(&keys.reservation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let reservation: serde_json::Value = serde_json::from_str(&reservation_raw).unwrap();
+        assert_eq!(reservation["job_id"], high_claim.id);
+        assert_eq!(reservation["run_id"], high_run);
+        assert_eq!(
+            reservation["queue_generation"],
+            high_claim.generation_id + 1
+        );
+
+        let (low_outcome, _) =
+            admit_priority_claim(&admission, &low_claim, hold.clone(), now).await;
+        assert!(
+            matches!(low_outcome, AdmissionOutcome::Limited { .. }),
+            "the lower-priority lease must remain blocked by the preserved waiter"
+        );
+        let still_reserved: Option<String> = redis::cmd("GET")
+            .arg(&keys.reservation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(still_reserved.as_deref(), Some(reservation_raw.as_str()));
+
+        let high_waiting = queue.requeue(high_claim, now + 60_000, now).await.unwrap();
+        assert_eq!(high_waiting.generation_id, plan.generation_id + 1);
+        assert!(
+            admission
+                .wake_settled_retry(&high_waiting, &wakeup)
+                .await
+                .unwrap()
+        );
+        let high_ready = queue.load(&high_waiting.id).await.unwrap();
+        assert!(high_ready.at_ms <= now);
+        let high_retry_claim = lease_priority_start(&queue, &high_ready, now).await;
+        let (high_retry, _) = admit_priority_claim(&admission, &high_retry_claim, hold, now).await;
+        assert_eq!(high_retry, AdmissionOutcome::Admitted);
+    }
+
+    #[tokio::test]
+    async fn priority_reservation_binds_full_multi_bucket_plan_and_clears_changes() {
+        let (_valkey, admission, _owner, queue) =
+            priority_fixture("priority-multi-requirements").await;
+        let now = now_ms();
+        let step_a = step_bucket("priority-multi-step-a", 1);
+        let step_b = step_bucket("priority-multi-step-b", 1);
+        let mut function_requirements = function_hold();
+        function_requirements.buckets.push(FunctionBucket {
+            usage: "usage:account-a:fn:function-a:priority-extra".into(),
+            capacity: "cap:account-a:fn:function-a:priority-extra".into(),
+            limit: 1,
+            weight: 1,
+        });
+        let mut connection = admission.connection.clone();
+        for bucket in &function_requirements.buckets {
+            let _: i64 = redis::cmd("HSET")
+                .arg(admission.state_key())
+                .arg(&bucket.capacity)
+                .arg(bucket.limit)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+        }
+
+        let holder_run = Ulid::from_parts((now - 10) as u64, 71).to_string();
+        let holder_until = now + 30_000;
+        let holder_token = token(holder_until);
+        let holder_field = format!("item:{holder_run}:priority-multi-holder");
+        let holder_plan = test_plan(
+            &holder_run,
+            "priority-multi-holder",
+            &holder_field,
+            &holder_token,
+            holder_until,
+            vec![step_a.clone()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &holder_plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let high_run = Ulid::from_parts((now - 1_000) as u64, 72).to_string();
+        let high = enqueue_priority_start(&queue, now, "priority-multi-high", &high_run, 600).await;
+        let high_claim = lease_priority_start(&queue, &high, now).await;
+        let mut high_plan =
+            priority_admission_plan(&high_claim, function_requirements.clone(), now);
+        high_plan.buckets = vec![step_a.clone(), step_b.clone()];
+        let limited = admission.execute_plan(&high_plan).await.unwrap();
+        assert!(matches!(limited, AdmissionOutcome::Limited { .. }));
+        let high_waiting = queue.requeue(high_claim, now + 60_000, now).await.unwrap();
+        assert!(
+            admission
+                .release_holder_for_test(&holder_field, &holder_token)
+                .await
+                .unwrap()
+        );
+        let high_ready = queue.load(&high_waiting.id).await.unwrap();
+        assert!(high_ready.at_ms <= now);
+        let high_retry_claim = lease_priority_start(&queue, &high_ready, now).await;
+
+        let mut gate_usages = vec![step_a.usage.clone(), step_b.usage.clone()];
+        gate_usages.extend(
+            function_requirements
+                .buckets
+                .iter()
+                .map(|bucket| bucket.usage.clone()),
+        );
+        let mut expected_requirements = None;
+        for usage in &gate_usages {
+            let keys = admission.waiter_keys(usage);
+            let raw: String = redis::cmd("GET")
+                .arg(&keys.reservation)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let reservation: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let requirements = reservation["requirements"].as_array().unwrap();
+            assert_eq!(requirements.len(), 4);
+            assert_eq!(reservation["job_id"], high_waiting.id);
+            assert_eq!(reservation["run_id"], high_run);
+            assert_eq!(reservation["queue_generation"], high_waiting.generation_id);
+            if let Some(expected) = &expected_requirements {
+                assert_eq!(&reservation["requirements"], expected);
+            } else {
+                expected_requirements = Some(reservation["requirements"].clone());
+            }
+        }
+        let expected_requirements = expected_requirements.unwrap();
+        for bucket in [&step_a, &step_b] {
+            let requirement = expected_requirements
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|requirement| requirement["usage"] == bucket.usage)
+                .unwrap();
+            assert_eq!(requirement["limit"], bucket.limit);
+            assert_eq!(requirement["weight"], bucket.weight);
+            assert_eq!(requirement["capacity"], "");
+        }
+        for bucket in &function_requirements.buckets {
+            let requirement = expected_requirements
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|requirement| requirement["usage"] == bucket.usage)
+                .unwrap();
+            assert_eq!(requirement["limit"], bucket.limit);
+            assert_eq!(requirement["weight"], bucket.weight);
+            assert_eq!(requirement["capacity"], bucket.capacity);
+        }
+
+        let changed_a = step_bucket("priority-multi-step-a", 2);
+        let changed_c = step_bucket("priority-multi-step-c", 1);
+        let mut changed_plan =
+            priority_admission_plan(&high_retry_claim, function_requirements, now);
+        changed_plan.buckets = vec![changed_a, changed_c];
+        assert_eq!(
+            admission.execute_plan(&changed_plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+        for usage in gate_usages {
+            let keys = admission.waiter_keys(&usage);
+            let pending: Option<String> = redis::cmd("GET")
+                .arg(&keys.pending)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let reservation: Option<String> = redis::cmd("GET")
+                .arg(&keys.reservation)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            assert_eq!(pending, None, "old pending gate remained for {usage}");
+            assert_eq!(reservation, None, "old reservation remained for {usage}");
+        }
+        let manifest: Option<String> = redis::cmd("GET")
+            .arg(admission.handoff_manifest_key(&high_retry_claim.id))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(manifest, None);
+    }
+
+    #[tokio::test]
+    async fn priority_handoff_reserves_step_capacity_for_registered_waiter() {
+        let (_valkey, admission, _owner, queue) = priority_fixture("priority-step-handoff").await;
+        let now = now_ms();
+        let bucket = step_bucket("priority-step-handoff-key", 1);
+        let holder_run = Ulid::from_parts((now - 10) as u64, 31).to_string();
+        let holder_until = now + 30_000;
+        let holder_token = token(holder_until);
+        let holder_field = format!("item:{holder_run}:priority-step-holder");
+        let holder_plan = test_plan(
+            &holder_run,
+            "priority-step-holder",
+            &holder_field,
+            &holder_token,
+            holder_until,
+            vec![bucket.clone()],
+            None,
+            None,
+            true,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &holder_plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let high_run = Ulid::from_parts((now - 1_000) as u64, 32).to_string();
+        let low_run = Ulid::from_parts((now - 900) as u64, 33).to_string();
+        let high = enqueue_priority_start(&queue, now, "priority-step-high", &high_run, 600).await;
+        let low = enqueue_priority_start(&queue, now, "priority-step-low", &low_run, 0).await;
+        let high_claim = lease_priority_start(&queue, &high, now).await;
+        let (high_first, _) =
+            admit_priority_step_claim(&admission, &high_claim, bucket.clone(), now).await;
+        assert!(matches!(high_first, AdmissionOutcome::Limited { .. }));
+        let high_waiting = queue.requeue(high_claim, now + 60_000, now).await.unwrap();
+        let low_claim = lease_priority_start(&queue, &low, now).await;
+
+        assert!(
+            admission
+                .release_holder_for_test(&holder_field, &holder_token)
+                .await
+                .unwrap()
+        );
+        let high_ready = queue.load(&high_waiting.id).await.unwrap();
+        assert!(high_ready.at_ms <= now);
+        let high_retry_claim = lease_priority_start(&queue, &high_ready, now).await;
+        let (low_outcome, _) =
+            admit_priority_step_claim(&admission, &low_claim, bucket.clone(), now).await;
+        let (high_retry, _) =
+            admit_priority_step_claim(&admission, &high_retry_claim, bucket, now).await;
+
+        assert!(matches!(low_outcome, AdmissionOutcome::Limited { .. }));
+        assert_eq!(high_retry, AdmissionOutcome::Admitted);
+    }
+
+    #[tokio::test]
+    async fn stale_priority_reservation_does_not_starve_next_admission() {
+        let (_valkey, admission, owner, queue) =
+            priority_fixture("priority-stale-reservation").await;
+        let now = now_ms();
+        let hold = function_hold();
+        let holder_run = Ulid::from_parts((now - 10) as u64, 41).to_string();
+        occupy_function_slot(&owner, &holder_run, &hold).await;
+        let high_run = Ulid::from_parts((now - 1_000) as u64, 42).to_string();
+        let low_run = Ulid::from_parts((now - 900) as u64, 43).to_string();
+        let high = enqueue_priority_start(&queue, now, "priority-stale-high", &high_run, 600).await;
+        let low = enqueue_priority_start(&queue, now, "priority-stale-low", &low_run, 0).await;
+
+        let high_claim = lease_priority_start(&queue, &high, now).await;
+        let (high_first, _) =
+            admit_priority_claim(&admission, &high_claim, hold.clone(), now).await;
+        assert!(matches!(high_first, AdmissionOutcome::Limited { .. }));
+        let high_waiting = queue.requeue(high_claim, now + 60_000, now).await.unwrap();
+        let low_claim = lease_priority_start(&queue, &low, now).await;
+        let release = terminally_release_function_slot(
+            &admission,
+            &owner,
+            "priority-stale-reservation",
+            &holder_run,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            release,
+            Err(
+                crate::direct_fn_concurrency::DirectFnConcurrencyError::Injected(
+                    crate::direct_fn_concurrency::DirectFnConcurrencyFaultPoint::AfterReleaseWrite
+                )
+            )
+        ));
+        let (low_first, _) = admit_priority_claim(&admission, &low_claim, hold.clone(), now).await;
+        assert!(matches!(low_first, AdmissionOutcome::Limited { .. }));
+        let low_waiting = queue.requeue(low_claim, now, now).await.unwrap();
+
+        let waiter_keys = admission.waiter_keys(&hold.buckets[0].usage);
+        let mut connection = admission.connection.clone();
+        for index in 0..35 {
+            let stale_job = format!("stale-priority-{index:02}");
+            let _: () = redis::cmd("ZADD")
+                .arg(&waiter_keys.waiters)
+                .arg(now + 60_000)
+                .arg(&stale_job)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let _: () = redis::cmd("ZADD")
+                .arg(&waiter_keys.priority)
+                .arg(high.score(now) - 1_000 + i64::from(index))
+                .arg(&stale_job)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+        }
+        assert!(
+            admission
+                .wake_waiters_for_usage(&hold.buckets[0].usage)
+                .await
+                .unwrap()
+        );
+        let raw: String = redis::cmd("HGET")
+            .arg(admission.queue_keys.queue_item())
+            .arg(&high_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let mut stale_queue_row: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        stale_queue_row["genID"] = serde_json::json!(high_waiting.generation_id + 1);
+        let _: () = redis::cmd("HSET")
+            .arg(admission.queue_keys.queue_item())
+            .arg(&high_waiting.id)
+            .arg(stale_queue_row.to_string())
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        assert!(
+            admission
+                .wake_waiters_for_usage(&hold.buckets[0].usage)
+                .await
+                .unwrap(),
+            "the stale high waiter must be discarded so the valid low waiter can proceed"
+        );
+        let reservation_raw: Option<String> = redis::cmd("GET")
+            .arg(&waiter_keys.reservation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let reservation: serde_json::Value = serde_json::from_str(
+            reservation_raw
+                .as_deref()
+                .expect("valid low waiter reservation was not written"),
+        )
+        .unwrap();
+        assert_eq!(reservation["job_id"], low_waiting.id);
+        let high_metadata: Option<String> = redis::cmd("HGET")
+            .arg(&waiter_keys.metadata)
+            .arg(&high_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(high_metadata, None);
+        let low_ready = queue.load(&low_waiting.id).await.unwrap();
+        let low_retry_claim = lease_priority_start(&queue, &low_ready, now).await;
+        let (low_retry, _) = admit_priority_claim(&admission, &low_retry_claim, hold, now).await;
+        assert_eq!(low_retry, AdmissionOutcome::Admitted);
     }
 
     #[tokio::test]
