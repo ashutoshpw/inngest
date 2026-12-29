@@ -1588,6 +1588,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_damaged_shapes_and_ledgers_without_repairing_them() {
         // Each case would previously pass name/version-only migration checks.
+        let future_native_version_sql = format!(
+            "INSERT INTO native_schema_version (version) VALUES ({})",
+            super::latest_native_version() + 1
+        );
         for (damage, diagnostic) in [
             (
                 "CREATE TABLE native_event_receipts (id TEXT)",
@@ -1672,10 +1676,7 @@ mod tests {
                 "ALTER TABLE native_operation_intents ADD COLUMN experimental TEXT",
                 "native_operation_intents",
             ),
-            (
-                "INSERT INTO native_schema_version (version) VALUES (31)",
-                "newer than this binary",
-            ),
+            (future_native_version_sql.as_str(), "newer than this binary"),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
         ] {
             let directory = tempfile::tempdir().unwrap();
