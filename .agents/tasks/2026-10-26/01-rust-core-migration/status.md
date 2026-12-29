@@ -1270,3 +1270,17 @@ passed; `store_mode` passed 17/17, `lifecycle` passed 28/28 matching tests, and
 `cli` passed 11/11 matching tests. All Cargo runs used
 `flock /tmp/inngest-rust-core-01-cargo.lock` with `--locked --offline`, and the
 isolated index passed `git diff --cached --check`.
+
+## 2026-12-29: inactive compact terminal V32 reader
+
+Added the inactive V32 compact receipt reader and regression coverage for
+retained match decisions, scheduled children, batch membership, held decisions,
+and durable-row tampering. V31's no-match reader behavior is unchanged. Terminal
+provenance retains the 22-event bound and `u8` generated index. V32 remains
+inactive pending its SQL migration and writer integration.
+
+Validation used the exact combined candidate exported from an alternate Git
+index: `cargo +1.94.0 fmt --all -- --check` passed, the `compact_terminal_evidence`
+filter passed 16/16, and `migrations::tests` passed 17/17. Both Cargo runs used
+`flock /tmp/inngest-rust-core-01-cargo.lock` with `--locked --offline`; the
+candidate index passed `git diff --cached --check`.
