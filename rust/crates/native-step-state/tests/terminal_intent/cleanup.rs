@@ -1105,15 +1105,18 @@ fn t3_scan_bounds_terminal_fields_atomically_before_transfer() {
         let owner = t1.finalizing_owner(&outcome).unwrap();
         let wait = (owner.state().exp - writer.server_time_ms().await.unwrap() + 10).max(0) as u64;
         tokio::time::sleep(Duration::from_millis(wait)).await;
+        let mut admin = store.connection();
+        let before = readback(&mut admin);
         let wire = ScanWire::new(&observer(&store));
         let mut scanner = QueueClient::connect(&wire.config).await.unwrap();
         wire.drain(); // Auth/topology replies precede the public scan boundary.
-        let mut admin = store.connection();
-        let before = readback(&mut admin);
         let candidates = scanner.scan_finalizing(ScanMode::Expired).await.unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].terminal().as_bytes(), data.as_bytes());
         let replies = wire.drain();
+        drop(scanner);
+        tokio::task::yield_now().await;
+        wire.thread.join().unwrap();
         assert!(
             replies.iter().any(|n| *n >= data.as_bytes().len()),
             "observer must see real terminal bytes"
@@ -1133,7 +1136,9 @@ fn t3_scan_bounds_terminal_fields_atomically_before_transfer() {
             let original: String = admin.hget(key("native"), field).unwrap();
             let _: usize = admin.hset(key("native"), field, "x".repeat(size)).unwrap();
             let before = readback(&mut admin);
-            wire.drain();
+            let wire = ScanWire::new(&observer(&store));
+            let mut scanner = QueueClient::connect(&wire.config).await.unwrap();
+            wire.drain(); // Auth/topology replies precede the public scan boundary.
             assert!(
                 matches!(
                     scanner.scan_finalizing(ScanMode::Expired).await,
@@ -1142,6 +1147,9 @@ fn t3_scan_bounds_terminal_fields_atomically_before_transfer() {
                 "{field}"
             );
             let replies = wire.drain();
+            drop(scanner);
+            tokio::task::yield_now().await;
+            wire.thread.join().unwrap();
             let largest = replies.iter().copied().max().unwrap();
             eprintln!(
                 "scan resource field={field} stored_bytes={size} largest_reply_bytes={largest}"
@@ -1156,16 +1164,20 @@ fn t3_scan_bounds_terminal_fields_atomically_before_transfer() {
             let _: usize = admin.hset(key("native"), field, original).unwrap();
         }
         let before = readback(&mut admin);
+        let wire = ScanWire::new(&observer(&store));
+        let mut scanner = QueueClient::connect(&wire.config).await.unwrap();
+        wire.drain(); // Auth/topology replies precede the public scan boundary.
         assert_eq!(
             scanner.scan_finalizing(ScanMode::Expired).await.unwrap()[0]
                 .terminal()
                 .as_bytes(),
             data.as_bytes()
         );
-        assert_read_only(&before, &readback(&mut admin));
+        let _ = wire.drain();
         drop(scanner);
         tokio::task::yield_now().await;
         wire.thread.join().unwrap();
+        assert_read_only(&before, &readback(&mut admin));
         assert!(
             failures.is_empty(),
             "finalizing scan exceeded rejected-field reply bound: {failures:?}"
