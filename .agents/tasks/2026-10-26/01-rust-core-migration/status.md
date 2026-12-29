@@ -1390,3 +1390,11 @@ and `flock /tmp/inngest-rust-core-01-cargo.lock`:
 - `cargo +1.94.0 test --locked --offline -p native-step-state --test terminal_codec generated_lifecycle_events_omit_the_input_event_version -- --test-threads=1`: 1/1.
 
 The isolated index passed `git diff --cached --check`.
+
+## 2026-12-29: batch rollback and versioned provenance review gaps
+
+Added regression coverage that rejects unknown fields on versioned batch
+members and nested provenance. Added a max-size append case where a malformed
+existing member fails decode after the incoming row is inserted, then verifies
+rollback restores the original batch byte count and item rows. Production
+batch behavior is unchanged.

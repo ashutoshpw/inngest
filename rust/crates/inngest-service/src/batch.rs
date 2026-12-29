@@ -863,6 +863,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn versioned_batch_member_rejects_unknown_fields_at_each_level() {
+        use native_step_state::terminal::InternalBatchMemberVersioned;
+
+        let valid = serde_json::to_value(versioned_member(2, 256)).unwrap();
+        let decoded: InternalBatchMemberVersioned =
+            serde_json::from_value(valid.clone()).expect("valid versioned member should decode");
+        assert_eq!(serde_json::to_value(decoded).unwrap(), valid);
+
+        let mut unknown_member_field = valid.clone();
+        unknown_member_field
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_member_field".into(), json!(true));
+        assert!(
+            serde_json::from_value::<InternalBatchMemberVersioned>(unknown_member_field).is_err(),
+            "unknown member field was accepted"
+        );
+
+        let mut unknown_provenance_field = valid;
+        unknown_provenance_field["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_provenance_field".into(), json!(true));
+        assert!(
+            serde_json::from_value::<InternalBatchMemberVersioned>(unknown_provenance_field)
+                .is_err(),
+            "unknown nested provenance field was accepted"
+        );
+    }
+
     #[tokio::test]
     async fn malformed_versioned_provenance_rolls_back_overflow_append() {
         let pool = pool().await;
@@ -921,6 +952,107 @@ mod tests {
         assert_eq!(restored, original);
         assert_eq!(count, 0);
         assert_eq!(batch_count, 1);
+    }
+
+    #[tokio::test]
+    async fn versioned_max_size_append_rolls_back_after_insert_then_decode_failure() {
+        let pool = pool().await;
+        let config = Batch::from_config(&json!({"maxSize":2,"timeout":"10s"})).unwrap();
+        let member = versioned_member(2, 256);
+        assert!(matches!(
+            append_versioned_event(&pool, &config, 1, "old", "u", Some(&member)).await,
+            AppendedWithMember::Held { .. }
+        ));
+
+        let original_batch: (String, String, String, i64, i64) = sqlx::query_as(
+            "SELECT batch_id, function_id, batch_key, fire_at_ms, event_bytes FROM native_batches",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let original_items: Vec<(String, i64, String, Vec<u8>, String, Option<String>)> =
+            sqlx::query_as(
+                "SELECT batch_id, seq, event_id, event_internal_id, event, source_provenance
+                 FROM native_batch_items ORDER BY batch_id, seq",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(original_items.len(), 1);
+
+        let incoming = event("incoming", "u");
+        let incoming_text = incoming.to_string();
+        let incoming_escaped = native_step_state::go_json::go_json(&incoming).unwrap();
+        let incoming_bytes =
+            i64::try_from(incoming_text.len().max(incoming_escaped.len()) + BATCH_ITEM_OVERHEAD)
+                .unwrap();
+        assert!(original_batch.4 + incoming_bytes <= MAX_BATCH_EVENT_BYTES);
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE native_batch_items SET source_provenance = ? WHERE event_id = 'old'")
+            .bind(r#"{"event_json":"bad","provenance":{"v":3}}"#)
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let result = append_with_member_versioned(
+            &mut transaction,
+            "fn",
+            &config,
+            &incoming,
+            &[9_u8; 16],
+            2,
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(sqlx::Error::Decode(_))));
+
+        let inserted_in_transaction: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM native_batch_items WHERE batch_id = ? AND event_id = 'incoming'",
+        )
+        .bind(&original_batch.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+        assert_eq!(inserted_in_transaction, 1);
+        let rows_in_transaction: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM native_batch_items WHERE batch_id = ?")
+                .bind(&original_batch.0)
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert_eq!(rows_in_transaction, 2);
+        let event_bytes_in_transaction: i64 =
+            sqlx::query_scalar("SELECT event_bytes FROM native_batches WHERE batch_id = ?")
+                .bind(&original_batch.0)
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert_eq!(
+            event_bytes_in_transaction,
+            original_batch.4 + incoming_bytes
+        );
+
+        transaction.rollback().await.unwrap();
+        drop(connection);
+
+        let restored_batch: (String, String, String, i64, i64) = sqlx::query_as(
+            "SELECT batch_id, function_id, batch_key, fire_at_ms, event_bytes FROM native_batches",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let restored_items: Vec<(String, i64, String, Vec<u8>, String, Option<String>)> =
+            sqlx::query_as(
+                "SELECT batch_id, seq, event_id, event_internal_id, event, source_provenance
+                 FROM native_batch_items ORDER BY batch_id, seq",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(restored_batch, original_batch);
+        assert_eq!(restored_items, original_items);
+        pool.close().await;
     }
 
     #[tokio::test]
