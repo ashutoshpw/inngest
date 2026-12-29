@@ -1,18 +1,18 @@
-//! Read-only version dispatch for terminal receipts. This module does not
-//! construct or write V2 payloads; it lets recovery/validation code recognize
-//! both canonical formats and expand one generated event at a time.
+//! Versioned terminal receipt data. The opt-in compact V2 constructor remains
+//! separate from lifecycle authority and service routing.
 use super::compact_projection::CompactGeneratedCursor;
 use super::{
-    CompactGeneratedEventV2, CompactProjectionV2, GeneratedEventV1, MAX_TERMINAL_BYTES,
-    MAX_TERMINAL_HISTORY_RESULT_BYTES, ProjectionEventV1, TerminalBinding, TerminalError,
-    TerminalErrorDataV1, TerminalErrorEncodingV1, TerminalHistoryResultV1, TerminalOutputV1,
-    TerminalPayload, TerminalStatus,
+    CompactGeneratedEventV2, CompactGeneratedRefV2, CompactProjectionV2, CompactTerminalInputV2,
+    GeneratedEventV1, MAX_TERMINAL_BYTES, MAX_TERMINAL_HISTORY_RESULT_BYTES, ProjectionEventV1,
+    TerminalBinding, TerminalError, TerminalErrorDataV1, TerminalErrorEncodingV1,
+    TerminalHistoryResultV1, TerminalOutputV1, TerminalPayload, TerminalStatus,
 };
 use crate::{
-    operation,
+    operation::{self, OperationKind, StorageEnvelopeV1},
     schedule::{ScheduleBatch, ScheduleEvent, ScheduleSource, VersionedScheduleSource},
 };
 use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
 
 #[derive(Clone, Debug)]
 enum PayloadViewInner {
@@ -118,6 +118,107 @@ struct VersionProbe {
 }
 
 impl TerminalPayloadView {
+    /// Build the first compact terminal receipt directly from an authenticated
+    /// source binding and compact projection inputs. This is an opt-in data
+    /// codec; it does not activate a writer or select service routing.
+    pub fn new_compact_v2(
+        binding: &TerminalBinding,
+        input: CompactTerminalInputV2,
+    ) -> Result<Self, TerminalError> {
+        Self::assemble_compact_v2(binding, input, None)
+    }
+
+    /// Typed-error variant of [`Self::new_compact_v2`].
+    pub fn new_compact_v2_with_error_data(
+        binding: &TerminalBinding,
+        input: CompactTerminalInputV2,
+        error: &TerminalErrorDataV1,
+    ) -> Result<Self, TerminalError> {
+        if input.error_json.is_some() {
+            return Err(TerminalError::InvalidData);
+        }
+        super::error_data::binding_preflight(binding, &input.output)?;
+        Self::assemble_compact_v2(binding, input, Some(error))
+    }
+
+    fn assemble_compact_v2(
+        binding: &TerminalBinding,
+        input: CompactTerminalInputV2,
+        error: Option<&TerminalErrorDataV1>,
+    ) -> Result<Self, TerminalError> {
+        if input.finished_at_ms < binding.scheduled_at_ms
+            || !super::utc_matches(&input.finished_at, input.finished_at_ms)
+            || input.attempt < 0
+            || input.group_id.as_deref().is_some_and(|group_id| {
+                uuid::Uuid::parse_str(group_id)
+                    .map_or(true, |parsed| parsed.to_string() != group_id)
+            })
+            || input.history_result.as_ref().is_some_and(|result| {
+                input.status != TerminalStatus::Completed
+                    || serde_json::to_vec(result).map_or(true, |bytes| {
+                        bytes.len() > MAX_TERMINAL_HISTORY_RESULT_BYTES
+                    })
+            })
+        {
+            return Err(TerminalError::InvalidData);
+        }
+
+        let error_json = error
+            .map(|value| value.publication_json().to_owned())
+            .or(input.error_json);
+        let source = ScheduleSource::from_bytes_versioned(binding.facts.source_payload.as_bytes())
+            .map_err(|_| TerminalError::InvalidSource)?;
+        let input_events = versioned_source_projection_events(&source)?;
+        let expected = super::compact_projection::expected_lifecycle(&input_events, input.status);
+        if input.lifecycle_ids.len() != expected.len() {
+            return Err(TerminalError::InvalidIdentity);
+        }
+        let lifecycle = expected
+            .into_iter()
+            .zip(input.lifecycle_ids)
+            .map(|((input_index, kind), identity)| {
+                Ok(CompactGeneratedRefV2 {
+                    input_index: u16::try_from(input_index)
+                        .map_err(|_| TerminalError::InvalidIdentity)?,
+                    kind,
+                    external_id: identity.external_id,
+                    internal_id: identity.internal_id,
+                })
+            })
+            .collect::<Result<Vec<_>, TerminalError>>()?;
+        let compact_projection = CompactProjectionV2::new(
+            input.status,
+            input.finished_at_ms,
+            binding.slug.clone(),
+            binding.identity.run_id.clone(),
+            input_events,
+            input.output.clone(),
+            error_json.clone(),
+            lifecycle,
+            input.deferred_events,
+        )?;
+        let payload = CompactTerminalPayloadV2 {
+            v: 2,
+            source: binding.facts.clone(),
+            metadata_identifier: binding.metadata_identifier.clone(),
+            status: input.status,
+            completed_step_count: 0,
+            finished_at_ms: input.finished_at_ms,
+            finished_at: input.finished_at,
+            output: input.output,
+            error_json,
+            finish_output: compact_projection.finish_output()?,
+            compact_projection,
+            attempt: input.attempt,
+            group_id: input.group_id,
+            history_result: input.history_result,
+            error_encoding: error.map(TerminalErrorDataV1::encoding),
+        };
+        let bytes = super::compact_projection::serialize_capped(&payload, MAX_TERMINAL_BYTES)?;
+        let digest = operation::digest(&bytes);
+        Self::from_bytes(&bytes, &digest, binding)
+    }
+
     /// Validate a receipt using the caller's already-authenticated schedule
     /// binding. The version probe does not retain or rewrite the input bytes.
     pub fn from_bytes(
@@ -181,6 +282,35 @@ impl TerminalPayloadView {
             PayloadViewInner::V1(payload) => payload.digest(),
             PayloadViewInner::V2 { digest, .. } => digest,
         }
+    }
+
+    /// Validate the complete nested terminal operation, including JSON string
+    /// escaping in the envelope, against the native operation byte limit.
+    pub fn check_operation_budget(
+        &self,
+        envelope: &StorageEnvelopeV1,
+    ) -> Result<usize, TerminalError> {
+        if let PayloadViewInner::V1(payload) = &self.inner {
+            return payload.check_operation_budget(envelope);
+        }
+        if envelope.kind != OperationKind::TerminalIntent
+            || envelope.source != *self.source()
+            || envelope.semantic.mutation.as_bytes() != self.as_bytes()
+        {
+            return Err(TerminalError::InvalidData);
+        }
+        let mut writer = OperationBudgetWriter {
+            bytes: 0,
+            oversized: false,
+        };
+        if serde_json::to_writer(&mut writer, envelope).is_err() {
+            return Err(if writer.oversized {
+                TerminalError::OperationOversize
+            } else {
+                TerminalError::InvalidData
+            });
+        }
+        Ok(writer.bytes)
     }
 
     pub fn source(&self) -> &crate::operation::SourceFacts {
@@ -384,6 +514,11 @@ fn validate_v2(
     if source_events != compact.input_events {
         return Err(TerminalError::InvalidIdentity);
     }
+    // Validate every event's materialized Go wire size while holding only one
+    // generated event at a time. Receipt construction and replay stay compact.
+    for event in compact.generated_cursor_internal()? {
+        event?;
+    }
     Ok(())
 }
 
@@ -431,12 +566,41 @@ fn is_zero_i64(value: &i64) -> bool {
     *value == 0
 }
 
+struct OperationBudgetWriter {
+    bytes: usize,
+    oversized: bool,
+}
+
+impl Write for OperationBudgetWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self
+            .bytes
+            .checked_add(bytes.len())
+            .is_none_or(|next| next > operation::MAX_OPERATION_BYTES)
+        {
+            self.oversized = true;
+            return Err(io::Error::other(
+                "terminal operation exceeds its byte limit",
+            ));
+        }
+        self.bytes += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         operation,
-        terminal::{CompactGeneratedRefV2, CompactLifecycleKindV2, TerminalInputV1},
+        terminal::{
+            CompactDeferredEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
+            CompactTerminalInputV2, PinnedEventIdentityV1, TerminalInputV1,
+        },
     };
     use serde_json::Value;
 
@@ -533,6 +697,126 @@ mod tests {
         (bytes, digest)
     }
 
+    fn scheduled_batch_binding(
+        total_events: usize,
+        padding_bytes: usize,
+    ) -> (TerminalBinding, Vec<ProjectionEventV1>) {
+        assert!(total_events > 0);
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/terminal-v1/binding.json"
+        ))
+        .unwrap();
+        let base_facts: crate::operation::SourceFacts =
+            serde_json::from_value(fixture["source"].clone()).unwrap();
+        let source = ScheduleSource::from_bytes(base_facts.source_payload.as_bytes()).unwrap();
+        let ScheduleSource::PublicV1(mut source) = source else {
+            panic!("expected a public scheduled source");
+        };
+        let scheduled_at_ms = source.scheduled_at_ms;
+        source.event.id = "scheduled-batch-event-0000".into();
+        source.event.name = "test/batched".into();
+        source.event.data = serde_json::json!({
+            "index": 0,
+            "padding": "x".repeat(padding_bytes),
+        });
+        source.event.ts = scheduled_at_ms - 1;
+        source.event.v = Some("input-v1".into());
+        source.event.meta = Some(serde_json::json!({
+            "sessions": {"source": "primary-session"}
+        }));
+        let batch_id = ulid::Ulid::from_parts(scheduled_at_ms as u64, 900).to_string();
+        let events = (1..total_events)
+            .map(|index| crate::schedule::ScheduleBatchEvent {
+                internal_event_id: ulid::Ulid::from_parts(
+                    scheduled_at_ms as u64,
+                    1_000 + index as u128,
+                )
+                .to_string(),
+                event: crate::schedule::ScheduleEvent {
+                    id: format!("scheduled-batch-event-{index:04}"),
+                    name: crate::schedule::INVOKE_EVENT_NAME.into(),
+                    data: serde_json::json!({
+                        "_inngest": {"correlation_id": format!("corr-{index}")},
+                        "index": index,
+                        "padding": "x".repeat(padding_bytes),
+                    }),
+                    ts: scheduled_at_ms - 1,
+                    v: Some("input-v1".into()),
+                    user: serde_json::json!({}),
+                    meta: Some(serde_json::json!({
+                        "sessions": {"source": format!("session-{index}")}
+                    })),
+                },
+            })
+            .collect();
+        source.batch = Some(ScheduleBatch {
+            id: batch_id,
+            events,
+        });
+        let source_bytes = source.to_bytes().unwrap();
+        let source_payload = String::from_utf8(source_bytes.clone()).unwrap();
+        let prepared = crate::schedule::prepare(&source, scheduled_at_ms).unwrap();
+        let facts = crate::operation::SourceFacts {
+            authority: crate::operation::SourceAuthority::Schedule { outbox_id: 1 },
+            run_id: crate::operation::run_bytes(&source.identity.run_id).unwrap(),
+            source_sha256: operation::digest(&source_bytes),
+            schedule_sha256: "b".repeat(64),
+            source_payload,
+        };
+        let binding = TerminalBinding::from_data(facts, prepared.metadata()["id"].clone())
+            .expect("prepared schedule metadata binds its source and member IDs");
+        let versioned = ScheduleSource::from_bytes_versioned(&source_bytes).unwrap();
+        let input_events = versioned_source_projection_events(&versioned).unwrap();
+        assert_eq!(input_events.len(), total_events);
+        (binding, input_events)
+    }
+
+    fn lifecycle_ids(
+        events: &[ProjectionEventV1],
+        status: TerminalStatus,
+        finished_at_ms: i64,
+    ) -> Vec<PinnedEventIdentityV1> {
+        let expected = super::super::compact_projection::expected_lifecycle(events, status);
+        expected
+            .iter()
+            .enumerate()
+            .map(|(ordinal, (_, kind))| PinnedEventIdentityV1 {
+                external_id: if *kind == CompactLifecycleKindV2::Finished {
+                    ulid::Ulid::from_parts(finished_at_ms as u64, 10_000 + ordinal as u128)
+                        .to_string()
+                } else {
+                    "01HF7YAT000000000000000001".into()
+                },
+                internal_id: ulid::Ulid::from_parts(
+                    finished_at_ms as u64,
+                    20_000 + ordinal as u128,
+                )
+                .to_string(),
+            })
+            .collect()
+    }
+
+    fn compact_deferred(timestamp_ms: i64, ordinal: u128) -> CompactDeferredEventV2 {
+        let external_id = ulid::Ulid::from_parts(timestamp_ms as u64, 30_000 + ordinal).to_string();
+        let internal_id = ulid::Ulid::from_parts(timestamp_ms as u64, 40_000 + ordinal).to_string();
+        let delivery_event_json = format!(
+            "{{\"id\":{},\"name\":\"inngest/deferred.schedule\",\"data\":{{}},\"ts\":{timestamp_ms}}}",
+            serde_json::to_string(&external_id).unwrap(),
+        );
+        let publication_json = format!(
+            "{{\"internal_id\":{},\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{delivery_event_json}}}",
+            serde_json::to_string(&internal_id).unwrap(),
+        );
+        CompactDeferredEventV2 {
+            external_id,
+            internal_id,
+            publication_json,
+            delivery_event_json,
+            sql_data_json: "{}".into(),
+            sql_user_json: "null".into(),
+        }
+    }
+
     #[test]
     fn v1_view_keeps_exact_bytes_and_returns_the_existing_event() {
         let binding = binding();
@@ -585,6 +869,266 @@ mod tests {
         let mut cursor = view.generated_cursor().unwrap();
         assert_eq!(cursor.next().unwrap().unwrap(), expected);
         assert!(cursor.next().is_none());
+    }
+
+    #[test]
+    fn compact_v2_constructor_builds_canonical_scheduled_batch_without_expansion() {
+        let finished_at_ms = 1_700_000_001_000_i64;
+        let (binding, input_events) = scheduled_batch_binding(130, 0);
+        let ids = lifecycle_ids(&input_events, TerminalStatus::Failed, finished_at_ms);
+        let deferred_events = vec![
+            compact_deferred(finished_at_ms, 0),
+            compact_deferred(finished_at_ms, 1),
+        ];
+        let view = TerminalPayloadView::new_compact_v2(
+            &binding,
+            CompactTerminalInputV2 {
+                status: TerminalStatus::Failed,
+                finished_at_ms,
+                finished_at: "2023-11-14T22:13:21.000Z".into(),
+                output: TerminalOutputV1::Text("done".into()),
+                error_json: None,
+                lifecycle_ids: ids,
+                deferred_events: deferred_events.clone(),
+                attempt: 2,
+                group_id: None,
+                history_result: None,
+            },
+        )
+        .unwrap();
+
+        let PayloadViewInner::V2 {
+            payload,
+            bytes,
+            digest,
+        } = &view.inner
+        else {
+            panic!("compact constructor returned a V1 payload");
+        };
+        let canonical = serde_json::to_vec(payload).unwrap();
+        assert_eq!(view.version(), 2);
+        assert_eq!(
+            bytes, &canonical,
+            "constructor bytes are canonical serde bytes"
+        );
+        assert_eq!(view.as_bytes(), canonical);
+        assert_eq!(view.digest(), operation::digest(&canonical));
+        assert_eq!(view.digest(), digest);
+        assert_eq!(view.status(), TerminalStatus::Failed);
+        assert_eq!(view.attempt(), 2);
+        assert_eq!(view.generated_count(), 262);
+        assert_eq!(payload.compact_projection.input_events, input_events);
+        assert_eq!(payload.compact_projection.deferred_events, deferred_events);
+        assert_eq!(
+            payload.compact_projection.lifecycle.len(),
+            input_events.len() * 2,
+            "one finished and one failed reference per ordinary batch input"
+        );
+
+        let round_trip = TerminalPayloadView::from_bytes(&canonical, digest, &binding).unwrap();
+        assert_eq!(round_trip.as_bytes(), canonical);
+        assert_eq!(round_trip.digest(), digest);
+        assert_eq!(round_trip.generated_count(), 262);
+
+        let at_255 = round_trip.generated_at(255).unwrap().unwrap();
+        let at_256 = round_trip.generated_at(256).unwrap().unwrap();
+        let event_255: Value = serde_json::from_str(&at_255.delivery_event_json).unwrap();
+        let event_256: Value = serde_json::from_str(&at_256.delivery_event_json).unwrap();
+        assert_eq!(event_255["name"], "inngest/function.failed");
+        assert_eq!(event_255["data"]["event"]["id"], input_events[127].id);
+        assert_eq!(event_256["name"], "inngest/function.finished");
+        assert_eq!(event_256["data"]["event"]["id"], input_events[128].id);
+        assert!(event_256.get("v").is_none());
+        assert!(
+            serde_json::from_str::<Value>(&at_256.publication_json).unwrap()["event"]
+                .get("v")
+                .is_none()
+        );
+        assert_eq!(
+            event_256["data"]["events"][0]["meta"]["sessions"]["source"], "primary-session",
+            "bound input sessions stay in Go reflection data"
+        );
+        assert_eq!(event_256["data"]["events"][128]["v"], "input-v1");
+        assert_eq!(
+            event_256["data"]["events"][128]["meta"]["sessions"]["source"],
+            "session-128"
+        );
+
+        let first_defer = round_trip.generated_at(260).unwrap().unwrap();
+        let last_defer = round_trip.generated_at(261).unwrap().unwrap();
+        assert_eq!(first_defer.generated_index, 260);
+        assert_eq!(last_defer.generated_index, 261);
+        assert_eq!(
+            serde_json::from_str::<Value>(&first_defer.delivery_event_json).unwrap()["name"],
+            "inngest/deferred.schedule"
+        );
+        assert_eq!(
+            first_defer.external_id,
+            payload.compact_projection.deferred_events[0].external_id
+        );
+
+        let mut tampered: Value = serde_json::from_slice(&canonical).unwrap();
+        tampered["compact_projection"]["lifecycle"][0]["input_index"] = 1.into();
+        let tampered = serde_json::to_vec(&tampered).unwrap();
+        assert!(
+            TerminalPayloadView::from_bytes(&tampered, &operation::digest(&tampered), &binding,)
+                .is_err()
+        );
+        assert_eq!(
+            TerminalPayloadView::from_bytes(&canonical, &"0".repeat(64), &binding).unwrap_err(),
+            TerminalError::DigestMismatch
+        );
+        let noncanonical = [canonical.as_slice(), b" "].concat();
+        assert_eq!(
+            TerminalPayloadView::from_bytes(
+                &noncanonical,
+                &operation::digest(&noncanonical),
+                &binding,
+            )
+            .unwrap_err(),
+            TerminalError::NonCanonical
+        );
+
+        let mut short_ids = lifecycle_ids(&input_events, TerminalStatus::Failed, finished_at_ms);
+        short_ids.pop();
+        assert_eq!(
+            TerminalPayloadView::new_compact_v2(
+                &binding,
+                CompactTerminalInputV2 {
+                    status: TerminalStatus::Failed,
+                    finished_at_ms,
+                    finished_at: "2023-11-14T22:13:21.000Z".into(),
+                    output: TerminalOutputV1::Absent,
+                    error_json: None,
+                    lifecycle_ids: short_ids,
+                    deferred_events: vec![],
+                    attempt: 0,
+                    group_id: None,
+                    history_result: None,
+                },
+            )
+            .unwrap_err(),
+            TerminalError::InvalidIdentity
+        );
+    }
+
+    #[test]
+    fn compact_v2_constructor_keeps_projection_and_terminal_bounds() {
+        let finished_at_ms = 1_700_000_001_000_i64;
+        let (large_binding, large_events) = scheduled_batch_binding(18, 5_800);
+        let oversized_basis = TerminalPayloadView::new_compact_v2(
+            &large_binding,
+            CompactTerminalInputV2 {
+                status: TerminalStatus::Completed,
+                finished_at_ms,
+                finished_at: "2023-11-14T22:13:21.000Z".into(),
+                output: TerminalOutputV1::Absent,
+                error_json: None,
+                lifecycle_ids: lifecycle_ids(
+                    &large_events,
+                    TerminalStatus::Completed,
+                    finished_at_ms,
+                ),
+                deferred_events: vec![],
+                attempt: 0,
+                group_id: None,
+                history_result: None,
+            },
+        );
+        assert_eq!(oversized_basis.unwrap_err(), TerminalError::PayloadOversize);
+
+        let (binding, events) = scheduled_batch_binding(1, 0);
+        let too_many_defers = (0..21)
+            .map(|index| compact_deferred(finished_at_ms, index))
+            .collect::<Vec<_>>();
+        let too_many = TerminalPayloadView::new_compact_v2(
+            &binding,
+            CompactTerminalInputV2 {
+                status: TerminalStatus::Completed,
+                finished_at_ms,
+                finished_at: "2023-11-14T22:13:21.000Z".into(),
+                output: TerminalOutputV1::Absent,
+                error_json: None,
+                lifecycle_ids: lifecycle_ids(&events, TerminalStatus::Completed, finished_at_ms),
+                deferred_events: too_many_defers,
+                attempt: 0,
+                group_id: None,
+                history_result: None,
+            },
+        );
+        assert_eq!(too_many.unwrap_err(), TerminalError::InvalidData);
+
+        let mut oversized_output = CompactTerminalInputV2 {
+            status: TerminalStatus::Completed,
+            finished_at_ms,
+            finished_at: "2023-11-14T22:13:21.000Z".into(),
+            output: TerminalOutputV1::Text("x".repeat(super::super::MAX_FINISH_BYTES + 1)),
+            error_json: None,
+            lifecycle_ids: lifecycle_ids(&events, TerminalStatus::Completed, finished_at_ms),
+            deferred_events: vec![],
+            attempt: 0,
+            group_id: None,
+            history_result: None,
+        };
+        assert_eq!(
+            TerminalPayloadView::new_compact_v2(&binding, oversized_output.clone()).unwrap_err(),
+            TerminalError::FinishOversize
+        );
+        oversized_output.finished_at_ms -= 1;
+        assert_eq!(
+            TerminalPayloadView::new_compact_v2(&binding, oversized_output).unwrap_err(),
+            TerminalError::InvalidData,
+            "finish time remains bound to the scheduled source"
+        );
+    }
+
+    #[test]
+    fn v2_operation_budget_counts_the_complete_nested_wire() {
+        let finished_at_ms = 1_700_000_001_000_i64;
+        let (binding, events) = scheduled_batch_binding(1, 0);
+        let view = TerminalPayloadView::new_compact_v2(
+            &binding,
+            CompactTerminalInputV2 {
+                status: TerminalStatus::Completed,
+                finished_at_ms,
+                finished_at: "2023-11-14T22:13:21.000Z".into(),
+                output: TerminalOutputV1::Absent,
+                error_json: None,
+                lifecycle_ids: lifecycle_ids(&events, TerminalStatus::Completed, finished_at_ms),
+                deferred_events: vec![],
+                attempt: 0,
+                group_id: None,
+                history_result: None,
+            },
+        )
+        .unwrap();
+        let mut envelope: StorageEnvelopeV1 = serde_json::from_str(include_str!(
+            "../../tests/fixtures/operation-storage-v1.json"
+        ))
+        .unwrap();
+        envelope.kind = OperationKind::TerminalIntent;
+        envelope.source = view.source().clone();
+        envelope.semantic.mutation = String::from_utf8(view.as_bytes().to_vec()).unwrap();
+        envelope.prestate = "\"\"".into();
+        let initial_size = view.check_operation_budget(&envelope).unwrap();
+        envelope.prestate = format!(
+            "\"{}\"",
+            "x".repeat(operation::MAX_OPERATION_BYTES - initial_size)
+        );
+        assert_eq!(
+            view.check_operation_budget(&envelope).unwrap(),
+            operation::MAX_OPERATION_BYTES
+        );
+        envelope.prestate.insert(1, 'x');
+        assert_eq!(
+            view.check_operation_budget(&envelope).unwrap_err(),
+            TerminalError::OperationOversize
+        );
+        envelope.semantic.mutation.push(' ');
+        assert_eq!(
+            view.check_operation_budget(&envelope).unwrap_err(),
+            TerminalError::InvalidData
+        );
     }
 
     #[test]

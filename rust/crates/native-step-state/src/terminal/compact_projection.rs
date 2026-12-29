@@ -386,6 +386,7 @@ impl CompactProjectionV2 {
             return Err(TerminalError::InvalidIdentity);
         }
         let mut internal_ids = std::collections::BTreeSet::<String>::new();
+        let mut external_ids = std::collections::BTreeSet::<String>::new();
         for (reference, (input_index, kind)) in self.lifecycle.iter().zip(expected) {
             if usize::from(reference.input_index) != input_index || reference.kind != kind {
                 return Err(TerminalError::InvalidIdentity);
@@ -399,9 +400,12 @@ impl CompactProjectionV2 {
             }
             match reference.kind {
                 CompactLifecycleKindV2::Finished => {
+                    // Go creates a fresh external ID for every finished row.
+                    // Failed/cancelled rows intentionally share the parent ID.
                     if reference.external_id == self.parent_run_id
                         || crate::enqueue::ulid_time(&reference.external_id)
                             != Some(self.finished_at_ms)
+                        || !external_ids.insert(reference.external_id.clone())
                     {
                         return Err(TerminalError::InvalidIdentity);
                     }
@@ -414,7 +418,12 @@ impl CompactProjectionV2 {
             }
         }
         for deferred in &self.deferred_events {
-            validate_deferred(deferred, &self.parent_run_id, &mut internal_ids)?;
+            validate_deferred(
+                deferred,
+                &self.parent_run_id,
+                &mut external_ids,
+                &mut internal_ids,
+            )?;
         }
         Ok(())
     }
@@ -492,7 +501,7 @@ fn reflection_events_json(
     Ok(json)
 }
 
-fn expected_lifecycle(
+pub(super) fn expected_lifecycle(
     events: &[ProjectionEventV1],
     status: TerminalStatus,
 ) -> Vec<(usize, CompactLifecycleKindV2)> {
@@ -706,6 +715,7 @@ fn json_string_len(value: &str, go: bool) -> Result<usize, TerminalError> {
 fn validate_deferred(
     event: &CompactDeferredEventV2,
     parent_run_id: &str,
+    external_ids: &mut std::collections::BTreeSet<String>,
     internal_ids: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), TerminalError> {
     // Go derives this ULID from (parent run ID, defer hashed ID), but the
@@ -714,6 +724,8 @@ fn validate_deferred(
     if !projection::valid_run(&event.external_id)
         || !projection::valid_run(&event.internal_id)
         || event.internal_id == parent_run_id
+        || event.external_id == parent_run_id
+        || !external_ids.insert(event.external_id.clone())
         || !internal_ids.insert(event.internal_id.clone())
         || event.publication_json.len() > MAX_EVENT_BYTES
         || event.delivery_event_json.len() > MAX_EVENT_BYTES
@@ -778,7 +790,10 @@ fn validate_deferred(
     Ok(())
 }
 
-fn serialize_capped<T: Serialize>(value: &T, max_bytes: usize) -> Result<Vec<u8>, TerminalError> {
+pub(super) fn serialize_capped<T: Serialize>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, TerminalError> {
     let mut writer = CappedWriter {
         bytes: Vec::new(),
         max_bytes,
@@ -910,6 +925,13 @@ mod tests {
         let exact = serde_json::to_vec(&value).unwrap();
         assert_eq!(serialize_capped(&value, exact.len()).unwrap(), exact);
         assert!(serialize_capped(&value, exact.len() - 1).is_err());
+
+        let terminal_overflow = "x".repeat(super::MAX_TERMINAL_BYTES);
+        assert_eq!(
+            serialize_capped(&terminal_overflow, super::MAX_TERMINAL_BYTES).unwrap_err(),
+            super::TerminalError::PayloadOversize,
+            "the serialized receipt cap includes the outer JSON string quotes"
+        );
     }
 
     #[test]

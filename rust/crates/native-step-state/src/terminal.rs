@@ -131,6 +131,28 @@ pub struct TerminalInputV1 {
     pub history_result: Option<TerminalHistoryResultV1>,
 }
 
+/// Inputs for the inactive compact V2 terminal constructor. Input events come
+/// from the authenticated schedule binding; this carries only lifecycle IDs
+/// and already-projected durable defers, so construction never expands a V1
+/// terminal payload or retains a vector of generated events.
+#[derive(Clone, Debug)]
+pub struct CompactTerminalInputV2 {
+    pub status: TerminalStatus,
+    pub finished_at_ms: i64,
+    pub finished_at: String,
+    pub output: TerminalOutputV1,
+    pub error_json: Option<String>,
+    /// Ordered IDs for the lifecycle sequence derived from the bound input
+    /// batch. The constructor derives each input index and lifecycle kind.
+    pub lifecycle_ids: Vec<PinnedEventIdentityV1>,
+    /// Durable deferred projections. Their generated indices start after the
+    /// actual lifecycle count and are not caller-supplied.
+    pub deferred_events: Vec<CompactDeferredEventV2>,
+    pub attempt: i64,
+    pub group_id: Option<String>,
+    pub history_result: Option<TerminalHistoryResultV1>,
+}
+
 /// The externally visible history output and the exact raw SDK output value.
 /// This optional terminal fact is omitted from legacy payloads to preserve
 /// their bytes and digest.

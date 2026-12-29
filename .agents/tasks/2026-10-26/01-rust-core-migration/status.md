@@ -1468,3 +1468,12 @@ does not replace the V1 matcher. It records skip and existing-reservation
 dedup decisions; a selected outcome requiring an unsupported child or batch
 schedule returns an error and rolls the entire savepoint back. V2 evidence
 sealing and persistence remain pending.
+
+## 2026-12-29: inactive compact terminal V2 constructor
+
+Added an opt-in constructor for canonical V2 terminal receipts from an
+authenticated schedule binding, lifecycle IDs, and compact deferred rows. It
+derives lifecycle positions from the bound input batch, validates shared
+external-ID uniqueness and generated-event limits, and checks the full nested
+operation wire budget. The constructor and version-aware reader remain
+unselected by service routing; V31 remains the latest registered migration.

@@ -128,6 +128,23 @@ fn compact_case(fixture: &OracleFixture, case: &OracleCase) -> CompactProjection
     .unwrap()
 }
 
+fn set_deferred_external_id(event: &mut CompactDeferredEventV2, new_external_id: &str) {
+    let old_encoded = serde_json::to_string(&event.external_id).unwrap();
+    let new_encoded = serde_json::to_string(new_external_id).unwrap();
+    for (wire_name, wire) in [
+        ("delivery_event_json", &mut event.delivery_event_json),
+        ("publication_json", &mut event.publication_json),
+    ] {
+        let matches = wire.match_indices(&old_encoded).count();
+        assert_eq!(
+            matches, 1,
+            "expected one encoded external ID in deferred {wire_name}"
+        );
+        *wire = wire.replacen(&old_encoded, &new_encoded, 1);
+    }
+    event.external_id = new_external_id.to_owned();
+}
+
 #[test]
 fn compact_projection_rejects_an_unproduced_deferred_event_version() {
     let fixture = fixture();
@@ -407,6 +424,103 @@ fn compact_projection_replays_canonically_and_rejects_tampering_or_truncation() 
 }
 
 #[test]
+fn compact_projection_rejects_external_id_collisions_across_generated_events() {
+    let fixture = fixture();
+    let failed_case = fixture
+        .cases
+        .iter()
+        .find(|case| case.status == "Failed")
+        .unwrap();
+    let completed_case = fixture
+        .cases
+        .iter()
+        .find(|case| case.status == "Completed")
+        .unwrap();
+
+    let mut duplicate_finished = compact_case(&fixture, failed_case);
+    let finished_indices = duplicate_finished
+        .lifecycle
+        .iter()
+        .enumerate()
+        .filter_map(|(index, reference)| {
+            (reference.kind == CompactLifecycleKindV2::Finished).then_some(index)
+        })
+        .collect::<Vec<_>>();
+    assert!(finished_indices.len() > 1, "the fixture has genuine fanout");
+    duplicate_finished.lifecycle[finished_indices[1]].external_id = duplicate_finished.lifecycle
+        [finished_indices[0]]
+        .external_id
+        .clone();
+    assert_eq!(
+        duplicate_finished.as_bytes().unwrap_err(),
+        TerminalError::InvalidIdentity,
+        "finished events need distinct external IDs"
+    );
+
+    let mut deferred_parent_collision = compact_case(&fixture, failed_case);
+    let parent_run_id = deferred_parent_collision.parent_run_id.clone();
+    set_deferred_external_id(
+        &mut deferred_parent_collision.deferred_events[0],
+        &parent_run_id,
+    );
+    assert_eq!(
+        deferred_parent_collision.as_bytes().unwrap_err(),
+        TerminalError::InvalidIdentity,
+        "a deferred event cannot reuse a parent external ID"
+    );
+
+    let mut deferred_finished_collision = compact_case(&fixture, completed_case);
+    let finished_id = deferred_finished_collision.lifecycle[0].external_id.clone();
+    set_deferred_external_id(
+        &mut deferred_finished_collision.deferred_events[0],
+        &finished_id,
+    );
+    assert_eq!(
+        deferred_finished_collision.as_bytes().unwrap_err(),
+        TerminalError::InvalidIdentity,
+        "deferred and lifecycle IDs share one uniqueness scope"
+    );
+
+    let mut duplicate_deferred = compact_case(&fixture, completed_case);
+    let first_deferred_id = duplicate_deferred.deferred_events[0].external_id.clone();
+    set_deferred_external_id(
+        &mut duplicate_deferred.deferred_events[1],
+        &first_deferred_id,
+    );
+    assert_eq!(
+        duplicate_deferred.as_bytes().unwrap_err(),
+        TerminalError::InvalidIdentity,
+        "deferred events need distinct external IDs"
+    );
+}
+
+#[test]
+fn compact_projection_accepts_repeated_parent_ids_for_failed_and_cancelled_refs() {
+    let fixture = fixture();
+    for case in fixture
+        .cases
+        .iter()
+        .filter(|case| matches!(case.status.as_str(), "Failed" | "Cancelled"))
+    {
+        let projection = compact_case(&fixture, case);
+        let parent_references = projection
+            .lifecycle
+            .iter()
+            .filter(|reference| reference.external_id == projection.parent_run_id)
+            .count();
+        assert!(
+            parent_references > 1,
+            "{} includes repeated parent IDs for each eligible input",
+            case.status
+        );
+
+        let bytes = projection.as_bytes().unwrap();
+        let replayed = CompactProjectionV2::from_bytes(&bytes, &digest(&bytes)).unwrap();
+        assert_eq!(replayed.as_bytes().unwrap(), bytes);
+    }
+}
+
+#[test]
 fn compact_projection_accepts_admitted_small_batch_with_more_than_v1_count_and_no_loss() {
     let oracle = fixture();
     let finished_at_ms = 1_700_000_001_000_i64;
@@ -475,7 +589,7 @@ fn compact_projection_accepts_admitted_small_batch_with_more_than_v1_count_and_n
         .unwrap();
     assert_eq!(event_count, 52);
     assert!(event_count > 22);
-    assert!(MAX_COMPACT_FINALIZE_EVENTS >= MAX_BATCH_EVENTS * 2 + 20);
+    assert_eq!(MAX_COMPACT_FINALIZE_EVENTS, 2020);
     assert!(projection.as_bytes().unwrap().len() < expanded_wire_bytes);
     assert_eq!(
         generated_by_cursor(&projection),
@@ -636,6 +750,58 @@ fn compact_projection_rejects_more_than_go_max_defers_without_truncating() {
     let bytes = serde_json::to_vec(&projection).unwrap();
     assert_eq!(
         CompactProjectionV2::from_bytes(&bytes, &digest(&bytes)).unwrap_err(),
+        TerminalError::InvalidData
+    );
+}
+
+#[test]
+fn compact_projection_caps_the_full_lifecycle_and_defer_sequence_at_2020() {
+    assert_eq!(MAX_COMPACT_FINALIZE_EVENTS, MAX_BATCH_EVENTS * 2 + 20);
+    let finished_at_ms = 1_700_000_001_000_i64;
+    let parent_run_id = Ulid::from_parts(finished_at_ms as u64 - 1, 7).to_string();
+    let input = ProjectionEventV1::from_json(
+        r#"{"id":"input","name":"test/input","data":{},"ts":1700000000000}"#,
+    )
+    .unwrap();
+    let reference = CompactGeneratedRefV2 {
+        input_index: 0,
+        kind: CompactLifecycleKindV2::Finished,
+        external_id: Ulid::from_parts(finished_at_ms as u64, 1).to_string(),
+        internal_id: Ulid::from_parts(finished_at_ms as u64, 2).to_string(),
+    };
+
+    let exactly_at_limit = vec![reference.clone(); MAX_COMPACT_FINALIZE_EVENTS];
+    assert_eq!(
+        CompactProjectionV2::new(
+            TerminalStatus::Completed,
+            finished_at_ms,
+            "test/function".into(),
+            parent_run_id.clone(),
+            vec![input.clone()],
+            TerminalOutputV1::Absent,
+            None,
+            exactly_at_limit,
+            vec![],
+        )
+        .unwrap_err(),
+        TerminalError::InvalidIdentity,
+        "the 2020 count is admitted to lifecycle validation"
+    );
+
+    let above_limit = vec![reference; MAX_COMPACT_FINALIZE_EVENTS + 1];
+    assert_eq!(
+        CompactProjectionV2::new(
+            TerminalStatus::Completed,
+            finished_at_ms,
+            "test/function".into(),
+            parent_run_id,
+            vec![input],
+            TerminalOutputV1::Absent,
+            None,
+            above_limit,
+            vec![],
+        )
+        .unwrap_err(),
         TerminalError::InvalidData
     );
 }
