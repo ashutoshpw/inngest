@@ -370,6 +370,7 @@ where
         } else {
             &run.edge.generator_step
         };
+        let is_function_request = run.edge.generator_step.is_empty();
         let client = SdkHttpClient::new(self.address_policy);
         let budget = CallBudget::new(Instant::now() + HTTP_BUDGET, CONNECT_BUDGET)
             .map_err(|error| retry_always(format!("invalid SDK request budget: {error}")))?;
@@ -716,6 +717,7 @@ where
                         crate::run_trace::ExecutionAttemptStatus::Failed
                     },
                     Some(&output),
+                    is_function_request,
                     retryable,
                     None,
                     sdk_transport::sdk_http::MAX_SDK_RESPONSE_BODY_SIZE.saturating_add(1),
@@ -746,6 +748,7 @@ where
                         crate::run_trace::ExecutionAttemptStatus::Failed
                     },
                     Some(&output),
+                    is_function_request,
                     retryable,
                     None,
                     0,
@@ -763,8 +766,13 @@ where
             Err(failure) => {
                 let retryable = failure.retryable()
                     && run.item.attempt.saturating_add(1) < i64::from(configured_attempts);
-                let (name, message, error) = crate::lifecycle::sdk_failure_error_fields(&failure);
-                let output = function_error_trace_output(&name, &message, Some(&error));
+                let (name, message, error, stack) =
+                    crate::lifecycle::sdk_failure_error_fields(&failure);
+                let output = if stack.is_empty() {
+                    function_error_trace_output(&name, &message, Some(&error))
+                } else {
+                    function_standard_error_trace_output(&name, &message, &error, &stack)
+                };
                 self.record_execution_attempt_trace(
                     &trace_identity,
                     &trace_carrier,
@@ -778,6 +786,7 @@ where
                         crate::run_trace::ExecutionAttemptStatus::Failed
                     },
                     Some(&output),
+                    is_function_request,
                     retryable,
                     Some(failure.source.status),
                     failure.source.body.len(),
@@ -866,6 +875,7 @@ where
                 response_received_at_ms,
                 crate::run_trace::ExecutionAttemptStatus::Failed,
                 Some(&output),
+                is_function_request,
                 false,
                 Some(response.status),
                 response.body.len(),
@@ -892,6 +902,7 @@ where
                 response_received_at_ms,
                 crate::run_trace::ExecutionAttemptStatus::Failed,
                 Some(&output),
+                is_function_request,
                 false,
                 Some(response.status),
                 response.body.len(),
@@ -919,6 +930,7 @@ where
                 response_received_at_ms,
                 crate::run_trace::ExecutionAttemptStatus::Completed,
                 Some(&trace_output),
+                true,
                 false,
                 Some(response.status),
                 response.body.len(),
@@ -1124,6 +1136,7 @@ where
                     crate::run_trace::ExecutionAttemptStatus::Completed,
                     None,
                     false,
+                    false,
                     Some(response.status),
                     response.body.len(),
                 )
@@ -1196,6 +1209,7 @@ where
                         crate::run_trace::ExecutionAttemptStatus::Failed
                     },
                     None,
+                    false,
                     retryable,
                     Some(response.status),
                     response.body.len(),
@@ -1280,6 +1294,7 @@ where
                 crate::run_trace::ExecutionAttemptStatus::Failed
             },
             attempt_output.as_deref(),
+            is_function_request && attempt_output.is_some(),
             false,
             Some(response.status),
             response.body.len(),
@@ -2099,6 +2114,7 @@ where
         ended_at_ms: i64,
         status: crate::run_trace::ExecutionAttemptStatus,
         output: Option<&str>,
+        is_function_output: bool,
         retryable: bool,
         response_status_code: Option<u16>,
         response_output_size: usize,
@@ -2114,6 +2130,7 @@ where
                 ended_at_ms,
                 status,
                 output,
+                is_function_output,
                 retryable,
                 response_status_code,
                 response_output_size,

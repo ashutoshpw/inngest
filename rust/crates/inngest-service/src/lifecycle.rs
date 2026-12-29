@@ -2099,15 +2099,23 @@ fn terminal_failure(
                     .map(TerminalOutputV1::RawJson),
                 ParsedOutput::Text(text) => Some(TerminalOutputV1::Text(text.clone())),
             });
-            let (name, message, error) = sdk_failure_error_fields(failure);
-            let error_json = canonical_standard_error_json(&error, &name, &message, None);
+            let (name, message, error, stack) = sdk_failure_error_fields(failure);
+            let error_json = canonical_standard_error_json(&error, &name, &message, Some(&stack));
             return (output.unwrap_or(TerminalOutputV1::Absent), error_json);
         }
-        crate::direct_worker::DirectRunFailure::Early { name, message } => (
-            *name,
-            message.clone(),
-            Some(TerminalOutputV1::Text(message.clone())),
-        ),
+        crate::direct_worker::DirectRunFailure::Early { name, message } => {
+            // Go's fail-early path stores a StandardError envelope in the
+            // function output while keeping the canonical error separately
+            // for function.finished. A plain text output loses the public
+            // error name (notably InngestErrTimeoutTooLong).
+            let error = format!("{name}: {message}");
+            let output_error = go_standard_error_json(&error, name, message, None);
+            let error_json = canonical_standard_error_json(&error, name, message, None);
+            return (
+                TerminalOutputV1::RawJson(format!("{{\"error\":{output_error}}}")),
+                error_json,
+            );
+        }
         crate::direct_worker::DirectRunFailure::Limit {
             error,
             name,
@@ -2196,7 +2204,7 @@ fn canonical_standard_error_json(
 
 pub(crate) fn sdk_failure_error_fields(
     failure: &sdk_transport::sdk_response::SdkResponseFailure,
-) -> (String, String, String) {
+) -> (String, String, String, String) {
     use sdk_transport::sdk_response::{ParsedOutput, SdkResponseError};
 
     let fallback = format!("SDK response: {:?}", failure.error);
@@ -2255,7 +2263,13 @@ pub(crate) fn sdk_failure_error_fields(
         .filter(|value| !value.is_empty())
         .unwrap_or(&default_error)
         .to_owned();
-    (name, message, error)
+    let stack = fields
+        .as_ref()
+        .and_then(|value| value.get("stack"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    (name, message, error, stack)
 }
 
 fn invalid_206_generator_response_message(

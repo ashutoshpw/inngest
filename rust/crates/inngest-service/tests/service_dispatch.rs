@@ -2215,7 +2215,7 @@ async fn assert_step_trace_outputs(harness: &Harness, expected: &[(&str, &str)])
     let data = graphql_data(
         harness.addr,
         format!(
-            "{{ runTrace(runID: \"{}\") {{ spanID status childrenSpans {{ name status stepOp stepID parentSpanID outputID }} }} }}",
+            "{{ runTrace(runID: \"{}\") {{ spanID status outputID childrenSpans {{ name status stepOp stepID parentSpanID outputID childrenSpans {{ name status stepOp stepID parentSpanID outputID }} }} }} }}",
             harness.run_id
         ),
     )
@@ -2230,20 +2230,56 @@ async fn assert_step_trace_outputs(harness: &Harness, expected: &[(&str, &str)])
         .find(|child| child["name"] == "Finalization")
         .unwrap_or_else(|| panic!("run trace has no finalization span: {children:?}"));
     assert_eq!(finalization["status"], "COMPLETED");
-    assert_eq!(children.len(), expected.len() + 1, "{children:?}");
-    let finalization_output_id = finalization["outputID"]
+    assert_eq!(
+        children
+            .iter()
+            .filter(|child| child["name"] == "Finalization")
+            .count(),
+        1,
+        "{children:?}"
+    );
+    let step_children = children
+        .iter()
+        .filter(|child| child["stepID"].is_string())
+        .count();
+    assert_eq!(step_children, expected.len(), "{children:?}");
+    let output_id = trace["outputID"]
         .as_str()
-        .expect("completed finalization has an output ID");
-    let finalization_output = graphql_data(
+        .expect("completed run trace has a terminal output ID");
+    let output = graphql_data(
         harness.addr,
-        format!("{{ runTraceSpanOutputByID(outputID: \"{finalization_output_id}\") {{ data }} }}"),
+        format!("{{ runTraceSpanOutputByID(outputID: \"{output_id}\") {{ data }} }}"),
     )
     .await;
-    let encoded = finalization_output["runTraceSpanOutputByID"]["data"]
+    let encoded = output["runTraceSpanOutputByID"]["data"]
         .as_str()
-        .expect("finalization output data is the stored JSON string");
+        .expect("terminal output data is the stored JSON string");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(encoded).unwrap(),
+        json!({"done":true})
+    );
+    let attempts = finalization["childrenSpans"]
+        .as_array()
+        .expect("finalization trace contains execution attempts");
+    let successful_attempt = attempts
+        .iter()
+        .find(|attempt| attempt["status"] == "COMPLETED")
+        .unwrap_or_else(|| panic!("finalization trace has no completed attempt: {attempts:?}"));
+    let attempt_output_id = successful_attempt["outputID"].as_str().unwrap_or_else(|| {
+        panic!("completed function attempt has no output ID: {successful_attempt:?}")
+    });
+    let attempt_output = graphql_data(
+        harness.addr,
+        format!("{{ runTraceSpanOutputByID(outputID: \"{attempt_output_id}\") {{ data }} }}"),
+    )
+    .await;
+    let attempt_encoded = attempt_output["runTraceSpanOutputByID"]["data"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!("completed function attempt has no output data: {attempt_output:?}")
+        });
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(attempt_encoded).unwrap(),
         json!({"done":true})
     );
     for (step_id, step_output) in expected {

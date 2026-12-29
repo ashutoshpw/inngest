@@ -6574,7 +6574,11 @@ fn span_integer_attribute(
     key: &str,
 ) -> async_graphql::Result<Option<i64>> {
     match span_attribute(attributes, key) {
-        None => Ok(None),
+        // Optional response facts are serialized as JSON null when an SDK
+        // request fails before it returns an HTTP response. Keep that distinct
+        // from malformed non-null values so a corrupt status still fails the
+        // trace readback.
+        None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Number(value)) => value
             .as_i64()
             .map(Some)
@@ -7446,6 +7450,7 @@ mod tests {
         WorkerConnectionStatus, WorkerConnectionsFilter, WorkerConnectionsOrderBy,
         WorkerConnectionsOrderByDirection, WorkerConnectionsOrderByField, build_span,
         function_run_status, paginate_worker_connections, schema, schema_with_limits,
+        span_integer_attribute, span_string_attribute, span_time_attribute,
     };
     use crate::connect_api::WorkerConnectionSnapshot;
     use base64::Engine as _;
@@ -7805,6 +7810,35 @@ mod tests {
         assert_eq!(discovery_group.children_spans.len(), 1);
         assert_eq!(discovery_group.children_spans[0].name, "Attempt 0");
         assert_eq!(discovery_group.children_spans[0].output_id, None);
+    }
+
+    #[test]
+    fn response_status_null_is_absent_for_failed_attempts_and_invalid_types_fail() {
+        let run_id = ulid::Ulid::new().to_string();
+        for status in ["Errored", "Failed"] {
+            let span = StoredSpan {
+                span_id: format!("execution-{status}"),
+                trace_id: "trace-id".to_owned(),
+                dynamic_span_id: None,
+                parent_span_id: Some("discovery".to_owned()),
+                name: "executor.execution".to_owned(),
+                start_time: crate::run_trace::sqlite_timestamp(1_800_000_000_000),
+                end_time: crate::run_trace::sqlite_timestamp(1_800_000_000_100),
+                attributes: serde_json::json!({
+                    "dynamic.status": status,
+                    "response.status_code": null
+                }),
+                status: Some(status.to_owned()),
+            };
+            let rendered = build_span(&span, std::slice::from_ref(&span), &run_id).unwrap();
+            assert!(rendered.response.is_none(), "status {status}");
+        }
+
+        let malformed = serde_json::json!({"response.status_code": true});
+        assert!(span_integer_attribute(&malformed, "response.status_code").is_err());
+        let null_required = serde_json::json!({"run.id": null, "started_at": null});
+        assert!(span_string_attribute(&null_required, "run.id").is_err());
+        assert!(span_time_attribute(&null_required, "started_at").is_err());
     }
 
     #[test]

@@ -167,6 +167,9 @@ pub enum OwnedSdkError {
 }
 impl std::fmt::Display for OwnedSdkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::Dispatch(error) = self {
+            return write!(f, "owned SDK dispatch: {error}");
+        }
         let code = match self {
             Self::Configuration => "configuration",
             Self::Dispatch(_) => "dispatch",

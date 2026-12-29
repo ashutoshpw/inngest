@@ -956,8 +956,8 @@ impl ExecutionAttemptStatus {
     }
 }
 
-/// Exact function-level response facts for one queue attempt. The serialized
-/// carrier binds its discovery parent to this run's canonical trace identity.
+/// Exact SDK response facts for one queue attempt. The serialized carrier
+/// binds its discovery parent to this run's canonical trace identity.
 pub(crate) struct ExecutionAttempt<'a> {
     pub group_id: &'a str,
     pub user_otel_ctx: &'a str,
@@ -965,9 +965,11 @@ pub(crate) struct ExecutionAttempt<'a> {
     pub started_at_ms: i64,
     pub ended_at_ms: i64,
     pub status: ExecutionAttemptStatus,
-    /// Go stores an output only when the response is a function result or
-    /// error. Discovery responses still get an execution attempt span.
+    /// The response output is retained for every request attempt, including
+    /// step request failures. Only function-level outputs classify their
+    /// execution group as Finalization in the Go trace reader.
     pub output: Option<&'a str>,
+    pub is_function_output: bool,
     pub retryable: bool,
     pub response_status_code: Option<u16>,
     pub response_output_size: usize,
@@ -1125,6 +1127,7 @@ fn execution_attempt_trace_receipt(
 ) -> Result<TraceProjectionReceipt, sqlx::Error> {
     if attempt.group_id.is_empty()
         || attempt.group_id.len() > 256
+        || (attempt.is_function_output && attempt.output.is_none())
         || attempt
             .output
             .is_some_and(|output| output.len() > 8 * 1024 * 1024)
@@ -1161,17 +1164,16 @@ fn execution_attempt_trace_receipt(
             .remove("retryable");
     }
     if let Some(output_id) = output_id {
-        attributes
+        let attributes = attributes
             .as_object_mut()
-            .expect("trace attributes are a JSON object")
-            .insert(
+            .expect("trace attributes are a JSON object");
+        if attempt.is_function_output {
+            attributes.insert(
                 "is.function.output".to_owned(),
                 serde_json::Value::Bool(true),
             );
-        attributes
-            .as_object_mut()
-            .expect("trace attributes are a JSON object")
-            .insert("output.id".to_owned(), serde_json::Value::String(output_id));
+        }
+        attributes.insert("output.id".to_owned(), serde_json::Value::String(output_id));
     }
     Ok(TraceProjectionReceipt {
         kind: "execution".to_owned(),
@@ -1661,12 +1663,12 @@ fn validate_execution_trace_receipt(
             ));
         }
     }
-    if is_function_output != output.is_some()
-        || (is_function_output
-            && attributes
+    if (is_function_output && output.is_none())
+        || output.is_some()
+            != attributes
                 .get("output.id")
                 .and_then(serde_json::Value::as_str)
-                .is_none())
+                .is_some()
         || attributes
             .get("group.id")
             .and_then(serde_json::Value::as_str)
@@ -1694,6 +1696,7 @@ fn validate_execution_trace_receipt(
             ended_at_ms: receipt.end_time_ms,
             status,
             output,
+            is_function_output,
             retryable,
             response_status_code,
             response_output_size,
@@ -3641,12 +3644,20 @@ mod tests {
         );
         let failed_output = r#"{"error":{"error":"nope!","name":"Error","message":"nope!"}}"#;
         let completed_output = r#"{"data":true}"#;
-        for (attempt, status, output, retryable, response_status) in [
-            (0, ExecutionAttemptStatus::Completed, None, false, 206),
+        for (attempt, status, output, is_function_output, retryable, response_status) in [
+            (
+                0,
+                ExecutionAttemptStatus::Completed,
+                None,
+                false,
+                false,
+                206,
+            ),
             (
                 1,
                 ExecutionAttemptStatus::Errored,
                 Some(failed_output),
+                true,
                 true,
                 500,
             ),
@@ -3654,8 +3665,17 @@ mod tests {
                 2,
                 ExecutionAttemptStatus::Completed,
                 Some(completed_output),
+                true,
                 false,
                 200,
+            ),
+            (
+                3,
+                ExecutionAttemptStatus::Errored,
+                Some(failed_output),
+                false,
+                true,
+                500,
             ),
         ] {
             enqueue_execution_attempt_trace_receipt(
@@ -3669,6 +3689,7 @@ mod tests {
                     ended_at_ms: started_at + i64::from(attempt) * 100 + 50,
                     status,
                     output,
+                    is_function_output,
                     retryable,
                     response_status_code: Some(response_status),
                     response_output_size: output.map_or(0, str::len),
@@ -3679,7 +3700,7 @@ mod tests {
         }
         assert_eq!(
             project_pending_trace_receipts(&db, &run_id).await.unwrap(),
-            3
+            4
         );
         assert_eq!(
             project_pending_trace_receipts(&db, &run_id).await.unwrap(),
@@ -3713,7 +3734,7 @@ mod tests {
         .fetch_all(&db)
         .await
         .unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         for (index, row) in rows.iter().enumerate() {
             let attempt = index as u32;
             let expected_id = execution_attempt_span_id("stable-group", attempt);
@@ -3729,7 +3750,7 @@ mod tests {
             assert_eq!(name, "executor.execution");
             assert_eq!(parent.as_deref(), Some(parent_span_id));
             assert_eq!(stored_attempt, i64::from(attempt));
-            let expected_status = ["Completed", "Errored", "Completed"][index];
+            let expected_status = ["Completed", "Errored", "Completed", "Errored"][index];
             assert_eq!(status, expected_status);
             if attempt == 0 {
                 assert_eq!(is_output, None);
@@ -3737,14 +3758,18 @@ mod tests {
                 assert_eq!(output, None);
                 continue;
             }
-            assert_eq!(is_output, Some(1));
+            assert_eq!(
+                is_output,
+                [None, Some(1), Some(1), None][index],
+                "only function-level attempts receive the function-output marker"
+            );
             assert_eq!(
                 output_id.as_deref(),
                 Some(span_output_id(&run_id, &trace_id(&run_id), &span_id).as_str())
             );
             assert_eq!(
                 output.as_deref(),
-                Some(if attempt == 1 {
+                Some(if attempt == 1 || attempt == 3 {
                     failed_output
                 } else {
                     completed_output
