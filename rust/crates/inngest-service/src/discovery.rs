@@ -8,7 +8,7 @@
 use std::{
     collections::{BTreeSet, HashSet},
     error::Error as _,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -264,6 +264,22 @@ fn sdk_error(body: &[u8]) -> String {
 
 /// URLs where an SDK was seen. Go keeps them for the life of the process.
 type Discovered = Arc<Mutex<BTreeSet<String>>>;
+static DISCOVERED_URLS: OnceLock<Discovered> = OnceLock::new();
+
+fn process_discovered_urls() -> Discovered {
+    DISCOVERED_URLS
+        .get_or_init(|| Arc::new(Mutex::new(BTreeSet::new())))
+        .clone()
+}
+
+/// Whether process discovery has observed this normalized SDK URL. This is
+/// shared with the app resolver to match Go's process-lifetime registry.
+pub(crate) fn is_autodiscovered_url(url: &str) -> bool {
+    let url = normalize_app_url(url);
+    process_discovered_urls()
+        .lock()
+        .is_ok_and(|discovered| discovered.contains(&url))
+}
 
 /// Go `discovery.Autodiscover`: find open local ports, then ask each known
 /// serve path there whether it is an SDK.
@@ -522,7 +538,7 @@ pub(crate) async fn run(
             return;
         }
     };
-    let found = Discovered::default();
+    let found = process_discovered_urls();
     let discovering = Mutex::new(options.autodiscover);
     let discovery = async {
         if options.autodiscover {
