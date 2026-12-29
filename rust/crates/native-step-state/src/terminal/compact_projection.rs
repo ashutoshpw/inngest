@@ -143,24 +143,66 @@ impl CompactProjectionV2 {
         mut emit: impl FnMut(CompactGeneratedEventV2) -> Result<(), TerminalError>,
     ) -> Result<(), TerminalError> {
         self.validate()?;
-        for (index, reference) in self.lifecycle.iter().enumerate() {
-            emit(self.materialize_lifecycle(index as u16, reference)?)?;
-        }
-        let offset = self.lifecycle.len();
-        for (index, deferred) in self.deferred_events.iter().enumerate() {
-            emit(CompactGeneratedEventV2 {
-                generated_index: u16::try_from(offset + index)
-                    .map_err(|_| TerminalError::InvalidData)?,
-                input_index: None,
-                external_id: deferred.external_id.clone(),
-                internal_id: deferred.internal_id.clone(),
-                publication_json: deferred.publication_json.clone(),
-                delivery_event_json: deferred.delivery_event_json.clone(),
-                sql_data_json: deferred.sql_data_json.clone(),
-                sql_user_json: deferred.sql_user_json.clone(),
-            })?;
+        for index in 0..self.generated_count() {
+            let event = self
+                .generated_at_validated(index as u16)?
+                .ok_or(TerminalError::InvalidIdentity)?;
+            emit(event)?;
         }
         Ok(())
+    }
+
+    /// Number of events in the ordered lifecycle-then-deferred stream.
+    pub fn generated_count(&self) -> usize {
+        self.lifecycle.len() + self.deferred_events.len()
+    }
+
+    /// Materialize one event after validating the complete compact projection.
+    /// This is the lazy access path for receipt readers; callers need not retain
+    /// a vector containing every expanded lifecycle event.
+    pub fn generated_at(
+        &self,
+        index: usize,
+    ) -> Result<Option<CompactGeneratedEventV2>, TerminalError> {
+        self.validate()?;
+        if index >= self.generated_count() {
+            return Ok(None);
+        }
+        self.generated_at_validated(
+            u16::try_from(index).map_err(|_| TerminalError::InvalidIdentity)?,
+        )
+    }
+
+    pub(crate) fn validate_for_payload(&self) -> Result<(), TerminalError> {
+        self.validate()
+    }
+
+    /// The containing terminal payload validates this projection once, then
+    /// uses this helper for indexed reads without rescanning the event basis.
+    pub(crate) fn generated_at_validated(
+        &self,
+        index: u16,
+    ) -> Result<Option<CompactGeneratedEventV2>, TerminalError> {
+        let index = usize::from(index);
+        if index < self.lifecycle.len() {
+            return self
+                .materialize_lifecycle(index as u16, &self.lifecycle[index])
+                .map(Some);
+        }
+        let deferred_index = index.saturating_sub(self.lifecycle.len());
+        let Some(deferred) = self.deferred_events.get(deferred_index) else {
+            return Ok(None);
+        };
+        Ok(Some(CompactGeneratedEventV2 {
+            generated_index: u16::try_from(index).map_err(|_| TerminalError::InvalidIdentity)?,
+            input_index: None,
+            external_id: deferred.external_id.clone(),
+            internal_id: deferred.internal_id.clone(),
+            publication_json: deferred.publication_json.clone(),
+            delivery_event_json: deferred.delivery_event_json.clone(),
+            sql_data_json: deferred.sql_data_json.clone(),
+            sql_user_json: deferred.sql_user_json.clone(),
+        }))
     }
 
     fn materialize_lifecycle(

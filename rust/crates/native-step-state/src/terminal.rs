@@ -2,6 +2,7 @@
 //! A future private service adapter must consume sealed SDK/native facts.
 mod compact_projection;
 mod error_data;
+mod payload_view;
 mod projection;
 use crate::{
     RunIdentity,
@@ -17,6 +18,7 @@ pub use error_data::{
     TerminalErrorDataV1, TerminalErrorEncodingV1, UserErrorFieldsV1,
     history_result_output_from_driver_data, standard_error_from_driver_data,
 };
+pub use payload_view::{TerminalGeneratedEventView, TerminalPayloadView};
 pub use projection::{
     GeneratedEventV1, PinnedEventIdentityV1, ProjectionEventV1, ProjectionInputV1,
     ProjectionMetaV1, TerminalProjection, project, project_with_error_data,
