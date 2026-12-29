@@ -32,8 +32,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 
-const MAX_QUERY_DEPTH: usize = 8;
-const MAX_QUERY_COMPLEXITY: usize = 256;
+const MAX_QUERY_DEPTH: usize = 12;
+const MAX_QUERY_COMPLEXITY: usize = 512;
 const MAX_REQUEST_BYTES: usize = 1_048_576;
 const MAX_EVENTS: i32 = 51;
 const DEFAULT_EVENT_PAGE_SIZE: i32 = 40;
@@ -41,10 +41,14 @@ const DEFAULT_EVENT_PAGE_SIZE: i32 = 40;
 pub(crate) type GraphSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
 pub(crate) fn schema(db: SqlitePool) -> GraphSchema {
+    schema_with_limits(db, MAX_QUERY_DEPTH, MAX_QUERY_COMPLEXITY)
+}
+
+fn schema_with_limits(db: SqlitePool, max_depth: usize, max_complexity: usize) -> GraphSchema {
     Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(db)
-        .limit_depth(MAX_QUERY_DEPTH)
-        .limit_complexity(MAX_QUERY_COMPLEXITY)
+        .limit_depth(max_depth)
+        .limit_complexity(max_complexity)
         .finish()
 }
 
@@ -130,15 +134,18 @@ impl MutationRoot {
         input: CreateAppInput,
     ) -> async_graphql::Result<App> {
         let runtime = ctx.data::<GraphqlRuntimeContext>()?;
-        let (id, name) = crate::discovery::create_app(
-            ctx.data::<SqlitePool>()?,
+        let db = ctx.data::<SqlitePool>()?;
+        let (id, _) = crate::discovery::create_app(
+            db,
             &input.url,
             runtime.server_kind,
             runtime.signing_key.as_str(),
         )
         .await
         .map_err(Error::new)?;
-        Ok(App { id, name })
+        load_app(db, &id)
+            .await?
+            .ok_or_else(|| Error::new("created app record unavailable"))
     }
 
     #[graphql(name = "invokeFunction")]
@@ -310,11 +317,15 @@ impl MutationRoot {
         input: UpdateAppInput,
     ) -> async_graphql::Result<App> {
         let id = Uuid::parse_str(&input.id).map_err(|error| Error::new(error.to_string()))?;
-        let row = sqlx::query("UPDATE apps SET url = ? WHERE id = ? RETURNING id, name")
-            .bind(input.url)
-            .bind(id.to_string())
-            .fetch_one(ctx.data::<SqlitePool>()?)
-            .await?;
+        let row = sqlx::query(
+            "UPDATE apps SET url = ? WHERE id = ?
+             RETURNING id, name, sdk_language, sdk_version, framework, url, checksum, error,
+                       method, app_version, metadata",
+        )
+        .bind(input.url)
+        .bind(id.to_string())
+        .fetch_one(ctx.data::<SqlitePool>()?)
+        .await?;
         app_from_row(row)
     }
 
@@ -552,7 +563,7 @@ impl QueryRoot {
         let rows = match filter.and_then(|filter| filter.method) {
             Some(method) => {
                 sqlx::query(
-                    "SELECT id, name FROM apps
+                    "SELECT id, name, sdk_language, sdk_version, framework, url, checksum, error, method, app_version, metadata FROM apps
                      WHERE archived_at IS NULL AND method = ? ORDER BY id ASC",
                 )
                 .bind(method.as_str())
@@ -561,7 +572,7 @@ impl QueryRoot {
             }
             None => {
                 sqlx::query(
-                    "SELECT id, name FROM apps
+                    "SELECT id, name, sdk_language, sdk_version, framework, url, checksum, error, method, app_version, metadata FROM apps
                      WHERE archived_at IS NULL ORDER BY id ASC",
                 )
                 .fetch_all(db)
@@ -589,7 +600,7 @@ impl QueryRoot {
         let _workspace_id = query.workspace_id;
         let db = ctx.data::<SqlitePool>()?;
         let row = sqlx::query(
-            "SELECT id, name, slug, app_id
+            "SELECT id, name, slug, app_id, config
              FROM functions
              WHERE slug = ? AND archived_at IS NULL LIMIT 1",
         )
@@ -1355,6 +1366,15 @@ impl GraphqlRuntimeContext {
 struct App {
     id: String,
     name: String,
+    sdk_language: String,
+    sdk_version: String,
+    framework: Option<String>,
+    url: String,
+    checksum: String,
+    error: Option<String>,
+    method: String,
+    app_version: Option<String>,
+    metadata: String,
 }
 
 #[Object]
@@ -1372,9 +1392,145 @@ impl App {
         &self.name
     }
 
+    #[graphql(name = "sdkLanguage")]
+    async fn sdk_language(&self) -> &str {
+        &self.sdk_language
+    }
+
+    #[graphql(name = "sdkVersion")]
+    async fn sdk_version(&self) -> &str {
+        &self.sdk_version
+    }
+
+    async fn framework(&self) -> Option<&str> {
+        self.framework.as_deref()
+    }
+
+    async fn url(&self) -> Option<&str> {
+        Some(&self.url)
+    }
+
+    async fn checksum(&self) -> Option<&str> {
+        Some(&self.checksum)
+    }
+
+    async fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    async fn connected(&self) -> bool {
+        self.error.is_none()
+    }
+
+    async fn method(&self) -> async_graphql::Result<AppMethod> {
+        match self.method.as_str() {
+            "serve" => Ok(AppMethod::Serve),
+            "connect" => Ok(AppMethod::Connect),
+            "api" => Ok(AppMethod::Api),
+            _ => Err(Error::new("unknown connection type")),
+        }
+    }
+
+    #[graphql(name = "appVersion")]
+    async fn app_version(&self) -> Option<&str> {
+        self.app_version.as_deref()
+    }
+
+    #[graphql(name = "sdkFeatureReadiness")]
+    async fn sdk_feature_readiness(&self) -> async_graphql::Result<SDKFeatureReadiness> {
+        sdk_feature_readiness(&self.metadata)
+    }
+
+    async fn function_count(&self, ctx: &Context<'_>) -> async_graphql::Result<i32> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM functions WHERE app_id = ? AND archived_at IS NULL",
+        )
+        .bind(&self.id)
+        .fetch_one(ctx.data::<SqlitePool>()?)
+        .await?;
+        i32::try_from(count).map_err(|_| Error::new("app function count exceeds GraphQL Int range"))
+    }
+
+    async fn autodiscovered(&self) -> bool {
+        crate::discovery::is_autodiscovered_url(&self.url)
+    }
+
     async fn functions(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<Function>> {
         load_functions(ctx.data::<SqlitePool>()?, Some(&self.id)).await
     }
+}
+
+struct SDKFeatureReadiness {
+    ai_metadata_extraction: Option<SDKFeatureStatus>,
+    extended_traces: Option<SDKFeatureStatus>,
+}
+
+#[Object(name = "SDKFeatureReadiness")]
+impl SDKFeatureReadiness {
+    #[graphql(name = "aiMetadataExtraction")]
+    async fn ai_metadata_extraction(&self) -> Option<&SDKFeatureStatus> {
+        self.ai_metadata_extraction.as_ref()
+    }
+
+    #[graphql(name = "extendedTraces")]
+    async fn extended_traces(&self) -> Option<&SDKFeatureStatus> {
+        self.extended_traces.as_ref()
+    }
+}
+
+struct SDKFeatureStatus {
+    ready: bool,
+    reason: Option<i32>,
+}
+
+#[Object(name = "SDKFeatureStatus")]
+impl SDKFeatureStatus {
+    async fn ready(&self) -> bool {
+        self.ready
+    }
+
+    async fn reason(&self) -> Option<i32> {
+        self.reason
+    }
+}
+
+fn sdk_feature_readiness(metadata: &str) -> async_graphql::Result<SDKFeatureReadiness> {
+    let metadata: serde_json::Value = serde_json::from_str(metadata)
+        .map_err(|error| Error::new(format!("invalid app metadata: {error}")))?;
+    let observations = metadata
+        .get("featureObservations")
+        .and_then(serde_json::Value::as_str)
+        .map(serde_json::from_str::<serde_json::Value>)
+        .transpose()
+        .map_err(|error| Error::new(format!("invalid SDK feature observations: {error}")))?;
+    let Some(observations) = observations else {
+        return Ok(SDKFeatureReadiness {
+            ai_metadata_extraction: None,
+            extended_traces: None,
+        });
+    };
+    let feature = |camel: &str, snake: &str, ready_reason: i32| {
+        observations
+            .get(camel)
+            .or_else(|| observations.get(snake))
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                let reason = value
+                    .get("readinessReason")
+                    .or_else(|| value.get("readiness_reason"))
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|reason| i32::try_from(reason).ok())
+                    .unwrap_or_default();
+                SDKFeatureStatus {
+                    ready: reason == ready_reason,
+                    reason: Some(reason),
+                }
+            })
+    };
+    Ok(SDKFeatureReadiness {
+        ai_metadata_extraction: feature("aiMetadataExtraction", "ai_metadata_extraction", 1),
+        extended_traces: feature("extendedTraces", "extended_traces", 1),
+    })
 }
 
 struct Function {
@@ -1382,6 +1538,8 @@ struct Function {
     name: String,
     slug: String,
     app_id: String,
+    config: String,
+    config_value: serde_json::Value,
 }
 
 struct Event {
@@ -1845,6 +2003,7 @@ struct StepError {
     message: String,
     name: Option<String>,
     stack: Option<String>,
+    cause: Option<GraphqlUnknown>,
 }
 
 #[Object(name = "StepError")]
@@ -1859,6 +2018,27 @@ impl StepError {
 
     async fn stack(&self) -> Option<&str> {
         self.stack.as_deref()
+    }
+
+    async fn cause(&self) -> Option<&GraphqlUnknown> {
+        self.cause.as_ref()
+    }
+}
+
+#[derive(Clone)]
+struct GraphqlUnknown(serde_json::Value);
+
+#[Scalar(name = "Unknown")]
+impl ScalarType for GraphqlUnknown {
+    fn parse(value: Value) -> InputValueResult<Self> {
+        let value: serde_json::Value = value
+            .try_into()
+            .map_err(|error: serde_json::Error| InputValueError::custom(error.to_string()))?;
+        Ok(Self(value))
+    }
+
+    fn to_value(&self) -> Value {
+        Value::try_from(self.0.clone()).unwrap_or(Value::Null)
     }
 }
 
@@ -1954,6 +2134,7 @@ fn decode_stored_span_output(
                 message,
                 name,
                 stack,
+                cause: error.get("cause").cloned().map(GraphqlUnknown),
             }),
         ));
     }
@@ -2008,6 +2189,12 @@ impl FunctionRunV2 {
             .ok_or_else(|| Error::new("function run function not found"))
     }
 
+    async fn app(&self, ctx: &Context<'_>) -> async_graphql::Result<App> {
+        load_app(ctx.data::<SqlitePool>()?, &self.app_id.to_string())
+            .await?
+            .ok_or_else(|| Error::new("function run app not found"))
+    }
+
     async fn queued_at(&self) -> GraphqlTime {
         self.queued_at.clone()
     }
@@ -2036,8 +2223,135 @@ impl FunctionRunV2 {
         self.cron_schedule.as_deref()
     }
 
+    async fn event_name(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<String>> {
+        load_run_event_name(ctx.data::<SqlitePool>()?, &self.id.0).await
+    }
+
+    async fn is_deferred(&self, ctx: &Context<'_>) -> async_graphql::Result<bool> {
+        let row = sqlx::query(
+            "SELECT is_deferred FROM spans
+             WHERE run_id = ? AND name = 'executor.run'
+             ORDER BY start_time, span_id LIMIT 1",
+        )
+        .bind(&self.id.0)
+        .fetch_optional(ctx.data::<SqlitePool>()?)
+        .await?;
+        row.map(|row| row.try_get::<Option<bool>, _>("is_deferred"))
+            .transpose()
+            .map(|value| value.flatten().unwrap_or(false))
+            .map_err(Into::into)
+    }
+
     async fn trace(&self) -> Option<&RunTraceSpan> {
         self.trace.as_ref()
+    }
+
+    async fn defers(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<RunDefer>> {
+        load_run_defers(ctx.data::<SqlitePool>()?, &self.id.0).await
+    }
+
+    async fn sibling_defers(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<RunDefer>> {
+        let db = ctx.data::<SqlitePool>()?;
+        let parents = load_run_deferred_from(db, &self.id.0).await?;
+        let mut siblings = Vec::new();
+        for parent in parents {
+            for defer in load_run_defers(db, &parent.run_id.0).await? {
+                if defer
+                    .run_id
+                    .as_ref()
+                    .is_none_or(|run_id| run_id.0 != self.id.0)
+                {
+                    siblings.push(defer);
+                }
+            }
+        }
+        Ok(siblings)
+    }
+
+    async fn deferred_from(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Vec<RunDeferredFrom>> {
+        load_run_deferred_from(ctx.data::<SqlitePool>()?, &self.id.0).await
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum RunDeferStatus {
+    #[graphql(name = "SCHEDULED")]
+    Scheduled,
+    #[graphql(name = "ABORTED")]
+    Aborted,
+    #[graphql(name = "REJECTED")]
+    Rejected,
+}
+
+struct RunDefer {
+    hashed_defer_id: String,
+    userland_defer_id: String,
+    fn_slug: String,
+    status: RunDeferStatus,
+    run_id: Option<GraphqlUlid>,
+}
+
+#[Object(name = "RunDefer")]
+impl RunDefer {
+    #[graphql(name = "hashedDeferID")]
+    async fn hashed_defer_id(&self) -> &str {
+        &self.hashed_defer_id
+    }
+
+    #[graphql(name = "userlandDeferID")]
+    async fn userland_defer_id(&self) -> &str {
+        &self.userland_defer_id
+    }
+
+    #[graphql(name = "fnSlug")]
+    async fn fn_slug(&self) -> &str {
+        &self.fn_slug
+    }
+
+    async fn status(&self) -> RunDeferStatus {
+        self.status
+    }
+
+    async fn function(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<Function>> {
+        load_function_by_slug_any(ctx.data::<SqlitePool>()?, &self.fn_slug).await
+    }
+
+    #[graphql(name = "runID")]
+    async fn run_id(&self) -> Option<GraphqlUlid> {
+        self.run_id.clone()
+    }
+
+    async fn run(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<FunctionRunV2>> {
+        match &self.run_id {
+            Some(run_id) => load_run(ctx.data::<SqlitePool>()?, &run_id.0).await,
+            None => Ok(None),
+        }
+    }
+}
+
+struct RunDeferredFrom {
+    run_id: GraphqlUlid,
+    fn_slug: String,
+}
+
+#[Object(name = "RunDeferredFrom")]
+impl RunDeferredFrom {
+    #[graphql(name = "runID")]
+    async fn run_id(&self) -> GraphqlUlid {
+        self.run_id.clone()
+    }
+
+    async fn function(&self, ctx: &Context<'_>) -> async_graphql::Result<Function> {
+        load_function_by_slug_any(ctx.data::<SqlitePool>()?, &self.fn_slug)
+            .await?
+            .ok_or_else(|| Error::new("deferred-from function not found"))
+    }
+
+    async fn run(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<FunctionRunV2>> {
+        load_run(ctx.data::<SqlitePool>()?, &self.run_id.0).await
     }
 }
 
@@ -2382,16 +2696,171 @@ struct RunTraceSpan {
     duration: Option<i32>,
     output_id: Option<String>,
     queued_at: GraphqlTime,
+    scheduled_at: Option<GraphqlTime>,
     started_at: Option<GraphqlTime>,
     ended_at: Option<GraphqlTime>,
     step_op: Option<TraceStepOp>,
+    step_type: String,
     step_info: Option<TraceStepInfo>,
     step_id: Option<String>,
+    group_id: Option<String>,
+    group_kind: Option<String>,
+    origin: Option<String>,
+    is_userland: bool,
+    userland_span: Option<UserlandSpan>,
+    metadata: Vec<RunTraceSpanMetadata>,
+    response: Option<RunTraceSpanResponseInfo>,
+    skip_reason: Option<String>,
+    skip_existing_run_id: Option<String>,
     parent_span_id: Option<String>,
     debug_run_id: Option<GraphqlUlid>,
     debug_session_id: Option<GraphqlUlid>,
     is_root: bool,
     children_spans: Vec<RunTraceSpan>,
+}
+
+#[derive(Clone)]
+struct UserlandSpan {
+    span_name: Option<String>,
+    span_kind: Option<String>,
+    service_name: Option<String>,
+    resource_attrs: Option<GraphqlBytes>,
+    scope_name: Option<String>,
+    scope_version: Option<String>,
+    span_attrs: Option<GraphqlBytes>,
+}
+
+#[Object(name = "UserlandSpan")]
+impl UserlandSpan {
+    async fn span_name(&self) -> Option<&str> {
+        self.span_name.as_deref()
+    }
+    async fn span_kind(&self) -> Option<&str> {
+        self.span_kind.as_deref()
+    }
+    async fn service_name(&self) -> Option<&str> {
+        self.service_name.as_deref()
+    }
+    async fn resource_attrs(&self) -> Option<&GraphqlBytes> {
+        self.resource_attrs.as_ref()
+    }
+    async fn scope_name(&self) -> Option<&str> {
+        self.scope_name.as_deref()
+    }
+    async fn scope_version(&self) -> Option<&str> {
+        self.scope_version.as_deref()
+    }
+    async fn span_attrs(&self) -> Option<&GraphqlBytes> {
+        self.span_attrs.as_ref()
+    }
+}
+
+#[derive(Clone)]
+struct RunTraceSpanMetadata {
+    scope: GraphqlSpanMetadataScope,
+    kind: GraphqlSpanMetadataKind,
+    values: GraphqlSpanMetadataValues,
+    updated_at: GraphqlTime,
+}
+
+#[Object(name = "SpanMetadata")]
+impl RunTraceSpanMetadata {
+    async fn scope(&self) -> &GraphqlSpanMetadataScope {
+        &self.scope
+    }
+    async fn kind(&self) -> &GraphqlSpanMetadataKind {
+        &self.kind
+    }
+    async fn values(&self) -> &GraphqlSpanMetadataValues {
+        &self.values
+    }
+    async fn updated_at(&self) -> GraphqlTime {
+        self.updated_at.clone()
+    }
+}
+
+#[derive(Clone)]
+struct RunTraceSpanResponseInfo {
+    status_code: i32,
+    headers: GraphqlHttpHeaders,
+}
+
+#[Object(name = "RunTraceSpanResponseInfo")]
+impl RunTraceSpanResponseInfo {
+    async fn status_code(&self) -> i32 {
+        self.status_code
+    }
+    async fn headers(&self) -> &GraphqlHttpHeaders {
+        &self.headers
+    }
+}
+
+#[derive(Clone)]
+struct GraphqlHttpHeaders(serde_json::Value);
+
+#[Scalar(name = "HTTPHeaders")]
+impl ScalarType for GraphqlHttpHeaders {
+    fn parse(value: Value) -> InputValueResult<Self> {
+        let value: serde_json::Value = value
+            .try_into()
+            .map_err(|error: serde_json::Error| InputValueError::custom(error.to_string()))?;
+        if !value.is_object() {
+            return Err(InputValueError::custom("expected HTTP header object"));
+        }
+        Ok(Self(value))
+    }
+
+    fn to_value(&self) -> Value {
+        Value::try_from(self.0.clone()).unwrap_or(Value::Null)
+    }
+}
+
+#[derive(Clone)]
+struct GraphqlSpanMetadataScope(String);
+
+#[Scalar(name = "SpanMetadataScope")]
+impl ScalarType for GraphqlSpanMetadataScope {
+    fn parse(value: Value) -> InputValueResult<Self> {
+        let Value::String(value) = value else {
+            return Err(InputValueError::expected_type(value));
+        };
+        Ok(Self(value))
+    }
+    fn to_value(&self) -> Value {
+        Value::String(self.0.clone())
+    }
+}
+
+#[derive(Clone)]
+struct GraphqlSpanMetadataKind(String);
+
+#[Scalar(name = "SpanMetadataKind")]
+impl ScalarType for GraphqlSpanMetadataKind {
+    fn parse(value: Value) -> InputValueResult<Self> {
+        let Value::String(value) = value else {
+            return Err(InputValueError::expected_type(value));
+        };
+        Ok(Self(value))
+    }
+    fn to_value(&self) -> Value {
+        Value::String(self.0.clone())
+    }
+}
+
+#[derive(Clone)]
+struct GraphqlSpanMetadataValues(serde_json::Value);
+
+#[Scalar(name = "SpanMetadataValues")]
+impl ScalarType for GraphqlSpanMetadataValues {
+    fn parse(value: Value) -> InputValueResult<Self> {
+        let value: serde_json::Value = value
+            .try_into()
+            .map_err(|error: serde_json::Error| InputValueError::custom(error.to_string()))?;
+        Ok(Self(value))
+    }
+    fn to_value(&self) -> Value {
+        Value::try_from(self.0.clone()).unwrap_or(Value::Null)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Enum)]
@@ -2572,6 +3041,9 @@ impl RunTraceSpan {
     async fn queued_at(&self) -> GraphqlTime {
         self.queued_at.clone()
     }
+    async fn scheduled_at(&self) -> Option<GraphqlTime> {
+        self.scheduled_at.clone()
+    }
     async fn started_at(&self) -> Option<GraphqlTime> {
         self.started_at.clone()
     }
@@ -2581,12 +3053,44 @@ impl RunTraceSpan {
     async fn step_op(&self) -> Option<TraceStepOp> {
         self.step_op
     }
+    async fn step_type(&self) -> &str {
+        &self.step_type
+    }
     async fn step_info(&self) -> Option<&TraceStepInfo> {
         self.step_info.as_ref()
     }
     #[graphql(name = "stepID")]
     async fn step_id(&self) -> Option<&str> {
         self.step_id.as_deref()
+    }
+    #[graphql(name = "groupID")]
+    async fn group_id(&self) -> Option<&str> {
+        self.group_id.as_deref()
+    }
+    async fn group_kind(&self) -> Option<&str> {
+        self.group_kind.as_deref()
+    }
+    async fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+    async fn is_userland(&self) -> bool {
+        self.is_userland
+    }
+    async fn userland_span(&self) -> Option<&UserlandSpan> {
+        self.userland_span.as_ref()
+    }
+    async fn metadata(&self) -> &[RunTraceSpanMetadata] {
+        &self.metadata
+    }
+    async fn response(&self) -> Option<&RunTraceSpanResponseInfo> {
+        self.response.as_ref()
+    }
+    async fn skip_reason(&self) -> Option<&str> {
+        self.skip_reason.as_deref()
+    }
+    #[graphql(name = "skipExistingRunID")]
+    async fn skip_existing_run_id(&self) -> Option<&str> {
+        self.skip_existing_run_id.as_deref()
     }
     #[graphql(name = "parentSpanID")]
     async fn parent_span_id(&self) -> Option<&str> {
@@ -5048,10 +5552,56 @@ async fn load_run_trigger(db: &SqlitePool, run_id: &str) -> async_graphql::Resul
     })
 }
 
+async fn load_run_event_name(
+    db: &SqlitePool,
+    run_id: &str,
+) -> async_graphql::Result<Option<String>> {
+    let run = sqlx::query(
+        "SELECT trigger_ids, batch_id, cron_schedule FROM trace_runs WHERE run_id = ? LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| Error::new("function run not found"))?;
+    let raw_ids: Vec<u8> = run.try_get("trigger_ids")?;
+    let raw_ids = String::from_utf8(raw_ids)
+        .map_err(|error| Error::new(format!("run trigger IDs are not valid UTF-8: {error}")))?;
+    let ids = raw_ids
+        .split(',')
+        .filter_map(|raw| Ulid::from_string(raw).ok())
+        .collect::<Vec<_>>();
+    let is_batch = run.try_get::<Option<Vec<u8>>, _>("batch_id")?.is_some();
+    let cron: Option<String> = run.try_get("cron_schedule")?;
+    if cron.is_some() || ids.is_empty() {
+        return Ok(None);
+    }
+    let mut query =
+        sqlx::QueryBuilder::<Sqlite>::new("SELECT event_name FROM events WHERE internal_id IN (");
+    let mut values = query.separated(", ");
+    for id in &ids {
+        values.push_bind(id.to_bytes().to_vec());
+    }
+    values.push_unseparated(")");
+    let names: Vec<String> = query.build_query_scalar().fetch_all(db).await?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    if is_batch {
+        let first = &names[0];
+        Ok(names
+            .iter()
+            .all(|name| name == first)
+            .then(|| first.clone()))
+    } else {
+        Ok(names.first().cloned())
+    }
+}
+
 #[derive(Clone)]
 struct StoredSpan {
     span_id: String,
     trace_id: String,
+    dynamic_span_id: Option<String>,
     parent_span_id: Option<String>,
     name: String,
     start_time: String,
@@ -5066,7 +5616,7 @@ async fn load_spans(
     expected_trace_id: &str,
 ) -> async_graphql::Result<Vec<RunTraceSpan>> {
     let rows = sqlx::query(
-        "SELECT span_id, trace_id, parent_span_id, name, start_time, end_time,
+        "SELECT span_id, trace_id, dynamic_span_id, parent_span_id, name, start_time, end_time,
                 attributes, status, debug_run_id, debug_session_id
          FROM spans WHERE run_id = ? ORDER BY start_time, span_id",
     )
@@ -5095,6 +5645,7 @@ async fn load_spans(
             Ok(StoredSpan {
                 span_id: row.try_get("span_id")?,
                 trace_id: row.try_get("trace_id")?,
+                dynamic_span_id: row.try_get("dynamic_span_id")?,
                 parent_span_id: row.try_get("parent_span_id")?,
                 name: row.try_get("name")?,
                 start_time: row.try_get("start_time")?,
@@ -5320,9 +5871,13 @@ fn build_span(
         // span starts in the queue's Queued state.
         status = RunTraceSpanStatus::Waiting;
     }
+    let metadata = build_span_metadata(span, all)?;
     let mut child_rows = all
         .iter()
-        .filter(|candidate| candidate.parent_span_id.as_deref() == Some(&span.span_id))
+        .filter(|candidate| {
+            candidate.parent_span_id.as_deref() == Some(&span.span_id)
+                && !matches!(candidate.name.as_str(), "metadata" | "executor.defer")
+        })
         .collect::<Vec<_>>();
     if span.parent_span_id.is_none() && child_rows.iter().any(|child| is_wait_step_span(child)) {
         child_rows.retain(|child| !is_completed_empty_direct_execution_group(child, all));
@@ -5449,6 +6004,79 @@ fn build_span(
         });
     }
 
+    let is_userland = span_attribute(&span.attributes, "userland.inngest").is_some();
+    let userland_span = if is_userland {
+        let visible_attributes = span
+            .attributes
+            .as_object()
+            .map(|attributes| {
+                attributes
+                    .iter()
+                    .filter(|(key, _)| !key.starts_with("_inngest."))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<serde_json::Map<_, _>>()
+            })
+            .unwrap_or_default();
+        Some(UserlandSpan {
+            span_name: span_string_attribute(&span.attributes, "userland.name")?
+                .map(str::to_owned)
+                .or_else(|| Some(name.clone())),
+            span_kind: span_string_attribute(&span.attributes, "userland.kind")?.map(str::to_owned),
+            service_name: span_string_attribute(&span.attributes, "userland.service.name")?
+                .map(str::to_owned),
+            resource_attrs: span_string_attribute(
+                &span.attributes,
+                "userland.resource.attributes",
+            )?
+            .map(|value| GraphqlBytes(value.to_owned())),
+            scope_name: span_string_attribute(&span.attributes, "userland.scope.name")?
+                .map(str::to_owned),
+            scope_version: span_string_attribute(&span.attributes, "userland.scope.version")?
+                .map(str::to_owned),
+            span_attrs: Some(GraphqlBytes(
+                serde_json::to_string(&visible_attributes).map_err(|error| {
+                    Error::new(format!("could not encode userland span attrs: {error}"))
+                })?,
+            )),
+        })
+    } else {
+        None
+    };
+    let response = match (
+        span_integer_attribute(&span.attributes, "response.status_code")?,
+        span_attribute(&span.attributes, "response.headers"),
+    ) {
+        (Some(status_code), Some(headers)) => {
+            let headers = serde_json::from_value::<BTreeMap<String, Vec<String>>>(headers.clone())
+                .map_err(|error| {
+                    Error::new(format!("run span response headers are invalid: {error}"))
+                })?;
+            Some(RunTraceSpanResponseInfo {
+                status_code: i32::try_from(status_code).map_err(|error| {
+                    Error::new(format!("run span response status is out of range: {error}"))
+                })?,
+                headers: GraphqlHttpHeaders(serde_json::to_value(headers).unwrap_or_default()),
+            })
+        }
+        _ => None,
+    };
+    let step_type = if name == "Finalization" {
+        "FINALIZATION".to_owned()
+    } else if let Some(step_type) = span_string_attribute(&span.attributes, "step.run.type")?
+        .or(span_string_attribute(
+            &span.attributes,
+            "sys.step.run.type",
+        )?)
+        .or(span_string_attribute(&span.attributes, "step.type")?)
+    {
+        step_type.to_owned()
+    } else {
+        step_op
+            .map(trace_step_op_name)
+            .unwrap_or_default()
+            .to_owned()
+    };
+
     Ok(RunTraceSpan {
         run_id: GraphqlUlid(run_id.to_owned()),
         span_id: span.span_id.clone(),
@@ -5459,14 +6087,26 @@ fn build_span(
         duration,
         output_id,
         queued_at: GraphqlTime(queued_at),
+        scheduled_at: span_time_attribute(&span.attributes, "scheduled_at")?.map(GraphqlTime),
         started_at: Some(GraphqlTime(started_at)),
         ended_at: end.map(GraphqlTime),
         step_op,
+        step_type,
         step_info,
         step_id: span
             .attributes
             .get("step.id")
             .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        group_id: span_string_attribute(&span.attributes, "sys.step.group.id")?.map(str::to_owned),
+        group_kind: span_string_attribute(&span.attributes, "group.kind")?.map(str::to_owned),
+        origin: span_string_attribute(&span.attributes, "step.origin")?.map(str::to_owned),
+        is_userland,
+        userland_span,
+        metadata,
+        response,
+        skip_reason: span_string_attribute(&span.attributes, "run.skip_reason")?.map(str::to_owned),
+        skip_existing_run_id: span_string_attribute(&span.attributes, "run.skip_existing_run_id")?
             .map(str::to_owned),
         parent_span_id: span.parent_span_id.clone(),
         debug_run_id: span_ulid_attribute(&span.attributes, "debug.run.id")?,
@@ -5474,6 +6114,122 @@ fn build_span(
         is_root: span.parent_span_id.is_none(),
         children_spans,
     })
+}
+
+fn build_span_metadata(
+    parent: &StoredSpan,
+    all: &[StoredSpan],
+) -> async_graphql::Result<Vec<RunTraceSpanMetadata>> {
+    struct RolledMetadata {
+        key: String,
+        scope: String,
+        kind: String,
+        values: serde_json::Map<String, serde_json::Value>,
+        updated_at: DateTime<Utc>,
+    }
+
+    let mut fragments = all
+        .iter()
+        .filter(|candidate| {
+            candidate.name == "metadata"
+                && candidate.parent_span_id.as_deref() == Some(&parent.span_id)
+        })
+        .collect::<Vec<_>>();
+    fragments.sort_by(|left, right| {
+        left.start_time
+            .cmp(&right.start_time)
+            .then_with(|| left.span_id.cmp(&right.span_id))
+    });
+
+    let mut rolled: Vec<RolledMetadata> = Vec::new();
+    for fragment in fragments {
+        let Some(scope) = span_string_attribute(&fragment.attributes, "metadata.scope")? else {
+            continue;
+        };
+        let Some(kind) = span_string_attribute(&fragment.attributes, "metadata.kind")? else {
+            continue;
+        };
+        let Some(operation) = span_string_attribute(&fragment.attributes, "metadata.op")? else {
+            continue;
+        };
+        let Some(raw_values) = span_attribute(&fragment.attributes, "metadata.values") else {
+            continue;
+        };
+        let values = match raw_values {
+            serde_json::Value::String(raw) => serde_json::from_str::<serde_json::Value>(raw).ok(),
+            value if value.is_object() => Some(value.clone()),
+            _ => None,
+        };
+        let Some(serde_json::Value::Object(values)) = values else {
+            continue;
+        };
+        let Some(updated_at) =
+            parse_db_time(&fragment.end_time).or_else(|| parse_db_time(&fragment.start_time))
+        else {
+            continue;
+        };
+        if !matches!(operation, "set" | "merge" | "delete" | "add") {
+            continue;
+        }
+        let key = fragment
+            .dynamic_span_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|dynamic_span_id| format!("dynamic:{dynamic_span_id}"))
+            .unwrap_or_else(|| format!("span:{}", fragment.span_id));
+        let index = if let Some(index) = rolled.iter().position(|metadata| metadata.key == key) {
+            index
+        } else {
+            rolled.push(RolledMetadata {
+                key: key.clone(),
+                scope: scope.to_owned(),
+                kind: kind.to_owned(),
+                values: serde_json::Map::new(),
+                updated_at,
+            });
+            rolled.len() - 1
+        };
+        let metadata = &mut rolled[index];
+        if metadata.scope != scope || metadata.kind != kind {
+            continue;
+        }
+        match operation {
+            "set" => metadata.values = values,
+            "merge" => metadata.values.extend(values),
+            "delete" => {
+                for key in values.keys() {
+                    metadata.values.remove(key);
+                }
+            }
+            "add" => {
+                for (key, value) in values {
+                    let Some(incoming) = value.as_f64() else {
+                        continue;
+                    };
+                    let Some(current) = metadata.values.get(&key).and_then(|value| value.as_f64())
+                    else {
+                        metadata.values.insert(key, value);
+                        continue;
+                    };
+                    if let Some(sum) = serde_json::Number::from_f64(current + incoming) {
+                        metadata.values.insert(key, serde_json::Value::Number(sum));
+                    }
+                }
+            }
+            _ => unreachable!("metadata operations were validated above"),
+        }
+        metadata.updated_at = updated_at;
+    }
+
+    Ok(rolled
+        .into_iter()
+        .map(|metadata| RunTraceSpanMetadata {
+            scope: GraphqlSpanMetadataScope(metadata.scope),
+            kind: GraphqlSpanMetadataKind(metadata.kind),
+            values: GraphqlSpanMetadataValues(serde_json::Value::Object(metadata.values)),
+            updated_at: GraphqlTime(metadata.updated_at),
+        })
+        .collect())
 }
 
 fn is_wait_step_span(span: &StoredSpan) -> bool {
@@ -5578,6 +6334,7 @@ fn build_step_retry_group(
         .last()
         .ok_or_else(|| Error::new("step retry group has no final attempt"))?;
     let first_queued_at = first.queued_at.clone();
+    let scheduled_at = first.scheduled_at.clone();
     let started_at = first
         .started_at
         .clone()
@@ -5607,14 +6364,15 @@ fn build_step_retry_group(
     let parent_span_id = last.parent_span_id.clone();
     let debug_run_id = last.debug_run_id.clone();
     let debug_session_id = last.debug_session_id.clone();
-    let final_row = ordered
-        .last()
-        .ok_or_else(|| Error::new("step retry group has no final row"))?;
-    let step_type = final_row
-        .attributes
-        .get("step.type")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
+    let step_type = last.step_type.clone();
+    let group_kind = last.group_kind.clone();
+    let origin = last.origin.clone();
+    let is_userland = last.is_userland;
+    let userland_span = last.userland_span.clone();
+    let metadata = last.metadata.clone();
+    let response = last.response.clone();
+    let skip_reason = last.skip_reason.clone();
+    let skip_existing_run_id = last.skip_existing_run_id.clone();
     let duration = ended_at.as_ref().map(|end| {
         end.0
             .signed_duration_since(started_at.0)
@@ -5653,11 +6411,25 @@ fn build_step_retry_group(
             duration: None,
             output_id: None,
             queued_at: next_queued_at,
+            scheduled_at: None,
             started_at: None,
             ended_at: None,
             step_op: last_attempt_step_op,
+            step_type: last_attempt_step_op
+                .map(trace_step_op_name)
+                .unwrap_or_default()
+                .to_owned(),
             step_info: None,
             step_id: last_attempt_step_id,
+            group_id: None,
+            group_kind: None,
+            origin: None,
+            is_userland: false,
+            userland_span: None,
+            metadata: Vec::new(),
+            response: None,
+            skip_reason: None,
+            skip_existing_run_id: None,
             parent_span_id: Some(last_attempt_span_id),
             debug_run_id: debug_run_id.clone(),
             debug_session_id: debug_session_id.clone(),
@@ -5676,11 +6448,24 @@ fn build_step_retry_group(
         duration,
         output_id,
         queued_at,
+        scheduled_at,
         started_at: Some(started_at),
         ended_at,
         step_op,
-        step_info: Some(TraceStepInfo::Run(RunStepInfo { step_type })),
+        step_type: step_type.clone(),
+        step_info: Some(TraceStepInfo::Run(RunStepInfo {
+            step_type: Some(step_type.clone()),
+        })),
         step_id,
+        group_id: Some(group_id.to_owned()),
+        group_kind,
+        origin,
+        is_userland,
+        userland_span,
+        metadata,
+        response,
+        skip_reason,
+        skip_existing_run_id,
         parent_span_id,
         debug_run_id,
         debug_session_id,
@@ -5784,6 +6569,37 @@ fn span_time_attribute(
         .ok_or_else(|| Error::new(format!("run span attribute {key} is out of range")))
 }
 
+fn span_integer_attribute(
+    attributes: &serde_json::Value,
+    key: &str,
+) -> async_graphql::Result<Option<i64>> {
+    match span_attribute(attributes, key) {
+        None => Ok(None),
+        Some(serde_json::Value::Number(value)) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| Error::new(format!("run span attribute {key} is not an integer"))),
+        Some(serde_json::Value::String(value)) => value
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| Error::new(format!("run span attribute {key} is not an integer"))),
+        Some(_) => Err(Error::new(format!(
+            "run span attribute {key} is not an integer"
+        ))),
+    }
+}
+
+fn trace_step_op_name(op: TraceStepOp) -> &'static str {
+    match op {
+        TraceStepOp::Invoke => "INVOKE",
+        TraceStepOp::Run => "RUN",
+        TraceStepOp::Sleep => "SLEEP",
+        TraceStepOp::WaitForEvent => "WAIT_FOR_EVENT",
+        TraceStepOp::AiGateway => "AI_GATEWAY",
+        TraceStepOp::WaitForSignal => "WAIT_FOR_SIGNAL",
+    }
+}
+
 fn span_bool_attribute(
     attributes: &serde_json::Value,
     key: &str,
@@ -5859,6 +6675,42 @@ impl Function {
         &self.slug
     }
 
+    async fn config(&self) -> &str {
+        &self.config
+    }
+
+    async fn concurrency(&self) -> async_graphql::Result<i32> {
+        function_partition_concurrency(&self.config_value)
+    }
+
+    async fn triggers(&self) -> async_graphql::Result<Option<Vec<FunctionTrigger>>> {
+        function_triggers(&self.config_value).map(Some)
+    }
+
+    async fn url(&self) -> async_graphql::Result<String> {
+        self.config_value
+            .get("steps")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|steps| steps.first())
+            .and_then(|step| step.get("uri"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new("function config has no first step URI"))
+    }
+
+    async fn configuration(&self) -> async_graphql::Result<FunctionConfiguration> {
+        function_configuration(&self.config_value)
+    }
+
+    async fn failure_handler(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<Function>> {
+        load_function_by_slug(
+            ctx.data::<SqlitePool>()?,
+            &self.app_id,
+            &format!("{}-failure", self.slug),
+        )
+        .await
+    }
+
     #[graphql(name = "appID")]
     async fn app_id(&self) -> &str {
         &self.app_id
@@ -5871,24 +6723,560 @@ impl Function {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+#[graphql(name = "FunctionTriggerTypes")]
+enum FunctionTriggerType {
+    #[graphql(name = "EVENT")]
+    Event,
+    #[graphql(name = "CRON")]
+    Cron,
+}
+
+struct FunctionTrigger {
+    kind: FunctionTriggerType,
+    value: String,
+    condition: Option<String>,
+}
+
+#[Object(name = "FunctionTrigger")]
+impl FunctionTrigger {
+    #[graphql(name = "type")]
+    async fn trigger_type(&self) -> FunctionTriggerType {
+        self.kind
+    }
+
+    async fn value(&self) -> &str {
+        &self.value
+    }
+
+    async fn condition(&self) -> Option<&str> {
+        self.condition.as_deref()
+    }
+}
+
+struct FunctionConfiguration {
+    cancellations: Vec<CancellationConfiguration>,
+    retries: RetryConfiguration,
+    priority: Option<String>,
+    events_batch: Option<EventsBatchConfiguration>,
+    concurrency: Vec<ConcurrencyConfiguration>,
+    rate_limit: Option<RateLimitConfiguration>,
+    debounce: Option<DebounceConfiguration>,
+    throttle: Option<ThrottleConfiguration>,
+    singleton: Option<SingletonConfiguration>,
+}
+
+#[Object(name = "FunctionConfiguration")]
+impl FunctionConfiguration {
+    async fn cancellations(&self) -> &[CancellationConfiguration] {
+        &self.cancellations
+    }
+
+    async fn retries(&self) -> &RetryConfiguration {
+        &self.retries
+    }
+
+    async fn priority(&self) -> Option<&str> {
+        self.priority.as_deref()
+    }
+
+    #[graphql(name = "eventsBatch")]
+    async fn events_batch(&self) -> Option<&EventsBatchConfiguration> {
+        self.events_batch.as_ref()
+    }
+
+    async fn concurrency(&self) -> &[ConcurrencyConfiguration] {
+        &self.concurrency
+    }
+
+    #[graphql(name = "rateLimit")]
+    async fn rate_limit(&self) -> Option<&RateLimitConfiguration> {
+        self.rate_limit.as_ref()
+    }
+
+    async fn debounce(&self) -> Option<&DebounceConfiguration> {
+        self.debounce.as_ref()
+    }
+
+    async fn throttle(&self) -> Option<&ThrottleConfiguration> {
+        self.throttle.as_ref()
+    }
+
+    async fn singleton(&self) -> Option<&SingletonConfiguration> {
+        self.singleton.as_ref()
+    }
+}
+
+struct CancellationConfiguration {
+    event: String,
+    timeout: Option<String>,
+    condition: Option<String>,
+}
+
+#[Object(name = "CancellationConfiguration")]
+impl CancellationConfiguration {
+    async fn event(&self) -> &str {
+        &self.event
+    }
+
+    async fn timeout(&self) -> Option<&str> {
+        self.timeout.as_deref()
+    }
+
+    async fn condition(&self) -> Option<&str> {
+        self.condition.as_deref()
+    }
+}
+
+struct RetryConfiguration {
+    value: i32,
+    is_default: Option<bool>,
+}
+
+#[Object(name = "RetryConfiguration")]
+impl RetryConfiguration {
+    async fn value(&self) -> i32 {
+        self.value
+    }
+
+    #[graphql(name = "isDefault")]
+    async fn is_default(&self) -> Option<bool> {
+        self.is_default
+    }
+}
+
+struct EventsBatchConfiguration {
+    max_size: i32,
+    timeout: String,
+    key: Option<String>,
+}
+
+#[Object(name = "EventsBatchConfiguration")]
+impl EventsBatchConfiguration {
+    #[graphql(name = "maxSize")]
+    async fn max_size(&self) -> i32 {
+        self.max_size
+    }
+
+    async fn timeout(&self) -> &str {
+        &self.timeout
+    }
+
+    async fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum ConcurrencyScope {
+    #[graphql(name = "ACCOUNT")]
+    Account,
+    #[graphql(name = "ENVIRONMENT")]
+    Environment,
+    #[graphql(name = "FUNCTION")]
+    Function,
+}
+
+struct ConcurrencyConfiguration {
+    scope: ConcurrencyScope,
+    limit: ConcurrencyLimitConfiguration,
+    key: Option<String>,
+}
+
+#[Object(name = "ConcurrencyConfiguration")]
+impl ConcurrencyConfiguration {
+    async fn scope(&self) -> ConcurrencyScope {
+        self.scope
+    }
+
+    async fn limit(&self) -> &ConcurrencyLimitConfiguration {
+        &self.limit
+    }
+
+    async fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+}
+
+struct ConcurrencyLimitConfiguration {
+    value: i32,
+    is_plan_limit: Option<bool>,
+}
+
+#[Object(name = "ConcurrencyLimitConfiguration")]
+impl ConcurrencyLimitConfiguration {
+    async fn value(&self) -> i32 {
+        self.value
+    }
+
+    #[graphql(name = "isPlanLimit")]
+    async fn is_plan_limit(&self) -> Option<bool> {
+        self.is_plan_limit
+    }
+}
+
+struct RateLimitConfiguration {
+    limit: i32,
+    period: String,
+    key: Option<String>,
+}
+
+#[Object(name = "RateLimitConfiguration")]
+impl RateLimitConfiguration {
+    async fn limit(&self) -> i32 {
+        self.limit
+    }
+
+    async fn period(&self) -> &str {
+        &self.period
+    }
+
+    async fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+}
+
+struct DebounceConfiguration {
+    period: String,
+    key: Option<String>,
+}
+
+#[Object(name = "DebounceConfiguration")]
+impl DebounceConfiguration {
+    async fn period(&self) -> &str {
+        &self.period
+    }
+
+    async fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+}
+
+struct ThrottleConfiguration {
+    burst: i32,
+    key: Option<String>,
+    limit: i32,
+    period: String,
+}
+
+#[Object(name = "ThrottleConfiguration")]
+impl ThrottleConfiguration {
+    async fn burst(&self) -> i32 {
+        self.burst
+    }
+
+    async fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    async fn limit(&self) -> i32 {
+        self.limit
+    }
+
+    async fn period(&self) -> &str {
+        &self.period
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+enum SingletonMode {
+    #[graphql(name = "SKIP")]
+    Skip,
+    #[graphql(name = "CANCEL")]
+    Cancel,
+}
+
+struct SingletonConfiguration {
+    mode: SingletonMode,
+    key: Option<String>,
+}
+
+#[Object(name = "SingletonConfiguration")]
+impl SingletonConfiguration {
+    async fn mode(&self) -> SingletonMode {
+        self.mode
+    }
+
+    async fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+}
+
+fn function_partition_concurrency(config: &serde_json::Value) -> async_graphql::Result<i32> {
+    let Some(limits) = config
+        .get("concurrency")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(0);
+    };
+    for limit in limits {
+        let scope = limit
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("fn");
+        let key = limit.get("key").filter(|key| !key.is_null());
+        if scope.eq_ignore_ascii_case("fn") && key.is_none() {
+            return json_i32(limit.get("limit"), "function concurrency limit");
+        }
+    }
+    Ok(0)
+}
+
+fn function_triggers(config: &serde_json::Value) -> async_graphql::Result<Vec<FunctionTrigger>> {
+    let Some(triggers) = config.get("triggers").and_then(serde_json::Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    triggers
+        .iter()
+        .map(|trigger| {
+            let trigger = trigger
+                .as_object()
+                .ok_or_else(|| Error::new("function trigger config is not an object"))?;
+            let (kind, value) = if let Some(cron) =
+                trigger.get("cron").and_then(serde_json::Value::as_str)
+            {
+                (FunctionTriggerType::Cron, cron)
+            } else if let Some(event) = trigger.get("event").and_then(serde_json::Value::as_str) {
+                (FunctionTriggerType::Event, event)
+            } else {
+                return Err(Error::new("function trigger config has no event or cron"));
+            };
+            let condition = trigger
+                .get("if")
+                .or_else(|| trigger.get("expression"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Ok(FunctionTrigger {
+                kind,
+                value: value.to_owned(),
+                condition,
+            })
+        })
+        .collect()
+}
+
+fn function_configuration(
+    config: &serde_json::Value,
+) -> async_graphql::Result<FunctionConfiguration> {
+    let first_step = config
+        .get("steps")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|steps| steps.first())
+        .ok_or_else(|| Error::new("function config has no first step"))?;
+
+    let retry_value = first_step
+        .get("retries")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(4);
+    let retry_value = i32::try_from(retry_value)
+        .map_err(|_| Error::new("function retry count exceeds GraphQL Int range"))?;
+
+    let cancellations = config
+        .get("cancel")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|cancel| {
+                    let event = cancel
+                        .get("event")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| Error::new("function cancellation has no event"))?;
+                    Ok(CancellationConfiguration {
+                        event: event.to_owned(),
+                        timeout: optional_json_string(cancel, "timeout")?,
+                        condition: optional_json_string(cancel, "if")?,
+                    })
+                })
+                .collect::<async_graphql::Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+
+    let concurrency = match config.get("concurrency") {
+        Some(serde_json::Value::Array(limits)) => limits
+            .iter()
+            .map(|limit| {
+                let scope = match limit
+                    .get("scope")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("fn")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "account" => ConcurrencyScope::Account,
+                    "env" => ConcurrencyScope::Environment,
+                    "fn" => ConcurrencyScope::Function,
+                    _ => return Err(Error::new("function concurrency scope is invalid")),
+                };
+                let value = json_i32(limit.get("limit"), "function concurrency limit")?;
+                Ok(ConcurrencyConfiguration {
+                    scope,
+                    limit: ConcurrencyLimitConfiguration {
+                        value,
+                        is_plan_limit: Some(value == -1),
+                    },
+                    key: optional_json_string(limit, "key")?,
+                })
+            })
+            .collect::<async_graphql::Result<Vec<_>>>()?,
+        _ => vec![ConcurrencyConfiguration {
+            scope: ConcurrencyScope::Account,
+            limit: ConcurrencyLimitConfiguration {
+                value: -1,
+                is_plan_limit: Some(true),
+            },
+            key: None,
+        }],
+    };
+
+    Ok(FunctionConfiguration {
+        cancellations,
+        retries: RetryConfiguration {
+            value: retry_value,
+            is_default: Some(retry_value == 4),
+        },
+        priority: config
+            .get("priority")
+            .and_then(|priority| priority.get("run"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        events_batch: config
+            .get("batchEvents")
+            .filter(|value| !value.is_null())
+            .map(|batch| -> async_graphql::Result<_> {
+                Ok(EventsBatchConfiguration {
+                    max_size: json_i32(batch.get("maxSize"), "batch maxSize")?,
+                    timeout: required_json_string(batch, "timeout", "batch timeout")?,
+                    key: optional_json_string(batch, "key")?,
+                })
+            })
+            .transpose()?,
+        concurrency,
+        rate_limit: config
+            .get("rateLimit")
+            .filter(|value| !value.is_null())
+            .map(|limit| -> async_graphql::Result<_> {
+                Ok(RateLimitConfiguration {
+                    limit: json_i32(limit.get("limit"), "rate limit")?,
+                    period: required_json_string(limit, "period", "rate limit period")?,
+                    key: optional_json_string(limit, "key")?,
+                })
+            })
+            .transpose()?,
+        debounce: config
+            .get("debounce")
+            .filter(|value| !value.is_null())
+            .map(|debounce| -> async_graphql::Result<_> {
+                Ok(DebounceConfiguration {
+                    period: required_json_string(debounce, "period", "debounce period")?,
+                    key: optional_json_string(debounce, "key")?,
+                })
+            })
+            .transpose()?,
+        throttle: config
+            .get("throttle")
+            .filter(|value| !value.is_null())
+            .map(|throttle| -> async_graphql::Result<_> {
+                Ok(ThrottleConfiguration {
+                    burst: json_i32(throttle.get("burst"), "throttle burst")?,
+                    key: optional_json_string(throttle, "key")?,
+                    limit: json_i32(throttle.get("limit"), "throttle limit")?,
+                    period: required_json_string(throttle, "period", "throttle period")?,
+                })
+            })
+            .transpose()?,
+        singleton: config
+            .get("singleton")
+            .filter(|value| !value.is_null())
+            .map(|singleton| -> async_graphql::Result<_> {
+                let mode = match singleton
+                    .get("mode")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("skip")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "skip" => SingletonMode::Skip,
+                    "cancel" => SingletonMode::Cancel,
+                    _ => return Err(Error::new("function singleton mode is invalid")),
+                };
+                Ok(SingletonConfiguration {
+                    mode,
+                    key: optional_json_string(singleton, "key")?,
+                })
+            })
+            .transpose()?,
+    })
+}
+
+fn json_i32(value: Option<&serde_json::Value>, field: &str) -> async_graphql::Result<i32> {
+    value
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| Error::new(format!("{field} is not a GraphQL Int")))
+}
+
+fn required_json_string(
+    value: &serde_json::Value,
+    key: &str,
+    field: &str,
+) -> async_graphql::Result<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| Error::new(format!("{field} is missing")))
+}
+
+fn optional_json_string(
+    value: &serde_json::Value,
+    key: &str,
+) -> async_graphql::Result<Option<String>> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(Error::new(format!(
+            "function config field {key} is not a string"
+        ))),
+    }
+}
+
 fn app_from_row(row: SqliteRow) -> async_graphql::Result<App> {
     Ok(App {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
+        sdk_language: row.try_get("sdk_language")?,
+        sdk_version: row.try_get("sdk_version")?,
+        framework: row.try_get("framework")?,
+        url: row.try_get("url")?,
+        checksum: row.try_get("checksum")?,
+        error: row.try_get("error")?,
+        method: row.try_get("method")?,
+        app_version: row.try_get("app_version")?,
+        metadata: row.try_get("metadata")?,
     })
 }
 
 fn function_from_row(row: SqliteRow) -> async_graphql::Result<Function> {
+    let config: String = row.try_get("config")?;
+    let config_value = serde_json::from_str(&config)
+        .map_err(|error| Error::new(format!("invalid stored function config: {error}")))?;
     Ok(Function {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
         slug: row.try_get("slug")?,
         app_id: row.try_get("app_id")?,
+        config,
+        config_value,
     })
 }
 
 async fn load_app(db: &SqlitePool, id: &str) -> async_graphql::Result<Option<App>> {
-    sqlx::query("SELECT id, name FROM apps WHERE id = ? LIMIT 1")
+    sqlx::query(
+        "SELECT id, name, sdk_language, sdk_version, framework, url, checksum, error, method, app_version, metadata
+         FROM apps WHERE id = ? LIMIT 1",
+    )
         .bind(id)
         .fetch_optional(db)
         .await?
@@ -5897,12 +7285,127 @@ async fn load_app(db: &SqlitePool, id: &str) -> async_graphql::Result<Option<App
 }
 
 async fn load_function_by_id(db: &SqlitePool, id: &str) -> async_graphql::Result<Option<Function>> {
-    sqlx::query("SELECT id, name, slug, app_id FROM functions WHERE id = ? LIMIT 1")
+    sqlx::query("SELECT id, name, slug, app_id, config FROM functions WHERE id = ? LIMIT 1")
         .bind(id)
         .fetch_optional(db)
         .await?
         .map(function_from_row)
         .transpose()
+}
+
+async fn load_function_by_slug(
+    db: &SqlitePool,
+    app_id: &str,
+    slug: &str,
+) -> async_graphql::Result<Option<Function>> {
+    sqlx::query(
+        "SELECT id, name, slug, app_id, config
+         FROM functions WHERE app_id = ? AND slug = ? AND archived_at IS NULL LIMIT 1",
+    )
+    .bind(app_id)
+    .bind(slug)
+    .fetch_optional(db)
+    .await?
+    .map(function_from_row)
+    .transpose()
+}
+
+async fn load_function_by_slug_any(
+    db: &SqlitePool,
+    slug: &str,
+) -> async_graphql::Result<Option<Function>> {
+    sqlx::query(
+        "SELECT id, name, slug, app_id, config
+         FROM functions WHERE slug = ? AND archived_at IS NULL ORDER BY id LIMIT 1",
+    )
+    .bind(slug)
+    .fetch_optional(db)
+    .await?
+    .map(function_from_row)
+    .transpose()
+}
+
+async fn load_run_defers(db: &SqlitePool, run_id: &str) -> async_graphql::Result<Vec<RunDefer>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT attributes FROM spans
+         WHERE run_id = ? AND name = 'executor.defer' ORDER BY span_id",
+    )
+    .bind(run_id)
+    .fetch_all(db)
+    .await?;
+    let mut defers = Vec::new();
+    for raw in rows {
+        let attributes: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| Error::new(format!("invalid defer span attributes: {error}")))?;
+        let Some(hashed_defer_id) = span_string_attribute(&attributes, "defer.hashed_id")? else {
+            continue;
+        };
+        let Some(status) = span_string_attribute(&attributes, "defer.status")? else {
+            continue;
+        };
+        let status = match status.to_ascii_lowercase().as_str() {
+            "after_run" | "scheduled" => RunDeferStatus::Scheduled,
+            "aborted" => RunDeferStatus::Aborted,
+            "rejected" => RunDeferStatus::Rejected,
+            _ => continue,
+        };
+        let userland_defer_id = span_string_attribute(&attributes, "defer.userland_id")?
+            .unwrap_or_default()
+            .to_owned();
+        let fn_slug = span_string_attribute(&attributes, "defer.fn_slug")?
+            .unwrap_or_default()
+            .to_owned();
+        let run_id = span_ulid_attribute(&attributes, "defer.child_run_id")?;
+        defers.push(RunDefer {
+            hashed_defer_id: hashed_defer_id.to_owned(),
+            userland_defer_id,
+            fn_slug,
+            status,
+            run_id,
+        });
+    }
+    defers.sort_by(|left, right| left.hashed_defer_id.cmp(&right.hashed_defer_id));
+    Ok(defers)
+}
+
+async fn load_run_deferred_from(
+    db: &SqlitePool,
+    run_id: &str,
+) -> async_graphql::Result<Vec<RunDeferredFrom>> {
+    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT parent_span_id, attributes FROM spans
+         WHERE run_id = ? AND name = 'executor.run' ORDER BY start_time, span_id",
+    )
+    .bind(run_id)
+    .fetch_all(db)
+    .await?;
+    for (parent_span_id, raw) in rows {
+        if parent_span_id.is_some() {
+            continue;
+        }
+        let attributes: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| Error::new(format!("invalid run span attributes: {error}")))?;
+        let Some(fn_slug) = span_string_attribute(&attributes, "defer.parent_fn_slug")? else {
+            continue;
+        };
+        let Some(raw_parent_ids) = span_attribute(&attributes, "defer.parent_run_ids") else {
+            continue;
+        };
+        let parent_ids = raw_parent_ids
+            .as_array()
+            .ok_or_else(|| Error::new("run span defer.parent_run_ids is not an array"))?;
+        let parents = parent_ids
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter_map(|value| Ulid::from_string(value).ok())
+            .map(|run_id| RunDeferredFrom {
+                run_id: GraphqlUlid(run_id.to_string()),
+                fn_slug: fn_slug.to_owned(),
+            })
+            .collect();
+        return Ok(parents);
+    }
+    Ok(Vec::new())
 }
 
 async fn load_functions(
@@ -5912,7 +7415,7 @@ async fn load_functions(
     let rows = match app_id {
         Some(app_id) => {
             sqlx::query(
-                "SELECT f.id, f.name, f.slug, f.app_id
+                "SELECT f.id, f.name, f.slug, f.app_id, f.config
                  FROM functions f
                  WHERE f.app_id = ? AND f.archived_at IS NULL
                  ORDER BY f.slug, f.id",
@@ -5923,7 +7426,7 @@ async fn load_functions(
         }
         None => {
             sqlx::query(
-                "SELECT f.id, f.name, f.slug, f.app_id
+                "SELECT f.id, f.name, f.slug, f.app_id, f.config
                  FROM functions f JOIN apps a ON a.id = f.app_id
                  WHERE f.archived_at IS NULL AND a.archived_at IS NULL
                  ORDER BY f.slug, f.id",
@@ -5938,21 +7441,245 @@ async fn load_functions(
 #[cfg(test)]
 mod tests {
     use super::{
-        FunctionRunStatus, GraphSchema, GraphqlTime, GraphqlUuid, StoredSpan, TraceStepOp,
-        WorkerConnectionPageCursor, WorkerConnectionStatus, WorkerConnectionsFilter,
-        WorkerConnectionsOrderBy, WorkerConnectionsOrderByDirection, WorkerConnectionsOrderByField,
-        build_span, function_run_status, paginate_worker_connections, schema,
+        FunctionRunStatus, GraphSchema, GraphqlTime, GraphqlUuid, MAX_QUERY_COMPLEXITY,
+        MAX_QUERY_DEPTH, Request, SqlitePool, StoredSpan, TraceStepOp, WorkerConnectionPageCursor,
+        WorkerConnectionStatus, WorkerConnectionsFilter, WorkerConnectionsOrderBy,
+        WorkerConnectionsOrderByDirection, WorkerConnectionsOrderByField, build_span,
+        function_run_status, paginate_worker_connections, schema, schema_with_limits,
     };
     use crate::connect_api::WorkerConnectionSnapshot;
     use base64::Engine as _;
     use chrono::{DateTime, Utc};
     use sqlx::sqlite::SqlitePoolOptions;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use uuid::Uuid;
 
     const GO_QUERY_SDL: &str = include_str!("../../../../pkg/coreapi/gql.query.graphql");
     const GO_MUTATIONS_SDL: &str = include_str!("../../../../pkg/coreapi/gql.mutations.graphql");
     const GO_SCHEMA_SDL: &str = include_str!("../../../../pkg/coreapi/gql.schema.graphql");
+    const DEV_UI_COREAPI: &str = include_str!("../../../../ui/apps/dev-server-ui/src/coreapi.ts");
+
+    #[tokio::test]
+    async fn dev_ui_coreapi_documents_validate_against_the_rust_schema() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        // Check the actual UI documents against the production query budget,
+        // including the nested trace tree used by GetRun.
+        let schema = schema(db);
+        let docs = dev_ui_graphql_documents(DEV_UI_COREAPI);
+        let document_names: HashSet<_> = docs.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            document_names,
+            HashSet::from([
+                "GetEvent",
+                "GetFunctions",
+                "GetFunction",
+                "GetApps",
+                "GetApp",
+                "CreateApp",
+                "UpdateApp",
+                "DeleteApp",
+                "InvokeFunction",
+                "CancelRun",
+                "Rerun",
+                "RerunFromStep",
+                "GetRuns",
+                "CountRuns",
+                "GetRun",
+                "GetRunLinkage",
+                "GetRunTrace",
+                "GetTraceResult",
+                "GetTrigger",
+                "GetWorkerConnections",
+                "CountWorkerConnections",
+                "GetEventsV2",
+                "GetEventV2",
+                "GetEventV2Payload",
+                "GetEventV2Runs",
+            ]),
+            "dev UI GraphQL operation inventory changed; update the validator list"
+        );
+
+        for (operation_name, document) in docs {
+            let response = schema
+                .execute(
+                    async_graphql::Request::new(document).operation_name(operation_name.clone()),
+                )
+                .await;
+            let schema_errors: Vec<_> = response
+                .errors
+                .iter()
+                .filter(|error| {
+                    error.path.is_empty()
+                        && !(error.message.starts_with("Variable \"")
+                            && error.message.contains("was not provided"))
+                })
+                .map(|error| error.message.as_str())
+                .collect();
+            assert!(
+                schema_errors.is_empty(),
+                "dev UI operation {operation_name} is rejected by the Rust schema: {schema_errors:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_ui_get_run_fits_the_bounded_production_query_budget() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        let get_run = dev_ui_graphql_documents(DEV_UI_COREAPI)
+            .into_iter()
+            .find_map(|(name, document)| (name == "GetRun").then_some(document))
+            .expect("dev UI GetRun operation");
+        let request = || {
+            Request::new(get_run.clone())
+                .operation_name("GetRun")
+                .variables(async_graphql::Variables::from_json(serde_json::json!({
+                    "runID": "01JGFJJZ00R8C27W3Y4A1AS5RD"
+                })))
+        };
+
+        let production_response = schema(db.clone()).execute(request()).await;
+        assert!(
+            production_response.errors.iter().all(|error| {
+                error.message != "Query is too complex."
+                    && error.message != "Query is nested too deep."
+            }),
+            "the exact dev UI GetRun document must pass the production query budget: {:?}",
+            production_response.errors
+        );
+
+        async fn has_limit_error(
+            db: &SqlitePool,
+            query: &str,
+            depth: usize,
+            complexity: usize,
+            expected: &str,
+        ) -> bool {
+            let response = schema_with_limits(db.clone(), depth, complexity)
+                .execute(
+                    Request::new(query.to_owned())
+                        .operation_name("GetRun")
+                        .variables(async_graphql::Variables::from_json(serde_json::json!({
+                            "runID": "01JGFJJZ00R8C27W3Y4A1AS5RD"
+                        }))),
+                )
+                .await;
+            response
+                .errors
+                .iter()
+                .any(|error| error.message == expected)
+        }
+
+        async fn first_passing_limit(
+            db: &SqlitePool,
+            query: &str,
+            mut low: usize,
+            mut high: usize,
+            depth: bool,
+        ) -> usize {
+            let expected = if depth {
+                "Query is nested too deep."
+            } else {
+                "Query is too complex."
+            };
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let (max_depth, max_complexity) = if depth {
+                    (middle, usize::MAX)
+                } else {
+                    (usize::MAX, middle)
+                };
+                if has_limit_error(db, query, max_depth, max_complexity, expected).await {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        }
+
+        let measured_depth = first_passing_limit(&db, &get_run, 1, 64, true).await;
+        let measured_complexity = first_passing_limit(&db, &get_run, 1, 4096, false).await;
+        eprintln!(
+            "dev UI GetRun measured GraphQL depth={measured_depth}, complexity={measured_complexity}; production caps are {MAX_QUERY_DEPTH}/{MAX_QUERY_COMPLEXITY}"
+        );
+        assert!(measured_depth <= MAX_QUERY_DEPTH);
+        assert!(measured_complexity <= MAX_QUERY_COMPLEXITY);
+    }
+
+    fn dev_ui_graphql_documents(source: &str) -> Vec<(String, String)> {
+        let mut blocks = Vec::new();
+        let mut remaining = source;
+        while let Some(start) = remaining.find("gql`") {
+            let template = &remaining[start + "gql`".len()..];
+            let Some(end) = template.find('`') else {
+                break;
+            };
+            blocks.push(template[..end].to_owned());
+            remaining = &template[end + 1..];
+        }
+
+        let fragments: HashMap<String, String> = blocks
+            .iter()
+            .filter_map(|block| {
+                let name = graphql_definition_name(block, "fragment")?;
+                Some((name, block.clone()))
+            })
+            .collect();
+        blocks
+            .iter()
+            .filter_map(|block| {
+                let name = graphql_definition_name(block, "query")
+                    .or_else(|| graphql_definition_name(block, "mutation"))?;
+                let mut document = block.clone();
+                let mut pending = graphql_fragment_refs(block);
+                let mut added = HashSet::new();
+                while let Some(fragment) = pending.pop() {
+                    if !added.insert(fragment.clone()) {
+                        continue;
+                    }
+                    if let Some(definition) = fragments.get(&fragment) {
+                        pending.extend(graphql_fragment_refs(definition));
+                        document.push('\n');
+                        document.push_str(definition);
+                    }
+                }
+                Some((name, document))
+            })
+            .collect()
+    }
+
+    fn graphql_definition_name(block: &str, keyword: &str) -> Option<String> {
+        let rest = block.split_once(keyword)?.1.trim_start();
+        let name = rest
+            .chars()
+            .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+            .collect::<String>();
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn graphql_fragment_refs(block: &str) -> Vec<String> {
+        let mut refs = Vec::new();
+        let mut remaining = block;
+        while let Some(start) = remaining.find("...") {
+            remaining = &remaining[start + 3..];
+            let name = remaining
+                .chars()
+                .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+                .collect::<String>();
+            let consumed = name.len().min(remaining.len());
+            if !name.is_empty() && name != "on" {
+                refs.push(name);
+            }
+            remaining = &remaining[consumed..];
+        }
+        refs
+    }
 
     #[test]
     fn direct_execution_attempts_group_as_finalization_in_attempt_order() {
@@ -5966,6 +7693,7 @@ mod tests {
                          status: &str| StoredSpan {
             span_id: span_id.to_owned(),
             trace_id: "trace-id".to_owned(),
+            dynamic_span_id: None,
             parent_span_id: parent_span_id.map(str::to_owned),
             name: name.to_owned(),
             start_time: crate::run_trace::sqlite_timestamp(start_ms),
@@ -6085,6 +7813,7 @@ mod tests {
         let root = StoredSpan {
             span_id: "root".into(),
             trace_id: "trace-id".into(),
+            dynamic_span_id: None,
             parent_span_id: None,
             name: "executor.run".into(),
             start_time: crate::run_trace::sqlite_timestamp(1_000),
@@ -6115,6 +7844,7 @@ mod tests {
             StoredSpan {
                 span_id: span_id.into(),
                 trace_id: "trace-id".into(),
+                dynamic_span_id: None,
                 parent_span_id: Some("root".into()),
                 name: "executor.step".into(),
                 start_time: crate::run_trace::sqlite_timestamp(start_ms),
@@ -6423,6 +8153,7 @@ mod tests {
                          status: &str| StoredSpan {
             span_id: span_id.to_owned(),
             trace_id: "trace-id".to_owned(),
+            dynamic_span_id: None,
             parent_span_id: parent_span_id.map(str::to_owned),
             name: name.to_owned(),
             start_time: crate::run_trace::sqlite_timestamp(start_ms),
@@ -6533,6 +8264,7 @@ mod tests {
         let root = StoredSpan {
             span_id: "root".into(),
             trace_id: "trace-id".into(),
+            dynamic_span_id: None,
             parent_span_id: None,
             name: "executor.run".into(),
             start_time: crate::run_trace::sqlite_timestamp(1_000),
@@ -6543,6 +8275,7 @@ mod tests {
         let invoke = StoredSpan {
             span_id: "invoke".into(),
             trace_id: "trace-id".into(),
+            dynamic_span_id: None,
             parent_span_id: Some("root".into()),
             name: "executor.step".into(),
             start_time: crate::run_trace::sqlite_timestamp(2_000),
@@ -6581,6 +8314,7 @@ mod tests {
                          status: &str| StoredSpan {
             span_id: span_id.to_owned(),
             trace_id: "trace-id".to_owned(),
+            dynamic_span_id: None,
             parent_span_id: parent_span_id.map(str::to_owned),
             name: name.to_owned(),
             start_time: crate::run_trace::sqlite_timestamp(start_ms),
@@ -6962,13 +8696,96 @@ mod tests {
             (
                 "type",
                 "App",
-                &["id", "externalID", "name", "functions"][..],
+                &[
+                    "id",
+                    "externalID",
+                    "name",
+                    "sdkLanguage",
+                    "sdkVersion",
+                    "framework",
+                    "url",
+                    "checksum",
+                    "error",
+                    "functions",
+                    "method",
+                    "appVersion",
+                    "sdkFeatureReadiness",
+                    "connected",
+                    "functionCount",
+                    "autodiscovered",
+                ][..],
             ),
             (
                 "type",
                 "Function",
-                &["id", "name", "slug", "appID", "app"][..],
+                &[
+                    "id",
+                    "name",
+                    "slug",
+                    "failureHandler",
+                    "config",
+                    "configuration",
+                    "concurrency",
+                    "triggers",
+                    "url",
+                    "appID",
+                    "app",
+                ][..],
             ),
+            (
+                "type",
+                "FunctionConfiguration",
+                &[
+                    "cancellations",
+                    "retries",
+                    "priority",
+                    "eventsBatch",
+                    "concurrency",
+                    "rateLimit",
+                    "debounce",
+                    "throttle",
+                    "singleton",
+                ][..],
+            ),
+            (
+                "type",
+                "CancellationConfiguration",
+                &["event", "timeout", "condition"][..],
+            ),
+            ("type", "RetryConfiguration", &["value", "isDefault"][..]),
+            (
+                "type",
+                "EventsBatchConfiguration",
+                &["maxSize", "timeout", "key"][..],
+            ),
+            (
+                "type",
+                "ConcurrencyConfiguration",
+                &["scope", "limit", "key"][..],
+            ),
+            (
+                "type",
+                "ConcurrencyLimitConfiguration",
+                &["value", "isPlanLimit"][..],
+            ),
+            (
+                "type",
+                "RateLimitConfiguration",
+                &["limit", "period", "key"][..],
+            ),
+            ("type", "DebounceConfiguration", &["period", "key"][..]),
+            (
+                "type",
+                "ThrottleConfiguration",
+                &["burst", "key", "limit", "period"][..],
+            ),
+            ("type", "SingletonConfiguration", &["mode", "key"][..]),
+            (
+                "type",
+                "SDKFeatureReadiness",
+                &["aiMetadataExtraction", "extendedTraces"][..],
+            ),
+            ("type", "SDKFeatureStatus", &["ready", "reason"][..]),
             ("enum", "AppMethod", &["SERVE", "CONNECT", "API"][..]),
             ("input", "CreateAppInput", &["url"][..]),
             ("input", "RerunFromStepInput", &["stepID", "input"][..]),
@@ -7173,6 +8990,7 @@ mod tests {
                 &[
                     "id",
                     "appID",
+                    "app",
                     "functionID",
                     "function",
                     "traceID",
@@ -7184,8 +9002,32 @@ mod tests {
                     "batchCreatedAt",
                     "cronSchedule",
                     "trace",
+                    "eventName",
+                    "defers",
+                    "siblingDefers",
+                    "deferredFrom",
+                    "isDeferred",
                 ][..],
             ),
+            (
+                "type",
+                "RunDefer",
+                &[
+                    "hashedDeferID",
+                    "userlandDeferID",
+                    "fnSlug",
+                    "status",
+                    "function",
+                    "runID",
+                    "run",
+                ][..],
+            ),
+            (
+                "enum",
+                "RunDeferStatus",
+                &["SCHEDULED", "ABORTED", "REJECTED"][..],
+            ),
+            ("type", "RunDeferredFrom", &["runID", "function", "run"][..]),
             (
                 "type",
                 "RunsV2Connection",
@@ -7226,12 +9068,23 @@ mod tests {
                     "duration",
                     "outputID",
                     "queuedAt",
+                    "scheduledAt",
                     "startedAt",
                     "endedAt",
                     "childrenSpans",
                     "stepOp",
+                    "stepType",
                     "stepID",
                     "stepInfo",
+                    "groupID",
+                    "groupKind",
+                    "origin",
+                    "isUserland",
+                    "userlandSpan",
+                    "metadata",
+                    "response",
+                    "skipReason",
+                    "skipExistingRunID",
                     "isRoot",
                     "parentSpanID",
                     "debugRunID",
@@ -7242,6 +9095,29 @@ mod tests {
                 "type",
                 "RunTraceSpanOutput",
                 &["input", "data", "error"][..],
+            ),
+            (
+                "type",
+                "UserlandSpan",
+                &[
+                    "spanName",
+                    "spanKind",
+                    "serviceName",
+                    "resourceAttrs",
+                    "scopeName",
+                    "scopeVersion",
+                    "spanAttrs",
+                ][..],
+            ),
+            (
+                "type",
+                "SpanMetadata",
+                &["scope", "kind", "values", "updatedAt"][..],
+            ),
+            (
+                "type",
+                "RunTraceSpanResponseInfo",
+                &["statusCode", "headers"][..],
             ),
             (
                 "type",
@@ -7256,7 +9132,11 @@ mod tests {
                     "cron",
                 ][..],
             ),
-            ("type", "StepError", &["message", "name", "stack"][..]),
+            (
+                "type",
+                "StepError",
+                &["message", "name", "stack", "cause"][..],
+            ),
             (
                 "enum",
                 "RunTraceSpanStatus",
@@ -7323,19 +9203,36 @@ mod tests {
             .connect_lazy("sqlite::memory:")
             .unwrap();
         let schema: GraphSchema = schema(db);
+        let mut nested_function = "id".to_owned();
+        for _ in 0..((MAX_QUERY_DEPTH - 1) / 2) {
+            nested_function = format!("app {{ functions {{ {nested_function} }} }}");
+        }
         let deep = schema
-            .execute(
-                "{ apps { functions { app { functions { app { functions { app { functions { id } } } } } } } }",
-            )
+            .execute(format!(
+                "{{ apps {{ functions {{ {nested_function} }} }} }}"
+            ))
             .await;
-        assert!(!deep.errors.is_empty());
+        assert!(
+            deep.errors
+                .iter()
+                .any(|error| error.message == "Query is nested too deep."),
+            "adversarial nested selection must hit the depth cap: {:?}",
+            deep.errors
+        );
 
-        let aliases = (0..257)
+        let aliases = (0..(MAX_QUERY_COMPLEXITY / 2 + 1))
             .map(|index| format!("f{index}: functions {{ id }}"))
             .collect::<Vec<_>>()
             .join(" ");
         let complex = schema.execute(format!("{{ {aliases} }}")).await;
-        assert!(!complex.errors.is_empty());
+        assert!(
+            complex
+                .errors
+                .iter()
+                .any(|error| error.message == "Query is too complex."),
+            "adversarial aliases must hit the complexity cap: {:?}",
+            complex.errors
+        );
     }
 
     #[tokio::test]

@@ -45,6 +45,7 @@ const SECOND_APP_ID: &str = "00000000-0000-4000-8000-000000000003";
 const ARCHIVED_APP_ID: &str = "00000000-0000-4000-8000-000000000004";
 const ARCHIVED_PARENT_FUNCTION_ID: &str = "00000000-0000-4000-8000-000000000005";
 const ARCHIVED_FUNCTION_ID: &str = "00000000-0000-4000-8000-000000000006";
+const DEV_UI_COREAPI: &str = include_str!("../../../../ui/apps/dev-server-ui/src/coreapi.ts");
 
 #[tokio::test]
 async fn legacy_get_event_ui_query_reads_run_fields_and_pending_queue_count() {
@@ -911,6 +912,7 @@ async fn signed_live_workflow_history_reads_ordered_step_and_terminal_outputs() 
             .unwrap();
 
     let response = router
+        .clone()
         .oneshot(request(
             "POST",
             "/v0/gql",
@@ -972,6 +974,32 @@ async fn signed_live_workflow_history_reads_ordered_step_and_terminal_outputs() 
     assert!(!history[step_completed_at]["groupID"].is_null());
     assert_eq!(history[completed_at]["attempt"], 0);
     assert!(!history[completed_at]["groupID"].is_null());
+
+    let response = router
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query": dev_ui_get_run_document(),
+                "operationName": "GetRun",
+                "variables": {"runID": run_id.to_string()}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response_json(response).await;
+    assert!(
+        body.get("errors").is_none(),
+        "authenticated UI GetRun: {body}"
+    );
+    assert_eq!(body["data"]["run"]["status"], "COMPLETED");
+    assert_eq!(
+        body["data"]["run"]["function"]["slug"],
+        "live-history-function"
+    );
+    assert!(body["data"]["run"]["trace"].is_object());
     state.close().await;
 }
 
@@ -1004,22 +1032,60 @@ async fn app_and_function_queries_use_sqlite_and_match_the_go_client_shape() {
         .connect(&format!("sqlite://{}", sqlite_path.display()))
         .await
         .unwrap();
+    let app_metadata = json!({
+        "featureObservations": json!({
+            "aiMetadataExtraction": {"readinessReason": 1},
+            "extendedTraces": {"readinessReason": 1}
+        })
+        .to_string()
+    })
+    .to_string();
     sqlx::query(
         "INSERT INTO apps (id, name, sdk_language, sdk_version, framework, metadata, status,
                            error, checksum, url, method, app_version)
-         VALUES (?, 'graphql-app', 'js', 'v3.0.0', 'test', '{}', 'connected', NULL,
-                 'checksum', 'http://localhost:3000/api/inngest', 'serve', NULL)",
+         VALUES (?, 'graphql-app', 'js', 'v3.0.0', 'test', ?, 'connected', NULL,
+                 'checksum', 'http://graphql-app-metadata.invalid/api/inngest', 'serve', 'build-2026.12')",
     )
     .bind(APP_ID)
+    .bind(app_metadata)
     .execute(&db)
     .await
     .unwrap();
+    let function_config = json!({
+        "steps": [{
+            "id": "step",
+            "uri": "http://graphql-app-metadata.invalid/api/inngest?step=step",
+            "retries": 8
+        }],
+        "triggers": [{"event": "app/order.created", "if": "event.data.ready == true"}],
+        "cancel": [{
+            "event": "app/order.cancelled",
+            "timeout": "1h",
+            "if": "event.data.cancel == true"
+        }],
+        "priority": {"run": "event.data.priority"},
+        "batchEvents": {"maxSize": 10, "timeout": "1s", "key": "event.data.account"},
+        "concurrency": [
+            {"scope": "fn", "limit": 7},
+            {"scope": "account", "limit": 12, "key": "event.data.account"}
+        ],
+        "rateLimit": {"limit": 5, "period": "1m", "key": "event.data.user"},
+        "debounce": {"period": "2m", "key": "event.data.ticket"},
+        "throttle": {"burst": 3, "limit": 6, "period": "30s", "key": "event.data.user"},
+        "singleton": {"mode": "cancel", "key": "event.data.orderID"}
+    })
+    .to_string();
     sqlx::query(
         "INSERT INTO functions (id, app_id, name, slug, config)
-         VALUES (?, ?, 'GraphQL Function', 'graphql-function', '{}')",
+         VALUES (?, ?, 'GraphQL Function', 'graphql-function', ?),
+                (?, ?, 'GraphQL Failure Handler', 'graphql-function-failure', ?)",
     )
     .bind(FUNCTION_ID)
     .bind(APP_ID)
+    .bind(&function_config)
+    .bind("00000000-0000-4000-8000-000000000007")
+    .bind(APP_ID)
+    .bind(r#"{"steps":[{"id":"failure","uri":"http://localhost:3000/api/inngest?step=failure"}]}"#)
     .execute(&db)
     .await
     .unwrap();
@@ -1148,6 +1214,87 @@ async fn app_and_function_queries_use_sqlite_and_match_the_go_client_shape() {
         ARCHIVED_APP_ID
     );
     assert!(body["data"]["archivedFunction"].is_null());
+
+    let metadata_response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query": "query PersistedAppAndFunction($id: UUID!, $slug: String!) { app(id: $id) { id sdkLanguage sdkVersion framework url checksum appVersion connected functionCount autodiscovered sdkFeatureReadiness { aiMetadataExtraction { ready reason } extendedTraces { ready reason } } } functionBySlug(query: { functionSlug: $slug }) { id slug config url concurrency triggers { type value condition } failureHandler { slug } app { id name } configuration { cancellations { event timeout condition } retries { value isDefault } priority eventsBatch { maxSize timeout key } concurrency { scope limit { value isPlanLimit } key } rateLimit { limit period key } debounce { period key } throttle { burst limit period key } singleton { mode key } } } }",
+                "variables": {"id": APP_ID, "slug": "graphql-function"}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(metadata_response.status(), 200);
+    let metadata_body = response_json(metadata_response).await;
+    assert!(metadata_body.get("errors").is_none(), "{metadata_body}");
+    let app = &metadata_body["data"]["app"];
+    assert_eq!(app["sdkLanguage"], "js");
+    assert_eq!(app["sdkVersion"], "v3.0.0");
+    assert_eq!(app["framework"], "test");
+    assert_eq!(
+        app["url"],
+        "http://graphql-app-metadata.invalid/api/inngest"
+    );
+    assert_eq!(app["checksum"], "checksum");
+    assert_eq!(app["appVersion"], "build-2026.12");
+    assert_eq!(app["connected"], true);
+    assert_eq!(app["functionCount"], 2);
+    assert_eq!(app["autodiscovered"], false);
+    assert_eq!(
+        app["sdkFeatureReadiness"]["aiMetadataExtraction"]["ready"],
+        true
+    );
+    assert_eq!(
+        app["sdkFeatureReadiness"]["aiMetadataExtraction"]["reason"],
+        1
+    );
+    assert_eq!(app["sdkFeatureReadiness"]["extendedTraces"]["ready"], true);
+    let function = &metadata_body["data"]["functionBySlug"];
+    assert_eq!(function["id"], FUNCTION_ID);
+    assert_eq!(function["config"], function_config);
+    assert_eq!(
+        function["url"],
+        "http://graphql-app-metadata.invalid/api/inngest?step=step"
+    );
+    assert_eq!(function["concurrency"], 7);
+    assert_eq!(function["triggers"][0]["type"], "EVENT");
+    assert_eq!(function["triggers"][0]["value"], "app/order.created");
+    assert_eq!(
+        function["triggers"][0]["condition"],
+        "event.data.ready == true"
+    );
+    assert_eq!(
+        function["failureHandler"]["slug"],
+        "graphql-function-failure"
+    );
+    assert_eq!(function["app"]["id"], APP_ID);
+    assert_eq!(
+        function["configuration"]["cancellations"][0]["event"],
+        "app/order.cancelled"
+    );
+    assert_eq!(function["configuration"]["retries"]["value"], 8);
+    assert_eq!(function["configuration"]["retries"]["isDefault"], false);
+    assert_eq!(function["configuration"]["priority"], "event.data.priority");
+    assert_eq!(function["configuration"]["eventsBatch"]["maxSize"], 10);
+    assert_eq!(
+        function["configuration"]["eventsBatch"]["key"],
+        "event.data.account"
+    );
+    assert_eq!(
+        function["configuration"]["concurrency"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(function["configuration"]["rateLimit"]["limit"], 5);
+    assert_eq!(function["configuration"]["debounce"]["period"], "2m");
+    assert_eq!(function["configuration"]["throttle"]["burst"], 3);
+    assert_eq!(function["configuration"]["singleton"]["mode"], "CANCEL");
 
     let run_response = router
         .clone()
@@ -3247,6 +3394,348 @@ async fn invoke_function_mutation_uses_authenticated_invocation_intake() {
     state.close().await;
 }
 
+#[tokio::test]
+async fn signed_run_defers_and_deferred_from_read_persisted_span_linkage() {
+    let store = Store::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("graphql-defers.sqlite");
+    let state = AppState::open(&Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        server_kind: ServerKind::Cloud,
+        sqlite_path: sqlite_path.clone(),
+        signing_key: SIGNING_KEY.into(),
+        event_keys: vec!["event-key".into()],
+        valkey: ValkeyConfig {
+            host: "127.0.0.1".into(),
+            port: store.config.address.port(),
+            username: None,
+            password: store.config.password.clone(),
+            connect_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_millis(500),
+            uri: None,
+        },
+    })
+    .await
+    .unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", sqlite_path.display()))
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO apps (id, name, sdk_language, sdk_version, framework, metadata, status,
+                           error, checksum, url, method, app_version)
+         VALUES (?, 'defer-linkage-app', 'js', 'v3.0.0', 'test', '{}', 'connected', NULL,
+                 'defer-checksum', 'http://defer-linkage.invalid/api/inngest', 'serve', NULL)",
+    )
+    .bind(APP_ID)
+    .execute(&db)
+    .await
+    .unwrap();
+    for (function_id, name, slug) in [
+        (FUNCTION_ID, "Parent Function", "parent-function"),
+        (
+            "00000000-0000-4000-8000-000000000008",
+            "Deferred Child Function",
+            "deferred-child-function",
+        ),
+        (
+            "00000000-0000-4000-8000-000000000009",
+            "Sibling Deferred Function",
+            "sibling-deferred-function",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO functions (id, app_id, name, slug, config) VALUES (?, ?, ?, ?, '{}')",
+        )
+        .bind(function_id)
+        .bind(APP_ID)
+        .bind(name)
+        .bind(slug)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let parent_run = Ulid::from_parts(1_800_000_000_000, 1);
+    let child_run = Ulid::from_parts(1_800_000_001_000, 2);
+    let sibling_run = Ulid::from_parts(1_800_000_002_000, 3);
+    let parent_function = FUNCTION_ID;
+    let child_function = "00000000-0000-4000-8000-000000000008";
+    let sibling_function = "00000000-0000-4000-8000-000000000009";
+    for (run_id, function_id, trace_id, status) in [
+        (parent_run, parent_function, "defer-parent-trace", 300_i64),
+        (child_run, child_function, "defer-child-trace", 300_i64),
+        (
+            sibling_run,
+            sibling_function,
+            "defer-sibling-trace",
+            100_i64,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO trace_runs
+             (run_id, account_id, workspace_id, app_id, function_id, trace_id,
+              queued_at, started_at, ended_at, status, source_id, trigger_ids,
+              output, is_debounce, batch_id, cron_schedule, has_ai)
+             VALUES (?, '00000000-0000-4000-a000-000000000000', ?, ?, ?, ?,
+                     1800000000000, 1800000000100, 1800000000200, ?, '', ?, NULL, 0, NULL, NULL, 0)",
+        )
+        .bind(run_id.to_string())
+        .bind(APP_ID)
+        .bind(APP_ID)
+        .bind(function_id)
+        .bind(trace_id.as_bytes())
+        .bind(status)
+        .bind(run_id.to_string().as_bytes())
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let attributes = if run_id == child_run {
+            json!({
+                "_inngest.is.function.output": false,
+                "defer.parent_run_ids": [parent_run.to_string()],
+                "defer.parent_fn_slug": "parent-function"
+            })
+        } else {
+            json!({"_inngest.is.function.output": false})
+        };
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id, trace_id, parent_span_id, name, start_time, end_time,
+              attributes, links, dynamic_span_id, account_id, app_id, function_id,
+              run_id, env_id, output, status, input, event_ids, is_deferred)
+             VALUES (?, ?, NULL, 'executor.run', '2027-01-15 08:00:00.100',
+                     '2027-01-15 08:00:00.200', ?, NULL, ?,
+                     '00000000-0000-4000-a000-000000000000', ?, ?, ?, ?, NULL,
+                     'Completed', NULL, NULL, ?)",
+        )
+        .bind(format!("root-{run_id}"))
+        .bind(trace_id)
+        .bind(attributes.to_string())
+        .bind(format!("root-{run_id}"))
+        .bind(APP_ID)
+        .bind(function_id)
+        .bind(run_id.to_string())
+        .bind(APP_ID)
+        .bind(run_id == child_run)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    for (index, operation, values) in [
+        (
+            1,
+            "set",
+            json!({"provider":"test", "model":"m1", "removed":"x", "score":1}),
+        ),
+        (2, "merge", json!({"model":"m2", "other":"y"})),
+        (3, "delete", json!({"removed":true})),
+        (4, "add", json!({"score":2})),
+    ] {
+        let timestamp = 170 + index * 5;
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id, trace_id, parent_span_id, name, start_time, end_time,
+              attributes, links, dynamic_span_id, account_id, app_id, function_id,
+              run_id, env_id, output, status, input, event_ids, is_deferred)
+             VALUES (?, 'defer-child-trace', ?, 'metadata', ?, ?, ?, NULL,
+                     'metadata-dynamic', '00000000-0000-4000-a000-000000000000', ?, ?, ?, ?,
+                     NULL, 'Completed', NULL, NULL, NULL)",
+        )
+        .bind(format!("metadata-{index}"))
+        .bind(format!("root-{child_run}"))
+        .bind(format!("2027-01-15 08:00:00.{timestamp}"))
+        .bind(format!("2027-01-15 08:00:00.{timestamp}"))
+        .bind(
+            json!({
+                "_inngest.metadata.scope": "run",
+                "_inngest.metadata.kind": "inngest.ai",
+                "_inngest.metadata.op": operation,
+                "_inngest.metadata.values": values.to_string()
+            })
+            .to_string(),
+        )
+        .bind(APP_ID)
+        .bind(child_function)
+        .bind(child_run.to_string())
+        .bind(APP_ID)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    for (index, hashed_id, userland_id, function_slug, child) in [
+        (
+            1,
+            "defer-a",
+            "user-defer-child",
+            "deferred-child-function",
+            child_run,
+        ),
+        (
+            2,
+            "defer-b",
+            "user-defer-sibling",
+            "sibling-deferred-function",
+            sibling_run,
+        ),
+    ] {
+        let attributes = json!({
+            "defer.hashed_id": hashed_id,
+            "defer.userland_id": userland_id,
+            "defer.fn_slug": function_slug,
+            "defer.status": "after_run",
+            "defer.child_run_id": child.to_string(),
+            "defer.event_id": format!("defer-event-{index}")
+        });
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id, trace_id, parent_span_id, name, start_time, end_time,
+              attributes, links, dynamic_span_id, account_id, app_id, function_id,
+              run_id, env_id, output, status, input, event_ids, is_deferred)
+             VALUES (?, 'defer-parent-trace', ?, 'executor.defer',
+                     '2027-01-15 08:00:00.150', '2027-01-15 08:00:00.150',
+                     ?, NULL, ?, '00000000-0000-4000-a000-000000000000', ?, ?, ?, ?, NULL,
+                     'Completed', NULL, NULL, NULL)",
+        )
+        .bind(format!("defer-span-{index}"))
+        .bind(format!("root-{parent_run}"))
+        .bind(attributes.to_string())
+        .bind(format!("defer-span-{index}"))
+        .bind(APP_ID)
+        .bind(parent_function)
+        .bind(parent_run.to_string())
+        .bind(APP_ID)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    db.close().await;
+
+    let response = state
+        .router()
+        .oneshot(request(
+            "POST",
+            "/v0/gql",
+            Some(SIGNING_KEY),
+            json!({
+                "query": "query PersistedDefers($parent: String!, $child: String!) { parent: run(runID: $parent) { id defers { hashedDeferID userlandDeferID fnSlug status function { name slug } run { id status } } } child: run(runID: $child) { id isDeferred trace { metadata { scope kind values updatedAt } childrenSpans { name } } deferredFrom { runID function { name slug } run { id status } } siblingDefers { hashedDeferID userlandDeferID fnSlug status function { name slug } run { id status } } } }",
+                "variables": {"parent": parent_run.to_string(), "child": child_run.to_string()}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response_json(response).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert_eq!(body["data"]["parent"]["id"], parent_run.to_string());
+    assert_eq!(
+        body["data"]["parent"]["defers"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        body["data"]["parent"]["defers"][0]["hashedDeferID"],
+        "defer-a"
+    );
+    assert_eq!(
+        body["data"]["parent"]["defers"][0]["userlandDeferID"],
+        "user-defer-child"
+    );
+    assert_eq!(body["data"]["parent"]["defers"][0]["status"], "SCHEDULED");
+    assert_eq!(
+        body["data"]["parent"]["defers"][0]["function"]["slug"],
+        "deferred-child-function"
+    );
+    assert_eq!(
+        body["data"]["parent"]["defers"][0]["run"]["id"],
+        child_run.to_string()
+    );
+    assert_eq!(
+        body["data"]["parent"]["defers"][1]["run"]["id"],
+        sibling_run.to_string()
+    );
+    assert_eq!(body["data"]["child"]["isDeferred"], true);
+    assert_eq!(
+        body["data"]["child"]["trace"]["metadata"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        body["data"]["child"]["trace"]["metadata"][0]["scope"],
+        "run"
+    );
+    assert_eq!(
+        body["data"]["child"]["trace"]["metadata"][0]["kind"],
+        "inngest.ai"
+    );
+    assert_eq!(
+        body["data"]["child"]["trace"]["metadata"][0]["values"]["provider"],
+        "test"
+    );
+    assert_eq!(
+        body["data"]["child"]["trace"]["metadata"][0]["values"]["model"],
+        "m2"
+    );
+    assert_eq!(
+        body["data"]["child"]["trace"]["metadata"][0]["values"]["other"],
+        "y"
+    );
+    assert!(
+        body["data"]["child"]["trace"]["metadata"][0]["values"]
+            .get("removed")
+            .is_none()
+    );
+    assert_eq!(
+        body["data"]["child"]["trace"]["metadata"][0]["values"]["score"].as_f64(),
+        Some(3.0)
+    );
+    assert_eq!(
+        body["data"]["child"]["trace"]["metadata"][0]["updatedAt"],
+        "2027-01-15T08:00:00.190Z"
+    );
+    assert_eq!(
+        body["data"]["child"]["trace"]["childrenSpans"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        body["data"]["child"]["deferredFrom"][0]["runID"],
+        parent_run.to_string()
+    );
+    assert_eq!(
+        body["data"]["child"]["deferredFrom"][0]["function"]["slug"],
+        "parent-function"
+    );
+    assert_eq!(
+        body["data"]["child"]["deferredFrom"][0]["run"]["id"],
+        parent_run.to_string()
+    );
+    assert_eq!(
+        body["data"]["child"]["siblingDefers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        body["data"]["child"]["siblingDefers"][0]["hashedDeferID"],
+        "defer-b"
+    );
+    assert_eq!(
+        body["data"]["child"]["siblingDefers"][0]["run"]["id"],
+        sibling_run.to_string()
+    );
+    state.close().await;
+}
+
 fn request(method: &str, uri: &str, auth: Option<&str>, body: Value) -> Request<Body> {
     let mut request = Request::builder()
         .method(method)
@@ -3256,6 +3745,27 @@ fn request(method: &str, uri: &str, auth: Option<&str>, body: Value) -> Request<
         request = request.header("authorization", format!("Bearer {auth}"));
     }
     request.body(Body::from(body.to_string())).unwrap()
+}
+
+fn dev_ui_get_run_document() -> String {
+    fn block<'a>(source: &'a str, symbol: &str) -> &'a str {
+        let marker = format!("export const {symbol} = gql`");
+        let start = source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing dev UI GraphQL block {symbol}"))
+            + marker.len();
+        let document = &source[start..];
+        let end = document
+            .find('`')
+            .unwrap_or_else(|| panic!("unterminated dev UI GraphQL block {symbol}"));
+        &document[..end]
+    }
+
+    format!(
+        "{}\n{}",
+        block(DEV_UI_COREAPI, "GET_RUN"),
+        block(DEV_UI_COREAPI, "TRACE_DETAILS_FRAGMENT")
+    )
 }
 
 async fn response_json(response: axum::response::Response) -> Value {
