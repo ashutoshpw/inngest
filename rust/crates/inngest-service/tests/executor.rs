@@ -494,7 +494,7 @@ async fn lazy_defer_ops_apply_in_order_and_only_lazy_response_rediscovers() {
         "defer-hash",
         json!({
             "fn_slug": "app-child",
-            "input": {"large": 9007199254740993},
+            "input": {"large": 9007199254740993_i64},
             "meta": {"session": "opaque"}
         }),
         "user-defer-id",
