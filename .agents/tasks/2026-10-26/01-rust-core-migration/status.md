@@ -1161,3 +1161,44 @@ terminal codec 17/17, migration application/idempotence 1/1, finalizer receipt
 replay 1/1, signed SDK-to-child scheduling/replay plus GraphQL deferredFrom
 readback 1/1, public-batch metadata rejection 1/1, and defer add/abort/replay
 trace projection 1/1.
+
+## 2026-12-29: automatic fresh-store worker mode and compatibility gates
+
+No-flag `dev` and `start` now resolve worker mode under the SQLite immediate
+ownership transaction. Empty migrated stores install the durable direct marker
+and start direct; marked stores restart direct. Existing unmarked application
+or workflow data, including drained Go-only history, remains on legacy until an
+operator explicitly requests direct mode. The read-only inspector reports the
+marker, leases, active runs, pending legacy assignments, and operator action.
+See [Rust worker mode](../../../../docs/RUST_WORKER_MODE.md) for classification
+and rollback steps.
+
+The focused runtime queue suite passed 13/13, including the two-second
+future-item boundary, bounded cancellation-woken callbacks, and claim-feedback
+ordering. The source-bound two-parent deferred batch selector passed 1/1 at its
+original 20-second deadline. Full serial `service_dispatch` passed 85/85 on the
+preceding frozen snapshot. A clean isolated release binary passed the default
+Go suite (86 PASS, 0 FAIL, 1 SKIP, 0 TIMEOUT; 44/44 full test files) and the
+TypeScript SDK E2E suite (RESULT PASS). The Go run included the oversized
+response base/retry cases and streaming. It also checked automatic direct
+selection/restart for empty stores, legacy downgrade refusal, and start auth
+before and after restart.
+
+Tested binary SHA-256:
+`986053e1cea8267160f77281e8be37cbbd91e07f5c1c8a77e9a2c94398100951`
+(isolated release target at
+`/tmp/inngest-rust-core-01-clean-release/release/inngest`). The binary was
+built before the later `5a17e1679` commit and from a dirty shared source tree.
+No archive of that exact source tree was captured at build time, so the binary
+fingerprint is verified but the source snapshot is not reproducible from the
+current Git tree alone. The older reset archive remains
+`rust-core/archive-pre-reset-20261030` and
+`~/.cache/rust-core-archive/uncommitted-20261030.tar.zst`; it does not contain
+this December implementation.
+
+The retry timing seam is restricted to service test harnesses: the default
+backoff divisor is 1, which preserves Go's backoff table and jitter. No CLI or
+environment option exposes the divisor; the test harness may use a larger
+divisor for bounded retry regressions. A valid Retry-After value is never
+scaled by this seam. Production runs in the Go/TypeScript gates used the
+default divisor and original deadlines.

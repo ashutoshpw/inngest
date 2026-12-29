@@ -103,6 +103,7 @@ impl DirectRecoveryCadence {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SessionMode {
+    Auto,
     Legacy,
     Direct,
 }
@@ -181,6 +182,7 @@ impl SessionLease {
                     .execute(&mut *transaction)
                     .await
                     .map_err(|_| "could not expire stale service ownership leases".to_owned())?;
+                let mode = resolve_session_mode(&mut transaction, mode, now_ms).await?;
                 let conflicting: i64 = sqlx::query_scalar(
                     "SELECT EXISTS(
                          SELECT 1 FROM native_service_sessions WHERE mode <> ?
@@ -192,6 +194,7 @@ impl SessionLease {
                 .map_err(|_| "could not read service ownership leases".to_owned())?;
                 if conflicting != 0 {
                     return Err(match mode {
+                        SessionMode::Auto => "automatic worker mode could not be resolved".to_owned(),
                         SessionMode::Direct => {
                             "an active legacy service session owns this SQLite store".to_owned()
                         }
@@ -202,6 +205,9 @@ impl SessionLease {
                 }
 
                 let keyspace = match mode {
+                    SessionMode::Auto => {
+                        return Err("automatic worker mode could not be resolved".to_owned());
+                    }
                     SessionMode::Legacy => {
                         let has_direct_store: i64 = sqlx::query_scalar(
                             "SELECT EXISTS(SELECT 1 FROM native_direct_store WHERE singleton = 1)",
@@ -260,12 +266,12 @@ impl SessionLease {
                 .execute(&mut *transaction)
                 .await
                 .map_err(|_| "could not record service ownership lease".to_owned())?;
-                Ok(keyspace)
+                Ok((mode, keyspace))
             }
             .await;
 
             match result {
-                Ok(keyspace) => {
+                Ok((mode, keyspace)) => {
                     transaction
                         .commit()
                         .await
@@ -330,10 +336,104 @@ impl SessionLease {
 impl SessionMode {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Legacy => "legacy",
             Self::Direct => "direct",
         }
     }
+}
+
+/// Resolves automatic startup under the caller's immediate transaction lock.
+/// A durable direct marker is authoritative. Without one, active legacy leases
+/// or unfinished legacy-owned work keep the store in legacy mode. A missing
+/// marker alongside direct ownership is corruption and must fail closed.
+async fn resolve_session_mode(
+    transaction: &mut Transaction<'_, Sqlite>,
+    requested: SessionMode,
+    now_ms: i64,
+) -> Result<SessionMode, String> {
+    let active_modes: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT mode FROM native_service_sessions WHERE lease_until_ms > ?",
+    )
+    .bind(now_ms)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|_| "could not inspect active service ownership modes".to_owned())?;
+    if active_modes
+        .iter()
+        .any(|mode| mode != "legacy" && mode != "direct")
+    {
+        return Err("an active service lease has an unknown owner mode".to_owned());
+    }
+
+    let direct_store_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT store_id FROM native_direct_store WHERE singleton = 1 ORDER BY singleton",
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|_| "could not inspect direct store ownership".to_owned())?;
+    if direct_store_ids.len() > 1 {
+        return Err("direct store identity is malformed".to_owned());
+    }
+    let has_direct_marker = direct_store_ids.first().is_some();
+    if let Some(store_id) = direct_store_ids.first() {
+        uuid::Uuid::parse_str(store_id)
+            .map_err(|_| "direct store identity is malformed".to_owned())?;
+    } else {
+        if active_modes.iter().any(|mode| mode == "direct") {
+            return Err(
+                "a live direct service lease exists without the durable direct store marker"
+                    .to_owned(),
+            );
+        }
+        let direct_owner_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_run_owners WHERE owner = 'direct')",
+        )
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(|_| "could not inspect direct run ownership".to_owned())?;
+        if direct_owner_exists != 0 {
+            return Err(
+                "direct-owned run records exist without the durable direct store marker".to_owned(),
+            );
+        }
+    }
+
+    if requested != SessionMode::Auto {
+        return Ok(requested);
+    }
+    if has_direct_marker {
+        return Ok(SessionMode::Direct);
+    }
+    if active_modes.iter().any(|mode| mode == "legacy")
+        || crate::store_mode::has_application_data(transaction).await?
+        || has_unfinished_legacy_work(transaction).await?
+    {
+        Ok(SessionMode::Legacy)
+    } else {
+        Ok(SessionMode::Direct)
+    }
+}
+
+async fn has_unfinished_legacy_work(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> Result<bool, String> {
+    if has_unrecoverable_active_run(transaction, false).await? {
+        return Ok(true);
+    }
+    let pending_legacy_schedule: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM native_outbox o
+             LEFT JOIN native_run_owners ro ON ro.outbox_id = o.id
+             WHERE o.kind = 'schedule_run' AND o.outcome IS NULL
+               AND o.completed_at IS NULL
+               AND (ro.owner IS NULL OR ro.owner = 'legacy')
+         )",
+    )
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| "could not inspect unfinished legacy schedule work".to_owned())?;
+    Ok(pending_legacy_schedule != 0)
 }
 
 async fn assert_no_legacy_runs(
@@ -345,14 +445,16 @@ async fn assert_no_legacy_runs(
     }
     let pending_legacy_schedules: i64 = sqlx::query_scalar(
         "SELECT EXISTS(
-             SELECT 1 FROM native_run_owners ro
-             JOIN native_outbox o ON o.id = ro.outbox_id
-             WHERE ro.owner = 'legacy'
-               AND (? = 0 OR o.outcome IS NOT NULL OR o.completed_at IS NOT NULL
-                    OR o.recovery_halt IS NOT NULL OR o.attempts <> 0
-                    OR o.claim_token IS NOT NULL OR o.claim_until IS NOT NULL
-                    OR o.claim_until_ms IS NOT NULL OR o.prepared_payload IS NOT NULL
-                    OR o.prepared_sha256 IS NOT NULL OR o.had_unknown <> 0)
+             SELECT 1 FROM native_outbox o
+             LEFT JOIN native_run_owners ro ON ro.outbox_id = o.id
+             WHERE o.kind = 'schedule_run' AND o.outcome IS NULL
+               AND o.completed_at IS NULL
+               AND (ro.owner IS NULL OR ro.owner = 'legacy')
+               AND (? = 0 OR ro.owner IS NULL OR o.recovery_halt IS NOT NULL
+                    OR o.attempts <> 0 OR o.claim_token IS NOT NULL
+                    OR o.claim_until IS NOT NULL OR o.claim_until_ms IS NOT NULL
+                    OR o.prepared_payload IS NOT NULL OR o.prepared_sha256 IS NOT NULL
+                    OR o.had_unknown <> 0)
          )",
     )
     .bind(i64::from(allow_untouched_legacy))
@@ -494,14 +596,32 @@ impl ShutdownContext {
 }
 
 impl ServiceSession {
+    /// Selects the worker mode atomically when the durable store lease is
+    /// acquired. Fresh stores start direct; unmarked stores with existing
+    /// application data stay on the legacy dispatcher.
     pub fn new(shutdown: ShutdownContext) -> Self {
+        Self::new_with_mode(shutdown, SessionMode::Auto)
+    }
+
+    /// Selects the worker mode atomically when the durable store lease is
+    /// acquired. This named alias makes CLI intent explicit.
+    pub fn new_auto(shutdown: ShutdownContext) -> Self {
+        Self::new(shutdown)
+    }
+
+    /// Explicitly keeps the compatibility dispatcher for this service session.
+    pub fn new_legacy(shutdown: ShutdownContext) -> Self {
         Self::new_with_mode(shutdown, SessionMode::Legacy)
     }
 
-    /// Opts one service session into a durable, per-SQLite-store native
-    /// keyspace. The existing constructor and CLI continue to select legacy.
+    /// Explicitly opts one service session into a durable, per-SQLite-store
+    /// native keyspace.
     pub fn new_direct(shutdown: ShutdownContext) -> Self {
         Self::new_with_mode(shutdown, SessionMode::Direct)
+    }
+
+    pub fn is_direct_worker(&self) -> bool {
+        self.mode == SessionMode::Direct
     }
 
     fn new_with_mode(shutdown: ShutdownContext, mode: SessionMode) -> Self {
@@ -534,18 +654,20 @@ impl ServiceSession {
     where
         F: Future<Output = Result<(), String>>,
     {
-        let mode = self.mode;
+        let requested_mode = self.mode;
         let result = tokio::select! {
             biased;
             result = shutdown => { self.shutdown.begin_stop(); return result.map(|()| false); }
             result = async {
                 let state = initialize_resources(config, &mut self.valkey, &mut self.db).await?;
-                let (lease, keyspace) = SessionLease::acquire(&state.db, mode).await?;
+                let (lease, keyspace) = SessionLease::acquire(&state.db, requested_mode).await?;
                 Ok::<_, String>((state, lease, keyspace))
             } => result,
         };
         match result {
             Ok((mut state, lease, keyspace)) => {
+                let mode = lease.mode;
+                self.mode = mode;
                 state.direct_keyspace = keyspace.clone();
                 self.direct_keyspace = keyspace;
                 self.start_lease_renewal(lease);
@@ -2828,7 +2950,8 @@ mod tests {
     use super::{
         DIRECT_DISPATCH_DRAIN_BATCH, DIRECT_IDLE_RECOVERY_INTERVAL, DirectDrainAction,
         DirectDrainBudget, DirectKeyspace, DirectRecoveryCadence, DirectWorkerContext,
-        SessionLease, SessionMode, admission_heartbeat_interval, canonical_standard_error_json,
+        ServiceSession, SessionLease, SessionMode, ShutdownContext,
+        admission_heartbeat_interval, canonical_standard_error_json,
         direct_worker_item_future, go_standard_error_json, retry_at_with_jitter, terminal_failure,
     };
     use sqlx::sqlite::SqlitePoolOptions;
@@ -4139,6 +4262,323 @@ mod tests {
         pool.close().await;
     }
 
+    #[test]
+    fn default_service_session_constructor_uses_automatic_mode() {
+        let session = ServiceSession::new(ShutdownContext::new());
+        assert_eq!(session.mode, SessionMode::Auto);
+
+        let legacy = ServiceSession::new_legacy(ShutdownContext::new());
+        assert_eq!(legacy.mode, SessionMode::Legacy);
+    }
+
+    #[tokio::test]
+    async fn automatic_mode_selects_direct_for_fresh_and_marked_store_restarts() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+
+        let (first, first_keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Auto,
+            "00000000-0000-4000-8000-000000000051".into(),
+            "00000000-0000-4000-8000-000000000052".into(),
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.mode, SessionMode::Direct);
+        let first_keyspace = first_keyspace.unwrap();
+        first.release().await.unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox(account_id, workspace_id, dedupe_key, kind, payload)
+             VALUES ('account', 'workspace', 'schedule:00000000000000000000000055', 'schedule_run', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (restarted, restarted_keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Auto,
+            "00000000-0000-4000-8000-000000000053".into(),
+            "00000000-0000-4000-8000-000000000054".into(),
+            2_001,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restarted.mode, SessionMode::Direct);
+        assert_eq!(
+            restarted_keyspace.unwrap().queue.prefix,
+            first_keyspace.queue.prefix
+        );
+        restarted.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn automatic_mode_keeps_active_legacy_store_on_legacy_dispatcher() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        let (legacy, _) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Legacy,
+            "00000000-0000-4000-8000-000000000061".into(),
+            "00000000-0000-4000-8000-000000000062".into(),
+            3_000,
+        )
+        .await
+        .unwrap();
+        let (automatic, keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Auto,
+            "00000000-0000-4000-8000-000000000063".into(),
+            "00000000-0000-4000-8000-000000000064".into(),
+            3_001,
+        )
+        .await
+        .unwrap();
+        assert_eq!(automatic.mode, SessionMode::Legacy);
+        assert!(keyspace.is_none());
+        automatic.release().await.unwrap();
+        legacy.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn automatic_mode_keeps_pending_legacy_schedule_on_legacy_dispatcher() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox(account_id, workspace_id, dedupe_key, kind, payload)
+             VALUES ('account', 'workspace', 'schedule:00000000000000000000000065', 'schedule_run', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (automatic, keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Auto,
+            "00000000-0000-4000-8000-000000000065".into(),
+            "00000000-0000-4000-8000-000000000066".into(),
+            3_500,
+        )
+        .await
+        .unwrap();
+        assert_eq!(automatic.mode, SessionMode::Legacy);
+        assert!(keyspace.is_none());
+        automatic.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn automatic_mode_keeps_drained_legacy_history_on_legacy_dispatcher() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox(account_id, workspace_id, dedupe_key, kind, payload)
+             VALUES ('account', 'workspace', 'schedule:00000000000000000000000065', 'schedule_run', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE native_outbox SET outcome = 'applied', completed_at = '2026-12-28 00:00:00.000'
+             WHERE dedupe_key = 'schedule:00000000000000000000000065'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let before = crate::store_mode::inspect_pool(&pool, 4_000).await.unwrap();
+        assert_eq!(before.legacy_schedule_assignments, 1);
+        assert_eq!(before.pending_legacy_schedule_assignments, 0);
+        assert!(before.application_data_present);
+        assert!(before.direct_start_ready);
+        let (automatic, keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Auto,
+            "00000000-0000-4000-8000-000000000066".into(),
+            "00000000-0000-4000-8000-000000000067".into(),
+            4_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(automatic.mode, SessionMode::Legacy);
+        assert!(keyspace.is_none());
+        automatic.release().await.unwrap();
+
+        let (explicit_direct, keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Direct,
+            "00000000-0000-4000-8000-000000000068".into(),
+            "00000000-0000-4000-8000-000000000069".into(),
+            4_001,
+        )
+        .await
+        .unwrap();
+        assert!(keyspace.is_some());
+        explicit_direct.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn automatic_mode_keeps_go_only_event_history_on_legacy_dispatcher() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO events(
+                internal_id, account_id, workspace_id, event_id, event_name,
+                event_data, event_user, event_ts
+             ) VALUES (zeroblob(16), 'account', 'workspace',
+                       '01J7Y9W6GQ0000000000000002', 'example.event', '{}', '{}',
+                       '2026-12-28 00:00:00.000')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (automatic, keyspace) = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Auto,
+            "00000000-0000-4000-8000-00000000006a".into(),
+            "00000000-0000-4000-8000-00000000006b".into(),
+            4_100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(automatic.mode, SessionMode::Legacy);
+        assert!(keyspace.is_none());
+        let marker_count: i64 = sqlx::query_scalar("SELECT count(*) FROM native_direct_store")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(marker_count, 0);
+        automatic.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_automatic_startups_share_one_direct_store_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(directory.path().join("concurrent-auto.sqlite"))
+                    .create_if_missing(true)
+                    .busy_timeout(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+
+        let (left, right) = tokio::join!(
+            SessionLease::acquire_with_ids(
+                &pool,
+                SessionMode::Auto,
+                "00000000-0000-4000-8000-000000000071".into(),
+                "00000000-0000-4000-8000-000000000072".into(),
+                5_000,
+            ),
+            SessionLease::acquire_with_ids(
+                &pool,
+                SessionMode::Auto,
+                "00000000-0000-4000-8000-000000000073".into(),
+                "00000000-0000-4000-8000-000000000074".into(),
+                5_000,
+            )
+        );
+        let (left, left_keyspace) = left.unwrap();
+        let (right, right_keyspace) = right.unwrap();
+        assert_eq!(left.mode, SessionMode::Direct);
+        assert_eq!(right.mode, SessionMode::Direct);
+        assert_eq!(
+            left_keyspace.unwrap().queue.prefix,
+            right_keyspace.unwrap().queue.prefix
+        );
+        let marker_count: i64 = sqlx::query_scalar("SELECT count(*) FROM native_direct_store")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(marker_count, 1);
+        left.release().await.unwrap();
+        right.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn automatic_mode_fails_closed_on_direct_rows_without_marker() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+        // Remove the owner guard only in this corruption fixture to model a
+        // lost marker after direct use.
+        sqlx::query("DROP TRIGGER native_run_owners_owner_guard")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox(account_id, workspace_id, dedupe_key, kind, payload)
+             VALUES ('account', 'workspace', 'schedule:corrupt-direct-owner', 'schedule_run', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE native_run_owners SET owner = 'direct' WHERE outbox_id = (SELECT id FROM native_outbox WHERE dedupe_key = 'schedule:corrupt-direct-owner')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let result = SessionLease::acquire_with_ids(
+            &pool,
+            SessionMode::Auto,
+            "00000000-0000-4000-8000-000000000081".into(),
+            "00000000-0000-4000-8000-000000000082".into(),
+            6_000,
+        )
+        .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .contains("direct-owned run records exist without")
+        );
+        let marker_count: i64 = sqlx::query_scalar("SELECT count(*) FROM native_direct_store")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let session_count: i64 = sqlx::query_scalar("SELECT count(*) FROM native_service_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(marker_count, 0);
+        assert_eq!(session_count, 0);
+        pool.close().await;
+    }
+
     #[tokio::test]
     async fn direct_mode_can_adopt_a_drained_legacy_store() {
         let pool = SqlitePoolOptions::new()
@@ -4220,6 +4660,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+
         sqlx::query(
             "INSERT INTO native_outbox(account_id, workspace_id, dedupe_key, kind, payload)
              VALUES ('account', 'workspace', 'schedule:00000000000000000000000000', 'schedule_run', '{}')",
@@ -4235,6 +4676,7 @@ mod tests {
         );
         assert_eq!(before_direct_attempt.expired_sessions, 1);
         assert_eq!(before_direct_attempt.legacy_schedule_assignments, 1);
+        assert_eq!(before_direct_attempt.pending_legacy_schedule_assignments, 1);
         assert_eq!(
             before_direct_attempt.untouched_legacy_schedule_assignments,
             1

@@ -43,8 +43,10 @@ fn main() -> ExitCode {
     };
     let mut session = if invocation.direct_worker {
         ServiceSession::new_direct(context.clone())
+    } else if invocation.legacy_worker {
+        ServiceSession::new_legacy(context.clone())
     } else {
-        ServiceSession::new(context.clone())
+        ServiceSession::new_auto(context.clone())
     };
     let primary = catch_unwind(AssertUnwindSafe(|| {
         runtime.block_on(run(&mut session, context.clone(), &invocation))
@@ -202,7 +204,7 @@ async fn run(
     let gateway = match (gateway, connect_api) {
         (Some(gateway), Some(api)) => {
             session.install_connect_api(api)?;
-            if invocation.direct_worker {
+            if session.is_direct_worker() {
                 session.install_connect_gateway(&gateway)?;
             }
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -332,7 +334,7 @@ fn validate_startup(invocation: &CliInvocation) -> Result<(), String> {
     if invocation.direct_worker && invocation.legacy_worker {
         return Err("--direct-worker and --legacy-worker cannot be used together".to_owned());
     }
-    if invocation.direct_worker {
+    if !invocation.legacy_worker {
         native_step_state::queue_consumer::validate_worker_count(invocation.queue_workers)
             .map_err(|error| error.to_string())?;
     }
@@ -435,7 +437,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_direct_worker_count_does_not_persist_direct_store_identity() {
+    async fn invalid_automatic_worker_count_does_not_persist_direct_store_identity() {
         let sqlite_path = std::env::temp_dir().join(format!(
             "inngest-invalid-direct-worker-{}.sqlite",
             uuid::Uuid::new_v4()
@@ -469,21 +471,21 @@ mod tests {
             tick_millis: 150,
             retry_interval_seconds: 0,
             cleanup_sqlite: None,
-            direct_worker: true,
+            direct_worker: false,
             legacy_worker: false,
             no_ui: false,
         };
         let shutdown = ShutdownContext::new();
-        let mut session = ServiceSession::new_direct(shutdown.clone());
+        let mut session = ServiceSession::new_auto(shutdown.clone());
 
         let error = run(&mut session, shutdown, &invocation)
             .await
-            .expect_err("direct startup must reject fewer than five queue workers");
+            .expect_err("automatic startup must reject fewer than five queue workers");
 
         assert!(error.contains("at least 5 workers"), "{error}");
         assert!(
             !sqlite_path.exists(),
-            "invalid direct CLI configuration must fail before initializing SQLite ownership"
+            "invalid automatic CLI configuration must fail before initializing SQLite ownership"
         );
     }
 }

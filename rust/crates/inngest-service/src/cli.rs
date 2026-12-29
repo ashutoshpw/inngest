@@ -78,15 +78,19 @@ struct StoreModeArgs {
 
 #[derive(Debug, clap::Args)]
 struct DevArgs {
-    /// Runs the isolated native queue consumer for this dev server instance.
+    /// Force the isolated native worker for this dev server instance.
     #[arg(
         long,
         conflicts_with = "legacy_worker",
-        help = "Run the isolated native worker for development"
+        help = "Force the isolated native worker (the default selects a mode from store ownership)"
     )]
     direct_worker: bool,
-    /// Keep the legacy dispatcher for this dev server instance.
-    #[arg(long, conflicts_with = "direct_worker")]
+    /// Force the legacy dispatcher for this dev server instance.
+    #[arg(
+        long,
+        conflicts_with = "direct_worker",
+        help = "Force the legacy dispatcher"
+    )]
     legacy_worker: bool,
     #[arg(short = 'u', long = "sdk-url", value_delimiter = ',', action = ArgAction::Append)]
     sdk_url: Option<Vec<String>>,
@@ -130,15 +134,19 @@ struct DevArgs {
 
 #[derive(Debug, clap::Args)]
 struct StartArgs {
-    /// Runs the isolated native queue consumer for this server instance.
+    /// Force the isolated native worker for this server instance.
     #[arg(
         long,
         conflicts_with = "legacy_worker",
-        help = "Run the isolated native worker"
+        help = "Force the isolated native worker (the default selects a mode from store ownership)"
     )]
     direct_worker: bool,
-    /// Keep the legacy dispatcher for this server instance.
-    #[arg(long, conflicts_with = "direct_worker")]
+    /// Force the legacy dispatcher for this server instance.
+    #[arg(
+        long,
+        conflicts_with = "direct_worker",
+        help = "Force the legacy dispatcher"
+    )]
     legacy_worker: bool,
     #[arg(long)]
     config: Option<String>,
@@ -770,6 +778,25 @@ mod tests {
     }
 
     #[test]
+    fn dev_and_start_without_mode_flags_use_automatic_mode() {
+        let cli = Cli::try_parse_from(["inngest", "dev"]).unwrap();
+        let Some(Command::Dev(args)) = cli.command else {
+            panic!("expected dev command");
+        };
+        assert!(!args.direct_worker);
+        assert!(!args.legacy_worker);
+        assert_eq!(args.queue_workers, None);
+
+        let cli = Cli::try_parse_from(["inngest", "start"]).unwrap();
+        let Some(Command::Start(args)) = cli.command else {
+            panic!("expected start command");
+        };
+        assert!(!args.direct_worker);
+        assert!(!args.legacy_worker);
+        assert_eq!(args.queue_workers, None);
+    }
+
+    #[test]
     fn direct_and_legacy_worker_modes_are_explicit_and_mutually_exclusive() {
         let cli = Cli::try_parse_from(["inngest", "dev", "--direct-worker"]).unwrap();
         let Some(Command::Dev(args)) = cli.command else {
@@ -885,6 +912,7 @@ mod tests {
         assert_eq!(invocation.polling.urls, [" http://one", "http://two "]);
         assert!(!invocation.direct_worker);
         assert!(!invocation.legacy_worker);
+        assert_eq!(invocation.queue_workers, crate::DEFAULT_QUEUE_WORKERS);
     }
 
     #[test]

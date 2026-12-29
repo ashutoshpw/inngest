@@ -43,6 +43,12 @@ impl DebugApi {
         }))
     }
 
+    pub async fn bind_listener(&self) -> Result<TcpListener, String> {
+        TcpListener::bind(self.listen_addr)
+            .await
+            .map_err(|_| "could not bind configured debug gRPC listener".to_owned())
+    }
+
     pub async fn serve<F>(
         self,
         shutdown: F,
@@ -51,9 +57,19 @@ impl DebugApi {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let listener = TcpListener::bind(self.listen_addr)
-            .await
-            .map_err(|_| "could not bind configured debug gRPC listener".to_owned())?;
+        let listener = self.bind_listener().await?;
+        self.serve_on(listener, shutdown, started).await
+    }
+
+    pub async fn serve_on<F>(
+        self,
+        listener: TcpListener,
+        shutdown: F,
+        started: oneshot::Sender<SocketAddr>,
+    ) -> Result<(), String>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let address = listener
             .local_addr()
             .map_err(|_| "could not inspect debug gRPC listener".to_owned())?;

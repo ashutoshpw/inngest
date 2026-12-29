@@ -44,7 +44,9 @@ pub struct StoreModeReport {
     pub active_sessions: Vec<ActiveStoreSession>,
     pub expired_sessions: i64,
     pub active_non_direct_runs: i64,
+    pub application_data_present: bool,
     pub legacy_schedule_assignments: i64,
+    pub pending_legacy_schedule_assignments: i64,
     pub untouched_legacy_schedule_assignments: i64,
     pub touched_legacy_schedule_assignments: i64,
     pub direct_start_ready: bool,
@@ -135,7 +137,9 @@ pub(crate) async fn inspect_pool(
         active_sessions: Vec::new(),
         expired_sessions: 0,
         active_non_direct_runs: 0,
+        application_data_present: false,
         legacy_schedule_assignments: 0,
+        pending_legacy_schedule_assignments: 0,
         untouched_legacy_schedule_assignments: 0,
         touched_legacy_schedule_assignments: 0,
         direct_start_ready: false,
@@ -144,6 +148,8 @@ pub(crate) async fn inspect_pool(
         legacy_start_blocker: None,
         operator_action: String::new(),
     };
+
+    report.application_data_present = has_application_data(&mut transaction).await?;
 
     if user_table_count == 0 {
         report.legacy_start_ready = false;
@@ -288,6 +294,33 @@ pub(crate) async fn inspect_pool(
         return Ok(report);
     }
 
+    if report.direct_store_id.is_none() {
+        let direct_owner_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_run_owners WHERE owner = 'direct')",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| "could not inspect direct run ownership".to_owned())?;
+        if direct_owner_exists != 0 {
+            report.mode = StoreMode::Invalid;
+            report.legacy_start_ready = false;
+            report.legacy_start_blocker = Some(
+                "direct-owned run records exist without the durable direct store marker".to_owned(),
+            );
+            report.blockers.push(
+                "direct-owned run records exist without the durable direct store marker".to_owned(),
+            );
+            report.operator_action =
+                "preserve this database and investigate the inconsistent direct ownership state"
+                    .to_owned();
+            transaction
+                .commit()
+                .await
+                .map_err(|_| "could not close read-only store inspection snapshot".to_owned())?;
+            return Ok(report);
+        }
+    }
+
     let (active_non_direct_runs, active_runs_blocking_direct) =
         inspect_active_runs(&mut transaction, direct_marker_exists).await?;
     report.active_non_direct_runs = active_non_direct_runs;
@@ -312,6 +345,16 @@ pub(crate) async fn inspect_pool(
     .fetch_one(&mut *transaction)
     .await
     .map_err(|_| "could not inspect legacy schedule progress".to_owned())?;
+    report.pending_legacy_schedule_assignments = sqlx::query_scalar(
+        "SELECT count(*) FROM native_outbox o
+         LEFT JOIN native_run_owners ro ON ro.outbox_id = o.id
+         WHERE o.kind = 'schedule_run' AND o.outcome IS NULL
+           AND o.completed_at IS NULL
+           AND (ro.owner IS NULL OR ro.owner = 'legacy')",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| "could not inspect pending legacy schedule work".to_owned())?;
     report.untouched_legacy_schedule_assignments = report
         .legacy_schedule_assignments
         .saturating_sub(report.touched_legacy_schedule_assignments);
@@ -332,11 +375,22 @@ pub(crate) async fn inspect_pool(
             "{active_runs_blocking_direct} active run(s) are not owned by the direct worker"
         ));
     }
-    let schedule_blockers = if direct_marker_exists {
-        report.touched_legacy_schedule_assignments
-    } else {
-        report.legacy_schedule_assignments
-    };
+    let schedule_blockers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_outbox o
+         LEFT JOIN native_run_owners ro ON ro.outbox_id = o.id
+         WHERE o.kind = 'schedule_run' AND o.outcome IS NULL
+           AND o.completed_at IS NULL
+           AND (ro.owner IS NULL OR ro.owner = 'legacy')
+           AND (? = 0 OR ro.owner IS NULL OR o.recovery_halt IS NOT NULL
+                OR o.attempts <> 0 OR o.claim_token IS NOT NULL
+                OR o.claim_until IS NOT NULL OR o.claim_until_ms IS NOT NULL
+                OR o.prepared_payload IS NOT NULL OR o.prepared_sha256 IS NOT NULL
+                OR o.had_unknown <> 0)",
+    )
+    .bind(i64::from(direct_marker_exists))
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| "could not inspect legacy schedule blockers".to_owned())?;
     if schedule_blockers > 0 {
         report.blockers.push(format!(
             "{schedule_blockers} legacy schedule assignment(s) must drain before direct startup"
@@ -362,10 +416,12 @@ pub(crate) async fn inspect_pool(
         } else {
             "keep the database intact and inspect each listed legacy-owned blocker; there is no automatic downgrade or ownership reset".to_owned()
         }
+    } else if report.direct_start_ready && report.application_data_present {
+        "existing application or workflow data is present; automatic startup stays on the legacy dispatcher even though work is drained. After reviewing the store and taking a backup, choose --direct-worker explicitly to install the durable direct marker".to_owned()
     } else if report.direct_start_ready {
-        "the store remains legacy-owned by default; an operator may explicitly start with --direct-worker, which rechecks ownership transactionally".to_owned()
+        "the migrated store has no application or workflow rows; automatic startup selects direct and installs the durable marker. Use --legacy-worker to keep the legacy dispatcher. Startup rechecks ownership transactionally".to_owned()
     } else {
-        "keep legacy mode selected and allow legacy-owned work to finish; rerun inspection before an explicit --direct-worker start".to_owned()
+        "automatic startup keeps the legacy dispatcher while legacy leases or pending work remain; allow them to drain, then restart. An explicit --direct-worker request fails closed until the blockers clear".to_owned()
     };
 
     transaction
@@ -385,15 +441,21 @@ pub fn render_human(path: &Path, report: &StoreModeReport) -> String {
         .as_deref()
         .unwrap_or("none (legacy ownership)");
     let mut output = format!(
-        "SQLite store: {}\nMode: {}\nNative schema: {}\nDirect store ID: {}\nActive service sessions: {}\nExpired service sessions: {}\nActive non-direct runs: {}\nLegacy schedule assignments: {} ({} untouched, {} progressed)\nDirect start: {}\nLegacy start: {}\n",
+        "SQLite store: {}\nMode: {}\nNative schema: {}\nDirect store ID: {}\nApplication/workflow data: {}\nActive service sessions: {}\nExpired service sessions: {}\nActive non-direct runs: {}\nLegacy schedule assignments: {} ({} pending, {} untouched, {} progressed)\nDirect start: {}\nLegacy start: {}\n",
         path.display(),
         report.mode.label(),
         schema,
         marker,
+        if report.application_data_present {
+            "present"
+        } else {
+            "none"
+        },
         report.active_sessions.len(),
         report.expired_sessions,
         report.active_non_direct_runs,
         report.legacy_schedule_assignments,
+        report.pending_legacy_schedule_assignments,
         report.untouched_legacy_schedule_assignments,
         report.touched_legacy_schedule_assignments,
         if report.direct_start_ready {
@@ -432,6 +494,81 @@ pub fn render_human(path: &Path, report: &StoreModeReport) -> String {
     output.push_str(&report.operator_action);
     output.push_str("\nThis report is read-only and point-in-time; startup rechecks ownership transactionally.\n");
     output
+}
+
+const APPLICATION_DATA_TABLES: &[&str] = &[
+    "apps",
+    "functions",
+    "events",
+    "function_runs",
+    "function_finishes",
+    "history",
+    "event_batches",
+    "traces",
+    "trace_runs",
+    "queue_snapshot_chunks",
+    "spans",
+    "worker_connections",
+    "native_outbox",
+    "native_run_status",
+    "native_run_owners",
+    "native_finalizations",
+    "native_pauses",
+];
+
+/// Returns whether any application or workflow table contains durable rows.
+/// Migration ledgers, schema versions, service leases, and the direct marker
+/// itself are intentionally excluded from this fresh-store check.
+pub(crate) async fn has_application_data(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> Result<bool, String> {
+    for table in APPLICATION_DATA_TABLES {
+        if !table_exists(transaction, table)
+            .await
+            .map_err(|_| "could not inspect application and workflow tables".to_owned())?
+        {
+            continue;
+        }
+        let has_rows: i64 = match *table {
+            "apps" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM apps)"),
+            "functions" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM functions)"),
+            "events" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events)"),
+            "function_runs" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM function_runs)"),
+            "function_finishes" => {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM function_finishes)")
+            }
+            "history" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM history)"),
+            "event_batches" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM event_batches)"),
+            "traces" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM traces)"),
+            "trace_runs" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM trace_runs)"),
+            "queue_snapshot_chunks" => {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM queue_snapshot_chunks)")
+            }
+            "spans" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spans)"),
+            "worker_connections" => {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_connections)")
+            }
+            "native_outbox" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_outbox)"),
+            "native_run_status" => {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_run_status)")
+            }
+            "native_run_owners" => {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_run_owners)")
+            }
+            "native_finalizations" => {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_finalizations)")
+            }
+            "native_pauses" => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_pauses)"),
+            _ => unreachable!("application table list is matched above"),
+        }
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(|_| "could not inspect application and workflow rows".to_owned())?;
+        if has_rows != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn wall_now_ms() -> i64 {
@@ -531,7 +668,7 @@ async fn inspect_active_runs(
 
 #[cfg(test)]
 mod tests {
-    use super::{StoreMode, inspect_path};
+    use super::{StoreMode, inspect_path, render_human};
     use crate::migrations::migrate;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::fs;
@@ -574,11 +711,56 @@ mod tests {
         assert!(report.direct_start_ready);
         assert!(report.legacy_start_ready);
         assert_eq!(report.direct_store_id, None);
+        assert!(!report.application_data_present);
+        assert_eq!(report.pending_legacy_schedule_assignments, 0);
+        assert!(
+            report
+                .operator_action
+                .contains("automatic startup selects direct")
+        );
         assert!(report.active_sessions.is_empty());
         assert_eq!(
             bytes_after, bytes_before,
             "inspection must not mutate SQLite"
         );
+    }
+
+    #[tokio::test]
+    async fn inspection_classifies_go_event_rows_as_existing_application_data() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("go-history.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO events(
+                internal_id, account_id, workspace_id, event_id, event_name,
+                event_data, event_user, event_ts
+             ) VALUES (zeroblob(16), 'account', 'workspace',
+                       '01J7Y9W6GQ0000000000000002', 'example.event', '{}', '{}',
+                       '2026-12-28 00:00:00.000')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let report = inspect_path(&path).await.unwrap();
+        assert!(report.application_data_present);
+        assert!(report.direct_start_ready);
+        assert!(
+            report
+                .operator_action
+                .contains("stays on the legacy dispatcher")
+        );
+        assert!(render_human(&path, &report).contains("Application/workflow data: present"));
     }
 
     #[tokio::test]

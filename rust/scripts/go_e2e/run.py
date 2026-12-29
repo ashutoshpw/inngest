@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Go e2e suite (tests/golang) against the Rust `inngest dev` server.
+"""Run the Go e2e suite (tests/golang) against the Rust `inngest dev` or `inngest start` server.
 
 The Rust binary is built on the host and tests/golang is compiled once in a
 golang container. Every top-level test then gets its own Valkey, SQLite
@@ -221,12 +221,15 @@ def parse_events(raw: str, test: str) -> tuple[str, str | None, float | None]:
 
 
 def run_test(containers: Containers, out: pathlib.Path, test: str, timeout: int,
-             direct_worker: bool, debug_api: bool) -> tuple[str, float]:
+             direct_worker: bool, legacy_worker: bool, direct_start: bool,
+             debug_api: bool, preserve_test_data: bool) -> tuple[str, float]:
     logs, bin_dir = out / "logs", out / "bin"
     data = out / "data" / test
     data.mkdir(parents=True)
     events = logs / f"{test}.go.json"
     server = None
+    valkey = None
+    status = None
     try:
         valkey = containers.create("valkey", "--network", "none", VALKEY_IMAGE,
                                    "valkey-server", "--save", "", "--appendonly", "no")
@@ -234,10 +237,24 @@ def run_test(containers: Containers, out: pathlib.Path, test: str, timeout: int,
         wait_ready(valkey, ["valkey-cli", "ping"])
         network = ["--network", f"container:{valkey}"]
 
-        server_args = list(SERVER_ARGS)
-        if direct_worker:
-            server_args.append("--direct-worker")
-        server_env = dict(SERVER_ENV)
+        if direct_start:
+            server_args = [
+                "start", "--direct-worker", "--redis-uri", "redis://127.0.0.1:6379",
+                "--sqlite-dir", "/data", "--signing-key", TEST_ENV["INNGEST_SIGNING_KEY"],
+                "--event-key", TEST_ENV["INNGEST_EVENT_KEY"],
+            ]
+            server_env = dict(SERVER_ENV)
+        else:
+            server_args = list(SERVER_ARGS)
+            if direct_worker:
+                server_args.append("--direct-worker")
+            elif legacy_worker:
+                server_args.append("--legacy-worker")
+            if preserve_test_data:
+                # Dev normally uses an in-memory SQLite store, so there is no
+                # SQL state to preserve unless this diagnostic mode opts in.
+                server_args.append("--persist")
+            server_env = dict(SERVER_ENV)
         if debug_api:
             server_env["DEBUG"] = "1"
         server = containers.create(
@@ -247,8 +264,14 @@ def run_test(containers: Containers, out: pathlib.Path, test: str, timeout: int,
         docker("start", server)
         wait_ready(server, ["curl", "-fsS", "-m", "2", "http://127.0.0.1:8288/health"])
 
+        test_env = dict(TEST_ENV)
+        if direct_start:
+            # Cloud `start` keeps normal signing-key auth enabled. The Go test
+            # package's test-only transport adds this key to requests aimed at
+            # its fixed server URL, while preserving explicit credentials.
+            test_env["INNGEST_TEST_SERVER_AUTH"] = TEST_ENV["INNGEST_SIGNING_KEY"]
         runner = containers.create(
-            "test", *network, *user_args(), *env_args(TEST_ENV),
+            "test", *network, *user_args(), *env_args(test_env),
             "-v", f"{REPO}:/src:ro", "-v", f"{bin_dir}:/e2e:ro", "-w", "/src/tests/golang",
             GO_IMAGE, "/e2e/test2json", "-t", "-p", "golang", "/e2e/golang.test",
             "-test.v=test2json", "-test.run", f"^{test}$", "-test.count=1",
@@ -281,11 +304,35 @@ def run_test(containers: Containers, out: pathlib.Path, test: str, timeout: int,
         return status, wall if elapsed is None else elapsed
     finally:
         with signals_deferred():
+            if preserve_test_data:
+                # Stop the service before copying its SQLite directory so any
+                # WAL contents are checkpointed and the snapshot is readable.
+                if server is not None:
+                    docker("stop", server, check=False)
+                snapshot = out / "preserved" / test
+                if snapshot.exists():
+                    shutil.rmtree(snapshot)
+                snapshot.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(data, snapshot)
+                if valkey is not None:
+                    saved = docker("exec", valkey, "valkey-cli", "SAVE", check=False)
+                    if saved.returncode == 0:
+                        copied = docker(
+                            "cp", f"{valkey}:/data/dump.rdb", str(snapshot / "valkey.dump.rdb"),
+                            check=False,
+                        )
+                        if copied.returncode != 0:
+                            print(f"could not preserve Valkey dump for {test}: {copied.stderr.strip()}",
+                                  file=sys.stderr)
+                    else:
+                        print(f"could not save Valkey dump for {test}: {saved.stderr.strip()}",
+                              file=sys.stderr)
             if server is not None:
                 proc = docker("logs", server, check=False)
                 (logs / f"{test}.server.log").write_text(proc.stdout + proc.stderr)
             containers.remove()
-            shutil.rmtree(data, ignore_errors=True)
+            if not preserve_test_data:
+                shutil.rmtree(data, ignore_errors=True)
 
 
 def summarize(out: pathlib.Path, results: list[tuple[str, str, str]],
@@ -339,14 +386,24 @@ def main() -> int:
                     help="run tests whose name or file name matches (repeatable)")
     ap.add_argument("--strict", action="store_true", help="exit 1 if any test fails or times out")
     ap.add_argument("--binary", type=pathlib.Path, help="server binary to use instead of building one")
-    ap.add_argument("--direct-worker", action="store_true",
-                    help="start each Rust dev server with the opt-in native worker")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--direct-worker", action="store_true",
+                      help="force direct mode for each Rust dev server")
+    mode.add_argument("--legacy-worker", action="store_true",
+                      help="force the legacy dispatcher for each Rust dev server")
+    ap.add_argument("--direct-start", action="store_true",
+                    help="run the Rust server with `start --direct-worker` and signed cloud keys")
     ap.add_argument("--debug-api", action="store_true",
                     help="start the dev-only gRPC debug API on the isolated Rust test server")
+    ap.add_argument("--preserve-test-data", "--preserve-failed-data", dest="preserve_test_data",
+                    action="store_true",
+                    help="run dev with --persist and keep SQLite plus Valkey state under <out>/preserved")
     ap.add_argument("--out", type=pathlib.Path,
                     help="new or empty results directory (default: rust/target/go_e2e/<time>-<pid>)")
     ap.add_argument("--timeout", type=positive, default=300, help="seconds per test (default: 300)")
     args = ap.parse_args()
+    if args.legacy_worker and args.direct_start:
+        ap.error("--legacy-worker cannot be combined with --direct-start")
 
     for sig in SIGNALS:
         signal.signal(sig, interrupt)
@@ -378,7 +435,9 @@ def main() -> int:
             tsv.write("file\ttest\tstatus\tseconds\n")
             for number, (file, test) in enumerate(tests, 1):
                 status, seconds = run_test(
-                    containers, out, test, args.timeout, args.direct_worker, args.debug_api
+                    containers, out, test, args.timeout, args.direct_worker,
+                    args.legacy_worker, args.direct_start, args.debug_api,
+                    args.preserve_test_data
                 )
                 tsv.write(f"{file}\t{test}\t{status}\t{seconds:.2f}\n")
                 tsv.flush()

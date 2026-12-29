@@ -24,6 +24,33 @@ import (
 )
 
 const DEV_URL = "http://127.0.0.1:8288"
+const testServerAuthEnv = "INNGEST_TEST_SERVER_AUTH"
+
+type testServerAuthTransport struct {
+	base http.RoundTripper
+	key  string
+}
+
+func (t testServerAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != "http" || req.URL.Host != "127.0.0.1:8288" || req.Header.Get("Authorization") != "" {
+		return t.base.RoundTrip(req)
+	}
+	clone := req.Clone(req.Context())
+	clone.Header = req.Header.Clone()
+	if clone.Header == nil {
+		clone.Header = make(http.Header)
+	}
+	clone.Header.Set("Authorization", "Bearer "+t.key)
+	return t.base.RoundTrip(clone)
+}
+
+func init() {
+	key := os.Getenv(testServerAuthEnv)
+	if key == "" {
+		return
+	}
+	http.DefaultTransport = testServerAuthTransport{base: http.DefaultTransport, key: key}
+}
 
 type RegisterFunc func()
 

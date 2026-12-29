@@ -168,9 +168,81 @@ def caught_child_failure(output: object) -> bool:
     return bool(ok)
 
 
-def wait_for_pause(db: sqlite3.Connection, rid: str) -> None:
-    wait_for(lambda: db.execute("SELECT 1 FROM native_pauses WHERE run_id = ?", (rid,)).fetchone(),
-             "waitForEvent/waitForSignal pause", 20)
+def valkey_reply(stream):
+    marker = stream.read(1)
+    line = stream.readline()
+    if marker == b"+":
+        return line[:-2].decode()
+    if marker == b"-":
+        raise RuntimeError(f"Valkey error: {line[:-2].decode(errors='replace')}")
+    if marker == b":":
+        return int(line[:-2])
+    if marker == b"$":
+        size = int(line[:-2])
+        if size < 0:
+            return None
+        data = stream.read(size)
+        stream.read(2)
+        return data
+    if marker == b"*":
+        count = int(line[:-2])
+        if count < 0:
+            return None
+        return [valkey_reply(stream) for _ in range(count)]
+    raise RuntimeError(f"unexpected Valkey reply marker: {marker!r}")
+
+
+def valkey_command(port: int, *args: str):
+    encoded = [str(arg).encode() for arg in args]
+    request = bytearray(f"*{len(encoded)}\r\n".encode())
+    for arg in encoded:
+        request.extend(f"${len(arg)}\r\n".encode())
+        request.extend(arg)
+        request.extend(b"\r\n")
+    with socket.create_connection(("127.0.0.1", port), timeout=1) as conn:
+        conn.settimeout(1)
+        stream = conn.makefile("rb")
+        password = VALKEY_PASSWORD.encode()
+        auth = b"*2\r\n$4\r\nAUTH\r\n$" + str(len(password)).encode()
+        auth += b"\r\n" + password + b"\r\n"
+        conn.sendall(auth)
+        if valkey_reply(stream) != "OK":
+            raise RuntimeError("Valkey auth did not succeed")
+        conn.sendall(request)
+        return valkey_reply(stream)
+
+
+def wait_for_pause(
+    db: sqlite3.Connection,
+    rid: str,
+    *,
+    direct: bool = False,
+    valkey_port: int | None = None,
+    direct_prefix: str | None = None,
+) -> object:
+    if not direct:
+        return wait_for(
+            lambda: db.execute("SELECT 1 FROM native_pauses WHERE run_id = ?", (rid,)).fetchone(),
+            "waitForEvent/waitForSignal pause", 20,
+        )
+    if valkey_port is None or direct_prefix is None:
+        raise ValueError("direct pause check requires a Valkey port and store prefix")
+
+    return wait_for(
+        lambda: direct_pause(valkey_port, direct_prefix, rid),
+        "Valkey-backed waitForEvent/waitForSignal pause",
+        20,
+    )
+
+
+def direct_pause(port: int, prefix: str, rid: str) -> dict | None:
+    tag = f"{{{prefix}}}"
+    ids = valkey_command(port, "SMEMBERS", f"{tag}:pr:{rid}") or []
+    for pause_id in ids:
+        raw = valkey_command(port, "GET", f"{tag}:pauses:{pause_id.decode()}")
+        if raw:
+            return json.loads(raw)
+    return None
 
 
 def main() -> int:
@@ -180,7 +252,9 @@ def main() -> int:
     ap.add_argument("--with-retry", action="store_true",
                     help="also run retry-then-ok (waits for the 15s+ Go default backoff)")
     ap.add_argument("--direct-worker", action="store_true",
-                    help="run the dev-server SDK scenario with the isolated native worker")
+                    help="force direct mode for the dev-server scenario")
+    ap.add_argument("--direct-start", action="store_true",
+                    help="run the start-server scenario with the isolated native worker")
     ap.add_argument("--keep-logs", action="store_true")
     args = ap.parse_args()
 
@@ -221,9 +295,22 @@ def main() -> int:
             "INGEST_VALKEY_PASSWORD": VALKEY_PASSWORD,
             "RUST_LOG": "info",
         })
-        spawn([str(service_bin), "start"], "service", env)
+        start_args = [str(service_bin), "start"]
+        if args.direct_start:
+            start_args.append("--direct-worker")
+        service = spawn(start_args, "service", env)
         wait_for(lambda: http("GET", f"{svc}/ready")[0] == 200, "service ready", 15)
 
+        def verify_start_auth(label: str) -> None:
+            status, _ = http("GET", f"{svc}/v1/events", key=None)
+            if status != 401:
+                raise RuntimeError(f"{label}: unauthenticated cloud request returned {status}, want 401")
+            status, raw = http("GET", f"{svc}/v1/events", key=SERVICE_SIGNING_KEY)
+            if status != 200:
+                raise RuntimeError(f"{label}: configured signing key returned {status}: {raw[:200]!r}")
+            results[label] = "PASS"
+
+        verify_start_auth("start-auth-before-restart")
         node_env = {k: v for k, v in os.environ.items() if not k.startswith(("INGEST_", "INNGEST_"))}
         node_env.update({
             "PORT": str(aport),
@@ -244,6 +331,15 @@ def main() -> int:
             raise RuntimeError("registration through the SDK failed")
 
         db = sqlite3.connect(f"file:{tmp / 'e2e.sqlite'}?mode=ro", uri=True, timeout=2)
+        row = db.execute("SELECT store_id FROM native_direct_store WHERE singleton = 1").fetchone()
+        if row is None:
+            raise RuntimeError("fresh start did not select direct mode")
+        start_is_direct = True
+        results["start-worker-mode"] = (
+            "PASS direct (explicit)" if args.direct_start
+            else "PASS direct (automatic)"
+        )
+        direct_prefix = f"rust-direct:{row[0]}:state" if start_is_direct else None
 
         def run_ids() -> dict[str, str]:
             # Cron runs fire on their own schedule; the cases below own the rest.
@@ -253,7 +349,13 @@ def main() -> int:
 
         def release_waiter(rid: str) -> None:
             """A non-matching event must not resume the run; the matching one does."""
-            wait_for_pause(db, rid)
+            wait_for_pause(
+                db,
+                rid,
+                direct=start_is_direct,
+                valkey_port=vport,
+                direct_prefix=direct_prefix,
+            )
             for name, data in (("e2e/other", {"id": "w-123"}), ("e2e/continue", {"id": "someone-else"}),
                                ("e2e/continue", {"id": "w-123", "extra": 1})):
                 status, raw = http("POST", f"{svc}/e/{EVENT_KEY}", {"name": name, "data": data}, key=None)
@@ -261,24 +363,55 @@ def main() -> int:
                     raise RuntimeError(f"continue event POST {status} {raw[:200]!r}")
                 if data.get("extra") is None:
                     time.sleep(0.5)
-                    state = db.execute("SELECT state FROM native_pauses WHERE run_id = ?", (rid,)).fetchone()
-                    if state != ("pending",):
+                    state = (
+                        direct_pause(vport, direct_prefix, rid)
+                        if start_is_direct
+                        else db.execute(
+                            "SELECT state FROM native_pauses WHERE run_id = ?", (rid,)
+                        ).fetchone()
+                    )
+                    unchanged = bool(state) if start_is_direct else state == ("pending",)
+                    if not unchanged:
                         raise RuntimeError(f"non-matching event changed the pause: {state}")
 
         def release_cel_waiter(rid: str) -> None:
             """The `in` / concatenation expression rejects one event, then matches."""
-            wait_for_pause(db, rid)
+            wait_for_pause(
+                db,
+                rid,
+                direct=start_is_direct,
+                valkey_port=vport,
+                direct_prefix=direct_prefix,
+            )
             send("e2e/cel-reply", {"kind": "rejected", "id": "cel-1-reply"})
             time.sleep(0.5)
-            state = db.execute("SELECT state FROM native_pauses WHERE run_id = ?", (rid,)).fetchone()
-            if state != ("pending",):
+            state = (
+                direct_pause(vport, direct_prefix, rid)
+                if start_is_direct
+                else db.execute(
+                    "SELECT state FROM native_pauses WHERE run_id = ?", (rid,)
+                ).fetchone()
+            )
+            unchanged = bool(state) if start_is_direct else state == ("pending",)
+            if not unchanged:
                 raise RuntimeError(f"non-matching event changed the pause: {state}")
             send("e2e/cel-reply", {"kind": "approved", "id": "cel-1-reply", "tag": "GO", "n": 7})
 
         def release_frozen_waiter(rid: str) -> None:
             """The stored expression holds the trigger's values, not `event`."""
-            wait_for_pause(db, rid)
-            (stored,) = db.execute("SELECT expression FROM native_pauses WHERE run_id = ?", (rid,)).fetchone()
+            pause = wait_for_pause(
+                db,
+                rid,
+                direct=start_is_direct,
+                valkey_port=vport,
+                direct_prefix=direct_prefix,
+            )
+            if start_is_direct:
+                stored = pause["expression"]
+            else:
+                (stored,) = db.execute(
+                    "SELECT expression FROM native_pauses WHERE run_id = ?", (rid,)
+                ).fetchone()
             if stored != 'async.data.id == "f-1" && async.data.nope == null':
                 raise RuntimeError(f"stored expression: {stored}")
             send("e2e/frozen-reply", {"id": "f-1"})
@@ -308,7 +441,13 @@ def main() -> int:
 
         def signal_over_http(rid: str) -> None:
             """Another signal leaves the wait pending; the right one resumes it."""
-            wait_for_pause(db, rid)
+            wait_for_pause(
+                db,
+                rid,
+                direct=start_is_direct,
+                valkey_port=vport,
+                direct_prefix=direct_prefix,
+            )
             status, raw = http("POST", f"{svc}/v1/signals", {"signal": "sig-other", "data": {}})
             if status != 404:
                 raise RuntimeError(f"signal nobody waits for: {status} {raw[:200]!r}")
@@ -318,7 +457,13 @@ def main() -> int:
 
         def signal_from_sdk(rid: str) -> None:
             """A second function sends the signal with step.sendSignal."""
-            wait_for_pause(db, rid)
+            wait_for_pause(
+                db,
+                rid,
+                direct=start_is_direct,
+                valkey_port=vport,
+                direct_prefix=direct_prefix,
+            )
             before = set(run_ids())
             send("e2e/signal-send", {"signal": "sig-sdk", "payload": {"via": "sdk"}})
             sender = wait_for(lambda: min(set(run_ids()) - before, default=None), "sender run", 15)
@@ -426,7 +571,8 @@ def main() -> int:
                     matches = matches and pauses == []
                 good = got == want and matches
                 print(f"[{name}] output: {json.dumps(output)}")
-                results[name] = ("PASS" if good else f"FAIL (want {want} {json.dumps(expect)})") + f" run={rid} status={got}"
+                expected = expect.__name__ if callable(expect) else json.dumps(expect)
+                results[name] = ("PASS" if good else f"FAIL (want {want} {expected})") + f" run={rid} status={got}"
             except Exception as e:  # noqa: BLE001
                 results[name] = f"FAIL {e}"
 
@@ -776,6 +922,15 @@ def main() -> int:
             spawn(["node", str(HERE / "app.mjs")], "dev-app", dev_node_env)
             wait_for(lambda: socket.create_connection(("127.0.0.1", daport), 0.2), "dev node app", 10)
             dev_db = sqlite3.connect(f"file:{tmp / 'dev.sqlite'}?mode=ro", uri=True, timeout=2)
+            dev_marker = dev_db.execute(
+                "SELECT store_id FROM native_direct_store WHERE singleton = 1").fetchone()
+            if dev_marker is None:
+                raise RuntimeError("fresh dev without mode flags did not select direct mode")
+            dev_is_direct = True
+            results["dev-worker-mode"] = (
+                "PASS direct (explicit)" if args.direct_worker
+                else "PASS direct (automatic)"
+            )
 
             def dev_synced():
                 # The URL-only placeholder row is replaced by the named app.
@@ -803,13 +958,15 @@ def main() -> int:
             good = out == {"first": {"doubled": 40}, "second": {"total": 41}, "done": True}
             results["dev-keyless"] = "PASS" if good else f"FAIL {out}"
 
-            if args.direct_worker:
+            if dev_is_direct:
                 # Direct ownership persists after the process stops. A legacy
                 # restart must refuse this DB rather than silently opening the
                 # legacy queue; the matching direct restart must reuse its
                 # saved native keyspace and continue serving SDK runs.
                 stop(dev_service)
-                legacy_probe = spawn([str(service_bin), "dev"], "dev-legacy-probe", dev_env)
+                legacy_probe = spawn(
+                    [str(service_bin), "dev", "--legacy-worker"],
+                    "dev-legacy-probe", dev_env)
                 deadline = time.monotonic() + 10
                 while legacy_probe.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.05)
@@ -823,8 +980,7 @@ def main() -> int:
                     f"FAIL exit={legacy_probe.returncode} log={legacy_log[-500:]}"
                 )
 
-                dev_service = spawn([str(service_bin), "dev", "--direct-worker"],
-                                    "dev-service-restart", dev_env)
+                dev_service = spawn([str(service_bin), "dev"], "dev-service-restart", dev_env)
                 wait_for(lambda: http("GET", f"{dev}/ready")[0] == 200,
                          "direct service restart ready", 15)
                 wait_for(dev_synced, "the app to resync after direct restart", 30)
@@ -893,6 +1049,41 @@ def main() -> int:
                 )
         except Exception as e:  # noqa: BLE001
             results["dev-keyless"] = f"FAIL {e}"
+
+        # Both explicit direct startup and empty-store automatic startup
+        # persist the same durable marker. Verify the signed cloud route and
+        # downgrade refusal across either restart path.
+        if row is not None:
+            stop(service)
+            legacy_probe = spawn(
+                [str(service_bin), "start", "--legacy-worker"],
+                "start-legacy-probe",
+                env,
+            )
+            deadline = time.monotonic() + 10
+            while legacy_probe.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if legacy_probe.poll() is None:
+                stop(legacy_probe)
+            legacy_log = (tmp / "start-legacy-probe.log").read_text(errors="replace")
+            refused = (legacy_probe.returncode is not None and legacy_probe.returncode != 0
+                       and "this SQLite store is direct-owned" in legacy_log)
+            results["start-legacy-downgrade"] = (
+                "PASS" if refused else
+                f"FAIL exit={legacy_probe.returncode} log={legacy_log[-500:]}"
+            )
+
+            service = spawn([str(service_bin), "start"], "start-service-restart", env)
+            wait_for(lambda: http("GET", f"{svc}/ready")[0] == 200,
+                     "direct start restart ready", 15)
+            restarted_marker = db.execute(
+                "SELECT store_id FROM native_direct_store WHERE singleton = 1").fetchone()
+            if restarted_marker != row:
+                raise RuntimeError("start restart changed the durable direct store identity")
+            verify_start_auth("start-auth-after-restart")
+            results["start-direct-restart"] = (
+                "PASS marker-driven automatic restart"
+            )
 
         db.close()
         print()

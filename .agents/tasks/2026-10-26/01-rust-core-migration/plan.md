@@ -75,6 +75,31 @@ Detail and current status are in the [roadmap](references/full-rust-backend-road
   mutation, including pause resume, a would-be successor and replay. Preserve
   the Go-shared scripts for the legacy worker.
 
+## Direct worker start rollout and rollback
+
+`inngest dev` and `inngest start` now select the worker mode automatically.
+An empty migrated store starts direct and writes the durable marker in the same
+immediate SQLite transaction that acquires the service lease. A marked store
+restarts direct. An unmarked store with any existing application or workflow
+rows, including a fully drained Go-only store, remains legacy until an operator
+explicitly requests `--direct-worker`. Active legacy leases and unfinished
+legacy work also keep automatic startup on legacy. Marker/owner inconsistencies
+fail closed. The transactional classification and operator-facing inspector are
+documented in [Rust worker mode](../../../../docs/RUST_WORKER_MODE.md).
+
+Both mode flags remain available for explicit operation: `--legacy-worker`
+selects the compatibility dispatcher for an unmarked store, and
+`--direct-worker` requests a validated one-way transition. The flags cannot be
+combined. A direct marker is durable; downgrading after direct writes requires
+stopping service processes and restoring the matching pre-transition SQLite and
+Valkey backups as a pair.
+
+The no-flag default is verified by a clean isolated release binary against the
+default Go and TypeScript SDK suites. The exact binary fingerprint and dirty
+source archive status are recorded in [status](status.md); the test-only retry
+seam is limited to scaling the default backoff table in service harnesses and
+defaults to Go timing in production.
+
 ## References
 
 - [Roadmap](references/full-rust-backend-roadmap.md) — milestones, scope, status, known debts.
