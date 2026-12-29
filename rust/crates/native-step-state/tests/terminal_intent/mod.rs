@@ -2,6 +2,97 @@
 //! Valkey. Codec projections stay with terminal_codec; no positive receipt fixture.
 use super::*;
 use native_step_state::terminal::*;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct CompactTerminalPayloadV2Test {
+    v: u32,
+    source: SourceFacts,
+    metadata_identifier: String,
+    status: TerminalStatus,
+    completed_step_count: u32,
+    finished_at_ms: i64,
+    finished_at: String,
+    output: TerminalOutputV1,
+    error_json: Option<String>,
+    finish_output: String,
+    compact_projection: CompactProjectionV2,
+    #[serde(skip_serializing_if = "is_zero_i64_test")]
+    attempt: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_result: Option<TerminalHistoryResultV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_encoding: Option<TerminalErrorEncodingV1>,
+}
+
+fn is_zero_i64_test(value: &i64) -> bool {
+    *value == 0
+}
+
+fn terminal_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn compact_v2_bytes(payload: &TerminalPayload) -> (Vec<u8>, String) {
+    let old = payload.payload();
+    let source = ScheduleSourceV1::from_bytes(old.source.source_payload.as_bytes()).unwrap();
+    let input =
+        ProjectionEventV1::from_json(&serde_json::to_string(&source.event).unwrap()).unwrap();
+    let lifecycle = old
+        .generated_events
+        .iter()
+        .map(|event| {
+            let delivery: Value = serde_json::from_str(&event.delivery_event_json).unwrap();
+            let kind = match delivery["name"].as_str().unwrap() {
+                "inngest/function.finished" => CompactLifecycleKindV2::Finished,
+                "inngest/function.failed" => CompactLifecycleKindV2::Failed,
+                "inngest/function.cancelled" => CompactLifecycleKindV2::Cancelled,
+                name => panic!("unexpected lifecycle event {name}"),
+            };
+            CompactGeneratedRefV2 {
+                input_index: 0,
+                kind,
+                external_id: event.external_id.clone(),
+                internal_id: event.internal_id.clone(),
+            }
+        })
+        .collect();
+    let compact_projection = CompactProjectionV2::new(
+        old.status,
+        old.finished_at_ms,
+        source.function.slug.clone(),
+        source.identity.run_id.clone(),
+        vec![input],
+        old.output.clone(),
+        old.error_json.clone(),
+        lifecycle,
+        vec![],
+    )
+    .unwrap();
+    let wire = CompactTerminalPayloadV2Test {
+        v: 2,
+        source: old.source.clone(),
+        metadata_identifier: old.metadata_identifier.clone(),
+        status: old.status,
+        completed_step_count: old.completed_step_count,
+        finished_at_ms: old.finished_at_ms,
+        finished_at: old.finished_at.clone(),
+        output: old.output.clone(),
+        error_json: old.error_json.clone(),
+        finish_output: old.finish_output.clone(),
+        compact_projection,
+        attempt: old.attempt,
+        group_id: old.group_id.clone(),
+        history_result: old.history_result.clone(),
+        error_encoding: old.error_encoding,
+    };
+    let bytes = serde_json::to_vec(&wire).unwrap();
+    let digest = terminal_digest(&bytes);
+    (bytes, digest)
+}
+
 fn payload(
     request: &PreparedQueueOperation,
     w: &PreparedScheduleV1,

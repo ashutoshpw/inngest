@@ -3,7 +3,7 @@ use super::super::continuation::{clone_go_state, go_lua, go_save, go_snapshot};
 use super::*;
 use native_step_state::continuation::OrdinaryStepRun;
 use native_step_state::finalizing::*;
-fn binding(t1: &PreparedQueueOperation, p: &TerminalPayload) -> TerminalReceiptBinding {
+fn binding(t1: &PreparedQueueOperation, p: &TerminalPayloadView) -> TerminalReceiptBinding {
     let s = &t1.stored().envelope().source;
     TerminalReceiptBinding::from_data(TerminalReceiptBindingV1 {
         v: 1,
@@ -12,7 +12,7 @@ fn binding(t1: &PreparedQueueOperation, p: &TerminalPayload) -> TerminalReceiptB
         source_sha256: s.source_sha256.clone(),
         schedule_sha256: s.schedule_sha256.clone(),
         terminal_sha256: p.digest().into(),
-        finished_at_ms: p.payload().finished_at_ms,
+        finished_at_ms: p.finished_at_ms(),
         receipt_rowid: 17,
         evidence_sha256: format!(
             "{:x}",
@@ -20,6 +20,160 @@ fn binding(t1: &PreparedQueueOperation, p: &TerminalPayload) -> TerminalReceiptB
         ),
     })
     .unwrap()
+}
+
+#[tokio::test]
+async fn t3_v2_finalizing_recovery_replays_exact_bytes_and_cleans_once() {
+    let store = Store::new();
+    let config = store.config.clone();
+    let mut q = QueueClient::connect(&config).await.unwrap();
+    let (witness, start, owner) = setup(&store, &mut q).await;
+    let v1 = payload(&start, &witness, TerminalOutputV1::Text("done".into()));
+    let terminal = q.prepare_terminal(&owner, &v1).await.unwrap();
+    let terminal_outcome = q.apply(&terminal, &mut store.policy()).await;
+    assert!(matches!(terminal_outcome, QueueOutcome::Applied(_)));
+    let initial_owner = terminal.finalizing_owner(&terminal_outcome).unwrap();
+
+    let (v2_bytes, v2_digest) = compact_v2_bytes(&v1);
+    let v2_binding = TerminalBinding::from_data(
+        v1.payload().source.clone(),
+        v1.payload().metadata_identifier.clone(),
+    )
+    .unwrap();
+    let v2_view = TerminalPayloadView::from_bytes(&v2_bytes, &v2_digest, &v2_binding).unwrap();
+    assert_eq!(v2_view.version(), 2);
+    assert_eq!(
+        v2_view.generated_count(),
+        v1.payload().generated_events.len()
+    );
+    let v2_text = String::from_utf8(v2_bytes.clone()).unwrap();
+    let fin_at = v1.payload().finished_at_ms.to_string();
+    let set_terminal = |connection: &mut redis::Connection, raw: &str, digest: &str| {
+        let _: usize = connection.hset(key("native"), "term", raw).unwrap();
+        let _: usize = connection.hset(key("native"), "term_sha", digest).unwrap();
+        let _: usize = connection.hset(key("native"), "fin_at", &fin_at).unwrap();
+    };
+    let set_receipt_terminal = |connection: &mut redis::Connection, digest: &str, sha1: &str| {
+        let receipt_key = format!("op:{}", terminal.id());
+        let receipt: String = connection.hget(key("native"), &receipt_key).unwrap();
+        let mut receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        receipt["result"]["terminal"]["sha256"] = serde_json::json!(digest);
+        receipt["result"]["terminal"]["sha1"] = serde_json::json!(sha1);
+        let _: usize = connection
+            .hset(
+                key("native"),
+                receipt_key,
+                serde_json::to_string(&receipt).unwrap(),
+            )
+            .unwrap();
+    };
+    let install_terminal = |connection: &mut redis::Connection, raw: &str, digest: &str| {
+        set_terminal(connection, raw, digest);
+        let sha1 = sha1_smol::Sha1::from(raw.as_bytes()).digest().to_string();
+        set_receipt_terminal(connection, digest, &sha1);
+    };
+    {
+        let mut admin = store.connection();
+        // Model the durable bytes and matching historical receipt a V2 writer
+        // would have produced atomically. Live terminal writers remain V1-only.
+        install_terminal(&mut admin, &v2_text, &v2_digest);
+    }
+
+    let wait = (initial_owner.state().exp - q.server_time_ms().await.unwrap() + 10).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+
+    // The digest and both version layers are checked before a finalizing
+    // candidate crosses the read boundary.
+    {
+        let mut admin = store.connection();
+        let wrong_digest = "0".repeat(64);
+        assert!(TerminalPayloadView::from_bytes(&v2_bytes, &wrong_digest, &v2_binding).is_err());
+        set_terminal(&mut admin, &v2_text, &wrong_digest);
+        assert!(matches!(
+            q.scan_finalizing(ScanMode::Expired).await,
+            Err(ScheduleError::InvalidWitness)
+        ));
+
+        let mut wrong_outer = v2_bytes.clone();
+        assert!(wrong_outer.starts_with(b"{\"v\":2,"));
+        wrong_outer[5] = b'3';
+        let wrong_outer = String::from_utf8(wrong_outer).unwrap();
+        let digest = terminal_digest(wrong_outer.as_bytes());
+        assert!(
+            TerminalPayloadView::from_bytes(wrong_outer.as_bytes(), &digest, &v2_binding).is_err()
+        );
+        install_terminal(&mut admin, &wrong_outer, &digest);
+        assert!(matches!(
+            q.scan_finalizing(ScanMode::Expired).await,
+            Err(ScheduleError::InvalidWitness)
+        ));
+
+        let mut wrong_compact = v2_bytes.clone();
+        let marker = b"\"compact_projection\":{\"v\":2";
+        let marker_at = wrong_compact
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .unwrap();
+        wrong_compact[marker_at + marker.len() - 1] = b'3';
+        let wrong_compact = String::from_utf8(wrong_compact).unwrap();
+        let digest = terminal_digest(wrong_compact.as_bytes());
+        assert!(
+            TerminalPayloadView::from_bytes(wrong_compact.as_bytes(), &digest, &v2_binding)
+                .is_err()
+        );
+        install_terminal(&mut admin, &wrong_compact, &digest);
+        assert!(matches!(
+            q.scan_finalizing(ScanMode::Expired).await,
+            Err(ScheduleError::InvalidWitness)
+        ));
+
+        install_terminal(&mut admin, &v2_text, &v2_digest);
+    }
+
+    let candidate = q
+        .scan_finalizing(ScanMode::Expired)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(candidate.terminal().version(), 2);
+    assert_eq!(candidate.terminal().as_bytes(), v2_bytes);
+    assert_eq!(candidate.terminal().digest(), v2_digest);
+    let scavenge = q
+        .prepare_finalizing_scavenge(&validated(&store), candidate)
+        .await
+        .unwrap();
+    let scavenged = q.apply(&scavenge, &mut store.policy()).await;
+    assert!(
+        matches!(scavenged, QueueOutcome::Applied(_)),
+        "{scavenged:?}"
+    );
+    let candidate = q.scan_finalizing(ScanMode::Ready).await.unwrap().remove(0);
+    assert_eq!(candidate.terminal().as_bytes(), v2_bytes);
+    let claim = q
+        .prepare_finalizing_claim(&validated(&store), candidate)
+        .await
+        .unwrap();
+    let claimed = q.apply(&claim, &mut store.policy()).await;
+    assert!(matches!(claimed, QueueOutcome::Applied(_)), "{claimed:?}");
+    let finalizing_owner = claim.finalizing_owner(&claimed).unwrap();
+    assert_eq!(finalizing_owner.terminal().as_bytes(), v2_bytes);
+
+    let receipt_binding = binding(&terminal, finalizing_owner.terminal());
+    let cleanup = q
+        .prepare_cleanup(&finalizing_owner, &receipt_binding)
+        .await
+        .unwrap();
+    let cleanup_outcome = q.apply(&cleanup, &mut store.policy()).await;
+    assert!(matches!(cleanup_outcome, QueueOutcome::Applied(_)));
+    assert!(matches!(
+        q.apply(&cleanup, &mut store.policy()).await,
+        QueueOutcome::Already(_)
+    ));
+    let mut admin = store.connection();
+    let stored: String = admin.hget(key("native"), "term").unwrap();
+    let stored_digest: String = admin.hget(key("native"), "term_sha").unwrap();
+    assert_eq!(stored.as_bytes(), v2_bytes);
+    assert_eq!(stored_digest, v2_digest);
 }
 async fn pin(
     store: &Store,

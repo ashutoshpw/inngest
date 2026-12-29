@@ -4,7 +4,7 @@ use crate::{
     operation::{self, OperationError, SourceAuthority, SourceFacts},
     queue::{OperationResult, PreparedQueueOperation},
     schedule::PreparedScheduleV1,
-    terminal::{TerminalBinding, TerminalPayload},
+    terminal::{TerminalBinding, TerminalPayloadView},
     terminal_effect::TerminalResultV1,
 };
 use serde::{Deserialize, Serialize};
@@ -77,9 +77,9 @@ impl TerminalReceiptBinding {
     pub fn data(&self) -> &TerminalReceiptBindingV1 {
         &self.data
     }
-    pub(crate) fn matches(&self, source: &SourceFacts, term: &TerminalPayload) -> bool {
+    pub(crate) fn matches(&self, source: &SourceFacts, term: &TerminalPayloadView) -> bool {
         let d = &self.data;
-        term.payload().source == *source
+        term.source() == source
             && operation::run_bytes(&d.parent_run_id) == Some(source.run_id)
             && source.authority
                 == SourceAuthority::Schedule {
@@ -88,7 +88,7 @@ impl TerminalReceiptBinding {
             && d.source_sha256 == source.source_sha256
             && d.schedule_sha256 == source.schedule_sha256
             && d.terminal_sha256 == term.digest()
-            && d.finished_at_ms == term.payload().finished_at_ms
+            && d.finished_at_ms == term.finished_at_ms()
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -105,12 +105,12 @@ pub struct CleanupResultV1 {
     pub binding_sha256: String,
     pub binding_sha1: String,
 }
-pub(crate) fn terminal_result(p: &TerminalPayload) -> TerminalResultV1 {
+pub(crate) fn terminal_result(p: &TerminalPayloadView) -> TerminalResultV1 {
     TerminalResultV1 {
         v: 1,
         sha256: p.digest().into(),
         sha1: sha1_smol::Sha1::from(p.as_bytes()).digest().to_string(),
-        finished_at_ms: p.payload().finished_at_ms,
+        finished_at_ms: p.finished_at_ms(),
     }
 }
 pub(crate) fn captured_terminal(
@@ -118,7 +118,7 @@ pub(crate) fn captured_terminal(
     source: &SourceFacts,
     witness: &PreparedScheduleV1,
     expected: &TerminalResultV1,
-) -> Result<TerminalPayload, OperationError> {
+) -> Result<TerminalPayloadView, OperationError> {
     let invalid = || OperationError::InvalidCatalog;
     if snapshot.len() != 12 || (snapshot[0] != 4 && snapshot[0] != 5) {
         return Err(invalid());
@@ -142,7 +142,7 @@ pub(crate) fn captured_terminal(
         witness.metadata().get("id").ok_or_else(invalid)?.clone(),
     )
     .map_err(|_| invalid())?;
-    let p = TerminalPayload::from_bytes(
+    let p = TerminalPayloadView::from_bytes(
         fields[0].as_str().ok_or_else(invalid)?.as_bytes(),
         &expected.sha256,
         &binding,

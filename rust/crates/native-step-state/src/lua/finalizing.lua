@@ -40,7 +40,14 @@ finalizing_record_matches=function(w)
   local raw=bounded_hget(KEYS[1],'term',83886080)
   if not raw or redis.sha1hex(raw)~=t.sha1 or bounded_hget(KEYS[1],'term_sha',64)~=t.sha256 or bounded_hget(KEYS[1],'fin_at',16)~=decimal(t.finished_at_ms) then return false end
   local p=decode(raw,83886080)
-  return p and p.v==1 and p.metadata_identifier==w.metadata_id and p.finished_at_ms==t.finished_at_ms and same_source(p.source,w.source_facts)
+  if not p or (p.v~=1 and p.v~=2) or p.metadata_identifier~=w.metadata_id or p.finished_at_ms~=t.finished_at_ms or not same_source(p.source,w.source_facts) then return false end
+  if p.v==1 then return true end
+  -- V2 is read only here: terminal-intent writers still admit V1 exclusively.
+  -- Rust validates the compact projection's full canonical contents before a
+  -- candidate reaches this script. Lua binds its version and shared header to
+  -- the exact opaque bytes/digest being recovered.
+  local compact=p.compact_projection
+  return type(compact)=='table' and compact.v==2 and compact.status==p.status and compact.finished_at_ms==p.finished_at_ms and compact.parent_run_id==w.identity.runId
 end
 finalizing_snapshot=function(w)
   if not finalizing_record_matches(w) then return nil end

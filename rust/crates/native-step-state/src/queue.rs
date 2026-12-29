@@ -9,7 +9,7 @@ use crate::operation::{
     self, OperationError, OperationKind, SemanticFacts, SourceAuthority, SourceFacts,
     StorageEnvelopeV1, StoredOperation,
 };
-use crate::terminal::TerminalPayload;
+use crate::terminal::{TerminalBinding, TerminalPayloadView};
 use crate::terminal_effect::{TerminalMutationV1, TerminalResultV1};
 use crate::{RunIdentity, enqueue::ulid_time, schedule::*};
 use redis::FromRedisValue;
@@ -2082,7 +2082,7 @@ pub fn first_claim_envelope_bound(
 #[derive(Clone)]
 pub struct FinalizingCandidate {
     candidate: QueueCandidate,
-    terminal: TerminalPayload,
+    terminal: TerminalPayloadView,
 }
 impl FinalizingCandidate {
     pub fn state(&self) -> &OwnerState {
@@ -2094,7 +2094,7 @@ impl FinalizingCandidate {
     pub fn run_id(&self) -> &str {
         &self.candidate.identity.run_id
     }
-    pub fn terminal(&self) -> &TerminalPayload {
+    pub fn terminal(&self) -> &TerminalPayloadView {
         &self.terminal
     }
 }
@@ -2104,7 +2104,7 @@ impl FinalizingCandidate {
 pub struct FinalizingOwner {
     candidate: QueueCandidate,
     source: ValidatedSource,
-    terminal: TerminalPayload,
+    terminal: TerminalPayloadView,
 }
 impl FinalizingOwner {
     pub fn state(&self) -> &OwnerState {
@@ -2116,7 +2116,7 @@ impl FinalizingOwner {
     pub fn run_id(&self) -> &str {
         &self.candidate.identity.run_id
     }
-    pub fn terminal(&self) -> &TerminalPayload {
+    pub fn terminal(&self) -> &TerminalPayloadView {
         &self.terminal
     }
 }
@@ -2138,7 +2138,13 @@ impl PreparedQueueOperation {
         )
         .ok()?;
         let term = if let Some(m) = self.terminal_mutation() {
-            crate::terminal_effect::validate(m, &self.source.facts, &witness).ok()?
+            let payload = crate::terminal_effect::validate(m, &self.source.facts, &witness).ok()?;
+            let binding = TerminalBinding::from_data(
+                payload.payload().source.clone(),
+                payload.payload().metadata_identifier.clone(),
+            )
+            .ok()?;
+            TerminalPayloadView::from_bytes(payload.as_bytes(), payload.digest(), &binding).ok()?
         } else {
             let p = serde_json::from_str::<Vec<Value>>(&self.stored.envelope().prestate).ok()?;
             crate::finalizing::captured_terminal(
@@ -2179,19 +2185,28 @@ impl QueueClient {
             if fields.len() != 3 {
                 return Err(ScheduleError::InvalidWitness);
             }
-            let data: crate::terminal::TerminalPayloadV1 =
+            #[derive(Deserialize)]
+            struct TerminalHeader {
+                v: u32,
+                source: SourceFacts,
+                metadata_identifier: String,
+            }
+            let data: TerminalHeader =
                 serde_json::from_str(&fields[0]).map_err(|_| ScheduleError::InvalidWitness)?;
+            if !matches!(data.v, 1 | 2) {
+                return Err(ScheduleError::InvalidWitness);
+            }
             let binding = crate::terminal::TerminalBinding::from_data(
                 data.source.clone(),
                 data.metadata_identifier.clone(),
             )
             .map_err(|_| ScheduleError::InvalidWitness)?;
-            let term = TerminalPayload::from_bytes(fields[0].as_bytes(), &fields[1], &binding)
+            let term = TerminalPayloadView::from_bytes(fields[0].as_bytes(), &fields[1], &binding)
                 .map_err(|_| ScheduleError::InvalidWitness)?;
-            if term.payload().source.source_sha256 != c.source
-                || term.payload().source.schedule_sha256 != c.sched
-                || operation::run_bytes(&c.identity.run_id) != Some(term.payload().source.run_id)
-                || term.payload().finished_at_ms.to_string() != fields[2]
+            if term.source().source_sha256 != c.source
+                || term.source().schedule_sha256 != c.sched
+                || operation::run_bytes(&c.identity.run_id) != Some(term.source().run_id)
+                || term.finished_at_ms().to_string() != fields[2]
             {
                 return Err(ScheduleError::InvalidWitness);
             }
@@ -2209,7 +2224,7 @@ impl QueueClient {
         kind: OperationKind,
         cleanup: Option<&TerminalReceiptBinding>,
     ) -> Result<PreparedQueueOperation, PrepareError> {
-        if c.candidate.state.phase != "finalizing" || c.terminal.payload().source != source.facts {
+        if c.candidate.state.phase != "finalizing" || c.terminal.source() != &source.facts {
             return Err(PrepareError::Invalid);
         }
         let deadline = if kind.owner_bound() {
