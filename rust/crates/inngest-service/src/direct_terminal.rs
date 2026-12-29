@@ -13,14 +13,15 @@ use native_step_state::{
     run_state::{Identifier, RunStateKeys},
     schedule::PreparedScheduleV1,
     terminal::{
-        PinnedEventIdentityV1, TerminalBinding, TerminalInputV1, TerminalOutputV1, TerminalPayload,
-        TerminalStatus,
+        GeneratedEventV1, PinnedEventIdentityV1, TerminalBinding, TerminalInputV1,
+        TerminalOutputV1, TerminalPayload, TerminalStatus,
     },
 };
 use redis::{Script, aio::ConnectionLike};
 use sha2::Digest;
 use sqlx::{Connection, Row, SqlitePool};
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicU8, Ordering},
@@ -244,12 +245,43 @@ where
         self.project_trace_receipts_best_effort(&item.identifier.run_id)
             .await;
 
+        let run_state = native_step_state::run_state::RunStateStore::new_direct(
+            self.connection.clone(),
+            self.state_keys.clone(),
+        );
+        let defers = match tokio::time::timeout(
+            REDIS_DEADLINE,
+            run_state.load_defers(
+                &retained.source.identity().function_id,
+                &item.identifier.run_id,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(defers)) => defers,
+            Ok(Err(error)) => {
+                eprintln!(
+                    "inngest-service: run {}: could not load defers for finalization: {error}",
+                    item.identifier.run_id
+                );
+                BTreeMap::new()
+            }
+            Err(_) => {
+                eprintln!(
+                    "inngest-service: run {}: defer load timed out during finalization",
+                    item.identifier.run_id
+                );
+                BTreeMap::new()
+            }
+        };
+
         let proposed = build_terminal(
             &binding,
             &retained.source,
             end,
             self.identity.as_ref(),
             Some(item),
+            &defers,
         )?;
         let (terminal, replayed) = self
             .persist_receipt(info, item, &proposed, &binding)
@@ -381,6 +413,7 @@ where
             DirectTerminalEnd::Cancelled,
             self.identity.as_ref(),
             None,
+            &BTreeMap::new(),
         )?;
         let keys = DirectTerminalKeys::new(&self.queue_keys);
         let mut connection = self.connection.clone();
@@ -1153,6 +1186,7 @@ fn build_terminal(
     end: DirectTerminalEnd,
     identity: &dyn DirectTerminalIdentitySource,
     item: Option<&Item>,
+    defers: &BTreeMap<String, native_step_state::run_state::DeferredRun>,
 ) -> Result<TerminalPayload, DirectTerminalError> {
     let now = identity.now_ms().ok_or(DirectTerminalError::Invalid(
         "terminal clock is unavailable",
@@ -1237,8 +1271,242 @@ fn build_terminal(
         group_id,
         history_result,
     };
-    TerminalPayload::new(binding, input)
+    let first_deferred_index = if matches!(
+        event.name.as_str(),
+        "inngest/function.finished" | "inngest/function.failed"
+    ) {
+        0
+    } else if status == TerminalStatus::Completed {
+        1
+    } else {
+        2
+    };
+    let deferred_events = build_deferred_events(source, defers, now, first_deferred_index);
+    TerminalPayload::new_with_deferred_events(binding, input, deferred_events)
         .map_err(|_| DirectTerminalError::Invalid("terminal payload failed validation"))
+}
+
+fn build_deferred_events(
+    source: &native_step_state::schedule::ScheduleSource,
+    defers: &BTreeMap<String, native_step_state::run_state::DeferredRun>,
+    now_ms: i64,
+    first_generated_index: usize,
+) -> Vec<GeneratedEventV1> {
+    let mut generated = Vec::new();
+    for (hashed_id, defer) in defers {
+        if defer.schedule_status != native_step_state::run_state::DeferStatus::AfterRun {
+            continue;
+        }
+        let Some(mut data) = deferred_input(defer.input.as_deref()) else {
+            eprintln!(
+                "inngest-service: run {}: invalid deferred input for {}",
+                source.identity().run_id,
+                hashed_id
+            );
+            continue;
+        };
+        if defer.fn_slug.is_empty() || defer.fn_slug.len() > 1024 {
+            eprintln!(
+                "inngest-service: run {}: invalid deferred function slug for {}",
+                source.identity().run_id,
+                hashed_id
+            );
+            continue;
+        }
+        let sessions = match resolve_deferred_sessions(defer.meta.as_deref()) {
+            Ok(sessions) => sessions,
+            Err(reason) => {
+                eprintln!(
+                    "inngest-service: run {}: invalid deferred metadata for {}: {}",
+                    source.identity().run_id,
+                    hashed_id,
+                    reason
+                );
+                continue;
+            }
+        };
+        let event_id = match crate::run_trace::defer_event_id(&source.identity().run_id, hashed_id)
+        {
+            Ok(event_id) => event_id,
+            Err(error) => {
+                eprintln!(
+                    "inngest-service: run {}: invalid deferred event identity for {}: {}",
+                    source.identity().run_id,
+                    hashed_id,
+                    error
+                );
+                continue;
+            }
+        };
+        let internal_id =
+            match crate::run_trace::defer_internal_event_id(&source.identity().run_id, hashed_id) {
+                Ok(internal_id) => internal_id,
+                Err(error) => {
+                    eprintln!(
+                        "inngest-service: run {}: invalid deferred internal identity for {}: {}",
+                        source.identity().run_id,
+                        hashed_id,
+                        error
+                    );
+                    continue;
+                }
+            };
+        let span_id = crate::run_trace::defer_span_id(&source.identity().run_id, hashed_id);
+        let trace_id = crate::run_trace::trace_id(&source.identity().run_id);
+        let root_span_id = crate::run_trace::root_span_id(&source.identity().run_id);
+        data.insert(
+            "_inngest".to_owned(),
+            serde_json::json!({
+                "fn_slug": defer.fn_slug,
+                "parent_app_id": source.identity().app_id,
+                "parent_defer_span": {
+                    "tp": format!("00-{trace_id}-{span_id}-00"),
+                    "dsid": span_id,
+                    "dstp": format!("00-{trace_id}-{root_span_id}-00")
+                },
+                "parent_fn_id": source.identity().function_id,
+                "parent_fn_slug": source.function().slug,
+                "parent_run_id": source.identity().run_id
+            }),
+        );
+        let mut data = serde_json::Value::Object(data);
+        crate::intake::normalize_go_numbers(&mut data);
+        let Ok(sql_data_json) = native_step_state::go_json::go_json(&data) else {
+            continue;
+        };
+        let mut event = format!(
+            "{{\"id\":{},\"name\":\"inngest/deferred.schedule\",\"data\":{},\"ts\":{}",
+            serde_json::to_string(&event_id).expect("ULID is JSON-safe"),
+            sql_data_json,
+            now_ms,
+        );
+        let meta = sessions.map(|sessions| serde_json::json!({ "sessions": sessions }));
+        if let Some(meta) = meta
+            && let Ok(meta_json) = native_step_state::go_json::go_json(&meta)
+        {
+            event.push_str(&format!(",\"meta\":{meta_json}"));
+        }
+        event.push('}');
+        let publication_json = format!(
+            "{{\"internal_id\":{},\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{event}}}",
+            serde_json::to_string(&internal_id).expect("ULID is JSON-safe")
+        );
+        let generated_index = first_generated_index.saturating_add(generated.len());
+        let Ok(generated_index) = u8::try_from(generated_index) else {
+            eprintln!(
+                "inngest-service: run {}: too many generated defer events",
+                source.identity().run_id
+            );
+            break;
+        };
+        generated.push(GeneratedEventV1 {
+            generated_index,
+            external_id: event_id,
+            internal_id,
+            publication_json,
+            delivery_event_json: event,
+            sql_data_json,
+            sql_user_json: "null".into(),
+        });
+    }
+    generated
+}
+
+fn deferred_input(raw: Option<&[u8]>) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match raw {
+        None | Some(b"") => Some(serde_json::Map::new()),
+        Some(raw) => match serde_json::from_slice::<serde_json::Value>(raw).ok()? {
+            serde_json::Value::Null => Some(serde_json::Map::new()),
+            serde_json::Value::Object(data) => Some(data),
+            _ => None,
+        },
+    }
+}
+
+fn resolve_deferred_sessions(
+    raw: Option<&[u8]>,
+) -> Result<Option<serde_json::Value>, &'static str> {
+    let Some(raw) = raw.map(|bytes| bytes.trim_ascii()) else {
+        return Ok(None);
+    };
+    if raw.is_empty() || raw == b"null" {
+        return Ok(None);
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(raw).map_err(|_| "invalid JSON")?;
+    let metadata = metadata.as_object().ok_or("metadata is not an object")?;
+    let mut propagated = BTreeMap::<String, String>::new();
+    if let Some(layer) = metadata.get("propagated_sessions")
+        && !layer.is_null()
+    {
+        let layer = layer
+            .as_object()
+            .ok_or("propagated sessions are not an object")?;
+        for (key, value) in layer {
+            let value = match value {
+                serde_json::Value::String(value) => value.clone(),
+                serde_json::Value::Number(value) => value.to_string(),
+                _ => return Err("propagated session ID is not a string or number"),
+            };
+            propagated.insert(key.clone(), value);
+        }
+    }
+    let mut manual = BTreeMap::<String, String>::new();
+    let mut tombstones = Vec::new();
+    let mut clear_propagated = false;
+    if let Some(layer) = metadata.get("sessions") {
+        if layer.is_null() {
+            clear_propagated = true;
+        } else {
+            let layer = layer
+                .as_object()
+                .ok_or("manual sessions are not an object")?;
+            for (key, value) in layer {
+                match value {
+                    serde_json::Value::Null => tombstones.push(key.clone()),
+                    serde_json::Value::String(value) => {
+                        manual.insert(key.clone(), value.clone());
+                    }
+                    serde_json::Value::Number(value) => {
+                        manual.insert(key.clone(), value.to_string());
+                    }
+                    _ => return Err("manual session ID is not a string or number"),
+                }
+            }
+        }
+    }
+    if clear_propagated {
+        propagated.clear();
+    } else {
+        for key in tombstones {
+            propagated.remove(&key);
+        }
+    }
+    for (key, value) in propagated {
+        if manual.len() >= 5 || manual.contains_key(&key) {
+            continue;
+        }
+        manual.insert(key, value);
+        if manual.len() >= 5 {
+            break;
+        }
+    }
+    if manual.len() > 5
+        || manual.iter().any(|(key, value)| {
+            key.is_empty() || key.len() > 128 || value.is_empty() || value.len() > 512
+        })
+    {
+        return Err("resolved sessions exceed Go limits");
+    }
+    if manual.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::Value::Object(
+            manual
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::Value::String(value)))
+                .collect(),
+        )))
+    }
 }
 
 fn run_bytes(run_id: &str) -> Result<[u8; 16], DirectTerminalError> {
@@ -1271,6 +1539,35 @@ mod tests {
         schedule::{PreparedScheduleV1, ScheduleSource, prepare_source},
     };
     use serde_json::json;
+
+    #[test]
+    fn deferred_input_matches_go_null_to_empty_map_behavior() {
+        assert_eq!(deferred_input(Some(b"null")), Some(serde_json::Map::new()));
+        assert_eq!(deferred_input(Some(b"{}")), Some(serde_json::Map::new()));
+        assert!(deferred_input(Some(b"[]")).is_none());
+    }
+
+    #[test]
+    fn deferred_sessions_resolve_numeric_values_tombstones_and_null_layers() {
+        assert_eq!(
+            resolve_deferred_sessions(Some(
+                br#"{"propagated_sessions":{"keep":73,"replace":"old","remove":"old"},"sessions":{"replace":42,"remove":null}}"#,
+            ))
+            .unwrap(),
+            Some(json!({"keep":"73","replace":"42"}))
+        );
+        assert_eq!(
+            resolve_deferred_sessions(Some(br#"{"propagated_sessions":null}"#)).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_deferred_sessions(Some(
+                br#"{"propagated_sessions":{"keep":"1"},"sessions":null}"#
+            ))
+            .unwrap(),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn unstarted_cancel_installs_missing_fences_and_replays_after_receipt_write() {

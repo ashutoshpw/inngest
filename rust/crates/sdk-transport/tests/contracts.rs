@@ -42,6 +42,25 @@ fn initial(event_json: &[u8]) -> InitialRequest<'_> {
     }
 }
 
+#[test]
+fn first_request_can_carry_persisted_defer_abortability() {
+    let body = sdk_transport::sdk_request::initial_request_body_with_state_and_defers(
+        initial(br#"{"name":"fixture/empty","data":{}}"#),
+        &BTreeMap::new(),
+        &[],
+        0,
+        &BTreeMap::from([
+            ("after-run".to_owned(), true),
+            ("already-scheduled".to_owned(), false),
+        ]),
+    )
+    .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["version"], -1);
+    assert_eq!(body["defers"]["after-run"]["abortable"], true);
+    assert_eq!(body["defers"]["already-scheduled"]["abortable"], false);
+}
+
 fn budget() -> CallBudget {
     CallBudget::new(
         Instant::now() + Duration::from_secs(5),

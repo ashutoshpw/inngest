@@ -944,3 +944,37 @@ fn direct_decoder_admits_legacy_step_opcode_without_changing_legacy_profile() {
     );
     assert_eq!(ops[0].output(), br#"{"data":{"ok":true}}"#);
 }
+
+#[test]
+fn defer_lazy_ops_are_preserved_before_host_and_terminal_ops() {
+    let response_body = br#"[{"op":"DeferAdd","id":"defer-a","opts":{"fn_slug":"app-child","input":{"value":1}}},{"op":"RunComplete","data":{"done":true}},{"op":"DeferAbort","id":"abort-a","opts":{"target_hashed_id":"defer-a","fn_slug":"app-child"}}]"#;
+    let decoded = decode_direct(response(206, response_body)).unwrap();
+    assert_eq!(decoded.lazy_ops.len(), 2);
+    assert_eq!(decoded.lazy_ops[0].op, "DeferAdd");
+    assert_eq!(decoded.lazy_ops[0].id, "defer-a");
+    assert_eq!(decoded.lazy_ops[1].op, "DeferAbort");
+    assert_eq!(decoded.lazy_ops[1].id, "abort-a");
+    assert!(matches!(
+        decoded.disposition,
+        SdkDisposition::RunComplete(_)
+    ));
+    assert_eq!(
+        decode(response(206, response_body)).unwrap_err().error,
+        SdkResponseError::UnsupportedOpcode("DeferAdd".into())
+    );
+
+    let only_lazy =
+        br#"[{"op":"DeferAdd","id":"defer-a","opts":{"fn_slug":"app-child","input":{}}}]"#;
+    let decoded = decode_direct(response(206, only_lazy)).unwrap();
+    assert_eq!(decoded.lazy_ops.len(), 1);
+    assert!(matches!(decoded.disposition, SdkDisposition::Parallel(ops) if ops.is_empty()));
+
+    let mixed = br#"[{"op":"DeferAdd","id":"defer-a","opts":{"fn_slug":"app-child","input":{}}},{"op":"StepPlanned","id":"step-a"},{"op":"DeferAbort","id":"abort-a","opts":{"target_hashed_id":"defer-a"}}]"#;
+    let decoded = decode_direct(response(206, mixed)).unwrap();
+    assert_eq!(decoded.lazy_ops.len(), 2);
+    let SdkDisposition::Parallel(ops) = decoded.disposition else {
+        panic!("expected host operations to remain in the parallel disposition");
+    };
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].op, "StepPlanned");
+}

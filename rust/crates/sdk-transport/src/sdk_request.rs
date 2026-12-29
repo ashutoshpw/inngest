@@ -110,6 +110,26 @@ pub fn initial_request_body_with_state(
     stack: &[String],
     state_size: usize,
 ) -> Result<Vec<u8>, &'static str> {
+    initial_request_body_with_state_and_defers(
+        input,
+        steps_json,
+        stack,
+        state_size,
+        &BTreeMap::new(),
+    )
+}
+
+/// Marshal the first request with prepopulated state and registered defers.
+/// Direct starts normally have no defer state, but a replay-style first
+/// request can carry defers that were persisted before its queue item was
+/// handed out.
+pub fn initial_request_body_with_state_and_defers(
+    input: InitialRequest<'_>,
+    steps_json: &BTreeMap<String, Vec<u8>>,
+    stack: &[String],
+    state_size: usize,
+    defers: &BTreeMap<String, bool>,
+) -> Result<Vec<u8>, &'static str> {
     let events_json: Vec<Vec<u8>> = std::iter::once(input.event_json.to_vec())
         .chain(input.later_events_json.iter().cloned())
         .collect();
@@ -132,7 +152,7 @@ pub fn initial_request_body_with_state(
         request_version: START_REQUEST_VERSION,
         disable_immediate_execution: false,
         state_size,
-        defers: &BTreeMap::new(),
+        defers,
     })
 }
 

@@ -3,8 +3,8 @@
 //! `new`, `saveResponse`, `savePending`, `updateMetadata` and `setStatus` are
 //! the Go scripts themselves (copied by build.rs).
 //!
-//! Not ported here: defers, `Migrate`, `LookupIdempotency`, pause deletion and
-//! state metrics.
+//! Not ported here: `Migrate`, `LookupIdempotency`, pause deletion and state
+//! metrics.
 
 use crate::go_json::go_json;
 use redis::{Script, aio::ConnectionLike};
@@ -20,6 +20,12 @@ pub const STATE_DEFAULT_KEY: &str = "estate";
 const IDEMPOTENCY_SECONDS: u64 = 24 * 60 * 60;
 /// Go `consts.FunctionIdempotencyTombstone`.
 const TOMBSTONE: char = '-';
+/// Go `consts.MaxDefersPerRun`.
+pub const MAX_DEFERS_PER_RUN: usize = 20;
+/// Go `consts.MaxDeferInputSize`.
+pub const MAX_DEFER_INPUT_SIZE: usize = 4 * 1024 * 1024;
+/// Go `consts.MaxDeferInputAggregateSize`.
+pub const MAX_DEFER_INPUT_AGGREGATE_SIZE: usize = 4 * 1024 * 1024;
 /// Go `consts.RequestVersionUnknown`.
 pub const REQUEST_VERSION_UNKNOWN: i64 = -1;
 /// Go `redis_state.currentVersion`.
@@ -42,6 +48,12 @@ go_script!(DIRECT_SAVE_PENDING, "directSavePending.lua");
 go_script!(UPDATE_METADATA, "updateMetadata.lua");
 go_script!(DIRECT_UPDATE_METADATA, "directUpdateMetadata.lua");
 go_script!(SET_STATUS, "setStatus.lua");
+go_script!(SAVE_DEFER, "saveDefer.lua");
+go_script!(SAVE_REJECTED_DEFER, "saveRejectedDefer.lua");
+go_script!(SET_DEFER_STATUS, "setDeferStatus.lua");
+go_script!(DIRECT_SAVE_DEFER, "directSaveDefer.lua");
+go_script!(DIRECT_SAVE_REJECTED_DEFER, "directSaveRejectedDefer.lua");
+go_script!(DIRECT_SET_DEFER_STATUS, "directSetDeferStatus.lua");
 go_script!(DIRECT_SET_STATUS, "directSetStatus.lua");
 /// Go `releaseFinalizationClaimLua`, which is a constant in `v2_adapter.go`.
 static RELEASE_FINALIZATION: LazyLock<Script> = LazyLock::new(|| {
@@ -325,6 +337,80 @@ pub struct RunState {
     pub metadata: RunMetadata,
     pub events: Vec<String>,
     pub steps: BTreeMap<String, Vec<u8>>,
+}
+
+/// Go `enums.DeferStatus`, kept numeric to match the Lua/CJSON wire format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum DeferStatus {
+    Scheduled = 1,
+    AfterRun = 2,
+    Aborted = 3,
+    Rejected = 4,
+}
+impl TryFrom<i64> for DeferStatus {
+    type Error = RunStateError;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Scheduled),
+            2 => Ok(Self::AfterRun),
+            3 => Ok(Self::Aborted),
+            4 => Ok(Self::Rejected),
+            other => Err(RunStateError::Invalid(format!(
+                "unknown deferred schedule status {other}"
+            ))),
+        }
+    }
+}
+impl DeferStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "scheduled",
+            Self::AfterRun => "after_run",
+            Self::Aborted => "aborted",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Complete persisted defer record. Input and control metadata remain raw JSON
+/// bytes because Lua must never decode user-controlled JSON through CJSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredRun {
+    pub fn_slug: String,
+    pub hashed_id: String,
+    pub schedule_status: DeferStatus,
+    pub input: Option<Vec<u8>>,
+    pub meta: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedDefer {
+    Written,
+    Existing,
+    CountLimit,
+    AggregateRejected,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StoredDeferMeta {
+    #[serde(default)]
+    fn_slug: String,
+    #[serde(rename = "HashedID", default)]
+    hashed_id: String,
+    schedule_status: i64,
+}
+
+#[derive(Serialize)]
+struct SaveDeferMeta<'a> {
+    #[serde(rename = "FnSlug")]
+    fn_slug: &'a str,
+    #[serde(rename = "HashedID")]
+    hashed_id: &'a str,
+    #[serde(rename = "ScheduleStatus")]
+    schedule_status: i64,
 }
 
 #[derive(Debug)]
@@ -763,6 +849,234 @@ where
             events,
             steps,
         })
+    }
+
+    /// Reads the compact defer map sent in every Go SDK request. A value is
+    /// `true` only for `AfterRun`; scheduled, aborted, and rejected entries
+    /// remain visible to the SDK but cannot be aborted.
+    pub async fn load_defer_entries(
+        &self,
+        function: &str,
+        run: &str,
+    ) -> Result<BTreeMap<String, bool>, RunStateError> {
+        let metadata = self.load_defer_meta(function, run).await?;
+        Ok(metadata
+            .into_iter()
+            .map(|(hashed_id, meta)| (hashed_id, meta.schedule_status == DeferStatus::AfterRun))
+            .collect())
+    }
+
+    /// Loads all persisted defers, including the user input and opaque control
+    /// metadata. As in Go, metadata is read first and the other hashes are only
+    /// fetched when at least one defer exists.
+    pub async fn load_defers(
+        &self,
+        function: &str,
+        run: &str,
+    ) -> Result<BTreeMap<String, DeferredRun>, RunStateError> {
+        let mut defers = self.load_defer_meta(function, run).await?;
+        if defers.is_empty() {
+            return Ok(defers);
+        }
+
+        let inputs = self.hash(self.keys.defers_input(function, run)).await?;
+        let controls = self
+            .hash(self.keys.defers_control_meta(function, run))
+            .await?;
+        for (hashed_id, defer) in &mut defers {
+            defer.input = inputs.get(hashed_id).cloned().filter(|raw| !raw.is_empty());
+            defer.meta = controls
+                .get(hashed_id)
+                .cloned()
+                .filter(|raw| !raw.is_empty());
+        }
+        Ok(defers)
+    }
+
+    async fn load_defer_meta(
+        &self,
+        function: &str,
+        run: &str,
+    ) -> Result<BTreeMap<String, DeferredRun>, RunStateError> {
+        let raw = self.hash(self.keys.defers_meta(function, run)).await?;
+        let mut ids: Vec<_> = raw.keys().cloned().collect();
+        ids.sort();
+        // Go defensively truncates corrupt maps after sorting, since every
+        // normal writer enforces this cap atomically.
+        ids.truncate(MAX_DEFERS_PER_RUN);
+        let mut defers = BTreeMap::new();
+        for hashed_id in ids {
+            let metadata: StoredDeferMeta = serde_json::from_slice(&raw[&hashed_id])
+                .map_err(invalid("stored defer metadata"))?;
+            if !metadata.hashed_id.is_empty() && metadata.hashed_id != hashed_id {
+                return Err(RunStateError::Invalid(
+                    "stored defer hash field does not match metadata".into(),
+                ));
+            }
+            defers.insert(
+                hashed_id.clone(),
+                DeferredRun {
+                    fn_slug: metadata.fn_slug,
+                    hashed_id,
+                    schedule_status: DeferStatus::try_from(metadata.schedule_status)?,
+                    input: None,
+                    meta: None,
+                },
+            );
+        }
+        Ok(defers)
+    }
+
+    /// Go `SaveDefer`: insert-only, with an atomic per-run count and aggregate
+    /// input budget. Inputs/control metadata are kept as raw JSON bytes and
+    /// never decoded by Lua.
+    pub async fn save_defer(
+        &self,
+        function: &str,
+        run: &str,
+        hashed_id: &str,
+        fn_slug: &str,
+        status: DeferStatus,
+        input: Option<&[u8]>,
+        meta: Option<&[u8]>,
+    ) -> Result<SavedDefer, RunStateError> {
+        if hashed_id.is_empty() {
+            return Err(RunStateError::Invalid("defer hashed ID is empty".into()));
+        }
+        if !matches!(status, DeferStatus::AfterRun | DeferStatus::Rejected) {
+            return Err(RunStateError::Invalid(
+                "new defer status must be AfterRun or Rejected".into(),
+            ));
+        }
+        let input = input.unwrap_or_default();
+        let meta = meta.unwrap_or_default();
+        if input.len() > MAX_DEFER_INPUT_SIZE {
+            return Err(RunStateError::Invalid("defer input exceeds limit".into()));
+        }
+        let payload = serde_json::to_vec(&SaveDeferMeta {
+            fn_slug,
+            hashed_id,
+            schedule_status: status as i64,
+        })
+        .map_err(invalid("defer metadata"))?;
+        let mut connection = self.connection.clone();
+        let script = if self.direct_fence {
+            &*DIRECT_SAVE_DEFER
+        } else {
+            &*SAVE_DEFER
+        };
+        let mut invocation = script.prepare_invoke();
+        invocation
+            .key(self.keys.defers_meta(function, run))
+            .key(self.keys.defers_input(function, run))
+            .key(self.keys.metadata(run))
+            .key(self.keys.defers_control_meta(function, run));
+        if self.direct_fence {
+            invocation.key(self.keys.run_fence(run));
+        }
+        let result: i64 = invocation
+            .arg(hashed_id)
+            .arg(payload)
+            .arg(input)
+            .arg(MAX_DEFERS_PER_RUN)
+            .arg(MAX_DEFER_INPUT_AGGREGATE_SIZE)
+            .arg(meta)
+            .invoke_async(&mut connection)
+            .await?;
+        match result {
+            1 => Ok(SavedDefer::Written),
+            0 => Ok(SavedDefer::Existing),
+            -1 => Ok(SavedDefer::CountLimit),
+            -2 => Ok(SavedDefer::AggregateRejected),
+            -3 if self.direct_fence => Err(RunStateError::Fenced),
+            other => Err(RunStateError::Invalid(format!(
+                "unknown response saving defer: {other}"
+            ))),
+        }
+    }
+
+    /// Go `SaveRejectedDefer`: persist a terminal sentinel when validation
+    /// fails but the count cap still permits a field for this hashed ID.
+    pub async fn save_rejected_defer(
+        &self,
+        function: &str,
+        run: &str,
+        hashed_id: &str,
+        fn_slug: &str,
+    ) -> Result<SavedDefer, RunStateError> {
+        if hashed_id.is_empty() {
+            return Err(RunStateError::Invalid("defer hashed ID is empty".into()));
+        }
+        let payload = serde_json::to_vec(&SaveDeferMeta {
+            fn_slug,
+            hashed_id,
+            schedule_status: DeferStatus::Rejected as i64,
+        })
+        .map_err(invalid("rejected defer metadata"))?;
+        let mut connection = self.connection.clone();
+        let script = if self.direct_fence {
+            &*DIRECT_SAVE_REJECTED_DEFER
+        } else {
+            &*SAVE_REJECTED_DEFER
+        };
+        let mut invocation = script.prepare_invoke();
+        invocation.key(self.keys.defers_meta(function, run));
+        if self.direct_fence {
+            invocation.key(self.keys.run_fence(run));
+        }
+        let result: i64 = invocation
+            .arg(hashed_id)
+            .arg(payload)
+            .arg(MAX_DEFERS_PER_RUN)
+            .invoke_async(&mut connection)
+            .await?;
+        match result {
+            1 => Ok(SavedDefer::Written),
+            0 => Ok(SavedDefer::Existing),
+            -1 => Ok(SavedDefer::CountLimit),
+            -3 if self.direct_fence => Err(RunStateError::Fenced),
+            other => Err(RunStateError::Invalid(format!(
+                "unknown response saving rejected defer: {other}"
+            ))),
+        }
+    }
+
+    /// Go `SetDeferStatus(Aborted)`. The terminal marker stays in the meta
+    /// hash, the input is removed, and its size is released atomically.
+    pub async fn abort_defer(
+        &self,
+        function: &str,
+        run: &str,
+        hashed_id: &str,
+    ) -> Result<bool, RunStateError> {
+        let mut connection = self.connection.clone();
+        let script = if self.direct_fence {
+            &*DIRECT_SET_DEFER_STATUS
+        } else {
+            &*SET_DEFER_STATUS
+        };
+        let mut invocation = script.prepare_invoke();
+        invocation
+            .key(self.keys.defers_meta(function, run))
+            .key(self.keys.defers_input(function, run))
+            .key(self.keys.metadata(run));
+        if self.direct_fence {
+            invocation.key(self.keys.run_fence(run));
+        }
+        let result: i64 = invocation
+            .arg(hashed_id)
+            .arg(DeferStatus::Aborted as i64)
+            .arg(DeferStatus::Aborted as i64)
+            .invoke_async(&mut connection)
+            .await?;
+        match result {
+            1 => Ok(true),
+            0 => Ok(false),
+            -3 if self.direct_fence => Err(RunStateError::Fenced),
+            other => Err(RunStateError::Invalid(format!(
+                "unknown response aborting defer: {other}"
+            ))),
+        }
     }
 
     pub async fn exists(&self, run: &str) -> Result<bool, RunStateError> {

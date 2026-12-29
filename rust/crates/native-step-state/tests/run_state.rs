@@ -2,8 +2,9 @@
 //! recorded from Go's `redis_state` store (`MustRunServiceV2`, AlwaysShardOnRun)
 //! running the same operations against Valkey 8.0.11.
 use native_step_state::run_state::{
-    CreateState, Created, CustomConcurrency, Identifier, MemoizedStep, MetadataUpdate,
-    RunStateError, RunStateKeys, RunStateStore, SavedStep, Semaphore,
+    CreateState, Created, CustomConcurrency, DeferStatus, Identifier,
+    MAX_DEFER_INPUT_AGGREGATE_SIZE, MemoizedStep, MetadataUpdate, RunStateError, RunStateKeys,
+    RunStateStore, SavedDefer, SavedStep, Semaphore,
 };
 use redis::aio::MultiplexedConnection;
 use serde_json::{Value, json};
@@ -244,6 +245,190 @@ async fn a_second_create_with_one_idempotency_key_returns_the_first_run() {
         panic!("expected state under the claimed run ID");
     };
     assert_eq!(state.metadata.identifier.run_id, RUN);
+}
+
+#[tokio::test]
+async fn defer_save_is_insert_only_abortable_and_releases_input_budget() {
+    let mut valkey = valkey().await;
+    let store = RunStateStore::new(valkey.connection.clone(), RunStateKeys::default());
+    assert!(matches!(
+        store.create(input()).await.unwrap(),
+        Created::New(_)
+    ));
+
+    let input = br#"{"large":9007199254740993,"ok":true}"#;
+    let meta = br#"{"session":"opaque"}"#;
+    assert_eq!(
+        store
+            .save_defer(
+                FUNCTION,
+                RUN,
+                "defer-hash",
+                "app-child",
+                DeferStatus::AfterRun,
+                Some(input),
+                Some(meta),
+            )
+            .await
+            .unwrap(),
+        SavedDefer::Written
+    );
+    assert_eq!(
+        store
+            .save_defer(
+                FUNCTION,
+                RUN,
+                "defer-hash",
+                "different-slug",
+                DeferStatus::AfterRun,
+                Some(br#"{"replacement":true}"#),
+                None,
+            )
+            .await
+            .unwrap(),
+        SavedDefer::Existing
+    );
+    assert_eq!(
+        store.load_defer_entries(FUNCTION, RUN).await.unwrap(),
+        BTreeMap::from([("defer-hash".into(), true)])
+    );
+    let loaded = store.load_defers(FUNCTION, RUN).await.unwrap();
+    assert_eq!(loaded["defer-hash"].fn_slug, "app-child");
+    assert_eq!(
+        loaded["defer-hash"].input.as_deref(),
+        Some(input.as_slice())
+    );
+    assert_eq!(loaded["defer-hash"].meta.as_deref(), Some(meta.as_slice()));
+
+    assert!(
+        store
+            .abort_defer(FUNCTION, RUN, "defer-hash")
+            .await
+            .unwrap()
+    );
+    assert!(!store.abort_defer(FUNCTION, RUN, "missing").await.unwrap());
+    let loaded = store.load_defers(FUNCTION, RUN).await.unwrap();
+    assert_eq!(loaded["defer-hash"].schedule_status, DeferStatus::Aborted);
+    assert_eq!(loaded["defer-hash"].input, None);
+    assert_eq!(loaded["defer-hash"].meta.as_deref(), Some(meta.as_slice()));
+    assert_eq!(
+        store
+            .save_defer(
+                FUNCTION,
+                RUN,
+                "defer-hash",
+                "app-child",
+                DeferStatus::AfterRun,
+                Some(input),
+                None,
+            )
+            .await
+            .unwrap(),
+        SavedDefer::Existing
+    );
+    assert_eq!(loaded["defer-hash"].schedule_status, DeferStatus::Aborted);
+
+    let remaining: i64 = redis::cmd("HGET")
+        .arg(store.keys().metadata(RUN))
+        .arg("defer_input_size")
+        .query_async(&mut valkey.connection)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn defer_aggregate_overflow_writes_rejected_sentinel() {
+    let valkey = valkey().await;
+    let store = RunStateStore::new(valkey.connection.clone(), RunStateKeys::default());
+    assert!(matches!(
+        store.create(input()).await.unwrap(),
+        Created::New(_)
+    ));
+
+    let target = MAX_DEFER_INPUT_AGGREGATE_SIZE - 4;
+    let prefix = br#"{"x":"""#;
+    let suffix = br#"""}"#;
+    let mut large = Vec::with_capacity(target);
+    large.extend_from_slice(prefix);
+    large.extend(std::iter::repeat_n(
+        b'x',
+        target - prefix.len() - suffix.len(),
+    ));
+    large.extend_from_slice(suffix);
+    assert_eq!(large.len(), target);
+    assert_eq!(
+        store
+            .save_defer(
+                FUNCTION,
+                RUN,
+                "large",
+                "app-large",
+                DeferStatus::AfterRun,
+                Some(&large),
+                None,
+            )
+            .await
+            .unwrap(),
+        SavedDefer::Written
+    );
+    assert_eq!(
+        store
+            .save_defer(
+                FUNCTION,
+                RUN,
+                "over-limit",
+                "app-overflow",
+                DeferStatus::AfterRun,
+                Some(br#"{"x":true}"#),
+                None,
+            )
+            .await
+            .unwrap(),
+        SavedDefer::AggregateRejected
+    );
+    let defers = store.load_defers(FUNCTION, RUN).await.unwrap();
+    assert_eq!(defers["over-limit"].schedule_status, DeferStatus::Rejected);
+    assert_eq!(defers["over-limit"].input, None);
+    assert_eq!(defers["large"].input.as_ref().map(Vec::len), Some(target));
+}
+
+#[tokio::test]
+async fn direct_defer_mutations_are_blocked_after_run_fence() {
+    let valkey = valkey().await;
+    let store = RunStateStore::new_direct(valkey.connection.clone(), RunStateKeys::default());
+    assert!(matches!(
+        store.create(input()).await.unwrap(),
+        Created::New(_)
+    ));
+    store
+        .mark_run_fenced(&identifier(), std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .save_defer(
+                FUNCTION,
+                RUN,
+                "defer-hash",
+                "app-child",
+                DeferStatus::AfterRun,
+                Some(br#"{}"#),
+                None,
+            )
+            .await,
+        Err(RunStateError::Fenced)
+    ));
+    assert!(matches!(
+        store
+            .save_rejected_defer(FUNCTION, RUN, "rejected", "app-child")
+            .await,
+        Err(RunStateError::Fenced)
+    ));
+    assert!(matches!(
+        store.abort_defer(FUNCTION, RUN, "defer-hash").await,
+        Err(RunStateError::Fenced)
+    ));
 }
 
 #[test]

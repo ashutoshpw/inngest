@@ -17,6 +17,9 @@ pub struct DecodedSdkResponse {
     /// header, NoRetry and original body. Never recompute RetryAt on replay.
     pub source: SdkHttpResponse,
     pub disposition: SdkDisposition,
+    /// Go lazy defers, retained in their relative wire order and separated
+    /// from host operations so they can be applied before RunComplete.
+    pub lazy_ops: Vec<GeneratorOpcode>,
 }
 
 #[derive(Debug)]
@@ -216,6 +219,7 @@ fn decode_inner(
     allow_direct_checkpoint_ops: bool,
 ) -> Result<DecodedSdkResponse, SdkResponseFailure> {
     let mut output = None;
+    let mut lazy_ops = Vec::new();
     let result = (|| {
         if response.body.len() > MAX_SDK_RESPONSE_BODY_SIZE {
             return Err(SdkResponseError::ProfileSizeLimit);
@@ -230,10 +234,35 @@ fn decode_inner(
             if !response.is_sdk {
                 return Err(SdkResponseError::NotSdk);
             }
-            if ops.len() > 1 || ops[0].op == "StepPlanned" {
-                return decode_parallel(ops, allow_direct_checkpoint_ops);
+            if ops.len() > MAX_PARALLEL_OPS {
+                return Err(SdkResponseError::ProfileSizeLimit);
             }
-            let op = ops.remove(0);
+            // The owned-SDK profile has no lazy-op handoff yet. Keep its old
+            // fail-closed behavior until that caller consumes `lazy_ops` too.
+            if !allow_direct_checkpoint_ops
+                && let Some(op) = ops
+                    .iter()
+                    .find(|op| matches!(op.op.as_str(), "DeferAdd" | "DeferAbort"))
+            {
+                return Err(SdkResponseError::UnsupportedOpcode(op.op.clone()));
+            }
+            let mut host_ops = Vec::with_capacity(ops.len());
+            for op in ops.drain(..) {
+                if matches!(op.op.as_str(), "DeferAdd" | "DeferAbort") {
+                    lazy_ops.push(op);
+                } else {
+                    host_ops.push(op);
+                }
+            }
+            if host_ops.is_empty() {
+                // A lazy-only response is admitted. The executor performs the
+                // same defensive discovery fallback as Go after saving it.
+                return Ok(SdkDisposition::Parallel(Vec::new()));
+            }
+            if host_ops.len() > 1 || host_ops[0].op == "StepPlanned" {
+                return decode_parallel(host_ops, allow_direct_checkpoint_ops);
+            }
+            let op = host_ops.remove(0);
             // TS SDK 4.x reports the function result as a RunComplete opcode in
             // a 206 body. Go executor.handleGeneratorFunctionFinished finalizes
             // the run with the opcode data as the function output.
@@ -317,6 +346,7 @@ fn decode_inner(
         Ok(disposition) => Ok(DecodedSdkResponse {
             source: response,
             disposition,
+            lazy_ops,
         }),
         Err(error) => Err(SdkResponseFailure {
             source: Box::new(response),

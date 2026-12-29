@@ -5,6 +5,7 @@
 //! root and executed SDK steps, then advances the root with the run terminal.
 
 use base64::Engine as _;
+use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use ulid::Ulid;
 
@@ -51,6 +52,48 @@ pub(crate) fn root_span_id(run_id: &str) -> String {
         .expect("retained run IDs are valid ULIDs")
         .to_bytes();
     deterministic_span_config(&bytes).1
+}
+
+/// Go `event.DeferEventID`: a stable ULID derived from parent run and defer ID.
+pub(crate) fn defer_event_id(
+    parent_run_id: &str,
+    hashed_defer_id: &str,
+) -> Result<String, sqlx::Error> {
+    let parent = Ulid::from_string(parent_run_id).map_err(|error| {
+        sqlx::Error::Protocol(format!("defer parent run ID is not a ULID: {error}"))
+    })?;
+    if hashed_defer_id.is_empty() || hashed_defer_id.len() > 1024 {
+        return Err(sqlx::Error::Protocol("defer hashed ID is invalid".into()));
+    }
+    let seed = format!("defer-event:{parent_run_id}:{hashed_defer_id}");
+    Ok(deterministic_ulid(parent.timestamp_ms(), seed.as_bytes()).to_string())
+}
+
+/// A separate deterministic internal identity keeps terminal replays
+/// idempotent while leaving the Go-compatible event ID unchanged.
+pub(crate) fn defer_internal_event_id(
+    parent_run_id: &str,
+    hashed_defer_id: &str,
+) -> Result<String, sqlx::Error> {
+    let parent = Ulid::from_string(parent_run_id).map_err(|error| {
+        sqlx::Error::Protocol(format!("defer parent run ID is not a ULID: {error}"))
+    })?;
+    if hashed_defer_id.is_empty() || hashed_defer_id.len() > 1024 {
+        return Err(sqlx::Error::Protocol("defer hashed ID is invalid".into()));
+    }
+    let seed = format!("defer-internal-event:{parent_run_id}:{hashed_defer_id}");
+    Ok(deterministic_ulid(parent.timestamp_ms(), seed.as_bytes()).to_string())
+}
+
+pub(crate) fn defer_span_id(parent_run_id: &str, hashed_defer_id: &str) -> String {
+    deterministic_span_config(format!("defer-span:{parent_run_id}:{hashed_defer_id}").as_bytes()).1
+}
+
+fn deterministic_ulid(timestamp_ms: u64, seed: &[u8]) -> Ulid {
+    let digest = Sha256::digest(seed);
+    let mut random = [0_u8; 16];
+    random[6..].copy_from_slice(&digest[..10]);
+    Ulid::from_parts(timestamp_ms, u128::from_be_bytes(random))
 }
 
 /// Encode a Go-compatible span identifier for the preview output reader.
@@ -155,12 +198,69 @@ pub(crate) async fn start_run_with_debug(
     queued_at_ms: i64,
     started_at_ms: i64,
 ) -> Result<(), sqlx::Error> {
+    start_run_with_deferred_parent(
+        db,
+        identity,
+        debug_session_id,
+        debug_run_id,
+        None,
+        queued_at_ms,
+        started_at_ms,
+    )
+    .await
+}
+
+/// Start the trace root from a validated retained schedule source. Deferred
+/// events carry their parent relationship in `_inngest`; keeping this path
+/// source-bound prevents unrelated event data from manufacturing linkage.
+pub(crate) async fn start_run_from_source(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+    source: &native_step_state::schedule::ScheduleSource,
+    queued_at_ms: i64,
+    started_at_ms: i64,
+) -> Result<(), sqlx::Error> {
+    source
+        .to_bytes()
+        .map_err(|_| deferred_trace_source_error())?;
+    let source_identity = source.identity();
+    if source_identity.run_id != identity.run_id
+        || source_identity.account_id != identity.account_id
+        || source_identity.env_id != identity.workspace_id
+        || source_identity.app_id != identity.app_id
+        || source_identity.function_id != identity.function_id
+    {
+        return Err(deferred_trace_source_error());
+    }
+    let deferred_parent = deferred_parent_from_source(source)?;
+    start_run_with_deferred_parent(
+        db,
+        identity,
+        source.debug_session_id(),
+        source.debug_run_id(),
+        deferred_parent,
+        queued_at_ms,
+        started_at_ms,
+    )
+    .await
+}
+
+async fn start_run_with_deferred_parent(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+    debug_session_id: Option<&str>,
+    debug_run_id: Option<&str>,
+    deferred_parent: Option<DeferredTraceParent>,
+    queued_at_ms: i64,
+    started_at_ms: i64,
+) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
     ensure_run_root_in(
         &mut tx,
         identity,
         debug_session_id,
         debug_run_id,
+        deferred_parent.as_ref(),
         queued_at_ms,
         started_at_ms,
     )
@@ -193,6 +293,64 @@ pub(crate) async fn start_run_with_debug(
     .execute(&mut *tx)
     .await?;
     tx.commit().await
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DeferredTraceParent {
+    run_ids: Vec<String>,
+    function_slug: String,
+}
+
+fn deferred_parent_from_source(
+    source: &native_step_state::schedule::ScheduleSource,
+) -> Result<Option<DeferredTraceParent>, sqlx::Error> {
+    // InternalSourceV2 is the only currently validated carrier for a generated
+    // defer event. Public V1 rejects `_inngest` metadata, and this single-event
+    // source has no batch field; batched deferred parents need a future source
+    // version with explicit per-event provenance.
+    let Some(internal) = source.internal() else {
+        return Ok(None);
+    };
+    let event = source.event().map_err(|_| deferred_trace_source_error())?;
+    if event.name != "inngest/deferred.schedule" {
+        return Ok(None);
+    }
+    let data = event
+        .data
+        .as_object()
+        .ok_or_else(deferred_trace_source_error)?;
+    let metadata = data
+        .get("_inngest")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(deferred_trace_source_error)?;
+    let metadata_parent_run_id = metadata
+        .get("parent_run_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 26)
+        .ok_or_else(deferred_trace_source_error)?;
+    let parent_run_id = Ulid::from_string(&internal.provenance.parent_run_id)
+        .map_err(|_| deferred_trace_source_error())?
+        .to_string();
+    if parent_run_id == source.identity().run_id
+        || metadata_parent_run_id != parent_run_id
+        || internal.provenance.parent_run_id != parent_run_id
+    {
+        return Err(deferred_trace_source_error());
+    }
+    let function_slug = metadata
+        .get("parent_fn_slug")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 1024)
+        .ok_or_else(deferred_trace_source_error)?
+        .to_owned();
+    Ok(Some(DeferredTraceParent {
+        run_ids: vec![parent_run_id],
+        function_slug,
+    }))
+}
+
+fn deferred_trace_source_error() -> sqlx::Error {
+    sqlx::Error::Protocol("retained deferred schedule metadata is invalid".into())
 }
 
 /// Return a retryable direct run to queued status when no Connect worker can
@@ -388,6 +546,7 @@ async fn ensure_run_root_in(
     identity: &RunIdentity,
     debug_session_id: Option<&str>,
     debug_run_id: Option<&str>,
+    deferred_parent: Option<&DeferredTraceParent>,
     queued_at_ms: i64,
     started_at_ms: i64,
 ) -> Result<(), sqlx::Error> {
@@ -409,6 +568,10 @@ async fn ensure_run_root_in(
     }
     if let Some(debug_run_id) = debug_run_id {
         root_attributes["debug.run.id"] = debug_run_id.into();
+    }
+    if let Some(deferred_parent) = deferred_parent {
+        root_attributes["defer.parent_run_ids"] = serde_json::json!(deferred_parent.run_ids);
+        root_attributes["defer.parent_fn_slug"] = deferred_parent.function_slug.clone().into();
     }
 
     let trigger_source = load_trigger_source(tx, &identity.run_id).await?;
@@ -440,8 +603,9 @@ async fn ensure_run_root_in(
         "INSERT INTO spans
          (span_id, trace_id, parent_span_id, name, start_time, end_time,
           attributes, links, dynamic_span_id, account_id, app_id, function_id,
-          run_id, env_id, output, debug_run_id, debug_session_id, status, input, event_ids)
-         VALUES (?, ?, NULL, 'executor.run', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'Running', NULL, NULL)
+          run_id, env_id, output, debug_run_id, debug_session_id, status, input,
+          event_ids, is_deferred)
+         VALUES (?, ?, NULL, 'executor.run', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'Running', NULL, NULL, ?)
          ON CONFLICT(trace_id, span_id) DO NOTHING",
     )
     .bind(&root_span_id)
@@ -457,10 +621,11 @@ async fn ensure_run_root_in(
     .bind(&identity.workspace_id)
     .bind(debug_run_id)
     .bind(debug_session_id)
+    .bind(i64::from(deferred_parent.is_some()))
     .execute(&mut *tx)
     .await?;
     let existing_root = sqlx::query(
-        "SELECT debug_run_id, debug_session_id, attributes
+        "SELECT debug_run_id, debug_session_id, attributes, is_deferred
          FROM spans WHERE trace_id = ? AND span_id = ?",
     )
     .bind(&trace_id)
@@ -475,14 +640,53 @@ async fn ensure_run_root_in(
     let attribute_debug_run_id = optional_debug_attribute(&stored_attributes, "debug.run.id")?;
     let attribute_debug_session_id =
         optional_debug_attribute(&stored_attributes, "debug.session.id")?;
+    let attribute_deferred_parent = deferred_parent_from_attributes(&stored_attributes)?;
+    let stored_is_deferred: i64 = existing_root.try_get("is_deferred")?;
     if stored_debug_run_id.as_deref() != debug_run_id
         || stored_debug_session_id.as_deref() != debug_session_id
         || attribute_debug_run_id.as_deref() != debug_run_id
         || attribute_debug_session_id.as_deref() != debug_session_id
+        || attribute_deferred_parent != deferred_parent.cloned()
+        || stored_is_deferred != i64::from(deferred_parent.is_some())
     {
         return Err(run_root_debug_conflict());
     }
     Ok(())
+}
+
+fn deferred_parent_from_attributes(
+    attributes: &serde_json::Value,
+) -> Result<Option<DeferredTraceParent>, sqlx::Error> {
+    let run_ids = attributes.get("defer.parent_run_ids");
+    let function_slug = attributes.get("defer.parent_fn_slug");
+    match (run_ids, function_slug) {
+        (None, None) => Ok(None),
+        (Some(run_ids), Some(function_slug)) => {
+            let run_ids = run_ids
+                .as_array()
+                .filter(|ids| !ids.is_empty())
+                .and_then(|ids| {
+                    ids.iter()
+                        .map(|id| {
+                            let id = id.as_str()?;
+                            let parsed = Ulid::from_string(id).ok()?;
+                            (parsed.to_string() == id).then(|| id.to_owned())
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(deferred_trace_source_error)?;
+            let function_slug = function_slug
+                .as_str()
+                .filter(|slug| !slug.is_empty() && slug.len() <= 1024)
+                .ok_or_else(deferred_trace_source_error)?
+                .to_owned();
+            Ok(Some(DeferredTraceParent {
+                run_ids,
+                function_slug,
+            }))
+        }
+        _ => Err(deferred_trace_source_error()),
+    }
 }
 
 fn optional_debug_attribute(
@@ -719,6 +923,138 @@ pub(crate) struct ExecutionAttempt<'a> {
     pub retryable: bool,
     pub response_status_code: Option<u16>,
     pub response_output_size: usize,
+}
+
+/// Persist a defer lifecycle fact after its Redis mutation has committed.
+/// Add/reject rows are insert-only; abort only changes the original span's
+/// status attribute, matching Go's deterministic DeferSpanRef update.
+pub(crate) async fn record_defer_fact(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+    fact: &crate::executor::DeferTraceFact,
+) -> Result<(), sqlx::Error> {
+    if fact.hashed_id.is_empty()
+        || fact.hashed_id.len() > 1024
+        || fact.fn_slug.len() > 1024
+        || fact.userland_id.len() > 1024
+    {
+        return Err(sqlx::Error::Protocol(
+            "defer trace facts are outside their bounds".into(),
+        ));
+    }
+    let trace_id = trace_id(&identity.run_id);
+    let root_span_id = root_span_id(&identity.run_id);
+    let span_id = defer_span_id(&identity.run_id, &fact.hashed_id);
+    if fact.update_status {
+        let row = sqlx::query(
+            "SELECT parent_span_id, name, account_id, app_id, function_id, run_id, env_id, attributes
+             FROM spans WHERE trace_id = ? AND span_id = ?",
+        )
+        .bind(&trace_id)
+        .bind(&span_id)
+        .fetch_optional(db)
+        .await?;
+        let Some(row) = row else {
+            // Go's UpdateSpan is best effort and does not create a missing Add span.
+            return Ok(());
+        };
+        validate_defer_span_row(&row, identity, &root_span_id, &fact.hashed_id)?;
+        sqlx::query(
+            "UPDATE spans
+             SET attributes = json_set(attributes, '$.\"defer.status\"', ?)
+             WHERE trace_id = ? AND span_id = ? AND name = 'executor.defer'",
+        )
+        .bind(fact.status.as_str())
+        .bind(&trace_id)
+        .bind(&span_id)
+        .execute(db)
+        .await?;
+        return Ok(());
+    }
+
+    let event_id = defer_event_id(&identity.run_id, &fact.hashed_id)?;
+    let attributes = serde_json::json!({
+        "dynamic.status": "Completed",
+        "run.id": identity.run_id,
+        "function.id": identity.function_id,
+        "app.id": identity.app_id,
+        "account.id": identity.account_id,
+        "env.id": identity.workspace_id,
+        "defer.hashed_id": fact.hashed_id,
+        "defer.userland_id": fact.userland_id,
+        "defer.fn_slug": fact.fn_slug,
+        "defer.status": fact.status.as_str(),
+        "defer.event_id": event_id
+    })
+    .to_string();
+    let timestamp = sqlite_timestamp(fact.occurred_at_ms);
+    sqlx::query(
+        "INSERT INTO spans
+         (span_id, trace_id, parent_span_id, name, start_time, end_time,
+          attributes, links, dynamic_span_id, account_id, app_id, function_id,
+          run_id, env_id, output, status, input, event_ids)
+         VALUES (?, ?, ?, 'executor.defer', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL,
+                 'Completed', NULL, NULL)
+         ON CONFLICT(trace_id, span_id) DO NOTHING",
+    )
+    .bind(&span_id)
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .bind(&timestamp)
+    .bind(&timestamp)
+    .bind(attributes)
+    .bind(&span_id)
+    .bind(&identity.account_id)
+    .bind(&identity.app_id)
+    .bind(&identity.function_id)
+    .bind(&identity.run_id)
+    .bind(&identity.workspace_id)
+    .execute(db)
+    .await?;
+    let row = sqlx::query(
+        "SELECT parent_span_id, name, account_id, app_id, function_id, run_id, env_id, attributes
+         FROM spans WHERE trace_id = ? AND span_id = ?",
+    )
+    .bind(&trace_id)
+    .bind(&span_id)
+    .fetch_one(db)
+    .await?;
+    validate_defer_span_row(&row, identity, &root_span_id, &fact.hashed_id)
+}
+
+fn validate_defer_span_row(
+    row: &sqlx::sqlite::SqliteRow,
+    identity: &RunIdentity,
+    root_span_id: &str,
+    hashed_defer_id: &str,
+) -> Result<(), sqlx::Error> {
+    let parent_span_id: Option<String> = row.try_get("parent_span_id")?;
+    let name: String = row.try_get("name")?;
+    let account_id: String = row.try_get("account_id")?;
+    let app_id: String = row.try_get("app_id")?;
+    let function_id: String = row.try_get("function_id")?;
+    let run_id: String = row.try_get("run_id")?;
+    let workspace_id: String = row.try_get("env_id")?;
+    let raw_attributes: String = row.try_get("attributes")?;
+    let attributes: serde_json::Value = serde_json::from_str(&raw_attributes)
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    if parent_span_id.as_deref() != Some(root_span_id)
+        || name != "executor.defer"
+        || account_id != identity.account_id
+        || app_id != identity.app_id
+        || function_id != identity.function_id
+        || run_id != identity.run_id
+        || workspace_id != identity.workspace_id
+        || attributes
+            .get("defer.hashed_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(hashed_defer_id)
+    {
+        return Err(sqlx::Error::Protocol(
+            "existing defer span conflicts with its run identity".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn enqueue_execution_attempt_trace_receipt(
@@ -2641,6 +2977,153 @@ mod tests {
             step_span_id("my-step-id", 2, true),
             deterministic_span_config(b"sleep-step:my-step-id").1
         );
+        assert_eq!(
+            defer_event_id("01HKQJZ5R7XR4MNTQGZ8Z3KPAB", "fixed-hashed-id").unwrap(),
+            "01HKQJZ5R7GC5N0NPVNFBX80JK"
+        );
+        assert_eq!(
+            defer_span_id("01ARZ3NDEKTSV4RRFFQ69G5FAV", "fixed-hashed-id"),
+            deterministic_span_config(b"defer-span:01ARZ3NDEKTSV4RRFFQ69G5FAV:fixed-hashed-id").1
+        );
+    }
+
+    #[test]
+    fn public_batch_defer_metadata_does_not_create_parent_linkage() {
+        use native_step_state::schedule::{
+            ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleFunction, ScheduleSource,
+            ScheduleSourceV1,
+        };
+
+        let deferred_event = |id: &str, parent_run_id: &str| ScheduleEvent {
+            id: id.into(),
+            name: "inngest/deferred.schedule".into(),
+            data: serde_json::json!({
+                "_inngest": {
+                    "fn_slug": "child",
+                    "parent_app_id": "00000000-0000-4000-8000-000000000003",
+                    "parent_defer_span": {"tp": "00-trace-span-00"},
+                    "parent_fn_id": "00000000-0000-4000-8000-000000000004",
+                    "parent_fn_slug": "parent",
+                    "parent_run_id": parent_run_id
+                }
+            }),
+            ts: 1_800_000_000_000,
+            v: None,
+            user: serde_json::json!({}),
+            meta: None,
+        };
+        let source = ScheduleSource::PublicV1(ScheduleSourceV1 {
+            v: 1,
+            identity: native_step_state::RunIdentity {
+                run_id: "01HF7YAT000000000000000001".into(),
+                function_id: "00000000-0000-4000-8000-000000000004".into(),
+                account_id: "00000000-0000-4000-8000-000000000001".into(),
+                env_id: "00000000-0000-4000-8000-000000000002".into(),
+                app_id: "00000000-0000-4000-8000-000000000003".into(),
+            },
+            internal_event_id: "01HF7YAT000000000000000002".into(),
+            function: ScheduleFunction {
+                version: 1,
+                name: "child".into(),
+                slug: "child".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://localhost:3000/serve".into(),
+                retries: 0,
+                priority_factor: None,
+            },
+            event: deferred_event("defer-first", "01HF7YAT000000000000000003"),
+            constraints: None,
+            received_at_ms: 1_800_000_000_000,
+            scheduled_at_ms: 1_800_000_000_100,
+            batch: Some(ScheduleBatch {
+                id: "01HF7YAT000000000000000005".into(),
+                events: vec![ScheduleBatchEvent {
+                    internal_event_id: "01HF7YAT000000000000000006".into(),
+                    event: deferred_event("defer-second", "01HF7YAT000000000000000007"),
+                }],
+            }),
+        });
+
+        assert!(
+            source.to_bytes().is_err(),
+            "public V1 must reject internal defer data"
+        );
+        assert_eq!(deferred_parent_from_source(&source).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn defer_trace_add_abort_and_replay_keep_one_deterministic_span() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::migrate(&db).await.unwrap();
+        let identity = RunIdentity {
+            run_id: "01HKQJZ5R7XR4MNTQGZ8Z3KPAB".into(),
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            workspace_id: "00000000-0000-4000-8000-000000000002".into(),
+            app_id: "00000000-0000-4000-8000-000000000003".into(),
+            function_id: "00000000-0000-4000-8000-000000000004".into(),
+        };
+        start_run(&db, &identity, 1_800_000_000_000, 1_800_000_000_001)
+            .await
+            .unwrap();
+
+        let add = crate::executor::DeferTraceFact {
+            hashed_id: "defer-hash".into(),
+            fn_slug: "other/function".into(),
+            userland_id: "user-defer-id".into(),
+            status: native_step_state::run_state::DeferStatus::AfterRun,
+            reject_reason: None,
+            update_status: false,
+            occurred_at_ms: 1_800_000_000_010,
+        };
+        record_defer_fact(&db, &identity, &add).await.unwrap();
+        let span_id = defer_span_id(&identity.run_id, &add.hashed_id);
+        let (name, parent, attributes): (String, String, String) = sqlx::query_as(
+            "SELECT name, parent_span_id, attributes FROM spans WHERE trace_id = ? AND span_id = ?",
+        )
+        .bind(trace_id(&identity.run_id))
+        .bind(&span_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(name, "executor.defer");
+        assert_eq!(parent, root_span_id(&identity.run_id));
+        let attributes: serde_json::Value = serde_json::from_str(&attributes).unwrap();
+        assert_eq!(
+            attributes["defer.event_id"],
+            defer_event_id(&identity.run_id, &add.hashed_id).unwrap()
+        );
+        assert_eq!(attributes["defer.status"], "after_run");
+
+        let aborted = crate::executor::DeferTraceFact {
+            status: native_step_state::run_state::DeferStatus::Aborted,
+            update_status: true,
+            occurred_at_ms: 1_800_000_000_020,
+            ..add.clone()
+        };
+        record_defer_fact(&db, &identity, &aborted).await.unwrap();
+        record_defer_fact(&db, &identity, &add).await.unwrap();
+        let status: String = sqlx::query_scalar(
+            "SELECT json_extract(attributes, '$.\"defer.status\"') FROM spans WHERE trace_id = ? AND span_id = ?",
+        )
+        .bind(trace_id(&identity.run_id))
+        .bind(&span_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(status, "aborted");
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM spans WHERE trace_id = ? AND name = 'executor.defer'",
+        )
+        .bind(trace_id(&identity.run_id))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]

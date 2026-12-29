@@ -252,11 +252,10 @@ where
             function_id: run_identity.function_id.clone(),
         };
         let request_started_at_ms = now_ms();
-        crate::run_trace::start_run_with_debug(
+        crate::run_trace::start_run_from_source(
             &self.pool,
             &trace_identity,
-            source.debug_session_id(),
-            source.debug_run_id(),
+            &source,
             source.scheduled_at_ms(),
             request_started_at_ms,
         )
@@ -449,6 +448,12 @@ where
                 .map_err(|_| invariant("run state size is invalid"))?;
             Some((steps, state_size))
         };
+        let defers = self
+            .executor
+            .state
+            .load_defer_entries(&source.identity().function_id, &source.identity().run_id)
+            .await
+            .map_err(|error| retry_always(format!("could not load run defers: {error}")))?;
         let execution_started_at_ms = now_ms();
         let response_future = async {
             if is_connect_step_uri(&source.function().step_uri) {
@@ -466,7 +471,7 @@ where
                 .ok_or(sdk_transport::sdk_http::SdkHttpError::RequestFailed)?;
                 let request_payload = if run.metadata.request_version == -1 {
                     let first_event = &events[0];
-                    sdk_transport::sdk_request::initial_request_body_with_state(
+                    sdk_transport::sdk_request::initial_request_body_with_state_and_defers(
                         InitialRequest {
                             account_id: &source.identity().account_id,
                             function_id: &source.identity().function_id,
@@ -486,6 +491,7 @@ where
                         &run.metadata.stack,
                         usize::try_from(run.metadata.state_size)
                             .map_err(|_| sdk_transport::sdk_http::SdkHttpError::InvalidRequest)?,
+                        &defers,
                     )
                 } else {
                     let (steps, state_size) = replay_state
@@ -510,7 +516,7 @@ where
                         request_version: run.metadata.request_version,
                         disable_immediate_execution: run.metadata.force_step_plan,
                         state_size: *state_size,
-                        defers: &BTreeMap::new(),
+                        defers: &defers,
                     })
                 }
                 .map_err(|_| sdk_transport::sdk_http::SdkHttpError::InvalidRequest)?;
@@ -544,7 +550,8 @@ where
                     .map_err(DirectSdkCallError::Connect)
             } else if run.metadata.request_version == -1 {
                 let first_event = &events[0];
-                if !initial_steps.is_empty() || !run.metadata.stack.is_empty() {
+                if !initial_steps.is_empty() || !run.metadata.stack.is_empty() || !defers.is_empty()
+                {
                     let state_size = usize::try_from(run.metadata.state_size)
                         .map_err(|_| sdk_transport::sdk_http::SdkHttpError::InvalidRequest)?;
                     client
@@ -572,7 +579,7 @@ where
                                     request_version: -1,
                                     disable_immediate_execution: false,
                                     state_size,
-                                    defers: &BTreeMap::new(),
+                                    defers: &defers,
                                 },
                             },
                             budget,
@@ -638,7 +645,7 @@ where
                                 request_version: run.metadata.request_version,
                                 disable_immediate_execution: run.metadata.force_step_plan,
                                 state_size: *state_size,
-                                defers: &BTreeMap::new(),
+                                defers: &defers,
                             },
                         },
                         budget,
@@ -791,7 +798,46 @@ where
         let sdk_response::DecodedSdkResponse {
             source: response,
             disposition,
+            lazy_ops,
         } = decoded;
+        let lazy_handling = self
+            .executor
+            .handle_lazy_ops(
+                &run,
+                &lazy_ops,
+                matches!(&disposition, SdkDisposition::Parallel(ops) if ops.is_empty()),
+            )
+            .await;
+        for failure in &lazy_handling.failures {
+            eprintln!(
+                "inngest-service: run {}: defer operation was not applied: {}",
+                trace_identity.run_id, failure
+            );
+        }
+        for fact in &lazy_handling.facts {
+            if let Err(error) =
+                crate::run_trace::record_defer_fact(&self.pool, &trace_identity, fact).await
+            {
+                // Defer state is already durable. A trace projection failure
+                // must not replay the accepted SDK response.
+                eprintln!(
+                    "inngest-service: run {}: could not persist defer trace: {}",
+                    trace_identity.run_id, error
+                );
+            }
+        }
+        if lazy_handling.fenced {
+            return if self.direct_cancel_requested(&source).await? {
+                Ok(DirectRunOutcome::Cancelled)
+            } else {
+                Ok(DirectRunOutcome::NoRequest)
+            };
+        }
+        if !lazy_ops.is_empty()
+            && matches!(&disposition, SdkDisposition::Parallel(ops) if ops.is_empty())
+        {
+            return Ok(DirectRunOutcome::Continued);
+        }
         // Go projects OnStepFinished before it validates generator limits or
         // applies generator side effects. Keep this projection ahead of both
         // response limit gates so the accepted SDK response has one history

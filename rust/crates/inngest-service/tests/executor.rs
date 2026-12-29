@@ -464,6 +464,85 @@ async fn queued(executor: &Exec, job_id: &str) -> Item {
     executor.queue.load(&hash_id(job_id)).await.unwrap().data
 }
 
+fn defer_op(op: &str, id: &str, opts: Value, userland_id: &str) -> GeneratorOpcode {
+    let raw = json!({
+        "op": op,
+        "id": id,
+        "userland": {"id": userland_id},
+        "opts": opts,
+    });
+    GeneratorOpcode {
+        op: op.into(),
+        id: id.into(),
+        name: id.into(),
+        display_name: None,
+        data: None,
+        opts: Some(RawValue::from_string(raw["opts"].to_string()).unwrap()),
+        error: None,
+        raw: RawValue::from_string(raw.to_string()).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn lazy_defer_ops_apply_in_order_and_only_lazy_response_rediscovers() {
+    let valkey = valkey().await;
+    let executor = executor(&valkey);
+    let run = prepare(&executor, start(&executor).await).await;
+
+    let add = defer_op(
+        "DeferAdd",
+        "defer-hash",
+        json!({
+            "fn_slug": "app-child",
+            "input": {"large": 9007199254740993},
+            "meta": {"session": "opaque"}
+        }),
+        "user-defer-id",
+    );
+    let abort = defer_op(
+        "DeferAbort",
+        "abort-op",
+        json!({
+            "target_hashed_id": "defer-hash",
+            "fn_slug": "app-child"
+        }),
+        "user-abort-id",
+    );
+    let handling = executor.handle_lazy_ops(&run, &[add, abort], false).await;
+    assert!(handling.failures.is_empty());
+    assert!(!handling.fenced);
+    assert_eq!(handling.facts.len(), 2);
+    assert_eq!(handling.facts[0].status.as_str(), "after_run");
+    assert_eq!(handling.facts[0].userland_id, "user-defer-id");
+    assert_eq!(handling.facts[0].fn_slug, "app-child");
+    assert!(!handling.facts[0].update_status);
+    assert_eq!(handling.facts[1].status.as_str(), "aborted");
+    assert_eq!(handling.facts[1].hashed_id, "defer-hash");
+    assert!(handling.facts[1].update_status);
+
+    let stored = executor
+        .state
+        .load_defers(
+            &run.metadata.identifier.function_id,
+            &run.metadata.identifier.run_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored["defer-hash"].schedule_status.as_str(), "aborted");
+    assert_eq!(stored["defer-hash"].input, None);
+
+    let before = queue_size(&valkey).await;
+    let only_defer = defer_op(
+        "DeferAdd",
+        "defer-only",
+        json!({"fn_slug":"app-child","input":{"ok":true}}),
+        "",
+    );
+    let fallback = executor.handle_lazy_ops(&run, &[only_defer], true).await;
+    assert!(fallback.failures.is_empty());
+    assert_eq!(queue_size(&valkey).await, before + 1);
+}
+
 #[tokio::test]
 async fn gateway_opcode_dispatches_once_and_saves_go_wrapped_output() {
     let valkey = valkey().await;

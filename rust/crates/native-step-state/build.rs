@@ -20,6 +20,9 @@ fn main() {
         "savePending.lua",
         "updateMetadata.lua",
         "setStatus.lua",
+        "saveDefer.lua",
+        "saveRejectedDefer.lua",
+        "setDeferStatus.lua",
         "savePause.lua",
         "deletePause.lua",
     ] {
@@ -31,6 +34,9 @@ fn main() {
         ("savePending.lua", "directSavePending.lua", "-3"),
         ("updateMetadata.lua", "directUpdateMetadata.lua", "-3"),
         ("setStatus.lua", "directSetStatus.lua", "-3"),
+        ("saveDefer.lua", "directSaveDefer.lua", "-3"),
+        ("saveRejectedDefer.lua", "directSaveRejectedDefer.lua", "-3"),
+        ("setDeferStatus.lua", "directSetDeferStatus.lua", "-3"),
         ("savePause.lua", "directSavePause.lua", "-2"),
         ("deletePause.lua", "directDeletePause.lua", "2"),
     ] {

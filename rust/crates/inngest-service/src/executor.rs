@@ -20,12 +20,13 @@ use native_step_state::queue_item::{
 };
 use native_step_state::queue_store::{QueueError, QueueStore};
 use native_step_state::run_state::{
-    Identifier, MetadataUpdate, REQUEST_VERSION_UNKNOWN, RunMetadata, RunStateError, RunStateStore,
-    SavedStep,
+    DeferStatus, Identifier, MetadataUpdate, REQUEST_VERSION_UNKNOWN, RunMetadata, RunStateError,
+    RunStateStore, SavedDefer, SavedStep,
 };
 use redis::aio::ConnectionLike;
 use sdk_transport::sdk_response::GeneratorOpcode;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
 use std::{
     collections::HashMap,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -48,6 +49,8 @@ const MAX_PARALLEL_OPS_IN_FLIGHT: usize = 32;
 const MAX_STATE_SIZE: usize = native_step_state::DEFAULT_MAX_STATE;
 /// Go `consts.MaxStepOutputSize` (4 MiB), applied to wrapped direct resumes.
 const MAX_RESUME_OUTPUT_SIZE: usize = 4 * 1024 * 1024;
+/// Go `consts.MaxEventMetaSize` for deferred control metadata.
+const MAX_DEFER_META_SIZE: usize = 32 * 1024;
 /// Go `state.Pause.CreatedAfter` tolerates receipt/creation clock skew.
 const PAUSE_CREATED_AFTER_GRACE_MS: i64 = 5_000;
 /// Go `constraintapi.SemaphoreReleaseAuto`.
@@ -112,6 +115,87 @@ pub struct GatewayOperationFailure {
     pub message: String,
     pub started_at_ms: i64,
     pub finished_at_ms: i64,
+}
+
+/// A durable defer write that the caller can project into its run trace.
+/// `update_status` is true for DeferAbort, whose span already exists.
+#[derive(Debug, Clone)]
+pub struct DeferTraceFact {
+    pub hashed_id: String,
+    pub fn_slug: String,
+    pub userland_id: String,
+    pub status: DeferStatus,
+    pub reject_reason: Option<&'static str>,
+    pub update_status: bool,
+    pub occurred_at_ms: i64,
+}
+
+/// Lazy-op errors are best-effort, as in Go: they are visible to the caller
+/// for logging but do not turn an accepted SDK response into a retried call.
+#[derive(Debug, Default)]
+pub struct LazyOperationHandling {
+    pub facts: Vec<DeferTraceFact>,
+    pub failures: Vec<String>,
+    /// Direct-only terminal/cancel fence rejected a mutation. The caller must
+    /// stop this response path instead of entering finalization.
+    pub fenced: bool,
+}
+
+#[derive(Debug)]
+enum LazyOperationError {
+    Fenced,
+    Failed(String),
+}
+impl From<RunStateError> for LazyOperationError {
+    fn from(error: RunStateError) -> Self {
+        match error {
+            RunStateError::Fenced => Self::Fenced,
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+impl LazyOperationError {
+    fn message(&self) -> String {
+        match self {
+            Self::Fenced => RunStateError::Fenced.to_string(),
+            Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeferAddOptions {
+    #[serde(default)]
+    fn_slug: String,
+    #[serde(default)]
+    input: Option<Box<RawValue>>,
+    #[serde(default)]
+    meta: Option<Box<RawValue>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeferAbortOptions {
+    #[serde(default)]
+    target_hashed_id: String,
+    #[serde(default)]
+    fn_slug: String,
+}
+
+fn is_json_object(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw).is_ok_and(|value| value.is_object())
+}
+
+fn userland_id(op: &GeneratorOpcode) -> String {
+    serde_json::from_str::<Value>(op.raw.get())
+        .ok()
+        .and_then(|value| {
+            value
+                .get("userland")?
+                .get("id")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -297,6 +381,196 @@ impl<C> Executor<C>
 where
     C: ConnectionLike + Clone + Send + Sync,
 {
+    /// Applies Go's lazy DeferAdd/DeferAbort operations sequentially before
+    /// the host operations from the same SDK response. Storage failures are
+    /// returned as loggable facts and do not replay the accepted SDK call.
+    /// A lazy-only response asks for the Go defensive discovery fallback;
+    /// callers processing RunComplete must pass `false`.
+    pub async fn handle_lazy_ops(
+        &self,
+        run: &Run,
+        lazy_ops: &[GeneratorOpcode],
+        fallback_discovery: bool,
+    ) -> LazyOperationHandling {
+        let mut handling = LazyOperationHandling::default();
+        for op in lazy_ops {
+            match op.op.as_str() {
+                "DeferAdd" => match self.defer_add_fact(run, op).await {
+                    Ok(Some(fact)) => handling.facts.push(fact),
+                    Ok(None) => {}
+                    Err(error) => {
+                        handling.fenced |= matches!(&error, LazyOperationError::Fenced);
+                        handling.failures.push(error.message());
+                    }
+                },
+                "DeferAbort" => match self.defer_abort_fact(run, op).await {
+                    Ok(Some(fact)) => handling.facts.push(fact),
+                    Ok(None) => {}
+                    Err(error) => {
+                        handling.fenced |= matches!(&error, LazyOperationError::Fenced);
+                        handling.failures.push(error.message());
+                    }
+                },
+                other => handling
+                    .failures
+                    .push(format!("unsupported lazy opcode: {other}")),
+            }
+        }
+        if fallback_discovery && !lazy_ops.is_empty() && !handling.fenced {
+            if let Err(error) = self.restart_discovery(run).await {
+                handling
+                    .failures
+                    .push(format!("lazy-op discovery fallback: {}", error.message));
+            }
+        }
+        handling
+    }
+
+    async fn defer_add_fact(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+    ) -> Result<Option<DeferTraceFact>, LazyOperationError> {
+        let Some(opts) = op.opts.as_ref() else {
+            return Err(LazyOperationError::Failed(
+                "DeferAdd options are missing".into(),
+            ));
+        };
+        let options: DeferAddOptions = serde_json::from_str(opts.get()).map_err(|error| {
+            LazyOperationError::Failed(format!("invalid DeferAdd options: {error}"))
+        })?;
+        let userland_id = userland_id(op);
+        let invalid_reason = if options.fn_slug.is_empty() {
+            Some(("invalid_opts", "function slug is required"))
+        } else if options
+            .input
+            .as_ref()
+            .is_none_or(|input| !is_json_object(input.get()))
+        {
+            Some(("invalid_input", "defer input must be a JSON object"))
+        } else if options.input.as_ref().is_some_and(|input| {
+            input.get().len() > native_step_state::run_state::MAX_DEFER_INPUT_SIZE
+        }) {
+            Some((
+                "per_defer_size",
+                "defer input exceeds the per-defer size limit",
+            ))
+        } else if options.meta.as_ref().is_some_and(|meta| {
+            let trimmed = meta.get().trim();
+            trimmed != "null" && !is_json_object(trimmed)
+        }) {
+            Some((
+                "invalid_meta",
+                "defer control metadata must be a JSON object",
+            ))
+        } else if options
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.get().len() > MAX_DEFER_META_SIZE)
+        {
+            Some(("meta_size", "defer control metadata exceeds the size limit"))
+        } else {
+            None
+        };
+        let state = &self.state;
+        let function = &run.metadata.identifier.function_id;
+        let run_id = &run.metadata.identifier.run_id;
+        if let Some((reject_reason, _message)) = invalid_reason {
+            let saved = state
+                .save_rejected_defer(function, run_id, &op.id, &options.fn_slug)
+                .await
+                .map_err(LazyOperationError::from)?;
+            if saved == SavedDefer::CountLimit {
+                return Ok(None);
+            }
+            return Ok(Some(DeferTraceFact {
+                hashed_id: op.id.clone(),
+                fn_slug: options.fn_slug,
+                userland_id,
+                status: DeferStatus::Rejected,
+                reject_reason: Some(reject_reason),
+                update_status: false,
+                occurred_at_ms: now_ms(),
+            }));
+        }
+        let input = options
+            .input
+            .as_ref()
+            .expect("validated input")
+            .get()
+            .as_bytes();
+        let meta = options.meta.as_ref().map(|meta| meta.get().as_bytes());
+        let saved = state
+            .save_defer(
+                function,
+                run_id,
+                &op.id,
+                &options.fn_slug,
+                DeferStatus::AfterRun,
+                Some(input),
+                meta,
+            )
+            .await
+            .map_err(LazyOperationError::from)?;
+        let status = match saved {
+            SavedDefer::CountLimit => return Ok(None),
+            SavedDefer::AggregateRejected => DeferStatus::Rejected,
+            SavedDefer::Written | SavedDefer::Existing => DeferStatus::AfterRun,
+        };
+        Ok(Some(DeferTraceFact {
+            hashed_id: op.id.clone(),
+            fn_slug: options.fn_slug,
+            userland_id,
+            status,
+            reject_reason: (status == DeferStatus::Rejected).then_some("aggregate_size"),
+            update_status: false,
+            occurred_at_ms: now_ms(),
+        }))
+    }
+
+    async fn defer_abort_fact(
+        &self,
+        run: &Run,
+        op: &GeneratorOpcode,
+    ) -> Result<Option<DeferTraceFact>, LazyOperationError> {
+        let Some(opts) = op.opts.as_ref() else {
+            return Err(LazyOperationError::Failed(
+                "DeferAbort options are missing".into(),
+            ));
+        };
+        let options: DeferAbortOptions = serde_json::from_str(opts.get()).map_err(|error| {
+            LazyOperationError::Failed(format!("invalid DeferAbort options: {error}"))
+        })?;
+        if options.target_hashed_id.is_empty() {
+            return Err(LazyOperationError::Failed(
+                "DeferAbort target hashed ID is missing".into(),
+            ));
+        }
+        let changed = self
+            .state
+            .abort_defer(
+                &run.metadata.identifier.function_id,
+                &run.metadata.identifier.run_id,
+                &options.target_hashed_id,
+            )
+            .await
+            .map_err(LazyOperationError::from)?;
+        if !changed {
+            return Err(LazyOperationError::Failed(
+                "defer target was not found".into(),
+            ));
+        }
+        Ok(Some(DeferTraceFact {
+            hashed_id: options.target_hashed_id,
+            fn_slug: options.fn_slug,
+            userland_id: userland_id(op),
+            status: DeferStatus::Aborted,
+            reject_reason: None,
+            update_status: true,
+            occurred_at_ms: now_ms(),
+        }))
+    }
+
     /// Go `Execute` up to the SDK request, for start, edge, sleep and
     /// edge-error items. `step_id` and `step_attempts` are the function's step
     /// and its retries plus one. `None` means the item is done without a

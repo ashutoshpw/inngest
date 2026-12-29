@@ -1402,6 +1402,216 @@ async fn direct_terminal_generated_child_revalidates_exact_parent_receipt() {
 }
 
 #[tokio::test]
+async fn completed_parent_persists_deferred_child_once_and_replays_receipt() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let (source, queue) = schedule_one(&store, &db).await;
+
+    let handler_app = "44444444-4444-4444-8444-444444444444";
+    let handler_function = "55555555-5555-4555-8555-555555555555";
+    sqlx::query(
+        "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url)
+         VALUES(?,'defer-handler','js','4.3.0','ok','fixture','http://127.0.0.1:9999')",
+    )
+    .bind(handler_app)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let handler_config = json!({
+        "id": "defer-handler",
+        "fv": 1,
+        "name": "defer-handler",
+        "slug": "defer-handler",
+        "triggers": [{"event": "inngest/deferred.schedule"}],
+        "steps": [{"id": "handler", "name": "handler", "uri": "http://127.0.0.1:9999/handler", "retries": 0}]
+    });
+    sqlx::query(
+        "INSERT INTO functions(id,app_id,name,slug,config)
+         VALUES(?,?,'defer-handler','defer-handler',?)",
+    )
+    .bind(handler_function)
+    .bind(handler_app)
+    .bind(handler_config.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let state = RunStateStore::new_direct(queue.connection_clone(), RunStateKeys::default());
+    assert_eq!(
+        state
+            .save_defer(
+                &source.identity.function_id,
+                &source.identity.run_id,
+                "after-run-hash",
+                "defer-handler",
+                native_step_state::run_state::DeferStatus::AfterRun,
+                Some(br#"{"value":73}"#),
+                Some(br#"{"sessions":{"tenant":"session-1"}}"#),
+            )
+            .await
+            .unwrap(),
+        native_step_state::run_state::SavedDefer::Written
+    );
+    assert_eq!(
+        state
+            .save_defer(
+                &source.identity.function_id,
+                &source.identity.run_id,
+                "aborted-hash",
+                "defer-handler",
+                native_step_state::run_state::DeferStatus::AfterRun,
+                Some(br#"{"value":"must-not-run"}"#),
+                None,
+            )
+            .await
+            .unwrap(),
+        native_step_state::run_state::SavedDefer::Written
+    );
+    assert!(
+        state
+            .abort_defer(
+                &source.identity.function_id,
+                &source.identity.run_id,
+                "aborted-hash",
+            )
+            .await
+            .unwrap()
+    );
+
+    let finalizer = DirectTerminalFinalizer::new(db.pool.clone(), store.connection().await);
+    let (done_tx, done_rx) = oneshot::channel();
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let run = move |info: native_step_state::queue_consumer::RunInfo,
+                    item: native_step_state::queue_item::Item| {
+        let finalizer = finalizer.clone();
+        let done_tx = done_tx.clone();
+        async move {
+            let first = finalizer
+                .finish_claimed(
+                    &info,
+                    &item,
+                    DirectTerminalEnd::Completed(TerminalOutputV1::Object(
+                        r#"{"parent":"done"}"#.into(),
+                    )),
+                )
+                .await;
+            let replay = finalizer
+                .finish_claimed(
+                    &info,
+                    &item,
+                    DirectTerminalEnd::Completed(TerminalOutputV1::Object(
+                        r#"{"parent":"done"}"#.into(),
+                    )),
+                )
+                .await;
+            let result = first
+                .as_ref()
+                .map(|first| (first.terminal.as_bytes().to_vec(), first.replayed))
+                .map_err(ToString::to_string)
+                .and_then(|(bytes, first_replayed)| {
+                    replay
+                        .as_ref()
+                        .map(|replay| (bytes, first_replayed, replay.replayed))
+                        .map_err(ToString::to_string)
+                });
+            if let Some(sender) = done_tx.lock().unwrap().take() {
+                let _ = sender.send(result);
+            }
+            replay
+                .map(|_| ())
+                .map_err(|error| RunError::new(Retry::Always, error.to_string()))
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let consumer = tokio::spawn(consume(queue, consumer_options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    let (receipt, first_replayed, second_replayed) =
+        tokio::time::timeout(Duration::from_secs(8), done_rx)
+            .await
+            .expect("parent did not reach deferred terminal projection")
+            .unwrap()
+            .expect("deferred terminal projection failed");
+    assert!(!first_replayed);
+    assert!(second_replayed);
+
+    let parent_run = ulid(&source.identity.run_id);
+    let stored_receipt: String =
+        sqlx::query_scalar("SELECT payload FROM native_finalizations WHERE run_id = ?")
+            .bind(parent_run.as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_receipt.as_bytes(), receipt.as_slice());
+    let receipt_json: Value = serde_json::from_slice(&receipt).unwrap();
+    let deferred = receipt_json["deferred_events"].as_array().unwrap();
+    assert_eq!(deferred.len(), 1, "aborted defer must not produce an event");
+    assert_eq!(deferred[0]["generated_index"], 1);
+    let delivery: Value =
+        serde_json::from_str(deferred[0]["delivery_event_json"].as_str().unwrap()).unwrap();
+    assert_eq!(delivery["name"], "inngest/deferred.schedule");
+    assert_eq!(delivery["data"]["value"], 73);
+    assert_eq!(
+        delivery["data"]["_inngest"]["parent_run_id"],
+        source.identity.run_id
+    );
+    assert_eq!(delivery["meta"]["sessions"]["tenant"], "session-1");
+
+    let (deferred_event_id, event_data, event_user, event_meta): (
+        Vec<u8>,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT e.internal_id, e.event_data, e.event_user, d.event_meta
+         FROM events e JOIN native_direct_event_deliveries d ON d.event_rowid=e.rowid
+         WHERE e.event_name = 'inngest/deferred.schedule'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        deferred_event_id.as_slice(),
+        ulid(deferred[0]["internal_id"].as_str().unwrap()).as_slice()
+    );
+    let event_data: Value = serde_json::from_str(&event_data).unwrap();
+    assert_eq!(event_data["_inngest"]["fn_slug"], "defer-handler");
+    let event_user: Value = serde_json::from_str(&event_user).unwrap();
+    assert!(event_user.is_null());
+    let event_meta: Value = serde_json::from_str(event_meta.as_deref().unwrap()).unwrap();
+    assert_eq!(event_meta["sessions"]["tenant"], "session-1");
+
+    let child_payload: String = sqlx::query_scalar(
+        "SELECT payload FROM native_outbox WHERE kind = 'schedule_run' AND dedupe_key != ?",
+    )
+    .bind(format!("schedule:{}", source.identity.run_id))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let child =
+        native_step_state::schedule::ScheduleSource::from_bytes(child_payload.as_bytes()).unwrap();
+    assert_eq!(child.event().unwrap().name, "inngest/deferred.schedule");
+    let child_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_outbox WHERE kind = 'schedule_run' AND dedupe_key != ?",
+    )
+    .bind(format!("schedule:{}", source.identity.run_id))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        child_count, 1,
+        "receipt replay must not duplicate the child"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn generated_child_rejects_parent_owner_mismatch_before_native_effects() {
     let (store, db, source, child_outbox_id, child_run_id) =
         cancel_parent_with_generated_child().await;

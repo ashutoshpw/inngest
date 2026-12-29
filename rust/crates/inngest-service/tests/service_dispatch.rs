@@ -656,6 +656,174 @@ const SDK_HEADERS: [(&str, &str); 2] = [
 ];
 
 #[tokio::test]
+async fn defer_add_survives_replay_and_schedules_one_child_with_parent_link() {
+    let requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+    let observed = requests.clone();
+    let parent_calls = Arc::new(AtomicUsize::new(0));
+    let parent_counter = parent_calls.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let observed = observed.clone();
+            let parent_counter = parent_counter.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let event_name = request["event"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                observed.lock().unwrap().push(request);
+                if event_name == "svc/event" {
+                    if parent_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            axum::http::StatusCode::PARTIAL_CONTENT,
+                            SDK_HEADERS,
+                            r#"[{"id":"defer-hash","op":"DeferAdd","userland":{"id":"scheduleLater"},"opts":{"fn_slug":"defer-handler","input":{"value":73},"meta":{"sessions":{"tenant":"session-1"}}}},{"id":"parent-step","op":"StepRun","name":"parent-step","data":{"checkpoint":"saved"}}]"#,
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            SDK_HEADERS,
+                            r#"{"parent":"done"}"#,
+                        )
+                            .into_response()
+                    }
+                } else {
+                    (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"child":true}"#)
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let harness = Harness::start_app(stub, Some(0), 1, 4, |sdk| {
+        vec![json!({
+            "id": "defer-handler",
+            "name": "Defer Handler",
+            "slug": "defer-handler",
+            "triggers": [{"event": "inngest/deferred.schedule"}],
+            "steps": {"step": {"id": "step", "name": "step", "runtime": {"url": format!("http://{sdk}/serve")}}}
+        })]
+    })
+    .await;
+    harness.wait_status("completed").await;
+
+    let parent_schedule = format!("schedule:{}", harness.run_id);
+    let schedules: Vec<String> = sqlx::query_scalar(
+        "SELECT payload FROM native_outbox WHERE kind = 'schedule_run' ORDER BY id",
+    )
+    .fetch_all(&harness.pool)
+    .await
+    .unwrap();
+    let child_source = schedules
+        .iter()
+        .map(|payload| native_step_state::schedule::ScheduleSource::from_bytes(payload.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .find(|source| {
+            source.identity().run_id != harness.run_id && source.function().slug == "defer-handler"
+        })
+        .expect("the deferred handler child should be scheduled");
+    let child_run_id = child_source.identity().run_id.clone();
+    let parent_source = schedules
+        .iter()
+        .map(|payload| native_step_state::schedule::ScheduleSource::from_bytes(payload.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .find(|source| source.identity().run_id == harness.run_id)
+        .expect("parent schedule remains available");
+    let parent_function_slug = parent_source.function().slug.clone();
+    harness.wait_run_status(&child_run_id, "completed").await;
+
+    let (child_root_attributes, child_is_deferred): (String, i64) = sqlx::query_as(
+        "SELECT attributes, is_deferred FROM spans
+         WHERE run_id = ? AND name = 'executor.run' AND parent_span_id IS NULL",
+    )
+    .bind(&child_run_id)
+    .fetch_one(&harness.pool)
+    .await
+    .expect("deferred child run root should be projected");
+    let child_root_attributes: serde_json::Value =
+        serde_json::from_str(&child_root_attributes).unwrap();
+    assert_eq!(child_is_deferred, 1);
+    assert_eq!(
+        child_root_attributes["defer.parent_run_ids"],
+        json!([harness.run_id])
+    );
+    assert_eq!(
+        child_root_attributes["defer.parent_fn_slug"],
+        parent_function_slug
+    );
+    let readback = graphql_data(
+        harness.addr,
+        format!(
+            "{{ run(runID: \"{child_run_id}\") {{ deferredFrom {{ runID function {{ slug }} }} }} }}"
+        ),
+    )
+    .await;
+    assert_eq!(readback["run"]["deferredFrom"][0]["runID"], harness.run_id);
+    assert_eq!(
+        readback["run"]["deferredFrom"][0]["function"]["slug"],
+        parent_function_slug
+    );
+
+    let parent_span: String = sqlx::query_scalar(
+        "SELECT attributes FROM spans WHERE run_id = ? AND name = 'executor.defer'",
+    )
+    .bind(&harness.run_id)
+    .fetch_one(&harness.pool)
+    .await
+    .expect("parent defer span should be projected");
+    let parent_span: serde_json::Value = serde_json::from_str(&parent_span).unwrap();
+    assert_eq!(parent_span["defer.hashed_id"], "defer-hash");
+    assert_eq!(parent_span["defer.status"], "after_run");
+    assert_eq!(parent_span["defer.child_run_id"], child_run_id);
+
+    let defer_event_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE event_name = 'inngest/deferred.schedule'",
+    )
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    assert_eq!(defer_event_count, 1);
+    let child_outbox_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_outbox WHERE kind = 'schedule_run' AND dedupe_key != ?",
+    )
+    .bind(parent_schedule)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        child_outbox_count, 1,
+        "terminal replay must not duplicate child scheduling"
+    );
+
+    assert_eq!(parent_calls.load(Ordering::SeqCst), 2);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3, "two parent calls and one deferred child");
+    let parent_replay = requests
+        .iter()
+        .find(|request| {
+            request["event"]["name"] == "svc/event" && request["defers"].get("defer-hash").is_some()
+        })
+        .expect("parent replay should carry the persisted defer map");
+    assert_eq!(parent_replay["defers"]["defer-hash"]["abortable"], true);
+    assert_eq!(
+        parent_replay["steps"]["parent-step"],
+        json!({"data":{"checkpoint":"saved"}})
+    );
+    assert!(requests.iter().any(|request| {
+        request["event"]["name"] == "inngest/deferred.schedule"
+            && request["event"]["data"]["value"] == 73
+    }));
+    drop(requests);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn dev_step_limit_override_fails_before_the_next_sdk_call() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();

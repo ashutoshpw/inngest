@@ -1136,3 +1136,28 @@ script builds it by default (or accepts the CI prebuilt marker after verifying
 bundle. The actual built-asset router/no-UI tests passed 3/3 and CLI parsing
 passed 7/7. The release package script succeeded, its checksum verified, and
 the archive contained only `LICENSE.md` and the executable.
+
+## 2026-12-29: direct defer lifecycle and child linkage
+
+Direct SDK responses now persist DeferAdd/DeferAbort state before processing
+the response disposition. Replay requests carry the run's persisted defer map;
+terminal finalization turns only after-run entries into deterministic
+`inngest/deferred.schedule` events and matches/schedules them inside the same
+SQLite terminal transaction. The terminal receipt contains the generated event
+bytes, and replay reuses the same receipt without duplicate event or child
+outbox rows. Parent defer spans retain their Go-compatible `after_run` state
+and record the scheduled child run ID.
+
+The child run root derives its `defer.parent_run_ids` and
+`defer.parent_fn_slug` attributes from validated InternalSourceV2 event
+metadata, sets `spans.is_deferred`, and returns the parent through GraphQL
+`run.deferredFrom`. Public V1 event metadata is not accepted as defer ancestry.
+InternalSourceV2 currently carries a single generated event, so batched
+deferred events with multiple parents are unsupported; supporting them needs a
+versioned internal source with per-event validated provenance.
+
+Focused evidence on the current source: terminal matcher + child linkage 1/1,
+terminal codec 17/17, migration application/idempotence 1/1, finalizer receipt
+replay 1/1, signed SDK-to-child scheduling/replay plus GraphQL deferredFrom
+readback 1/1, public-batch metadata rejection 1/1, and defer add/abort/replay
+trace projection 1/1.
