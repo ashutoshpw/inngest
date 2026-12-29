@@ -27,7 +27,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
     time::{Instant, MissedTickBehavior},
 };
@@ -47,6 +47,13 @@ const PARTITION_REQUEUE_MS: i64 = 30_000;
 const PARTITION_REQUEUE_JITTER_MS: i64 = 30_000;
 /// Go `backoff.BackoffTable`, in seconds.
 const BACKOFF_S: [u64; 10] = [15, 30, 60, 120, 300, 600, 1200, 2400, 3600, 7200];
+
+fn table_backoff(attempt: i64, divisor: u32, jitter_ms: u64) -> Duration {
+    let step = usize::try_from(attempt)
+        .unwrap_or(0)
+        .min(BACKOFF_S.len() - 1);
+    (Duration::from_secs(BACKOFF_S[step]) + Duration::from_millis(jitter_ms)) / divisor.max(1)
+}
 
 /// Reject queue configurations that can never pass Go's `minWorkersFree`
 /// partition-scan gate. Without this check, a smaller pool silently idles.
@@ -82,6 +89,10 @@ pub struct ConsumerOptions {
     pub lease_duration: Duration,
     pub partition_lease_duration: Duration,
     pub scavenge_interval: Duration,
+    /// Divides the default TableBackoff delay, including jitter. One preserves
+    /// Go's production retry timing; test fixtures use larger values to keep
+    /// their bounded retry cases deterministic and short.
+    pub retry_backoff_divisor: u32,
     /// A fixed retry delay (`--retry-interval`) instead of the backoff table.
     pub retry_interval: Option<Duration>,
 }
@@ -112,6 +123,15 @@ mod lease_tests {
     use super::*;
 
     #[test]
+    fn retry_backoff_divisor_scales_table_and_jitter_without_changing_default() {
+        assert_eq!(table_backoff(0, 1, 0), Duration::from_secs(15));
+        assert_eq!(table_backoff(0, 1, 29_999), Duration::from_millis(44_999));
+        assert_eq!(table_backoff(0, 3, 29_999), Duration::from_millis(14_999));
+        assert_eq!(table_backoff(99, 1, 0), Duration::from_secs(7_200));
+        assert_eq!(table_backoff(0, 0, 500), Duration::from_millis(15_500));
+    }
+
+    #[test]
     fn worker_count_validation_rejects_the_permanently_idle_range() {
         for configured in 0..MIN_WORKERS_FREE {
             assert!(matches!(
@@ -133,6 +153,7 @@ mod lease_tests {
             generation_id: 1,
             scavenge_count: 0,
             current_lease: current_lease.clone(),
+            claim_feedback: None,
         };
         let mut renewal = current_lease.write().await;
         let (read_tx, mut read_rx) = tokio::sync::oneshot::channel();
@@ -150,6 +171,17 @@ mod lease_tests {
         *renewal = Some("new-token".to_owned());
         drop(renewal);
         assert_eq!(read_rx.await.unwrap().as_deref(), Some("new-token"));
+    }
+
+    #[tokio::test]
+    async fn dropping_claim_feedback_guard_stops_partition_scanner() {
+        let (sender, receiver) = oneshot::channel();
+        let feedback = ClaimFeedback::new(sender);
+        let guard = StopClaimFeedbackOnDrop(feedback);
+
+        drop(guard);
+
+        assert_eq!(receiver.await.unwrap(), ClaimDecision::Stop);
     }
 }
 impl Default for ConsumerOptions {
@@ -169,6 +201,7 @@ impl Default for ConsumerOptions {
             lease_duration: Duration::from_secs(30),
             partition_lease_duration: Duration::from_secs(4),
             scavenge_interval: Duration::from_secs(30),
+            retry_backoff_divisor: 1,
             retry_interval: None,
         }
     }
@@ -185,10 +218,23 @@ pub struct RunInfo {
     /// whenever it extends the lease, so a direct handler can fence durable
     /// writes against the exact active queue claim.
     current_lease: Arc<RwLock<Option<String>>>,
+    claim_feedback: Option<ClaimFeedback>,
 }
 impl RunInfo {
     pub async fn current_lease_id(&self) -> Option<String> {
         self.current_lease.read().await.clone()
+    }
+
+    /// Lets the partition scanner claim another item after this callback has
+    /// atomically passed admission. A capacity-limited callback sends `Stop`;
+    /// if a callback returns or is cancelled without deciding, its owned guard
+    /// sends `Stop` so the scanner cannot wait forever. Future items do not
+    /// hold scanner feedback while sleeping; their callback and admission run
+    /// only after the scheduled time.
+    pub fn decide_claim(&self, decision: ClaimDecision) {
+        if let Some(feedback) = &self.claim_feedback {
+            feedback.send(decision);
+        }
     }
 }
 
@@ -237,7 +283,45 @@ pub struct RetryWakeup {
 
 struct Leased {
     item: QueueItem,
-    permit: OwnedSemaphorePermit,
+    permit: LeasePermit,
+    claim_decision: Option<oneshot::Sender<ClaimDecision>>,
+}
+
+enum LeasePermit {
+    Worker(OwnedSemaphorePermit),
+    Future(OwnedSemaphorePermit),
+}
+
+/// A callback's admission result for its queue partition. `Stop` mirrors Go's
+/// processor iterator breaking after the first concurrency-limited item; the
+/// next scan then observes the whole partition in queue score order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimDecision {
+    Continue,
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+struct ClaimFeedback(Arc<Mutex<Option<oneshot::Sender<ClaimDecision>>>>);
+
+impl ClaimFeedback {
+    fn new(sender: oneshot::Sender<ClaimDecision>) -> Self {
+        Self(Arc::new(Mutex::new(Some(sender))))
+    }
+
+    fn send(&self, decision: ClaimDecision) {
+        if let Some(sender) = self.0.lock().unwrap().take() {
+            let _ = sender.send(decision);
+        }
+    }
+}
+
+struct StopClaimFeedbackOnDrop(ClaimFeedback);
+
+impl Drop for StopClaimFeedbackOnDrop {
+    fn drop(&mut self) {
+        self.0.send(ClaimDecision::Stop);
+    }
 }
 
 /// What the partition iterator does after one item.
@@ -246,6 +330,9 @@ enum Flow {
     Continue,
     /// No free worker: leaving the rest keeps their order.
     Stop,
+    /// Future work could not enter the bounded wait set. Leave it unleased,
+    /// but continue so already-due siblings can be considered.
+    DeferredFuture(i64),
 }
 
 struct Inner<C, F> {
@@ -254,7 +341,11 @@ struct Inner<C, F> {
     run: F,
     local_schedule_clock: Arc<dyn LocalScheduleClock>,
     retry_wakeup_tx: Option<mpsc::Sender<(QueueItem, RetryWakeup)>>,
+    wait_for_claim_decision: bool,
     workers: Arc<Semaphore>,
+    /// Future items are leased and renewed without occupying workers. Keep a
+    /// separate bounded set and leave one slot of headroom for ordinary work.
+    future_waiters: Arc<Semaphore>,
     partition_workers: Arc<Semaphore>,
     sequential_lease: Mutex<Option<String>>,
 }
@@ -304,6 +395,7 @@ where
         run,
         None,
         Arc::new(SystemLocalScheduleClock),
+        false,
         shutdown,
     )
     .await
@@ -325,7 +417,7 @@ where
     F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
     R: Future<Output = Result<(), RunError>> + Send + 'static,
 {
-    consume_inner(store, options, run, None, clock, shutdown).await
+    consume_inner(store, options, run, None, clock, false, shutdown).await
 }
 
 /// Runs queue items like [`consume`], and reports capacity-limited retry items
@@ -370,7 +462,71 @@ where
     F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
     R: Future<Output = Result<(), RunError>> + Send + 'static,
 {
-    consume_inner(store, options, run, Some(retry_wakeup_tx), clock, shutdown).await
+    consume_inner(
+        store,
+        options,
+        run,
+        Some(retry_wakeup_tx),
+        clock,
+        false,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs queue items like [`consume_with_retry_wakeup`], but waits for each
+/// item's callback to report its atomic admission decision before claiming the
+/// next item in that partition. Direct workers use this to stop at a capacity
+/// limit without leasing later items out of priority order.
+pub async fn consume_with_retry_wakeup_and_claim_feedback<C, F, R>(
+    store: QueueStore<C>,
+    options: ConsumerOptions,
+    run: F,
+    retry_wakeup_tx: mpsc::Sender<(QueueItem, RetryWakeup)>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), QueueError>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+    F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
+    R: Future<Output = Result<(), RunError>> + Send + 'static,
+{
+    consume_with_retry_wakeup_and_claim_feedback_and_local_schedule_clock(
+        store,
+        options,
+        run,
+        retry_wakeup_tx,
+        Arc::new(SystemLocalScheduleClock),
+        shutdown,
+    )
+    .await
+}
+
+/// Claim-feedback variant of [`consume_with_retry_wakeup_and_local_schedule_clock`].
+/// This keeps direct admission decisions intact while allowing a deterministic
+/// local schedule clock to exercise future-item ordering.
+pub async fn consume_with_retry_wakeup_and_claim_feedback_and_local_schedule_clock<C, F, R>(
+    store: QueueStore<C>,
+    options: ConsumerOptions,
+    run: F,
+    retry_wakeup_tx: mpsc::Sender<(QueueItem, RetryWakeup)>,
+    clock: Arc<dyn LocalScheduleClock>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), QueueError>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+    F: Fn(RunInfo, Item) -> R + Send + Sync + 'static,
+    R: Future<Output = Result<(), RunError>> + Send + 'static,
+{
+    consume_inner(
+        store,
+        options,
+        run,
+        Some(retry_wakeup_tx),
+        clock,
+        true,
+        shutdown,
+    )
+    .await
 }
 
 async fn consume_inner<C, F, R>(
@@ -379,6 +535,7 @@ async fn consume_inner<C, F, R>(
     run: F,
     retry_wakeup_tx: Option<mpsc::Sender<(QueueItem, RetryWakeup)>>,
     local_schedule_clock: Arc<dyn LocalScheduleClock>,
+    wait_for_claim_decision: bool,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), QueueError>
 where
@@ -390,9 +547,11 @@ where
     let workers = options.workers.max(1);
     let inner = Arc::new(Inner {
         workers: Arc::new(Semaphore::new(workers)),
+        future_waiters: Arc::new(Semaphore::new(workers.saturating_sub(1))),
         partition_workers: Arc::new(Semaphore::new(options.partition_workers.max(1))),
         sequential_lease: Mutex::new(None),
         retry_wakeup_tx,
+        wait_for_claim_decision,
         store,
         options,
         run,
@@ -647,27 +806,52 @@ where
 
         // Batch and cron queues give up FIFO order for throughput.
         let queue = partition.queue();
+        let mut deferred_future_at = None;
         if queue.starts_with("schedule-batch") || queue.starts_with("cron") {
             let mut leases = JoinSet::new();
             for item in items {
                 let (inner, dispatch) = (self.clone(), dispatch.clone());
-                leases.spawn(async move { inner.lease_item(item, &dispatch).await });
+                leases.spawn(async move {
+                    inner
+                        .lease_item(item, &dispatch, inner.wait_for_claim_decision)
+                        .await
+                });
             }
             while let Some(result) = leases.join_next().await {
-                result.map_err(|error| QueueError::Invalid(format!("leasing: {error}")))??;
+                match result.map_err(|error| QueueError::Invalid(format!("leasing: {error}")))?? {
+                    Flow::DeferredFuture(at_ms) => {
+                        deferred_future_at = Some(
+                            deferred_future_at.map_or(at_ms, |current: i64| current.min(at_ms)),
+                        );
+                    }
+                    Flow::Continue | Flow::Stop => {}
+                }
             }
         } else {
             for item in items {
-                if self.lease_item(item, dispatch).await? == Flow::Stop {
-                    break;
+                match self
+                    .lease_item(item, dispatch, self.wait_for_claim_decision)
+                    .await?
+                {
+                    Flow::Continue => {}
+                    Flow::DeferredFuture(at_ms) => {
+                        deferred_future_at = Some(
+                            deferred_future_at.map_or(at_ms, |current: i64| current.min(at_ms)),
+                        );
+                    }
+                    Flow::Stop => break,
                 }
             }
         }
 
         // Release the partition for its next unleased item, or later.
         let jitter = rand::rng().random_range(1..=PARTITION_REQUEUE_JITTER_MS);
+        let normal_requeue_at = now_ms() + PARTITION_REQUEUE_MS + jitter;
+        let requeue_at = deferred_future_at.map_or(normal_requeue_at, |future_at| {
+            normal_requeue_at.min(future_at)
+        });
         self.store
-            .partition_requeue(&partition, now_ms() + PARTITION_REQUEUE_MS + jitter, false)
+            .partition_requeue(&partition, requeue_at, false)
             .await
     }
 
@@ -676,13 +860,23 @@ where
         &self,
         mut item: QueueItem,
         dispatch: &mpsc::Sender<Leased>,
+        wait_for_claim_decision: bool,
     ) -> Result<Flow, QueueError> {
         let now = now_ms();
         if item.is_leased(now) {
             return Ok(Flow::Continue);
         }
-        let Ok(permit) = self.workers.clone().try_acquire_owned() else {
-            return Ok(Flow::Stop);
+        let future = item.at_ms > now;
+        let permit = if future {
+            match self.future_waiters.clone().try_acquire_owned() {
+                Ok(permit) => LeasePermit::Future(permit),
+                Err(_) => return Ok(Flow::DeferredFuture(item.at_ms)),
+            }
+        } else {
+            let Ok(permit) = self.workers.clone().try_acquire_owned() else {
+                return Ok(Flow::Stop);
+            };
+            LeasePermit::Worker(permit)
         };
         match self
             .store
@@ -694,36 +888,77 @@ where
             Err(QueueError::ItemNotFound | QueueError::AlreadyLeased) => return Ok(Flow::Continue),
             Err(error) => return Err(error),
         }
-        match dispatch.send(Leased { item, permit }).await {
-            Ok(()) => Ok(Flow::Continue),
-            Err(_) => Ok(Flow::Stop),
+        // A future item has not reached direct admission yet. Do not hold this
+        // partition's scanner feedback while it waits for its due time.
+        let (claim_decision, decision) = if wait_for_claim_decision && !future {
+            let (sender, receiver) = oneshot::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        if dispatch
+            .send(Leased {
+                item,
+                permit,
+                claim_decision,
+            })
+            .await
+            .is_err()
+        {
+            return Ok(Flow::Stop);
         }
+        let Some(decision) = decision else {
+            return Ok(Flow::Continue);
+        };
+        Ok(match decision.await.unwrap_or(ClaimDecision::Stop) {
+            ClaimDecision::Continue => Flow::Continue,
+            ClaimDecision::Stop => Flow::Stop,
+        })
     }
 
     /// Go `ProcessItem`.
     async fn process(self: Arc<Self>, job: Leased) {
-        let Leased { mut item, permit } = job;
-        let _permit = permit;
+        let Leased {
+            mut item,
+            permit,
+            claim_decision,
+        } = job;
+        let (worker_permit, future_permit) = match permit {
+            LeasePermit::Worker(permit) => (Some(permit), None),
+            LeasePermit::Future(permit) => (None, Some(permit)),
+        };
+        let _future_permit = future_permit;
         let current_lease = Arc::new(RwLock::new(item.lease_id.clone()));
+        let claim_feedback = claim_decision.map(ClaimFeedback::new);
+        let _stop_claim_feedback = claim_feedback.clone().map(StopClaimFeedbackOnDrop);
         let info = RunInfo {
             job_id: item.id.clone(),
             generation_id: item.generation_id,
             scavenge_count: item.scavenge_count,
             current_lease: current_lease.clone(),
+            claim_feedback,
         };
         let mut running = JoinSet::new();
         let (inner, data, at_ms) = (self.clone(), item.data.clone(), item.at_ms);
         running.spawn(async move {
+            let mut worker_permit = worker_permit;
             // Future items are the only jobs that can be held here. Check the
             // durable run marker throughout the bounded wait so a cancellation
             // arriving after the first read cannot leave this lease asleep to
-            // its original deadline. The loop ends at `at_ms` even if no
-            // marker arrives.
+            // its original deadline. Future work holds only its bounded
+            // future-wait token until it reaches `at_ms`, then competes for a
+            // normal worker permit before callback/admission.
             loop {
                 let early =
                     u64::try_from(at_ms.saturating_sub(inner.local_schedule_clock.now_ms()))
                         .unwrap_or(0);
                 if early == 0 {
+                    if worker_permit.is_none() {
+                        worker_permit =
+                            Some(inner.workers.clone().acquire_owned().await.map_err(|_| {
+                                RunError::new(Retry::Always, "worker pool is closed")
+                            })?);
+                    }
                     break;
                 }
                 match inner
@@ -731,7 +966,15 @@ where
                     .cancel_wake_requested(&data.identifier.run_id)
                     .await
                 {
-                    Ok(true) => break,
+                    Ok(true) => {
+                        if worker_permit.is_none() {
+                            worker_permit =
+                                Some(inner.workers.clone().acquire_owned().await.map_err(
+                                    |_| RunError::new(Retry::Always, "worker pool is closed"),
+                                )?);
+                        }
+                        break;
+                    }
                     Ok(false) => {
                         inner
                             .local_schedule_clock
@@ -746,6 +989,7 @@ where
                     }
                 }
             }
+            let _worker_permit = worker_permit;
             (inner.run)(info, data).await
         });
         let every = self.options.lease_duration / 2;
@@ -837,11 +1081,11 @@ where
     /// Go `TableBackoff`, or the linear backoff of `--retry-interval`.
     fn backoff(&self, attempt: i64) -> Duration {
         self.options.retry_interval.unwrap_or_else(|| {
-            let step = usize::try_from(attempt)
-                .unwrap_or(0)
-                .min(BACKOFF_S.len() - 1);
-            Duration::from_secs(BACKOFF_S[step])
-                + Duration::from_millis(rand::rng().random_range(0..30_000))
+            table_backoff(
+                attempt,
+                self.options.retry_backoff_divisor,
+                rand::rng().random_range(0..30_000),
+            )
         })
     }
 }

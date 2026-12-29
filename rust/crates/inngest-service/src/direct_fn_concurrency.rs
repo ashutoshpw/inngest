@@ -1366,10 +1366,12 @@ mod tests {
     }
 
     fn terminal_test_source(now_ms: i64) -> native_step_state::schedule::ScheduleSourceV1 {
+        let run_id = Ulid::new();
+        let scheduled_at_ms = now_ms.max(i64::try_from(run_id.timestamp_ms()).unwrap());
         native_step_state::schedule::ScheduleSourceV1 {
             v: 1,
             identity: native_step_state::RunIdentity {
-                run_id: Ulid::new().to_string(),
+                run_id: run_id.to_string(),
                 function_id: "10000000-0000-4000-8000-000000000001".into(),
                 account_id: "10000000-0000-4000-8000-000000000002".into(),
                 env_id: "10000000-0000-4000-8000-000000000003".into(),
@@ -1397,7 +1399,7 @@ mod tests {
             },
             constraints: None,
             received_at_ms: now_ms,
-            scheduled_at_ms: now_ms,
+            scheduled_at_ms,
             batch: None,
         }
     }
@@ -1611,6 +1613,7 @@ mod tests {
         let (settle_limited_tx, settle_limited_rx) = oneshot::channel::<()>();
         let settle_limited_rx = std::sync::Arc::new(Mutex::new(Some(settle_limited_rx)));
         let (admitted_tx, mut admitted_rx) = mpsc::unbounded_channel();
+        let (lease_renewed_tx, mut lease_renewed_rx) = mpsc::unbounded_channel();
         let (release_tx, release_rx) = oneshot::channel::<()>();
         let release_rx = std::sync::Arc::new(Mutex::new(Some(release_rx)));
         let (released_tx, mut released_rx) = mpsc::unbounded_channel();
@@ -1630,6 +1633,7 @@ mod tests {
             let settle_limited = callback_settle_limited.clone();
             let limited = limited_tx.clone();
             let admitted = admitted_tx.clone();
+            let lease_renewed = lease_renewed_tx.clone();
             let released = released_tx.clone();
             let terminal_committed = terminal_committed_tx.clone();
             let terminal_replayed = terminal_replayed_tx.clone();
@@ -1741,7 +1745,13 @@ mod tests {
                     ));
                 };
                 tokio::pin!(release);
-                let heartbeat = Duration::from_millis(40);
+                let mut observed_lease = info.current_lease_id().await.ok_or_else(|| {
+                    RunError::new(
+                        native_step_state::queue_consumer::Retry::Always,
+                        "queue claim was lost before admission heartbeat",
+                    )
+                })?;
+                let heartbeat = Duration::from_millis(100);
                 let mut renew =
                     tokio::time::interval_at((Instant::now() + heartbeat).into(), heartbeat);
                 loop {
@@ -1762,6 +1772,12 @@ mod tests {
                                         error.to_string(),
                                     ));
                                 }
+                            }
+                            if let Some(current_lease) = info.current_lease_id().await
+                                && current_lease != observed_lease
+                            {
+                                observed_lease = current_lease.clone();
+                                let _ = lease_renewed.send(current_lease);
                             }
                         }
                     }
@@ -1827,7 +1843,7 @@ mod tests {
                 poll_tick: Duration::from_millis(10),
                 sequential: true,
                 scavenger: false,
-                lease_duration: Duration::from_millis(300),
+                lease_duration: Duration::from_secs(5),
                 ..ConsumerOptions::default()
             },
             callback,
@@ -2028,7 +2044,11 @@ mod tests {
             .unwrap();
         assert!(throttle_state.is_some());
 
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let renewed_lease = tokio::time::timeout(Duration::from_secs(8), lease_renewed_rx.recv())
+            .await
+            .expect("queue consumer did not rotate the held queue lease")
+            .expect("queue lease renewal channel closed");
+        assert!(!renewed_lease.is_empty());
         release_tx.send(()).unwrap();
         let release_result = tokio::time::timeout(Duration::from_secs(8), released_rx.recv())
             .await
@@ -2793,9 +2813,11 @@ mod tests {
         let step_only = json!({
             "concurrency":{"step":[{"limit":2,"key":"event.data.id"}]}
         });
-        assert!(parse_function_limit_specs(function_id, &step_only)
-            .unwrap()
-            .is_empty());
+        assert!(
+            parse_function_limit_specs(function_id, &step_only)
+                .unwrap()
+                .is_empty()
+        );
 
         let mixed = json!({
             "concurrency":{
@@ -2831,9 +2853,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let config = json!({"concurrency": normalized});
-            assert!(parse_function_limit_specs(function_id, &config)
-                .unwrap()
-                .is_empty());
+            assert!(
+                parse_function_limit_specs(function_id, &config)
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 

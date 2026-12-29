@@ -848,6 +848,7 @@ impl ServiceSession {
                     run_limits: state.run_limits.clone(),
                     connect_dispatcher: self.connect_dispatcher.clone(),
                     workers: self.queue_workers,
+                    retry_backoff_divisor: self.retry_backoff_divisor,
                     tick_interval: self.tick_interval,
                     retry_interval: self.retry_interval,
                 },
@@ -1445,10 +1446,30 @@ async fn direct_dispatch_loop(
             }
         }
     };
+    if !drain_direct_dispatch_work(&shutdown, work).await {
+        // Dropping the work future drops its JoinSet and cancels any remaining
+        // child finalizers after the bounded shutdown drain window.
+        eprintln!("inngest-service: direct dispatcher shutdown drain deadline elapsed");
+    }
+}
+
+async fn drain_direct_dispatch_work(
+    shutdown: &ShutdownContext,
+    work: impl Future<Output = ()>,
+) -> bool {
+    tokio::pin!(work);
     tokio::select! {
         biased;
-        _ = shutdown.cancelled() => {}
-        _ = work => {}
+        _ = shutdown.cancelled() => {
+            let deadline = shutdown.until().unwrap_or_else(Instant::now);
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                &mut work,
+            )
+            .await
+            .is_ok()
+        }
+        _ = &mut work => true,
     }
 }
 
@@ -1459,6 +1480,7 @@ struct DirectWorkerOptions {
     run_limits: crate::run_limits::SharedRunLimitOverrides,
     connect_dispatcher: Option<Arc<dyn crate::connect_api::ConnectDispatcher>>,
     workers: usize,
+    retry_backoff_divisor: u32,
     tick_interval: Duration,
     retry_interval: Option<Duration>,
 }
@@ -1491,6 +1513,7 @@ async fn direct_worker_loop(
         run_limits,
         connect_dispatcher,
         workers,
+        retry_backoff_divisor,
         tick_interval,
         retry_interval,
     } = options;
@@ -1556,6 +1579,7 @@ async fn direct_worker_loop(
             let consumer_options = native_step_state::queue_consumer::ConsumerOptions {
                 workers,
                 poll_tick: tick_interval,
+                retry_backoff_divisor,
                 retry_interval,
                 ..Default::default()
             };
@@ -1580,7 +1604,7 @@ async fn direct_worker_loop(
             let (capacity_wakeup_tx, mut capacity_wakeup_rx) = mpsc::channel(workers.max(1));
             let consumer_shutdown = task_shutdown.clone();
             let mut consumer = Box::pin(
-                native_step_state::queue_consumer::consume_with_retry_wakeup(
+                native_step_state::queue_consumer::consume_with_retry_wakeup_and_claim_feedback(
                     queue,
                     consumer_options,
                     callback,
@@ -1628,7 +1652,7 @@ async fn direct_worker_item(
     info: native_step_state::queue_consumer::RunInfo,
     item: native_step_state::queue_item::Item,
 ) -> Result<(), native_step_state::queue_consumer::RunError> {
-    use native_step_state::queue_consumer::{Retry, RunError};
+    use native_step_state::queue_consumer::{ClaimDecision, Retry, RunError};
     use native_step_state::queue_item::KIND_CANCEL;
 
     let pool = &context.pool;
@@ -1646,13 +1670,19 @@ async fn direct_worker_item(
             .await
             .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
         {
-            crate::executor::direct_cancel::DirectCancelOutcome::Ignored => return Ok(()),
+            crate::executor::direct_cancel::DirectCancelOutcome::Ignored => {
+                info.decide_claim(ClaimDecision::Continue);
+                return Ok(());
+            }
             crate::executor::direct_cancel::DirectCancelOutcome::RequeueAt { at_ms } => {
                 let mut error = RunError::new(Retry::Always, "direct cancel timeout is not due");
                 error.retry_at_ms = Some(at_ms);
                 return Err(error);
             }
             crate::executor::direct_cancel::DirectCancelOutcome::Requested { .. } => {
+                // The pause transaction is committed by `handle`; later queue
+                // items can now observe cancellation before reaching the SDK.
+                info.decide_claim(ClaimDecision::Continue);
                 let target = crate::direct_fence::DirectFenceTarget {
                     run_id: cancellation.target_id.clone(),
                     function_id: cancellation.function_id.clone(),
@@ -1716,11 +1746,21 @@ async fn direct_worker_item(
         )
         .await
         .map_err(|error| RunError::new(Retry::Always, error))?;
+        if consumed_cancel {
+            // The durable pause/fence already prevents this run from reaching
+            // the SDK. Let the partition scan advance before the idempotent
+            // terminal projection so a cancellation storm cannot hold sibling
+            // runs behind a slow receipt write.
+            info.decide_claim(ClaimDecision::Continue);
+        }
         if let Some(result) =
             crate::executor::direct_cancel::finalize_claimed(pool, finalizer, &info, &item)
                 .await
                 .map_err(|error| RunError::new(Retry::Always, error.to_string()))?
         {
+            if !consumed_cancel {
+                info.decide_claim(ClaimDecision::Continue);
+            }
             admission
                 .release_claimed(&info, &item)
                 .await
@@ -1750,6 +1790,7 @@ async fn direct_worker_item(
         match fn_concurrency.prepare_claimed_start(&info, &item).await {
             Ok(crate::direct_fn_concurrency::PreparedStartAdmission::Ready(hold)) => hold,
             Ok(crate::direct_fn_concurrency::PreparedStartAdmission::Terminal) => {
+                info.decide_claim(ClaimDecision::Continue);
                 let result = finalizer
                     .recover_run(&item.identifier.run_id)
                     .await
@@ -1790,6 +1831,10 @@ async fn direct_worker_item(
                 retry_at_ms,
                 capacity_wakeup,
             } => {
+                // Stop this partition at the first capacity-limited item. The
+                // retry remains in the queue, where the normal score ordering
+                // can put newly arrived high-priority work ahead of it.
+                info.decide_claim(ClaimDecision::Stop);
                 let mut error = RunError::new(
                     Retry::Always,
                     "direct concurrency or throttle limit reached",
@@ -1804,6 +1849,7 @@ async fn direct_worker_item(
                 return Err(error);
             }
             crate::direct_admission::AdmissionOutcome::Terminal => {
+                info.decide_claim(ClaimDecision::Continue);
                 let result = finalizer
                     .recover_run(&item.identifier.run_id)
                     .await
@@ -1826,6 +1872,11 @@ async fn direct_worker_item(
             }
         }
     }
+
+    // Admission has either succeeded, or this item does not consume function
+    // capacity. Release the scanner before any SDK request so another function
+    // can use the partition worker while this run executes.
+    info.decide_claim(ClaimDecision::Continue);
 
     let adapter_result = if needs_admission {
         handle_direct_with_admission_lease(admission, adapter, &info, &item, context.lease_duration)
@@ -2950,9 +3001,9 @@ mod tests {
     use super::{
         DIRECT_DISPATCH_DRAIN_BATCH, DIRECT_IDLE_RECOVERY_INTERVAL, DirectDrainAction,
         DirectDrainBudget, DirectKeyspace, DirectRecoveryCadence, DirectWorkerContext,
-        ServiceSession, SessionLease, SessionMode, ShutdownContext,
-        admission_heartbeat_interval, canonical_standard_error_json,
-        direct_worker_item_future, go_standard_error_json, retry_at_with_jitter, terminal_failure,
+        ServiceSession, SessionLease, SessionMode, ShutdownContext, admission_heartbeat_interval,
+        canonical_standard_error_json, direct_worker_item_future, drain_direct_dispatch_work,
+        go_standard_error_json, retry_at_with_jitter, terminal_failure,
     };
     use sqlx::sqlite::SqlitePoolOptions;
     use std::{
@@ -3054,6 +3105,26 @@ mod tests {
                 r#"[{"op":"RunComplete","data":{"done":true}}]"#,
             ))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_shutdown_joins_current_dispatch_work_within_drain_window() {
+        let shutdown = ShutdownContext::new();
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task_shutdown = shutdown.clone();
+        let inner_shutdown = task_shutdown.clone();
+        let task_completed = completed.clone();
+        let task = tokio::spawn(async move {
+            drain_direct_dispatch_work(&task_shutdown, async move {
+                inner_shutdown.cancelled().await;
+                task_completed.store(true, Ordering::SeqCst);
+            })
+            .await
+        });
+
+        shutdown.begin_stop();
+        assert!(task.await.unwrap());
+        assert!(completed.load(Ordering::SeqCst));
     }
 
     #[test]

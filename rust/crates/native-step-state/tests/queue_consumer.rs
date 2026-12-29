@@ -1,7 +1,9 @@
 //! Queue consumers over real Valkey: exclusive execution, lease renewal and
 //! recovery, retries, shutdown and fairness between partitions.
 use native_step_state::queue_consumer::{
-    ConsumerOptions, LocalScheduleClock, Retry, RetryWakeup, RunError, RunInfo, consume,
+    ClaimDecision, ConsumerOptions, LocalScheduleClock, Retry, RetryWakeup, RunError, RunInfo,
+    consume, consume_with_retry_wakeup_and_claim_feedback,
+    consume_with_retry_wakeup_and_claim_feedback_and_local_schedule_clock,
     consume_with_retry_wakeup_and_local_schedule_clock,
 };
 use native_step_state::queue_item::{Item, QueueItem};
@@ -142,22 +144,24 @@ struct VirtualLocalScheduleClock {
     now_ms: AtomicI64,
     reads: Arc<AtomicUsize>,
     sleeps: AtomicUsize,
-    wake: tokio::sync::Notify,
+    wake: tokio::sync::watch::Sender<u64>,
 }
 
 impl VirtualLocalScheduleClock {
     fn new(epoch_ms: i64, reads: Arc<AtomicUsize>) -> Self {
+        let (wake, _) = tokio::sync::watch::channel(0);
         Self {
             now_ms: AtomicI64::new(epoch_ms),
             reads,
             sleeps: AtomicUsize::new(0),
-            wake: tokio::sync::Notify::new(),
+            wake,
         }
     }
 
     fn advance_to(&self, now_ms: i64) {
         self.now_ms.store(now_ms, Ordering::SeqCst);
-        self.wake.notify_one();
+        self.wake
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     fn sleeping(&self) -> usize {
@@ -175,8 +179,11 @@ impl LocalScheduleClock for VirtualLocalScheduleClock {
         &'a self,
         _duration: Duration,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let mut wake = self.wake.subscribe();
         self.sleeps.fetch_add(1, Ordering::SeqCst);
-        Box::pin(self.wake.notified())
+        Box::pin(async move {
+            let _ = wake.changed().await;
+        })
     }
 }
 
@@ -269,6 +276,385 @@ async fn two_consumers_never_run_one_item() {
     for consumer in ["one", "two"] {
         assert!(log.iter().any(|(who, ..)| *who == consumer), "{consumer}");
     }
+}
+
+#[tokio::test]
+async fn claim_feedback_stops_limited_partition_without_blocking_other_functions() {
+    let valkey = valkey().await;
+    let store = QueueStore::new(valkey.connection.clone(), QueueKeys::default());
+    let now = now_ms();
+    let account_id = "33333333-3333-4333-8333-333333333333";
+    let other_start_offset = 100;
+    for (function_id, name, offset) in [
+        (function(1), "first-a", 0),
+        (function(1), "low-a", 1),
+        (function(1), "later-a", 2),
+        (function(2), "other-b", other_start_offset),
+        (function(2), "other-later-b", other_start_offset + 1),
+    ] {
+        store
+            .enqueue(
+                Item {
+                    job_id: Some(name.into()),
+                    group_id: name.into(),
+                    kind: "edge".into(),
+                    identifier: Identifier {
+                        run_id: Ulid::from_parts((now as u64).saturating_add(offset), 0)
+                            .to_string(),
+                        function_id,
+                        account_id: account_id.into(),
+                        ..Identifier::default()
+                    },
+                    ..Item::default()
+                },
+                now,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let (release_first_tx, release_first_rx) = oneshot::channel();
+    let release_first_rx = Arc::new(tokio::sync::Mutex::new(Some(release_first_rx)));
+    let (first_started_tx, mut first_started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (low_limited_tx, mut low_limited_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (other_done_tx, mut other_done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (later_a_tx, mut later_a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (later_b_tx, mut later_b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(8);
+    let callback_release = release_first_rx.clone();
+    let callback_first = first_started_tx.clone();
+    let callback_low = low_limited_tx.clone();
+    let callback_other = other_done_tx.clone();
+    let callback_later_a = later_a_tx.clone();
+    let callback_later_b = later_b_tx.clone();
+    let (stop, stopped) = oneshot::channel();
+    let consumer_store = store.clone();
+    let task = tokio::spawn(async move {
+        consume_with_retry_wakeup_and_claim_feedback(
+            consumer_store,
+            ConsumerOptions {
+                workers: 8,
+                partition_workers: 8,
+                poll_tick: Duration::from_millis(5),
+                peek_min: 20,
+                peek_max: 20,
+                sequential: false,
+                scavenger: false,
+                retry_interval: Some(Duration::from_secs(60)),
+                ..ConsumerOptions::default()
+            },
+            move |info, item| {
+                let release = callback_release.clone();
+                let first = callback_first.clone();
+                let low = callback_low.clone();
+                let other = callback_other.clone();
+                let later_a = callback_later_a.clone();
+                let later_b = callback_later_b.clone();
+                async move {
+                    match item.group_id.as_str() {
+                        "first-a" => {
+                            info.decide_claim(ClaimDecision::Continue);
+                            let _ = first.send(());
+                            if let Some(release) = release.lock().await.take() {
+                                let _ = release.await;
+                            }
+                            Ok(())
+                        }
+                        "low-a" => {
+                            info.decide_claim(ClaimDecision::Stop);
+                            let _ = low.send(());
+                            let mut error = RunError::new(Retry::Always, "capacity held");
+                            error.retry_at_ms = Some(now_ms().saturating_add(60_000));
+                            error.capacity_wakeup = Some(RetryWakeup {
+                                usage: "function-capacity".into(),
+                                generation: 0,
+                            });
+                            Err(error)
+                        }
+                        "other-b" => {
+                            // Returning without a decision exercises the
+                            // cancellation/drop guard; it must unblock scan.
+                            let _ = other.send(());
+                            Ok(())
+                        }
+                        "later-a" => {
+                            let _ = later_a.send(item.group_id);
+                            Ok(())
+                        }
+                        "other-later-b" => {
+                            let _ = later_b.send(item.group_id);
+                            Ok(())
+                        }
+                        name => panic!("unexpected queue item {name}"),
+                    }
+                }
+            },
+            wake_tx,
+            async {
+                let _ = stopped.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), first_started_rx.recv())
+        .await
+        .expect("first function item did not start")
+        .expect("first callback channel closed");
+    tokio::time::timeout(Duration::from_secs(3), low_limited_rx.recv())
+        .await
+        .expect("low item did not hit capacity")
+        .expect("low callback channel closed");
+    tokio::time::timeout(Duration::from_secs(3), other_done_rx.recv())
+        .await
+        .expect("other function was blocked behind the limited partition")
+        .expect("other callback channel closed");
+    let (settled, _) = tokio::time::timeout(Duration::from_secs(3), wake_rx.recv())
+        .await
+        .expect("limited item was not durably requeued")
+        .expect("capacity wake channel closed");
+    assert_eq!(settled.data.group_id, "low-a");
+    assert!(
+        later_a_rx.try_recv().is_err(),
+        "a later item from the limited function bypassed the stop"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), later_b_rx.recv())
+            .await
+            .expect("a different function was blocked behind the limited partition"),
+        Some("other-later-b".into())
+    );
+
+    let _ = release_first_tx.send(());
+    let _ = stop.send(());
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("feedback consumer deadlocked while stopping")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn future_items_at_the_two_second_boundary_leave_worker_capacity_for_due_siblings() {
+    let valkey = valkey().await;
+    let store = QueueStore::new(valkey.connection.clone(), QueueKeys::default());
+    let now = now_ms();
+    let future_at = now + 2_000;
+    let function_id = function(4);
+    let account_id = "33333333-3333-4333-8333-333333333333";
+    let mut future_items = Vec::new();
+    for offset in 0..5 {
+        let run_started = now - 1_500 + offset;
+        future_items.push(
+            store
+                .enqueue(
+                    Item {
+                        job_id: Some(format!("future-{offset}")),
+                        group_id: format!("future-{offset}"),
+                        kind: "sleep".into(),
+                        identifier: Identifier {
+                            run_id: Ulid::from_parts(run_started as u64, 0).to_string(),
+                            function_id: function_id.clone(),
+                            account_id: account_id.into(),
+                            ..Identifier::default()
+                        },
+                        ..Item::default()
+                    },
+                    future_at,
+                    now,
+                    None,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    let mut due_items = Vec::new();
+    for (offset, name) in ["due-a", "due-b", "due-limited", "due-later"]
+        .into_iter()
+        .enumerate()
+    {
+        let run_started = now - 500 + offset as i64;
+        due_items.push(
+            store
+                .enqueue(
+                    Item {
+                        job_id: Some(name.into()),
+                        group_id: name.into(),
+                        kind: "edge".into(),
+                        identifier: Identifier {
+                            run_id: Ulid::from_parts(run_started as u64, 0).to_string(),
+                            function_id: function_id.clone(),
+                            account_id: account_id.into(),
+                            ..Identifier::default()
+                        },
+                        ..Item::default()
+                    },
+                    now,
+                    now,
+                    None,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(future_items[0].at_ms, future_at);
+    assert!(
+        future_items
+            .iter()
+            .all(|item| item.score(now) < due_items[0].score(now))
+    );
+
+    let clock = Arc::new(VirtualLocalScheduleClock::new(
+        now,
+        Arc::new(AtomicUsize::new(0)),
+    ));
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(8);
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_due_tx, release_due_rx) = tokio::sync::watch::channel(false);
+    let (stop, stopped) = oneshot::channel();
+    let consumer_store = store.clone();
+    let consumer_clock = clock.clone();
+    let task = tokio::spawn(async move {
+        consume_with_retry_wakeup_and_claim_feedback_and_local_schedule_clock(
+            consumer_store,
+            ConsumerOptions {
+                workers: 5,
+                partition_workers: 8,
+                poll_tick: Duration::from_millis(5),
+                peek_min: 20,
+                peek_max: 20,
+                sequential: false,
+                scavenger: false,
+                retry_interval: Some(Duration::from_secs(60)),
+                ..ConsumerOptions::default()
+            },
+            move |info, item| {
+                let mut release = release_due_rx.clone();
+                let started = started_tx.clone();
+                async move {
+                    match item.group_id.as_str() {
+                        name if name.starts_with("future-") => {
+                            info.decide_claim(ClaimDecision::Continue);
+                            let _ = started.send(name.to_owned());
+                            Ok(())
+                        }
+                        "due-a" | "due-b" => {
+                            let _ = started.send(item.group_id);
+                            info.decide_claim(ClaimDecision::Continue);
+                            while !*release.borrow() {
+                                if release.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(())
+                        }
+                        "due-limited" => {
+                            info.decide_claim(ClaimDecision::Stop);
+                            let _ = started.send(item.group_id);
+                            let mut error = RunError::new(Retry::Always, "capacity held");
+                            error.retry_at_ms = Some(now_ms().saturating_add(60_000));
+                            error.capacity_wakeup = Some(RetryWakeup {
+                                usage: "function-capacity".into(),
+                                generation: 1,
+                            });
+                            Err(error)
+                        }
+                        "due-later" => {
+                            let _ = started.send(item.group_id);
+                            Ok(())
+                        }
+                        name => panic!("unexpected queue item {name}"),
+                    }
+                }
+            },
+            wake_tx,
+            consumer_clock.clone(),
+            async {
+                let _ = stopped.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    wait_until(
+        || clock.sleeping() >= 4,
+        "four bounded future waiters did not reach their schedule wait",
+    )
+    .await;
+    let first = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("first due sibling did not start")
+        .expect("callback channel closed");
+    let second = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("second due sibling was held behind future workers")
+        .expect("callback channel closed");
+    assert_eq!(
+        [first.as_str(), second.as_str()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["due-a", "due-b"].into_iter().collect()
+    );
+    let limited_started_early = match started_rx.try_recv() {
+        Ok(name) if name == "due-limited" => true,
+        Ok(name) => panic!("unexpected item started before its due time: {name}"),
+        Err(_) => false,
+    };
+
+    release_due_tx.send(true).unwrap();
+    if !limited_started_early {
+        let limited = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+            .await
+            .expect("capacity-limited sibling did not run")
+            .expect("callback channel closed");
+        assert_eq!(limited, "due-limited");
+    }
+    let (settled, _) = tokio::time::timeout(Duration::from_secs(3), wake_rx.recv())
+        .await
+        .expect("limited sibling was not durably requeued")
+        .expect("capacity wake channel closed");
+    assert_eq!(settled.data.group_id, "due-limited");
+    assert!(
+        started_rx.try_recv().is_err(),
+        "later sibling or future item bypassed ordering"
+    );
+
+    clock.advance_to(future_at);
+    let mut future_started = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        future_started.insert(
+            tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+                .await
+                .expect("leased future item did not start at its due time")
+                .expect("callback channel closed"),
+        );
+    }
+    assert_eq!(
+        future_started,
+        ["future-0", "future-1", "future-2", "future-3"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
+    let deferred = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("deferred future item did not retry after a wait slot opened")
+        .expect("callback channel closed");
+    assert_eq!(deferred, "future-4");
+    assert!(
+        started_rx.try_recv().is_err(),
+        "future work bypassed the due-time cap"
+    );
+
+    let _ = stop.send(());
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("future waiter consumer did not stop")
+        .unwrap();
+    drop(due_items);
 }
 
 #[tokio::test]
@@ -560,6 +946,152 @@ async fn cancellation_wake_releases_a_future_item_without_advancing_its_deadline
     consumer.stop().await;
     assert_eq!(queued(&mut valkey.connection).await, 0);
     assert!(wake_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn cancellation_woken_future_waits_for_a_normal_worker_permit() {
+    let mut valkey = valkey().await;
+    let store = QueueStore::new(valkey.connection.clone(), QueueKeys::default());
+    let epoch_ms = now_ms();
+    let future_at = epoch_ms + 1_500;
+    let function_id = function(5);
+    let account_id = "33333333-3333-4333-8333-333333333333";
+    let virtual_clock = Arc::new(VirtualLocalScheduleClock::new(
+        epoch_ms,
+        Arc::new(AtomicUsize::new(0)),
+    ));
+    let clock: Arc<dyn LocalScheduleClock> = virtual_clock.clone();
+
+    let (release_due, release_rx) = tokio::sync::watch::channel(false);
+    let release_due = Arc::new(release_due);
+    for index in 0..5 {
+        store
+            .enqueue(
+                Item {
+                    job_id: Some(format!("permit-due-{index}")),
+                    group_id: format!("due-{index}"),
+                    kind: "edge".into(),
+                    identifier: Identifier {
+                        run_id: Ulid::from_parts((epoch_ms - 10_000 + index) as u64, 0).to_string(),
+                        function_id: function_id.clone(),
+                        account_id: account_id.into(),
+                        ..Identifier::default()
+                    },
+                    ..Item::default()
+                },
+                epoch_ms,
+                epoch_ms,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let future_run_id = Ulid::from_parts((epoch_ms - 1) as u64, 0).to_string();
+    store
+        .enqueue(
+            Item {
+                job_id: Some("permit-future-cancelled".into()),
+                group_id: "future-cancelled".into(),
+                kind: "sleep".into(),
+                identifier: Identifier {
+                    run_id: future_run_id.clone(),
+                    function_id,
+                    account_id: account_id.into(),
+                    ..Identifier::default()
+                },
+                ..Item::default()
+            },
+            future_at,
+            epoch_ms,
+            None,
+        )
+        .await
+        .unwrap();
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(8);
+    let callback_release = release_due.clone();
+    let callback_active = active.clone();
+    let callback_max = max_active.clone();
+    let consumer = Consumer::start_with_clock(
+        &store,
+        ConsumerOptions {
+            workers: 5,
+            partition_workers: 8,
+            poll_tick: Duration::from_millis(5),
+            peek_min: 20,
+            peek_max: 20,
+            sequential: false,
+            scavenger: false,
+            retry_interval: Some(Duration::from_secs(60)),
+            ..ConsumerOptions::default()
+        },
+        clock,
+        wake_tx,
+        move |_info, item| {
+            let release = callback_release.subscribe();
+            let started = started_tx.clone();
+            let active = callback_active.clone();
+            let max_active = callback_max.clone();
+            async move {
+                let active_now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(active_now, Ordering::SeqCst);
+                let _ = started.send(item.group_id.clone());
+                if item.group_id.starts_with("due-") {
+                    let mut release = release;
+                    while !*release.borrow() {
+                        if release.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            }
+        },
+    );
+
+    let mut due_started = std::collections::BTreeSet::new();
+    for _ in 0..5 {
+        let name = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("due callback did not start")
+            .expect("callback channel closed");
+        assert!(name.starts_with("due-"), "unexpected first callback {name}");
+        due_started.insert(name);
+    }
+    assert_eq!(due_started.len(), 5);
+    wait_until(
+        || virtual_clock.sleeping() > 0,
+        "future item did not enter its bounded schedule wait",
+    )
+    .await;
+    store
+        .mark_run_fenced(&future_run_id, Duration::from_secs(30))
+        .await
+        .unwrap();
+    virtual_clock.advance_to(epoch_ms);
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), started_rx.recv())
+            .await
+            .is_err(),
+        "cancel-woken future callback exceeded the saturated worker pool"
+    );
+    assert_eq!(active.load(Ordering::SeqCst), 5);
+
+    release_due.send(true).unwrap();
+    let future_started = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("cancel-woken future did not acquire the released worker permit")
+        .expect("callback channel closed");
+    assert_eq!(future_started, "future-cancelled");
+    assert!(max_active.load(Ordering::SeqCst) <= 5);
+    consumer.stop().await;
+    assert_eq!(queued(&mut valkey.connection).await, 0);
+    assert!(wake_rx.try_recv().is_err());
+    drop(release_rx);
 }
 
 #[tokio::test]

@@ -245,6 +245,24 @@ impl QueueItem {
         }
     }
 
+    /// Score a capacity retry as ready while preserving the same run-age and
+    /// priority ordering used by an ordinary queue scan. Capacity wakeups may
+    /// advance a retry's due time, but must not move it ahead of higher scored
+    /// work that arrived while it was waiting.
+    pub(crate) fn capacity_wake_score(&self, now_ms: i64) -> i64 {
+        let promotable = matches!(
+            self.data.kind.as_str(),
+            KIND_START | KIND_SLEEP | KIND_EDGE | KIND_PAUSE | KIND_EDGE_ERROR
+        );
+        if !promotable {
+            return now_ms;
+        }
+        match ulid_ms(&self.data.identifier.run_id) {
+            0 => now_ms,
+            started => started - self.data.priority_factor_ms(),
+        }
+    }
+
     pub fn is_leased(&self, now_ms: i64) -> bool {
         self.lease_id
             .as_deref()
@@ -288,5 +306,46 @@ impl QueueItem {
             ));
         }
         id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, QueueItem};
+    use crate::run_state::Identifier;
+    use ulid::Ulid;
+
+    fn capacity_retry(run_at_ms: i64, priority_seconds: i64, now_ms: i64) -> QueueItem {
+        QueueItem {
+            at_ms: now_ms + 30_000,
+            data: Item {
+                kind: "start".into(),
+                identifier: Identifier {
+                    run_id: Ulid::from_parts(run_at_ms as u64, 0).to_string(),
+                    priority_factor: Some(priority_seconds),
+                    ..Identifier::default()
+                },
+                priority_factor: Some(priority_seconds),
+                ..Item::default()
+            },
+            ..QueueItem::default()
+        }
+    }
+
+    #[test]
+    fn capacity_wake_score_preserves_sorted_priority_for_future_retries() {
+        let now = 20_000;
+        let low = capacity_retry(10_000, -1, now);
+        let normal = capacity_retry(11_000, 0, now);
+        let high = capacity_retry(12_000, 600, now);
+
+        assert!(
+            high.capacity_wake_score(now) < normal.capacity_wake_score(now),
+            "high-priority run must remain ahead of normal work"
+        );
+        assert!(
+            normal.capacity_wake_score(now) < low.capacity_wake_score(now),
+            "low-priority retry must not jump ahead of later normal work"
+        );
     }
 }

@@ -775,6 +775,7 @@ where
             Err(QueueError::ItemNotFound) => return Ok(WakeRequeueOutcome::Missing),
             Err(error) => return Err(error),
         };
+        let wake_score = item.capacity_wake_score(now_ms);
         let keys = &self.keys;
         let partition = Partition::of(&item);
         let account = account(&item);
@@ -790,7 +791,7 @@ where
         let mut connection = self.connection.clone();
         let status: i64 = keyed(&WAKE_REQUEUED, &names)
             .arg(stored_id)
-            .arg(now_ms)
+            .arg(wake_score)
             .arg(now_ms)
             .arg(marshal(&partition)?)
             .arg(partition.id)
