@@ -14,10 +14,14 @@ use crate::internal_source::{
 };
 use native_step_state::{
     operation::SourceAuthority,
-    schedule::{PreparedScheduleV1, ScheduleEvent, ScheduleSource},
+    schedule::{
+        PreparedScheduleV1, ScheduleEvent, ScheduleSource, ScheduleSourceRerunV3, ScheduleSourceV1,
+        VersionedScheduleSource,
+    },
     terminal::{
-        InternalBatchMemberV1, InternalScheduleBatchV4, InternalSourceV2,
-        TerminalGeneratedEventView, TerminalPayloadView, TerminalProvenanceV1,
+        InternalBatchMemberVersioned, InternalScheduleBatchVersionedV4, InternalSourceVersionedV2,
+        TerminalGeneratedEventView, TerminalPayloadView, TerminalProvenanceV2,
+        TerminalProvenanceWire,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -1015,12 +1019,9 @@ async fn verify_scheduled_reference_in(
         return Err(invalid());
     }
 
-    let source = ScheduleSource::from_bytes(outbox.payload.as_bytes()).map_err(|_| invalid())?;
-    if source.to_bytes().map_err(|_| invalid())?.as_slice() != outbox.payload.as_bytes() {
-        return Err(invalid());
-    }
+    let source = VerifiedScheduledSource::from_bytes(outbox.payload.as_bytes())?;
     verify_child_source_identity(&source, outbox, receipt, decision, scheduled)?;
-    let witness = PreparedScheduleV1::from_bytes(
+    let witness = PreparedScheduleV1::from_bytes_versioned(
         durable_outbox.prepared_payload.as_bytes(),
         &durable_outbox.prepared_sha256,
     )
@@ -1030,8 +1031,7 @@ async fn verify_scheduled_reference_in(
     {
         return Err(invalid());
     }
-    let source_batch_id = source.batch_id();
-    if source_batch_id != expected_batch_id {
+    if source.batch_id() != expected_batch_id {
         return Err(invalid());
     }
     match (expected_batch_id, scheduled.reservation.as_ref()) {
@@ -1053,19 +1053,19 @@ async fn verify_scheduled_reference_in(
         _ => return Err(invalid()),
     }
     match (&source, expected_batch_id, require_generated_member) {
-        (ScheduleSource::InternalV2(source), None, true) => {
+        (VerifiedScheduledSource::Internal(source), None, true) => {
             verify_single_internal_child(terminal, receipt, decision, generated, source)?;
         }
-        (ScheduleSource::PublicV1(source), Some(_), true) => {
+        (VerifiedScheduledSource::Public(source), Some(_), true) => {
             if !public_batch_contains_generated(source, generated)? {
                 return Err(invalid());
             }
         }
-        (ScheduleSource::InternalBatchV4(source), Some(batch_id), true) => {
+        (VerifiedScheduledSource::InternalBatch(source), Some(batch_id), true) => {
             verify_internal_batch_member(terminal, receipt, decision, generated, source, batch_id)?;
         }
-        (ScheduleSource::PublicV1(_), Some(_), false)
-        | (ScheduleSource::InternalBatchV4(_), Some(_), false) => {}
+        (VerifiedScheduledSource::Public(_), Some(_), false)
+        | (VerifiedScheduledSource::InternalBatch(_), Some(_), false) => {}
         _ => return Err(invalid()),
     }
 
@@ -1115,6 +1115,91 @@ async fn verify_scheduled_reference_in(
     )
     .await?;
     Ok(())
+}
+
+/// A bounded, canonical view of a scheduled source. The generic native
+/// versioned adapter validates the wire and preserves V1/V3 paths; V2/V4 are
+/// decoded into their read-only provenance-aware shapes for exact comparison.
+enum VerifiedScheduledSource {
+    Public(ScheduleSourceV1),
+    Internal(InternalSourceVersionedV2),
+    Rerun(ScheduleSourceRerunV3),
+    InternalBatch(InternalScheduleBatchVersionedV4),
+}
+
+impl VerifiedScheduledSource {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, crate::operation_store::StoreError> {
+        let invalid = || crate::operation_store::StoreError::InvalidSnapshot;
+        let versioned = ScheduleSource::from_bytes_versioned(bytes).map_err(|_| invalid())?;
+        if versioned.to_bytes().map_err(|_| invalid())?.as_slice() != bytes {
+            return Err(invalid());
+        }
+        let wire: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let digest = sha256(bytes);
+        match wire.get("v").and_then(Value::as_u64) {
+            Some(1) => ScheduleSourceV1::from_bytes(bytes)
+                .map(Self::Public)
+                .map_err(|_| invalid()),
+            Some(2) => InternalSourceVersionedV2::from_bytes(bytes, &digest)
+                .map(Self::Internal)
+                .map_err(|_| invalid()),
+            Some(3) => ScheduleSourceRerunV3::from_bytes(bytes)
+                .map(Self::Rerun)
+                .map_err(|_| invalid()),
+            Some(4) => InternalScheduleBatchVersionedV4::from_bytes(bytes, &digest)
+                .map(Self::InternalBatch)
+                .map_err(|_| invalid()),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn identity(&self) -> &native_step_state::RunIdentity {
+        match self {
+            Self::Public(source) => &source.identity,
+            Self::Internal(source) => &source.identity,
+            Self::Rerun(source) => &source.schedule.identity,
+            Self::InternalBatch(source) => &source.schedule.identity,
+        }
+    }
+
+    fn function(&self) -> &native_step_state::schedule::ScheduleFunction {
+        match self {
+            Self::Public(source) => &source.function,
+            Self::Internal(source) => &source.function,
+            Self::Rerun(source) => &source.schedule.function,
+            Self::InternalBatch(source) => &source.schedule.function,
+        }
+    }
+
+    fn internal_event_id(&self) -> &str {
+        match self {
+            Self::Public(source) => &source.internal_event_id,
+            Self::Internal(source) => &source.internal_event_id,
+            Self::Rerun(source) => &source.schedule.internal_event_id,
+            Self::InternalBatch(source) => &source.schedule.internal_event_id,
+        }
+    }
+
+    fn batch_id(&self) -> Option<&str> {
+        match self {
+            Self::Public(source) => source.batch.as_ref().map(|batch| batch.id.as_str()),
+            Self::Internal(_) | Self::Rerun(_) => None,
+            Self::InternalBatch(source) => source
+                .schedule
+                .batch
+                .as_ref()
+                .map(|batch| batch.id.as_str()),
+        }
+    }
+
+    fn received_at_ms(&self) -> i64 {
+        match self {
+            Self::Public(source) => source.received_at_ms,
+            Self::Internal(source) => source.received_at_ms,
+            Self::Rerun(source) => source.schedule.received_at_ms,
+            Self::InternalBatch(source) => source.schedule.received_at_ms,
+        }
+    }
 }
 
 struct DurableOutboxV2 {
@@ -1203,7 +1288,7 @@ async fn read_outbox(
 }
 
 fn verify_child_source_identity(
-    source: &ScheduleSource,
+    source: &VerifiedScheduledSource,
     outbox: &Outbox,
     receipt: &ValidatedCompactReceipt,
     decision: &CompactMatchDecisionV2,
@@ -1216,7 +1301,7 @@ fn verify_child_source_identity(
     let run_id = canonical_ulid(&identity.run_id).ok_or_else(invalid)?;
     let event_id = canonical_ulid(source.internal_event_id()).ok_or_else(invalid)?;
     let parent = receipt.retained.source.identity();
-    if matches!(source, ScheduleSource::RerunV3(_))
+    if matches!(source, VerifiedScheduledSource::Rerun(_))
         || identity.run_id == crate::intake::ulid_string(&receipt.parent_run.run_id)
         || run_id != scheduled.run.run_id
         || event_id != scheduled.internal_event_id
@@ -1240,7 +1325,7 @@ fn verify_single_internal_child(
     receipt: &ValidatedCompactReceipt,
     decision: &CompactMatchDecisionV2,
     generated: &TerminalGeneratedEventView,
-    source: &InternalSourceV2,
+    source: &InternalSourceVersionedV2,
 ) -> Result<(), crate::operation_store::StoreError> {
     use crate::operation_store::StoreError;
 
@@ -1259,7 +1344,7 @@ fn verify_internal_batch_member(
     receipt: &ValidatedCompactReceipt,
     decision: &CompactMatchDecisionV2,
     generated: &TerminalGeneratedEventView,
-    source: &InternalScheduleBatchV4,
+    source: &InternalScheduleBatchVersionedV4,
     expected_batch_id: &str,
 ) -> Result<(), crate::operation_store::StoreError> {
     use crate::operation_store::StoreError;
@@ -1391,15 +1476,17 @@ async fn verify_held_member_in(
     let stored_provenance: Option<String> = member.try_get("source_provenance")?;
     let stored_member = stored_provenance
         .as_deref()
-        .map(serde_json::from_str::<InternalBatchMemberV1>)
+        .map(serde_json::from_str::<InternalBatchMemberVersioned>)
         .transpose()
         .map_err(|_| invalid())?
         .ok_or_else(invalid)?;
+    let canonical_member = serde_json::to_string(&stored_member).map_err(|_| invalid())?;
     let expected_event: Value = generated_event_map(generated)?;
     let actual_event: Value = serde_json::from_str(&stored_event).map_err(|_| invalid())?;
     if stored_event_id != generated.external_id
         || stored_internal.as_slice() != generated_row.internal_id.as_slice()
         || actual_event != expected_event
+        || stored_provenance.as_deref() != Some(canonical_member.as_str())
         || stored_member.event_json.as_deref() != Some(generated.delivery_event_json.as_str())
         || !stored_member.provenance.as_ref().is_some_and(|provenance| {
             verify_terminal_provenance(terminal, receipt, decision, generated, provenance)
@@ -1438,11 +1525,8 @@ fn verify_terminal_provenance(
     receipt: &ValidatedCompactReceipt,
     decision: &CompactMatchDecisionV2,
     generated: &TerminalGeneratedEventView,
-    provenance: &TerminalProvenanceV1,
+    provenance: &TerminalProvenanceWire,
 ) -> bool {
-    let Some(generated_index) = u8::try_from(decision.generated_index).ok() else {
-        return false;
-    };
     let Some(commitment) = receipt
         .evidence
         .generated_events
@@ -1451,21 +1535,64 @@ fn verify_terminal_provenance(
     else {
         return false;
     };
-    provenance.v == 1
-        && provenance.parent_run_id == crate::intake::ulid_string(&terminal.source().run_id)
-        && provenance.parent_outbox_id == receipt.outbox_id
-        && provenance.parent_source_sha256 == terminal.source().source_sha256
-        && provenance.parent_schedule_sha256 == terminal.source().schedule_sha256
-        && provenance.terminal_sha256 == terminal.digest()
-        && provenance.status.as_str() == terminal.status().as_str()
-        && provenance.generated_index == generated_index
-        && provenance.event_rowid == commitment.rowid
-        && provenance.external_event_id == generated.external_id
-        && provenance.internal_event_id == generated.internal_id
+    let common = |parent_run_id: &str,
+                  parent_outbox_id: i64,
+                  parent_source_sha256: &str,
+                  parent_schedule_sha256: &str,
+                  terminal_sha256: &str,
+                  status: native_step_state::terminal::TerminalStatus,
+                  event_rowid: i64,
+                  external_event_id: &str,
+                  internal_event_id: &str| {
+        parent_run_id == crate::intake::ulid_string(&terminal.source().run_id)
+            && parent_outbox_id == receipt.outbox_id
+            && parent_source_sha256 == terminal.source().source_sha256
+            && parent_schedule_sha256 == terminal.source().schedule_sha256
+            && terminal_sha256 == terminal.digest()
+            && status.as_str() == terminal.status().as_str()
+            && event_rowid == commitment.rowid
+            && external_event_id == generated.external_id
+            && internal_event_id == generated.internal_id
+    };
+    match (terminal.version(), provenance) {
+        (1, TerminalProvenanceWire::V1(value)) => {
+            u8::try_from(decision.generated_index).is_ok_and(|generated_index| {
+                value.v == 1
+                    && value.generated_index == generated_index
+                    && common(
+                        &value.parent_run_id,
+                        value.parent_outbox_id,
+                        &value.parent_source_sha256,
+                        &value.parent_schedule_sha256,
+                        &value.terminal_sha256,
+                        value.status,
+                        value.event_rowid,
+                        &value.external_event_id,
+                        &value.internal_event_id,
+                    )
+            })
+        }
+        (2, TerminalProvenanceWire::V2(value)) => {
+            value.v == 2
+                && value.generated_index == decision.generated_index
+                && common(
+                    &value.parent_run_id,
+                    value.parent_outbox_id,
+                    &value.parent_source_sha256,
+                    &value.parent_schedule_sha256,
+                    &value.terminal_sha256,
+                    value.status,
+                    value.event_rowid,
+                    &value.external_event_id,
+                    &value.internal_event_id,
+                )
+        }
+        _ => false,
+    }
 }
 
 fn verify_child_run_source(
-    source: &ScheduleSource,
+    source: &VerifiedScheduledSource,
     run: &RunSnapshot,
     scheduled: &CompactScheduledRunV2,
 ) -> Result<(), crate::operation_store::StoreError> {
@@ -2519,7 +2646,7 @@ mod tests {
         String,
         CompactProjectionV2,
     ) {
-        assert!((1..=16).contains(&input_count));
+        assert!((1..=native_step_state::schedule::MAX_BATCH_EVENTS).contains(&input_count));
         let fixture: Value = serde_json::from_str(include_str!(
             "../../native-step-state/tests/fixtures/terminal-v1/binding.json"
         ))
@@ -3076,20 +3203,20 @@ mod tests {
         terminal: &TerminalPayloadView,
         evidence: &CompactMatchEvidenceV2,
         generated: &TerminalGeneratedEventView,
-    ) -> TerminalProvenanceV1 {
+    ) -> TerminalProvenanceV2 {
         let parent_outbox_id = match &terminal.source().authority {
             SourceAuthority::Schedule { outbox_id } => *outbox_id,
             SourceAuthority::Adoption { .. } => panic!("fixture uses a scheduled source"),
         };
-        TerminalProvenanceV1 {
-            v: 1,
+        TerminalProvenanceV2 {
+            v: 2,
             parent_run_id: crate::intake::ulid_string(&terminal.source().run_id),
             parent_outbox_id,
             parent_source_sha256: terminal.source().source_sha256.clone(),
             parent_schedule_sha256: terminal.source().schedule_sha256.clone(),
             terminal_sha256: terminal.digest().to_owned(),
             status: terminal.status(),
-            generated_index: u8::try_from(generated.generated_index).unwrap(),
+            generated_index: generated.generated_index,
             event_rowid: evidence.generated_events[usize::from(generated.generated_index)].rowid,
             external_event_id: generated.external_id.clone(),
             internal_event_id: generated.internal_id.clone(),
@@ -3101,7 +3228,7 @@ mod tests {
         evidence: &CompactMatchEvidenceV2,
         generated_index: u16,
         child_run_id: &str,
-    ) -> ScheduleSource {
+    ) -> InternalSourceVersionedV2 {
         let generated = terminal.generated_at(generated_index).unwrap().unwrap();
         let parent =
             ScheduleSource::from_bytes(terminal.source().source_payload.as_bytes()).unwrap();
@@ -3119,7 +3246,7 @@ mod tests {
         let received_at_ms = (terminal.finished_at_ms() + 1)
             .max(child_created_at_ms)
             .max(event_ts);
-        ScheduleSource::InternalV2(InternalSourceV2 {
+        InternalSourceVersionedV2 {
             v: 2,
             identity,
             internal_event_id: generated.internal_id.clone(),
@@ -3127,8 +3254,10 @@ mod tests {
             event_json: generated.delivery_event_json.clone(),
             received_at_ms,
             scheduled_at_ms: received_at_ms.max(event_ts),
-            provenance: test_terminal_provenance(terminal, evidence, &generated),
-        })
+            provenance: TerminalProvenanceWire::V2(test_terminal_provenance(
+                terminal, evidence, &generated,
+            )),
+        }
     }
 
     fn internal_batch_source_for_test(
@@ -3137,7 +3266,7 @@ mod tests {
         generated_index: u16,
         child_run_id: &str,
         batch_id: &str,
-    ) -> ScheduleSource {
+    ) -> InternalScheduleBatchVersionedV4 {
         let generated = terminal.generated_at(generated_index).unwrap().unwrap();
         let parent =
             ScheduleSource::from_bytes(terminal.source().source_payload.as_bytes()).unwrap();
@@ -3156,6 +3285,16 @@ mod tests {
             .max(child_created_at_ms)
             .max(generated_event.ts);
         schedule.scheduled_at_ms = schedule.received_at_ms.max(generated_event.ts);
+        schedule.internal_event_id = Ulid::from_parts(child_created_at_ms as u64, 703).to_string();
+        schedule.event = ScheduleEvent {
+            id: Ulid::from_parts(child_created_at_ms as u64, 704).to_string(),
+            name: "test/batch-primary".into(),
+            data: json!({"primary": true}),
+            ts: generated_event.ts,
+            v: None,
+            user: json!({}),
+            meta: None,
+        };
         schedule.batch = Some(ScheduleBatch {
             id: batch_id.to_owned(),
             events: vec![ScheduleBatchEvent {
@@ -3163,30 +3302,40 @@ mod tests {
                 event: generated_event,
             }],
         });
-        ScheduleSource::InternalBatchV4(InternalScheduleBatchV4 {
+        InternalScheduleBatchVersionedV4 {
             v: 4,
             schedule,
             members: vec![
-                InternalBatchMemberV1::default(),
-                InternalBatchMemberV1 {
+                InternalBatchMemberVersioned {
+                    event_json: None,
+                    provenance: None,
+                },
+                InternalBatchMemberVersioned {
                     event_json: Some(generated.delivery_event_json.clone()),
-                    provenance: Some(test_terminal_provenance(terminal, evidence, &generated)),
+                    provenance: Some(TerminalProvenanceWire::V2(test_terminal_provenance(
+                        terminal, evidence, &generated,
+                    ))),
                 },
             ],
-        })
+        }
     }
 
-    fn child_run_snapshot_for_test(source: &ScheduleSource, rowid: i64) -> RunSnapshot {
+    fn child_run_snapshot_for_test(
+        source: &VersionedScheduleSource,
+        rowid: i64,
+        batch_id: Option<&str>,
+        received_at_ms: i64,
+    ) -> RunSnapshot {
         let identity = source.identity();
         let mut run = RunSnapshot {
             rowid,
             run_id: canonical_ulid(&identity.run_id).unwrap(),
-            run_started_at: crate::intake::sqlite_timestamp(source.received_at_ms()),
+            run_started_at: crate::intake::sqlite_timestamp(received_at_ms),
             function_id: identity.function_id.clone(),
             function_version: i64::from(source.function().version),
             trigger_type: "event".into(),
             event_id: canonical_ulid(source.internal_event_id()).unwrap(),
-            batch_id: source.batch_id().map(|id| canonical_ulid(id).unwrap()),
+            batch_id: batch_id.map(|id| canonical_ulid(id).unwrap()),
             original_run_id: None,
             cron: None,
             workspace_id: identity.env_id.clone(),
@@ -3210,16 +3359,17 @@ mod tests {
 
     async fn insert_v32_child_source(
         pool: &sqlx::SqlitePool,
-        source: &ScheduleSource,
+        source_payload: String,
+        received_at_ms: i64,
+        batch_id: Option<&str>,
         rowid: i64,
         outbox_id: i64,
     ) -> (RunSnapshot, Outbox) {
-        let source_bytes = source.to_bytes().unwrap();
-        let source_payload = String::from_utf8(source_bytes).unwrap();
+        let source = ScheduleSource::from_bytes_versioned(source_payload.as_bytes()).unwrap();
         let prepared =
-            native_step_state::schedule::prepare_source(source, source.received_at_ms()).unwrap();
+            native_step_state::schedule::prepare_source_versioned(&source, received_at_ms).unwrap();
         let identity = source.identity();
-        let run = child_run_snapshot_for_test(source, rowid);
+        let run = child_run_snapshot_for_test(&source, rowid, batch_id, received_at_ms);
         sqlx::query(
             "INSERT INTO native_outbox
                (id,account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256)
@@ -3336,8 +3486,14 @@ mod tests {
 
     async fn seed_v32_internal_child_fixture() -> (sqlx::SqlitePool, TerminalPayloadView, [u8; 16])
     {
+        seed_v32_internal_child_fixture_with_provenance_rowid_tampering(false).await
+    }
+
+    async fn seed_v32_internal_child_fixture_with_provenance_rowid_tampering(
+        tamper_event_rowid: bool,
+    ) -> (sqlx::SqlitePool, TerminalPayloadView, [u8; 16]) {
         let (pool, terminal) =
-            seed_v31_reader_fixture_with_input_count(V31FixtureMutation::None, 1).await;
+            seed_v31_reader_fixture_with_input_count(V31FixtureMutation::None, 129).await;
         let evidence_bytes: String =
             sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
                 .bind(terminal.source().run_id.as_slice())
@@ -3345,12 +3501,27 @@ mod tests {
                 .await
                 .unwrap();
         let mut evidence = read_compact_fixture_evidence(&evidence_bytes);
-        let generated_index = 1;
+        let generated_index = 256;
         let generated = terminal.generated_at(generated_index).unwrap().unwrap();
         let child_run_id = Ulid::from_parts(1_700_000_002_000, 700).to_string();
-        let source =
+        let mut source =
             internal_child_source_for_test(&terminal, &evidence, generated_index, &child_run_id);
-        let (run, outbox) = insert_v32_child_source(&pool, &source, 2, 2).await;
+        if tamper_event_rowid {
+            let TerminalProvenanceWire::V2(provenance) = &mut source.provenance else {
+                unreachable!("compact parent fixtures use V2 provenance")
+            };
+            provenance.event_rowid += 1;
+        }
+        let source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+        let (run, outbox) = insert_v32_child_source(
+            &pool,
+            source_payload.clone(),
+            source.received_at_ms,
+            None,
+            2,
+            2,
+        )
+        .await;
         install_v32_child_links(
             &pool,
             &terminal,
@@ -3360,37 +3531,41 @@ mod tests {
             &outbox,
         )
         .await;
-        let created_at_ms = source.received_at_ms();
-        let reservation = Reservation {
-            account_id: source.identity().account_id.clone(),
-            workspace_id: source.identity().env_id.clone(),
+        let created_at_ms = source.received_at_ms;
+        let reservation = CompactReservationV2 {
+            account_id: source.identity.account_id.clone(),
+            workspace_id: source.identity.env_id.clone(),
             function_id: run.function_id.clone(),
-            event_id: generated.external_id,
+            event_id: generated.external_id.clone(),
             run_id: run.run_id,
             created_at_ms,
             expires_at_ms: created_at_ms + 86_400_000,
         };
-        let source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
         let source_sha256 = sha256(source_payload.as_bytes());
-        evidence.matches.push(
-            CompactMatchDecisionV2::from_v1(&MatchDecision {
-                generated_index: u8::try_from(generated_index).unwrap(),
-                function_id: run.function_id.clone(),
-                app_id: Some(source.identity().app_id.clone()),
-                function_version: Some(source.function().version),
-                configuration_sha256: sha256(b"test configuration"),
-                matching_trigger_indices: vec![0],
-                disposition: MatchDisposition::Scheduled {
-                    reservation,
-                    run_association: Box::new(run),
-                    internal_event_id: canonical_ulid(source.internal_event_id()).unwrap(),
-                    outbox,
-                    source_payload,
+        evidence.matches.push(CompactMatchDecisionV2 {
+            generated_index,
+            function_id: run.function_id.clone(),
+            app_id: Some(source.identity.app_id.clone()),
+            function_version: Some(source.function.version),
+            configuration_sha256: sha256(b"test configuration"),
+            matching_trigger_indices: vec![0],
+            disposition: CompactMatchDispositionV2::Scheduled {
+                scheduled: CompactScheduledRunV2 {
+                    reservation: Some(reservation),
+                    run: CompactRunRefV2::from_snapshot(&run),
+                    internal_event_id: run.event_id,
+                    outbox: CompactOutboxRefV2 {
+                        id: outbox.id,
+                        account_id: outbox.account_id.clone(),
+                        workspace_id: outbox.workspace_id.clone(),
+                        dedupe_key: outbox.dedupe_key.clone(),
+                        kind: outbox.kind.clone(),
+                        payload_sha256: source_sha256.clone(),
+                    },
                     source_sha256,
                 },
-            })
-            .unwrap(),
-        );
+            },
+        });
         save_v32_evidence(&pool, &terminal, &evidence).await;
         let child_run_id = canonical_ulid(&child_run_id).unwrap();
         (pool, terminal, child_run_id)
@@ -3398,7 +3573,7 @@ mod tests {
 
     async fn seed_v32_internal_batch_fixture() -> (sqlx::SqlitePool, TerminalPayloadView) {
         let (pool, terminal) =
-            seed_v31_reader_fixture_with_input_count(V31FixtureMutation::None, 1).await;
+            seed_v31_reader_fixture_with_input_count(V31FixtureMutation::None, 16).await;
         let evidence_bytes: String =
             sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
                 .bind(terminal.source().run_id.as_slice())
@@ -3406,7 +3581,7 @@ mod tests {
                 .await
                 .unwrap();
         let mut evidence = read_compact_fixture_evidence(&evidence_bytes);
-        let generated_index = 2;
+        let generated_index = 32;
         let generated = terminal.generated_at(generated_index).unwrap().unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&generated.delivery_event_json).unwrap()["name"],
@@ -3421,7 +3596,16 @@ mod tests {
             &child_id,
             &batch_id,
         );
-        let (run, outbox) = insert_v32_child_source(&pool, &source, 2, 2).await;
+        let source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+        let (run, outbox) = insert_v32_child_source(
+            &pool,
+            source_payload,
+            source.schedule.received_at_ms,
+            Some(&batch_id),
+            2,
+            2,
+        )
+        .await;
         install_v32_child_links(
             &pool,
             &terminal,
@@ -3431,36 +3615,34 @@ mod tests {
             &outbox,
         )
         .await;
-        let source_payload = outbox.payload.clone();
-        let batch_receipt = BatchScheduleReceipt {
-            batch_id,
-            run_association: Box::new(child_run_snapshot_for_test(&source, run.rowid)),
-            internal_event_id: run.event_id,
-            outbox: Outbox {
-                id: outbox.id,
-                account_id: outbox.account_id.clone(),
-                workspace_id: outbox.workspace_id.clone(),
-                dedupe_key: outbox.dedupe_key.clone(),
-                kind: outbox.kind.clone(),
-                payload: outbox.payload.clone(),
+        let source_sha256 = sha256(outbox.payload.as_bytes());
+        evidence.matches.push(CompactMatchDecisionV2 {
+            generated_index,
+            function_id: run.function_id.clone(),
+            app_id: Some(source.schedule.identity.app_id.clone()),
+            function_version: Some(source.schedule.function.version),
+            configuration_sha256: sha256(b"test configuration"),
+            matching_trigger_indices: vec![0],
+            disposition: CompactMatchDispositionV2::BatchScheduled {
+                scheduled: Box::new(CompactBatchScheduleV2 {
+                    batch_id,
+                    scheduled: CompactScheduledRunV2 {
+                        reservation: None,
+                        run: CompactRunRefV2::from_snapshot(&run),
+                        internal_event_id: run.event_id,
+                        outbox: CompactOutboxRefV2 {
+                            id: outbox.id,
+                            account_id: outbox.account_id.clone(),
+                            workspace_id: outbox.workspace_id.clone(),
+                            dedupe_key: outbox.dedupe_key.clone(),
+                            kind: outbox.kind.clone(),
+                            payload_sha256: source_sha256.clone(),
+                        },
+                        source_sha256,
+                    },
+                }),
             },
-            source_sha256: sha256(source_payload.as_bytes()),
-            source_payload,
-        };
-        evidence.matches.push(
-            CompactMatchDecisionV2::from_v1(&MatchDecision {
-                generated_index: u8::try_from(generated_index).unwrap(),
-                function_id: run.function_id.clone(),
-                app_id: Some(source.identity().app_id.clone()),
-                function_version: Some(source.function().version),
-                configuration_sha256: sha256(b"test configuration"),
-                matching_trigger_indices: vec![0],
-                disposition: MatchDisposition::BatchScheduled {
-                    scheduled: Box::new(batch_receipt),
-                },
-            })
-            .unwrap(),
-        );
+        });
         save_v32_evidence(&pool, &terminal, &evidence).await;
         (pool, terminal)
     }
@@ -3476,12 +3658,16 @@ mod tests {
         let mut evidence = read_compact_fixture_evidence(&evidence_bytes);
         let generated_index = 32;
         let generated = terminal.generated_at(generated_index).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&generated.delivery_event_json).unwrap()["name"],
+            "inngest/deferred.schedule"
+        );
         let batch_id = Ulid::from_parts(1_700_000_002_000, 703).to_string();
         let function_id = "00000000-0000-0000-0000-000000000001".to_owned();
         let provenance = test_terminal_provenance(&terminal, &evidence, &generated);
-        let member = InternalBatchMemberV1 {
+        let member = InternalBatchMemberVersioned {
             event_json: Some(generated.delivery_event_json.clone()),
-            provenance: Some(provenance),
+            provenance: Some(TerminalProvenanceWire::V2(provenance)),
         };
         let event_json = serde_json::to_string(&generated_event_map(&generated).unwrap()).unwrap();
         let internal_id = canonical_ulid(&generated.internal_id).unwrap();
@@ -3506,20 +3692,17 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        evidence.matches.push(
-            CompactMatchDecisionV2::from_v1(&MatchDecision {
-                generated_index: u8::try_from(generated_index).unwrap(),
-                function_id,
-                app_id: Some("00000000-0000-0000-0000-000000000002".into()),
-                function_version: Some(1),
-                configuration_sha256: sha256(b"test configuration"),
-                matching_trigger_indices: vec![0],
-                disposition: MatchDisposition::BatchHeld {
-                    batch_id: batch_id.clone(),
-                },
-            })
-            .unwrap(),
-        );
+        evidence.matches.push(CompactMatchDecisionV2 {
+            generated_index,
+            function_id,
+            app_id: Some("00000000-0000-0000-0000-000000000002".into()),
+            function_version: Some(1),
+            configuration_sha256: sha256(b"test configuration"),
+            matching_trigger_indices: vec![0],
+            disposition: CompactMatchDispositionV2::BatchHeld {
+                batch_id: batch_id.clone(),
+            },
+        });
         save_v32_evidence(&pool, &terminal, &evidence).await;
         (pool, terminal, batch_id)
     }
@@ -4142,8 +4325,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v32_reader_replays_a_scheduled_internal_child_with_its_witness_status_and_links() {
+    async fn v32_reader_replays_high_index_internal_child_without_rematching() {
         let (pool, terminal, child_run_id) = seed_v32_internal_child_fixture().await;
+        assert_eq!(terminal.generated_count(), 278);
         let mut connection = pool.acquire().await.unwrap();
         verify_v32_receipt_in(&mut connection, &terminal)
             .await
@@ -4155,6 +4339,19 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "queued");
+    }
+
+    #[tokio::test]
+    async fn v32_reader_rejects_high_index_single_provenance_rowid_tampering() {
+        let (pool, terminal, _) =
+            seed_v32_internal_child_fixture_with_provenance_rowid_tampering(true).await;
+        let mut connection = pool.acquire().await.unwrap();
+        assert!(
+            verify_v32_receipt_in(&mut connection, &terminal)
+                .await
+                .is_err(),
+            "a V2 child must bind the exact event row for generated index 256"
+        );
     }
 
     #[tokio::test]
@@ -4263,8 +4460,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v32_reader_replays_internal_batch_membership_and_held_decisions_after_batch_deletion()
-    {
+    async fn v32_reader_replays_deferred_index_32_batch_and_held_decisions_after_take() {
         let (pool, terminal) = seed_v32_internal_batch_fixture().await;
         let mut connection = pool.acquire().await.unwrap();
         verify_v32_receipt_in(&mut connection, &terminal)
@@ -4278,16 +4474,55 @@ mod tests {
             .await
             .expect("the open batch member must match the held disposition");
         drop(connection);
-        sqlx::query("DELETE FROM native_batch_items WHERE batch_id=?")
-            .bind(&batch_id)
-            .execute(&pool)
+
+        let function_id: String =
+            sqlx::query_scalar("SELECT function_id FROM native_batches WHERE batch_id=?")
+                .bind(&batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let registered_function: Option<String> = sqlx::query_scalar(
+            "SELECT functions.id FROM functions JOIN apps ON apps.id=functions.app_id
+             WHERE functions.id=? AND functions.archived_at IS NULL AND apps.archived_at IS NULL",
+        )
+        .bind(&function_id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert!(
+            registered_function.is_none(),
+            "the held batch should have no currently registered function"
+        );
+        let fire_at_ms: i64 =
+            sqlx::query_scalar("SELECT fire_at_ms FROM native_batches WHERE batch_id=?")
+                .bind(&batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            fire_at_ms <= 1_700_000_002_000,
+            "the held batch must be due"
+        );
+
+        let scheduled = crate::batch::fire_due(&pool, 1_700_000_002_000)
             .await
-            .unwrap();
-        sqlx::query("DELETE FROM native_batches WHERE batch_id=?")
-            .bind(&batch_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+            .expect("taking a due batch without a registered function should succeed");
+        assert_eq!(scheduled, 0, "an unregistered function must not schedule");
+        let remaining_batches: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM native_batches WHERE batch_id=?")
+                .bind(&batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let remaining_items: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM native_batch_items WHERE batch_id=?")
+                .bind(&batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining_batches, 0, "take() should remove the batch row");
+        assert_eq!(remaining_items, 0, "take() should remove the batch items");
+
         let mut connection = pool.acquire().await.unwrap();
         verify_v32_receipt_in(&mut connection, &terminal)
             .await
@@ -4311,6 +4546,34 @@ mod tests {
                 .await
                 .is_err(),
             "V32 replay must compare the held member's stored external ID"
+        );
+    }
+
+    #[tokio::test]
+    async fn v32_reader_rejects_held_v1_provenance_for_a_compact_parent() {
+        let (pool, terminal, batch_id) = seed_v32_held_fixture().await;
+        let stored: String =
+            sqlx::query_scalar("SELECT source_provenance FROM native_batch_items WHERE batch_id=?")
+                .bind(&batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut member: Value = serde_json::from_str(&stored).unwrap();
+        member["provenance"]["v"] = json!(1);
+        let member: InternalBatchMemberVersioned = serde_json::from_value(member).unwrap();
+        sqlx::query("UPDATE native_batch_items SET source_provenance=? WHERE batch_id=?")
+            .bind(serde_json::to_string(&member).unwrap())
+            .bind(&batch_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        assert!(
+            verify_v32_receipt_in(&mut connection, &terminal)
+                .await
+                .is_err(),
+            "compact terminal parents require V2 held provenance"
         );
     }
 
