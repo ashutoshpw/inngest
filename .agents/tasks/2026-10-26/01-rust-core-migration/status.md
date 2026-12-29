@@ -9,7 +9,7 @@
 
 - **Direct semaphore expiry pruning, 2026-12-29.** Admission now validates key types, bucket counters and every bounded expired-lease page before writing, then prunes at most 256 expired leases per bucket and advances an existing waiter generation. A further-prune result registers a retry; Rust scans waiters for expired-capacity notifications while retaining fallback retry behavior if the scan fails. Tests cover no partial prune when a later bucket is malformed and waking a retry across the 256-member prune bound. **Separate open issue:** the direct-admission priority race remains unresolved; this expiry slice does not change release-wake ordering.
 
-- **Inactive V2 child verification, 2026-12-29.** Terminal replay now verifies a durable internal child source, its witness status, run/outbox associations, and child links; generated index 256 is covered, while deferred index 32 remains pending. The strengthened test exercises a due batch through `fire_due` with no currently registered function, confirms no run is scheduled and the batch and items are consumed, then confirms the terminal receipt still replays. Scheduled-batch child verification, SQL activation, and the production writer remain pending.
+- **Inactive V2 child verification, 2026-12-29.** Terminal replay now verifies a durable internal child source, its witness status, run/outbox associations, and child links; generated index 256 is covered, while deferred index 32 remains pending. The strengthened test exercises a due batch through `fire_due` with no currently registered function, confirms no run is scheduled and the batch and items are consumed, then confirms the terminal receipt still replays. The inactive version-aware reader now also covers a mixed V1/V2 V4 sibling replay and tampered primary binding below; SQL activation and the production writer remain pending.
 
 - **Inactive compact terminal V32 provenance compatibility, 2026-12-29.** Added an opt-in version-aware provenance codec for the existing V2 single and V4 batch source envelopes, plus read-only versioned schedule and prepared-witness adapters. The legacy dispatch parser and writer remain unchanged, and no service path selects the adapter, so V32 rows remain inactive. Projection coverage now proves generated index 256 from a real compact projection; the earlier 2019 case exercised codec addressing only. Remaining V32 work is service and SQL activation. Validation used an isolated alternate-index export rooted at `HEAD`: `cargo +1.94.0 fmt --all -- --check` passed, `schedule` passed 23/23, and `terminal_codec` passed 26/26 with `NATIVE_SCHEDULE_VALKEY` set and the shared Cargo lock. `git diff --cached --check` passed.
 
@@ -1298,8 +1298,9 @@ candidate index passed `git diff --cached --check`.
 Added the V32 SQL reader/insert seal as an unregistered migration draft and
 included its SQL regression module only under `cfg(test)`. The focused
 `compact_terminal_evidence` filter covers 24 reader and SQL tests. V32 remains
-inactive. Activation gates remain: child V2 provenance and positive-case
-coverage, the V2 writer, and proof that replay does not rematch registrations.
+inactive. Mixed V1/V2 V4 sibling replay and child provenance coverage are now
+recorded below; activation still requires the V2 writer and proof that replay
+does not rematch registrations.
 
 ## 2026-12-29: inactive version-aware V2 member lookup
 

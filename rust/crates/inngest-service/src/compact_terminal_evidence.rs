@@ -3774,6 +3774,279 @@ mod tests {
         (pool, terminal)
     }
 
+    struct LegacyParentForMixedBatch {
+        terminal: TerminalPayloadView,
+        evidence: MatchEvidenceV1,
+    }
+
+    async fn seed_legacy_parent_for_mixed_batch(
+        pool: &sqlx::SqlitePool,
+    ) -> LegacyParentForMixedBatch {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../native-step-state/tests/fixtures/terminal-v1/binding.json"
+        ))
+        .unwrap();
+        let mut schedule: ScheduleSourceV1 =
+            serde_json::from_str(fixture["source"]["source_payload"].as_str().unwrap()).unwrap();
+        schedule.identity.run_id = Ulid::from_parts(1_700_000_000_000, 900).to_string();
+        schedule.internal_event_id = Ulid::from_parts(1_700_000_000_000, 901).to_string();
+        schedule.event.id = "legacy-mixed-batch-parent-event".into();
+        schedule.received_at_ms = 1_700_000_000_000;
+        schedule.scheduled_at_ms = schedule.received_at_ms;
+
+        let prepared =
+            native_step_state::schedule::prepare(&schedule, schedule.received_at_ms + 1).unwrap();
+        let prepared_payload = String::from_utf8(prepared.as_bytes().to_vec()).unwrap();
+        let source_payload = String::from_utf8(schedule.to_bytes().unwrap()).unwrap();
+        let source = SourceFacts {
+            authority: SourceAuthority::Schedule { outbox_id: 3 },
+            run_id: canonical_ulid(&schedule.identity.run_id).unwrap(),
+            source_sha256: sha256(source_payload.as_bytes()),
+            source_payload: source_payload.clone(),
+            schedule_sha256: prepared.digest().to_owned(),
+        };
+        let binding =
+            TerminalBinding::from_data(source, prepared.metadata().get("id").unwrap().clone())
+                .unwrap();
+        let defer_hash = "legacy-mixed-v4-sibling";
+        let deferred_external =
+            crate::run_trace::defer_event_id(&schedule.identity.run_id, defer_hash).unwrap();
+        let deferred_internal =
+            crate::run_trace::defer_internal_event_id(&schedule.identity.run_id, defer_hash)
+                .unwrap();
+        let defer_span_id = crate::run_trace::defer_span_id(&schedule.identity.run_id, defer_hash);
+        let defer_trace_id = crate::run_trace::trace_id(&schedule.identity.run_id);
+        let defer_root_span_id = crate::run_trace::root_span_id(&schedule.identity.run_id);
+        let deferred_data = serde_json::json!({
+            "_inngest": {
+                "fn_slug": schedule.function.slug,
+                "parent_app_id": schedule.identity.app_id,
+                "parent_defer_span": {
+                    "tp": format!("00-{defer_trace_id}-{defer_span_id}-00"),
+                    "dsid": defer_span_id,
+                    "dstp": format!("00-{defer_trace_id}-{defer_root_span_id}-00")
+                },
+                "parent_fn_id": schedule.identity.function_id,
+                "parent_fn_slug": schedule.function.slug,
+                "parent_run_id": schedule.identity.run_id
+            }
+        });
+        let deferred_sql_json = native_step_state::go_json::go_json(&deferred_data).unwrap();
+        let deferred_delivery_json = format!(
+            "{{\"id\":{},\"name\":\"inngest/deferred.schedule\",\"data\":{},\"ts\":1700000001000}}",
+            serde_json::to_string(&deferred_external).unwrap(),
+            deferred_sql_json,
+        );
+        let deferred_event = native_step_state::terminal::GeneratedEventV1 {
+            generated_index: 1,
+            external_id: deferred_external.clone(),
+            internal_id: deferred_internal.clone(),
+            publication_json: format!(
+                "{{\"internal_id\":{},\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{}}}",
+                serde_json::to_string(&deferred_internal).unwrap(),
+                deferred_delivery_json,
+            ),
+            delivery_event_json: deferred_delivery_json,
+            sql_data_json: deferred_sql_json,
+            sql_user_json: "null".into(),
+        };
+        let legacy_payload = TerminalPayload::new_with_deferred_events(
+            &binding,
+            TerminalInputV1 {
+                status: TerminalStatus::Completed,
+                finished_at_ms: 1_700_000_001_000,
+                finished_at: "2023-11-14T22:13:21.000Z".into(),
+                output: TerminalOutputV1::Text("legacy mixed batch parent".into()),
+                error_json: None,
+                pinned_ids: vec![PinnedEventIdentityV1 {
+                    external_id: "01HF7YATZ8000000000000001A".into(),
+                    internal_id: "01HF7YATZ8000000000000001B".into(),
+                }],
+                attempt: 0,
+                group_id: None,
+                history_result: None,
+            },
+            vec![deferred_event],
+        )
+        .unwrap();
+        let terminal = TerminalPayloadView::from_bytes(
+            legacy_payload.as_bytes(),
+            legacy_payload.digest(),
+            &binding,
+        )
+        .unwrap();
+
+        let mut run = run_snapshot_for_test(&schedule);
+        run.rowid = 3;
+        run.original_row_json = serde_json::json!([
+            run.run_id,
+            run.run_started_at,
+            run.function_id,
+            run.function_version,
+            run.trigger_type,
+            run.event_id,
+            run.batch_id,
+            run.original_run_id,
+            run.cron,
+            run.workspace_id
+        ])
+        .to_string();
+        let mut parent_event = parent_row_facts_for_test(&schedule);
+        parent_event.rowid = 10_000;
+        parent_event.original_row_json = serde_json::json!([
+            parent_event.internal_id,
+            parent_event.account_id,
+            parent_event.workspace_id,
+            parent_event.source,
+            parent_event.source_id,
+            parent_event.received_at,
+            parent_event.event_id,
+            parent_event.event_name,
+            parent_event.event_data,
+            parent_event.event_user,
+            parent_event.event_v,
+            parent_event.event_ts
+        ])
+        .to_string();
+        let finish = FinishSnapshot {
+            rowid: 3,
+            run_id: run.run_id,
+            status: terminal.status().as_str().to_owned(),
+            completed_step_count: terminal.completed_step_count(),
+            created_at: terminal.finished_at().to_owned(),
+            output: terminal.finish_output().to_owned(),
+        };
+        let mut generated_rows = Vec::with_capacity(terminal.generated_count());
+        for index in 0..terminal.generated_count() {
+            let generated = terminal.generated_at(index as u16).unwrap().unwrap();
+            let row = generated_row_facts_for_test(
+                &generated,
+                10_001 + i64::try_from(index).unwrap(),
+                &parent_event.received_at,
+                None,
+            );
+            generated_rows.push((generated, row));
+        }
+
+        sqlx::query(
+            "INSERT INTO native_outbox
+               (id,account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256)
+             VALUES(3,?,?,?,?,?,?,?)",
+        )
+        .bind(&schedule.identity.account_id)
+        .bind(&schedule.identity.env_id)
+        .bind(format!("schedule:{}", schedule.identity.run_id))
+        .bind("schedule_run")
+        .bind(&source_payload)
+        .bind(&prepared_payload)
+        .bind(prepared.digest())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO function_runs
+               (rowid,run_id,run_started_at,function_id,function_version,trigger_type,event_id,batch_id,workspace_id)
+             VALUES(3,?,?,?,?,?,?,?,?)",
+        )
+        .bind(run.run_id.as_slice())
+        .bind(&run.run_started_at)
+        .bind(&run.function_id)
+        .bind(run.function_version)
+        .bind(&run.trigger_type)
+        .bind(run.event_id.as_slice())
+        .bind(run.batch_id.map(|id| id.to_vec()))
+        .bind(&run.workspace_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+             VALUES(?,?,?,'completed')",
+        )
+        .bind(run.run_id.as_slice())
+        .bind(&run.function_id)
+        .bind(run.event_id.as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+        for row in std::iter::once(&parent_event).chain(generated_rows.iter().map(|(_, row)| row)) {
+            sqlx::query(
+                "INSERT INTO events
+                   (rowid,internal_id,received_at,event_id,event_name,event_data,event_user,event_v,event_ts)
+                 VALUES(?,?,?,?,?,?,?,?,?)",
+            )
+            .bind(row.rowid)
+            .bind(row.internal_id.as_slice())
+            .bind(&row.received_at)
+            .bind(&row.event_id)
+            .bind(&row.event_name)
+            .bind(&row.event_data)
+            .bind(&row.event_user)
+            .bind(&row.event_v)
+            .bind(&row.event_ts)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
+            .bind(run.run_id.as_slice())
+            .bind(std::str::from_utf8(terminal.as_bytes()).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO function_finishes(rowid,run_id,status,output,completed_step_count,created_at)
+             VALUES(3,?,?,?,?,?)",
+        )
+        .bind(run.run_id.as_slice())
+        .bind(finish.status.as_str())
+        .bind(&finish.output)
+        .bind(finish.completed_step_count)
+        .bind(&finish.created_at)
+        .execute(pool)
+        .await
+        .unwrap();
+        for (kind, role, rowid, target_id) in [
+            ("source", "parent", Some(3), None),
+            ("status", "parent", None, Some(run.run_id)),
+            ("run", "parent", Some(run.rowid), Some(run.run_id)),
+            (
+                "event",
+                "parent",
+                Some(parent_event.rowid),
+                Some(parent_event.internal_id),
+            ),
+            ("finish", "finish", Some(finish.rowid), Some(run.run_id)),
+        ] {
+            insert_terminal_link(pool, &run.run_id, kind, role, rowid, target_id).await;
+        }
+        for (index, (_, row)) in generated_rows.iter().enumerate() {
+            insert_terminal_link(
+                pool,
+                &run.run_id,
+                "event",
+                &format!("generated:{index}"),
+                Some(row.rowid),
+                Some(row.internal_id),
+            )
+            .await;
+        }
+
+        let evidence = MatchEvidenceV1 {
+            v: 1,
+            terminal_sha256: terminal.digest().to_owned(),
+            parent_run: run,
+            parent_event: snapshot(&parent_event, None),
+            finish,
+            generated_events: generated_rows
+                .iter()
+                .map(|(generated, row)| snapshot(row, Some(generated)))
+                .collect(),
+            matches: Vec::new(),
+        };
+        LegacyParentForMixedBatch { terminal, evidence }
+    }
+
     async fn seed_v32_held_fixture() -> (sqlx::SqlitePool, TerminalPayloadView, String) {
         let (pool, terminal) = seed_v31_reader_fixture(V31FixtureMutation::None).await;
         let evidence_bytes: String =
@@ -5037,6 +5310,259 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn inactive_versioned_lookup_replays_mixed_v1_v2_v4_siblings_with_primary_binding() {
+        let (pool, v2_terminal) =
+            seed_v31_reader_fixture_with_input_count(V31FixtureMutation::None, 16).await;
+        let evidence_bytes: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(v2_terminal.source().run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut v2_evidence = read_compact_fixture_evidence(&evidence_bytes);
+        let v2_generated_index = 32;
+        let mut v1_parent = seed_legacy_parent_for_mixed_batch(&pool).await;
+        let v1_generated_index = 1;
+        let v1_generated = v1_parent
+            .terminal
+            .generated_at(v1_generated_index)
+            .unwrap()
+            .unwrap();
+
+        let child_id = Ulid::from_parts(1_700_000_002_000, 701).to_string();
+        let batch_id = Ulid::from_parts(1_700_000_002_000, 702).to_string();
+        let mut source = internal_batch_source_for_test(
+            &v2_terminal,
+            &v2_evidence,
+            v2_generated_index,
+            &child_id,
+            &batch_id,
+        );
+        source
+            .schedule
+            .batch
+            .as_mut()
+            .unwrap()
+            .events
+            .push(ScheduleBatchEvent {
+                internal_event_id: v1_generated.internal_id.clone(),
+                event: generated_schedule_event(&v1_generated).unwrap(),
+            });
+        let v1_provenance = native_step_state::terminal::TerminalProvenanceV1 {
+            v: 1,
+            parent_run_id: crate::intake::ulid_string(&v1_parent.terminal.source().run_id),
+            parent_outbox_id: 3,
+            parent_source_sha256: v1_parent.terminal.source().source_sha256.clone(),
+            parent_schedule_sha256: v1_parent.terminal.source().schedule_sha256.clone(),
+            terminal_sha256: v1_parent.terminal.digest().to_owned(),
+            status: v1_parent.terminal.status(),
+            generated_index: v1_generated.generated_index as u8,
+            event_rowid: v1_parent.evidence.generated_events
+                [usize::from(v1_generated.generated_index)]
+            .rowid,
+            external_event_id: v1_generated.external_id.clone(),
+            internal_event_id: v1_generated.internal_id.clone(),
+        };
+        source.members.push(InternalBatchMemberVersioned {
+            event_json: Some(v1_generated.delivery_event_json.clone()),
+            provenance: Some(TerminalProvenanceWire::V1(v1_provenance)),
+        });
+        let source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+        let (run, outbox) = insert_v32_child_source(
+            &pool,
+            source_payload.clone(),
+            source.schedule.received_at_ms,
+            Some(&batch_id),
+            2,
+            2,
+        )
+        .await;
+        let primary_internal_id =
+            crate::run_status::ulid_bytes(&source.schedule.internal_event_id).unwrap();
+        assert_eq!(run.event_id, primary_internal_id);
+        install_v32_child_links(
+            &pool,
+            &v2_terminal,
+            v2_generated_index,
+            &run.function_id,
+            &run,
+            &outbox,
+        )
+        .await;
+        let v1_role = format!("child:{v1_generated_index}:{}", run.function_id);
+        insert_terminal_link(
+            &pool,
+            &v1_parent.terminal.source().run_id,
+            "source",
+            &v1_role,
+            Some(outbox.id),
+            None,
+        )
+        .await;
+        insert_terminal_link(
+            &pool,
+            &v1_parent.terminal.source().run_id,
+            "run",
+            &v1_role,
+            Some(run.rowid),
+            Some(run.run_id),
+        )
+        .await;
+        insert_terminal_link(
+            &pool,
+            &v1_parent.terminal.source().run_id,
+            "status",
+            &v1_role,
+            None,
+            Some(run.run_id),
+        )
+        .await;
+
+        let source_sha256 = sha256(source_payload.as_bytes());
+        v2_evidence.matches.push(CompactMatchDecisionV2 {
+            generated_index: v2_generated_index,
+            function_id: run.function_id.clone(),
+            app_id: Some(source.schedule.identity.app_id.clone()),
+            function_version: Some(source.schedule.function.version),
+            configuration_sha256: sha256(b"test configuration"),
+            matching_trigger_indices: vec![0],
+            disposition: CompactMatchDispositionV2::BatchScheduled {
+                scheduled: Box::new(CompactBatchScheduleV2 {
+                    batch_id: batch_id.clone(),
+                    scheduled: CompactScheduledRunV2 {
+                        reservation: None,
+                        run: CompactRunRefV2::from_snapshot(&run),
+                        internal_event_id: run.event_id,
+                        outbox: CompactOutboxRefV2 {
+                            id: outbox.id,
+                            account_id: outbox.account_id.clone(),
+                            workspace_id: outbox.workspace_id.clone(),
+                            dedupe_key: outbox.dedupe_key.clone(),
+                            kind: outbox.kind.clone(),
+                            payload_sha256: source_sha256.clone(),
+                        },
+                        source_sha256: source_sha256.clone(),
+                    },
+                }),
+            },
+        });
+        save_v32_evidence(&pool, &v2_terminal, &v2_evidence).await;
+
+        let versioned_source =
+            VersionedScheduleSource::from_bytes(source_payload.as_bytes()).unwrap();
+        let run_association = child_run_snapshot_for_test(
+            &versioned_source,
+            run.rowid,
+            Some(&batch_id),
+            source.schedule.received_at_ms,
+        );
+        v1_parent.evidence.matches.push(MatchDecision {
+            generated_index: v1_generated_index as u8,
+            function_id: run.function_id.clone(),
+            app_id: Some(source.schedule.identity.app_id.clone()),
+            function_version: Some(source.schedule.function.version),
+            configuration_sha256: sha256(b"test configuration"),
+            matching_trigger_indices: vec![0],
+            disposition: MatchDisposition::BatchScheduled {
+                scheduled: Box::new(BatchScheduleReceipt {
+                    batch_id: batch_id.clone(),
+                    run_association: Box::new(run_association),
+                    internal_event_id: run.event_id,
+                    outbox: Outbox {
+                        id: outbox.id,
+                        account_id: outbox.account_id.clone(),
+                        workspace_id: outbox.workspace_id.clone(),
+                        dedupe_key: outbox.dedupe_key.clone(),
+                        kind: outbox.kind.clone(),
+                        payload: source_payload.clone(),
+                    },
+                    source_payload: source_payload.clone(),
+                    source_sha256,
+                }),
+            },
+        });
+        sqlx::query("UPDATE native_finalizations SET match_evidence=? WHERE run_id=?")
+            .bind(String::from_utf8(v1_parent.evidence.bounded_bytes().unwrap()).unwrap())
+            .bind(v1_parent.terminal.source().run_id.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        set_v32_parent_direct_owner(&pool, &v2_terminal).await;
+        sqlx::query("UPDATE native_run_owners SET owner='direct' WHERE run_id=? AND outbox_id=3")
+            .bind(crate::intake::ulid_string(
+                &v1_parent.terminal.source().run_id,
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(
+            ScheduleSource::from_bytes(source_payload.as_bytes()).is_err(),
+            "the legacy V4 decoder must not erase the V2 sibling provenance"
+        );
+        let mut connection = pool.acquire().await.unwrap();
+        let v2_receipt = validate_v32_compact_receipt_in(&mut connection, &v2_terminal)
+            .await
+            .unwrap();
+        let v2_member = verify_v32_selected_match_in(
+            &mut connection,
+            &v2_terminal,
+            &v2_receipt,
+            v2_generated_index,
+            &run.function_id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(v2_member.generated.generated_index, v2_generated_index);
+        assert_eq!(
+            crate::run_status::ulid_bytes(&source.schedule.internal_event_id),
+            Some(run.event_id),
+            "the V4 function run must bind to its primary event ID"
+        );
+        drop(connection);
+
+        let mut connection = pool.acquire().await.unwrap();
+        crate::internal_source::load_source_versioned(&mut connection, &source_payload, 2)
+            .await
+            .expect("both V1/V2 sibling proofs and the V4 primary binding must replay");
+        drop(connection);
+
+        let mut changed_primary = source.clone();
+        changed_primary.schedule.internal_event_id =
+            Ulid::from_parts(1_700_000_002_000, 705).to_string();
+        let changed_payload = String::from_utf8(changed_primary.to_bytes().unwrap()).unwrap();
+        replace_v32_child_source_payload(
+            &pool,
+            &changed_payload,
+            changed_primary.schedule.received_at_ms,
+        )
+        .await;
+        let witness_row =
+            sqlx::query("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let prepared_payload: String = witness_row.try_get("prepared_payload").unwrap();
+        let prepared_sha256: String = witness_row.try_get("prepared_sha256").unwrap();
+        let rebound = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+            prepared_payload.as_bytes(),
+            &prepared_sha256,
+        )
+        .expect("the changed source has a freshly rebound prepared witness");
+        assert_eq!(rebound.source_digest(), sha256(changed_payload.as_bytes()));
+        assert_eq!(rebound.run_id(), changed_primary.schedule.identity.run_id);
+
+        let mut connection = pool.acquire().await.unwrap();
+        assert!(
+            crate::internal_source::load_source_versioned(&mut connection, &changed_payload, 2)
+                .await
+                .is_err(),
+            "a rebound witness cannot change the primary event bound to the stored function run"
+        );
     }
 
     #[tokio::test]

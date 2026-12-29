@@ -1711,6 +1711,7 @@ pub(crate) async fn load_batch(
             member_parent_run_id: &provenance.parent_run_id,
             member_generated_index: u16::from(provenance.generated_index),
             member_provenance_internal_event_id: &provenance.internal_event_id,
+            versioned_source: false,
         };
         let loaded = load_member(c, &single, payload, outbox_id, Some(&batch_context)).await?;
         originals.extend(loaded.originals);
@@ -1788,6 +1789,7 @@ async fn load_batch_versioned(
             member_parent_run_id: parent_run_id,
             member_generated_index: generated_index,
             member_provenance_internal_event_id: provenance_internal_event_id,
+            versioned_source: true,
         };
         let loaded = match provenance {
             TerminalProvenanceWire::V1(provenance) => {
@@ -1847,6 +1849,9 @@ struct BatchMemberContext<'a> {
     member_parent_run_id: &'a str,
     member_generated_index: u16,
     member_provenance_internal_event_id: &'a str,
+    /// Versioned V4 parsing is opt-in. The active legacy loader keeps its
+    /// existing receipt decoder and admission behavior.
+    versioned_source: bool,
 }
 
 struct ValidatedCompactParentV2 {
@@ -1878,21 +1883,40 @@ fn valid_batch_schedule_receipt(
     outbox_id: i64,
     batch: Option<&BatchMemberContext<'_>>,
 ) -> bool {
-    let Some(scheduled) = validated_batch_schedule_receipt_source(receipt) else {
-        return false;
-    };
     let Some(batch) = batch else {
         return false;
     };
     let Some(primary_event) = crate::run_status::ulid_bytes(batch.primary_internal_event_id) else {
         return false;
     };
-    scheduled.identity().run_id == identity.run_id
-        && scheduled.identity().function_id == identity.function_id
-        && scheduled.identity().account_id == identity.account_id
-        && scheduled.identity().env_id == identity.env_id
-        && scheduled.identity().app_id == identity.app_id
-        && scheduled.batch_id() == Some(batch.batch_id)
+    let source_matches = if batch.versioned_source {
+        let Some(scheduled) = validated_versioned_batch_schedule_receipt_source(receipt) else {
+            return false;
+        };
+        scheduled.schedule.identity.run_id == identity.run_id
+            && scheduled.schedule.identity.function_id == identity.function_id
+            && scheduled.schedule.identity.account_id == identity.account_id
+            && scheduled.schedule.identity.env_id == identity.env_id
+            && scheduled.schedule.identity.app_id == identity.app_id
+            && scheduled.schedule.function.version == batch.function_version
+            && scheduled.schedule.internal_event_id == batch.primary_internal_event_id
+            && scheduled
+                .schedule
+                .batch
+                .as_ref()
+                .is_some_and(|scheduled_batch| scheduled_batch.id == batch.batch_id)
+    } else {
+        let Some(scheduled) = validated_batch_schedule_receipt_source(receipt) else {
+            return false;
+        };
+        scheduled.identity().run_id == identity.run_id
+            && scheduled.identity().function_id == identity.function_id
+            && scheduled.identity().account_id == identity.account_id
+            && scheduled.identity().env_id == identity.env_id
+            && scheduled.identity().app_id == identity.app_id
+            && scheduled.batch_id() == Some(batch.batch_id)
+    };
+    source_matches
         && receipt.batch_id == batch.batch_id
         && receipt.run_association.run_id == child
         && receipt.run_association.event_id == primary_event
@@ -1920,21 +1944,46 @@ fn valid_prior_batch_schedule_receipt(
     current_child: [u8; 16],
     current_identity: &native_step_state::RunIdentity,
     held_batch_id: &str,
+    versioned_source: bool,
 ) -> bool {
-    let Some(scheduled) = validated_batch_schedule_receipt_source(receipt) else {
-        return false;
+    let versioned = if versioned_source {
+        validated_versioned_batch_schedule_receipt_source(receipt)
+    } else {
+        None
     };
-    let Some(scheduled_batch_id) = scheduled.batch_id() else {
-        return false;
-    };
-    receipt.batch_id != held_batch_id
-        && scheduled_batch_id != held_batch_id
-        && receipt.run_association.run_id != current_child
-        && scheduled.identity().run_id != current_identity.run_id
-        && scheduled.identity().function_id == current_identity.function_id
-        && scheduled.identity().account_id == current_identity.account_id
-        && scheduled.identity().env_id == current_identity.env_id
-        && scheduled.identity().app_id == current_identity.app_id
+    if let Some(scheduled) = versioned {
+        let Some(scheduled_batch_id) = scheduled
+            .schedule
+            .batch
+            .as_ref()
+            .map(|batch| batch.id.as_str())
+        else {
+            return false;
+        };
+        receipt.batch_id != held_batch_id
+            && scheduled_batch_id != held_batch_id
+            && receipt.run_association.run_id != current_child
+            && scheduled.schedule.identity.run_id != current_identity.run_id
+            && scheduled.schedule.identity.function_id == current_identity.function_id
+            && scheduled.schedule.identity.account_id == current_identity.account_id
+            && scheduled.schedule.identity.env_id == current_identity.env_id
+            && scheduled.schedule.identity.app_id == current_identity.app_id
+    } else {
+        let Some(scheduled) = validated_batch_schedule_receipt_source(receipt) else {
+            return false;
+        };
+        let Some(scheduled_batch_id) = scheduled.batch_id() else {
+            return false;
+        };
+        receipt.batch_id != held_batch_id
+            && scheduled_batch_id != held_batch_id
+            && receipt.run_association.run_id != current_child
+            && scheduled.identity().run_id != current_identity.run_id
+            && scheduled.identity().function_id == current_identity.function_id
+            && scheduled.identity().account_id == current_identity.account_id
+            && scheduled.identity().env_id == current_identity.env_id
+            && scheduled.identity().app_id == current_identity.app_id
+    }
 }
 
 fn valid_batch_started_and_held(
@@ -1956,6 +2005,7 @@ fn valid_batch_started_and_held(
         current_child,
         current_identity,
         Some(current_batch_id),
+        false,
     )
 }
 
@@ -1965,6 +2015,7 @@ fn valid_batch_started_and_held_for_id(
     current_child: [u8; 16],
     current_identity: &native_step_state::RunIdentity,
     current_batch_id: Option<&str>,
+    versioned_source: bool,
 ) -> bool {
     let Some(current_batch_id) = current_batch_id else {
         return false;
@@ -1976,8 +2027,52 @@ fn valid_batch_started_and_held_for_id(
                 current_child,
                 current_identity,
                 held_batch_id,
+                versioned_source,
             )
         })
+}
+
+/// A versioned V4 sibling may carry V1 proof while another member uses V2.
+/// Its retained batch receipt is still one canonical V4 source, but the
+/// legacy decoder intentionally rejects the mixed inner provenance. Only the
+/// inactive versioned path uses this validator.
+fn validated_versioned_batch_schedule_receipt_source(
+    receipt: &BatchScheduleReceipt,
+) -> Option<native_step_state::terminal::InternalScheduleBatchVersionedV4> {
+    let source = native_step_state::terminal::InternalScheduleBatchVersionedV4::from_bytes(
+        receipt.source_payload.as_bytes(),
+        &sha(receipt.source_payload.as_bytes()),
+    )
+    .ok()?;
+    let canonical = source.to_bytes().ok()?;
+    if canonical.as_slice() != receipt.source_payload.as_bytes() {
+        return None;
+    }
+    let identity = &source.schedule.identity;
+    let batch = source.schedule.batch.as_ref()?;
+    let child = crate::run_status::ulid_bytes(&identity.run_id)?;
+    let primary_event = crate::run_status::ulid_bytes(&source.schedule.internal_event_id)?;
+    let batch_id = crate::run_status::ulid_bytes(&batch.id)?;
+    (receipt.batch_id == batch.id
+        && receipt.run_association.rowid > 0
+        && receipt.run_association.run_id == child
+        && receipt.run_association.event_id == primary_event
+        && receipt.run_association.batch_id == Some(batch_id)
+        && receipt.run_association.function_id == identity.function_id
+        && receipt.run_association.function_version == i64::from(source.schedule.function.version)
+        && receipt.run_association.workspace_id == identity.env_id
+        && receipt.run_association.trigger_type == "event"
+        && receipt.run_association.original_run_id.is_none()
+        && receipt.run_association.cron.is_none()
+        && receipt.internal_event_id == primary_event
+        && receipt.source_sha256 == sha(receipt.source_payload.as_bytes())
+        && receipt.outbox.id > 0
+        && receipt.outbox.payload == receipt.source_payload
+        && receipt.outbox.account_id == identity.account_id
+        && receipt.outbox.workspace_id == identity.env_id
+        && receipt.outbox.kind == "schedule_run"
+        && receipt.outbox.dedupe_key == format!("schedule:{}", identity.run_id))
+    .then_some(source)
 }
 
 /// Returns a parsed receipt source only when every source, run association,
@@ -2416,6 +2511,7 @@ async fn load_member(
                 child,
                 &s.identity,
                 batch_id,
+                batch.is_some_and(|batch| batch.versioned_source),
             ) => {}
         _ => return Err(bad()),
     }
