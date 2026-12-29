@@ -38,6 +38,10 @@ schedule_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_go_seed
 schedule_contract_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_contract?sslmode=disable"
 terminal_fresh_uri="postgres://postgres:postgres@127.0.0.1:${port}/terminal_fresh?sslmode=disable"
 terminal_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/terminal_go_seeded?sslmode=disable"
+pause_fresh_uri="postgres://postgres:postgres@127.0.0.1:${port}/pause_fresh?sslmode=disable"
+pause_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/pause_go_seeded?sslmode=disable"
+pause_drift_uri="postgres://postgres:postgres@127.0.0.1:${port}/pause_drift?sslmode=disable"
+pause_ledger_drift_uri="postgres://postgres:postgres@127.0.0.1:${port}/pause_ledger_drift?sslmode=disable"
 "$docker_bin" exec "$container_name" createdb -U postgres history_fresh
 "$docker_bin" exec "$container_name" createdb -U postgres history_go_seeded
 "$docker_bin" exec "$container_name" createdb -U postgres history_empty
@@ -49,6 +53,10 @@ terminal_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/terminal_go_seed
 "$docker_bin" exec "$container_name" createdb -U postgres schedule_contract
 "$docker_bin" exec "$container_name" createdb -U postgres terminal_fresh
 "$docker_bin" exec "$container_name" createdb -U postgres terminal_go_seeded
+"$docker_bin" exec "$container_name" createdb -U postgres pause_fresh
+"$docker_bin" exec "$container_name" createdb -U postgres pause_go_seeded
+"$docker_bin" exec "$container_name" createdb -U postgres pause_drift
+"$docker_bin" exec "$container_name" createdb -U postgres pause_ledger_drift
 
 cd "$repo_root"
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$fresh_uri" empty
@@ -61,6 +69,10 @@ cd "$repo_root"
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$schedule_contract_uri" empty
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$terminal_fresh_uri" empty
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$terminal_go_uri" seed-go-event-run
+"$go_bin" run ./rust/scripts/postgres_history_fixture "$pause_fresh_uri" empty
+"$go_bin" run ./rust/scripts/postgres_history_fixture "$pause_go_uri" seed-go-event-run
+"$go_bin" run ./rust/scripts/postgres_history_fixture "$pause_drift_uri" empty
+"$go_bin" run ./rust/scripts/postgres_history_fixture "$pause_ledger_drift_uri" empty
 
 RUST_HISTORY_TEST_FRESH_URI="$fresh_uri" \
 RUST_HISTORY_TEST_GO_URI="$go_uri" \
@@ -75,5 +87,9 @@ RUST_SCHEDULE_TEST_GO_URI="$schedule_go_uri" \
 RUST_SCHEDULE_CONTRACT_TEST_URI="$schedule_contract_uri" \
 RUST_TERMINAL_TEST_FRESH_URI="$terminal_fresh_uri" \
 RUST_TERMINAL_TEST_GO_URI="$terminal_go_uri" \
+RUST_PAUSE_TEST_FRESH_URI="$pause_fresh_uri" \
+RUST_PAUSE_TEST_GO_URI="$pause_go_uri" \
+RUST_PAUSE_TEST_DRIFT_URI="$pause_drift_uri" \
+RUST_PAUSE_LEDGER_DRIFT_URI="$pause_ledger_drift_uri" \
 	"$cargo_bin" +1.94.0 test --locked --offline --manifest-path rust/Cargo.toml \
 		-p inngest-service --features postgres-history --lib postgres_ -- --nocapture

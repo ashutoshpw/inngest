@@ -1,9 +1,8 @@
-//! PostgreSQL direct-cancellation projection.
+//! PostgreSQL direct terminal projection.
 //!
 //! This is an additive, testable storage vertical. Service startup still uses
-//! SQLite; this adapter intentionally covers only cancelled, no-generated-event
-//! terminals until PostgreSQL operation, pause, and generated-event writers
-//! share the same transaction.
+//! SQLite; this adapter covers terminals without generated-event writes until
+//! PostgreSQL operation, pause, and generated-event writers share one transaction.
 
 use native_step_state::{
     finalizing::{TerminalReceiptBinding, TerminalReceiptBindingV1},
@@ -25,15 +24,20 @@ use crate::{
     postgres_history::PostgresHistoryTerminalRepository,
 };
 
-const MIGRATION_VERSION: i64 = 1;
-const MIGRATION_SQL: &str =
+const MIGRATION_V1_SQL: &str =
     include_str!("../postgres_migrations/000004_native_terminal_projection.sql");
+const MIGRATION_V2_SQL: &str =
+    include_str!("../postgres_migrations/000007_native_terminal_completed_failed.sql");
 const MAX_EXACT_MS: i64 = (1_i64 << 53) - 1;
 // SHA-256 over the sorted PostgreSQL catalog rows (constraint name, table,
 // type, deferrability, validation, key columns, and normalized definition).
 // This pins all 39 PK, UNIQUE, FK, and CHECK constraints emitted by the migration.
-const TERMINAL_CONSTRAINT_SIGNATURE: &str =
+const TERMINAL_CONSTRAINT_SIGNATURE_V4: &str =
     "edcd86a9b619fb9cf92e6fdf622ef25dcdc3813bef902b16fabe9b3c989e2b2d";
+// Version 2 of the signal-pause adapter permits superseded waits to remain
+// pending with signal_id=NULL while still enforcing exact signal/event shape.
+const TERMINAL_CONSTRAINT_SIGNATURE_SIGNAL_REPLACEMENT_V2: &str =
+    "e131fc2a7a17847d132d7f1730e01555ab6f5f6e9f33c9cb0ef4a0ddb20c97cf";
 
 #[derive(Debug)]
 pub(crate) enum PostgresTerminalError {
@@ -72,12 +76,14 @@ pub(crate) struct PostgresTerminalStore {
 }
 
 #[derive(Clone)]
-pub(crate) struct PostgresConfirmedCancellation {
+pub(crate) struct PostgresConfirmedTerminal {
     pub terminal: TerminalPayload,
     pub receipt_id: i64,
     pub binding: TerminalReceiptBinding,
     pub replayed: bool,
 }
+
+pub(crate) type PostgresConfirmedCancellation = PostgresConfirmedTerminal;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -91,7 +97,7 @@ struct CancelPauseEvidence {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CancelProjectionEvidenceV1 {
+struct TerminalProjectionEvidenceV1 {
     v: u32,
     terminal_sha256: String,
     source_sha256: String,
@@ -104,6 +110,8 @@ struct CancelProjectionEvidenceV1 {
     cancel_pauses: Vec<CancelPauseEvidence>,
     trace_id: String,
     root_span_id: String,
+    #[serde(default)]
+    trace_output_span_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,60 +187,120 @@ impl PostgresTerminalStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| format!("could not read terminal migration ledger: {e}"))?;
-        if rows
-            .iter()
-            .any(|(version, _)| *version != MIGRATION_VERSION)
-        {
-            return Err("PostgreSQL terminal migration ledger is not contiguous".into());
-        }
-        let checksum = Sha256::digest(MIGRATION_SQL.as_bytes()).to_vec();
+        let checksum_v1 = Sha256::digest(MIGRATION_V1_SQL.as_bytes()).to_vec();
+        let checksum_v2 = Sha256::digest(MIGRATION_V2_SQL.as_bytes()).to_vec();
         match rows.as_slice() {
             [] => {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION_SQL))
+                sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION_V1_SQL))
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| format!("PostgreSQL terminal migration failed: {e}"))?;
-                sqlx::query("INSERT INTO inngest_rust_terminal_migrations(version, checksum) VALUES ($1,$2)")
-                    .bind(MIGRATION_VERSION).bind(checksum).execute(&mut *tx).await
-                    .map_err(|e| format!("could not record terminal migration: {e}"))?;
+                    .map_err(|e| format!("PostgreSQL terminal migration v1 failed: {e}"))?;
+                sqlx::query(
+                    "INSERT INTO inngest_rust_terminal_migrations(version, checksum) VALUES (1,$1)",
+                )
+                .bind(&checksum_v1)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("could not record PostgreSQL terminal migration v1: {e}"))?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION_V2_SQL))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("PostgreSQL terminal migration v2 failed: {e}"))?;
+                sqlx::query(
+                    "INSERT INTO inngest_rust_terminal_migrations(version, checksum) VALUES (2,$1)",
+                )
+                .bind(&checksum_v2)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("could not record PostgreSQL terminal migration v2: {e}"))?;
             }
-            [(version, stored)] if *version == MIGRATION_VERSION && *stored == checksum => {}
-            [(version, _)] if *version == MIGRATION_VERSION => {
+            [(1, stored_v1)] if stored_v1 == &checksum_v1 => {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION_V2_SQL))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("PostgreSQL terminal migration v2 failed: {e}"))?;
+                sqlx::query(
+                    "INSERT INTO inngest_rust_terminal_migrations(version, checksum) VALUES (2,$1)",
+                )
+                .bind(&checksum_v2)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("could not record PostgreSQL terminal migration v2: {e}"))?;
+            }
+            [(1, stored_v1), (2, stored_v2)]
+                if stored_v1 == &checksum_v1 && stored_v2 == &checksum_v2 => {}
+            [(1, _)] => {
                 return Err("PostgreSQL terminal migration checksum changed".into());
             }
-            _ => return Err("PostgreSQL terminal migration ledger is incomplete".into()),
+            [(1, _), (2, _)] => {
+                return Err("PostgreSQL terminal migration checksum changed".into());
+            }
+            _ => return Err("PostgreSQL terminal migration ledger is not contiguous".into()),
         }
         validate_schema(&mut tx).await?;
         tx.commit()
             .await
-            .map_err(|e| format!("could not commit terminal migration: {e}"))
+            .map_err(|e| format!("could not commit terminal migration: {e}"))?;
+        crate::postgres_pause_store::PostgresPauseStore::new(self.pool.clone())
+            .migrate()
+            .await
     }
 
-    /// Project a consumed cancellation in one PostgreSQL transaction. Exact
-    /// retained source/witness, owner, run/event identity and consumed pause
-    /// rows are checked before finish/history, receipt, links, and trace writes.
+    /// Project a consumed cancellation in one PostgreSQL transaction.
     pub(crate) async fn project_cancelled(
         &self,
         terminal: &TerminalPayload,
     ) -> Result<PostgresConfirmedCancellation, PostgresTerminalError> {
-        if terminal.payload().status != TerminalStatus::Cancelled
-            || terminal.payload().all_generated_events().next().is_some()
+        if terminal.payload().status != TerminalStatus::Cancelled {
+            return Err(PostgresTerminalError::UnsupportedTerminal);
+        }
+        self.project_terminal(terminal).await
+    }
+
+    /// Project a completed or failed run whose terminal payload has no
+    /// generated-event fanout. Generated events need the PostgreSQL event and
+    /// run repositories to share this transaction before this path can accept
+    /// them.
+    pub(crate) async fn project_non_cancelled(
+        &self,
+        terminal: &TerminalPayload,
+    ) -> Result<PostgresConfirmedTerminal, PostgresTerminalError> {
+        if terminal.payload().status == TerminalStatus::Cancelled {
+            return Err(PostgresTerminalError::UnsupportedTerminal);
+        }
+        self.project_terminal(terminal).await
+    }
+
+    async fn project_terminal(
+        &self,
+        terminal: &TerminalPayload,
+    ) -> Result<PostgresConfirmedTerminal, PostgresTerminalError> {
+        if terminal.payload().all_generated_events().next().is_some()
             || terminal.payload().finished_at_ms > MAX_EXACT_MS
         {
             return Err(PostgresTerminalError::UnsupportedTerminal);
         }
+        let is_cancelled = terminal.payload().status == TerminalStatus::Cancelled;
         let mut tx = self.pool.begin().await?;
         let parent = load_parent(&mut tx, terminal).await?;
         let pauses = consumed_cancel_rows(&mut tx, &parent).await?;
-        if pauses.is_empty() {
+        if is_cancelled && pauses.is_empty() {
             return Err(PostgresTerminalError::MissingConsumedCancel);
         }
-        let status: String =
+        if !is_cancelled && !pauses.is_empty() {
+            return Err(PostgresTerminalError::Conflict);
+        }
+        let run_status: String =
             sqlx::query_scalar("SELECT status FROM native_run_status WHERE run_id = $1 FOR UPDATE")
                 .bind(parent.facts.run_id.as_slice())
                 .fetch_one(&mut *tx)
                 .await?;
-        if !matches!(status.as_str(), "queued" | "running" | "cancelled") {
+        let allowed_status = if is_cancelled {
+            matches!(run_status.as_str(), "queued" | "running" | "cancelled")
+        } else {
+            matches!(run_status.as_str(), "running" | "completed" | "failed")
+        };
+        if !allowed_status {
             return Err(PostgresTerminalError::Conflict);
         }
         let existing = sqlx::query(
@@ -248,7 +316,7 @@ impl PostgresTerminalStore {
             tx.commit().await?;
             return Ok(confirmed);
         }
-        if status == "cancelled" {
+        if matches!(run_status.as_str(), "cancelled" | "completed" | "failed") {
             return Err(PostgresTerminalError::Conflict);
         }
 
@@ -279,21 +347,35 @@ impl PostgresTerminalStore {
             .write_terminal(&mut tx, &write)
             .await?;
         let finish_row_id: i64 = sqlx::query_scalar(
-            "SELECT rust_row_id FROM function_finishes WHERE run_id = $1 AND status = 'Cancelled'",
+            "SELECT rust_row_id FROM function_finishes WHERE run_id = $1 AND status = $2",
         )
         .bind(parent.facts.run_id.as_slice())
+        .bind(terminal.payload().status.as_str())
         .fetch_one(&mut *tx)
         .await?;
         let updated = sqlx::query(
-            "UPDATE native_run_status SET status='cancelled', blocked_reason=NULL, updated_at = CURRENT_TIMESTAMP
-             WHERE run_id=$1 AND status IN ('queued','running')")
-            .bind(parent.facts.run_id.as_slice()).execute(&mut *tx).await?;
+            "UPDATE native_run_status SET status=$1, blocked_reason=NULL, updated_at=CURRENT_TIMESTAMP
+             WHERE run_id=$2 AND status=$3")
+            .bind(terminal.payload().status.native_status())
+            .bind(parent.facts.run_id.as_slice())
+            .bind(&run_status)
+            .execute(&mut *tx).await?;
         if updated.rows_affected() != 1 {
             return Err(PostgresTerminalError::Conflict);
         }
 
-        let trace = project_cancelled_trace(&mut tx, &parent, terminal).await?;
-        let evidence = CancelProjectionEvidenceV1 {
+        let trace = if is_cancelled {
+            project_cancelled_trace(&mut tx, &parent, terminal).await?
+        } else {
+            project_finished_trace(&mut tx, &parent, terminal).await?
+        };
+        if !is_cancelled {
+            sqlx::query("DELETE FROM native_pauses WHERE run_id=$1")
+                .bind(&parent.source.identity().run_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let evidence = TerminalProjectionEvidenceV1 {
             v: 1,
             terminal_sha256: payload_sha256.clone(),
             source_sha256: parent.facts.source_sha256.clone(),
@@ -306,6 +388,7 @@ impl PostgresTerminalStore {
             cancel_pauses: pauses.clone(),
             trace_id: trace.trace_id.clone(),
             root_span_id: trace.root_span_id.clone(),
+            trace_output_span_id: trace.output_span_id.clone(),
         };
         let evidence_bytes =
             serde_json::to_vec(&evidence).map_err(|_| PostgresTerminalError::InvalidSource)?;
@@ -357,7 +440,7 @@ impl PostgresTerminalStore {
         )
         .await?;
         tx.commit().await?;
-        Ok(PostgresConfirmedCancellation {
+        Ok(PostgresConfirmedTerminal {
             terminal: terminal.clone(),
             receipt_id,
             binding,
@@ -586,7 +669,8 @@ async fn validate_schema(tx: &mut PgConnection) -> Result<(), String> {
         || !functions_match
     {
         return Err(format!(
-            "PostgreSQL terminal schema does not match its migration (columns={columns_match}, identities={identities_match}, defaults={defaults_match}, indexes={indexes_match}, constraints={constraints_match}, triggers={triggers_match}, functions={functions_match})"
+            "PostgreSQL terminal schema does not match its migration (columns={columns_match}, identities={identities_match}, defaults={defaults_match}, indexes={indexes_match}, constraints={constraints_match}, constraint_signature={}, triggers={triggers_match}, functions={functions_match})",
+            terminal_constraint_signature(&constraints)
         ));
     }
     Ok(())
@@ -917,7 +1001,11 @@ fn terminal_constraints_match(
         String,
     )],
 ) -> bool {
-    actual.len() == 39 && terminal_constraint_signature(actual) == TERMINAL_CONSTRAINT_SIGNATURE
+    actual.len() == 39
+        && matches!(
+            terminal_constraint_signature(actual).as_str(),
+            TERMINAL_CONSTRAINT_SIGNATURE_V4 | TERMINAL_CONSTRAINT_SIGNATURE_SIGNAL_REPLACEMENT_V2
+        )
 }
 
 fn terminal_defaults_match(actual: &[(String, String, String)]) -> bool {
@@ -1159,9 +1247,21 @@ fn terminal_functions_match(
 }
 
 fn migration_function_body(name: &str) -> Option<&'static str> {
-    let marker = format!("CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$");
-    let start = MIGRATION_SQL.find(&marker)? + marker.len();
-    let body = &MIGRATION_SQL[start..];
+    let migration = if name == "native_terminal_projection_guard" {
+        MIGRATION_V2_SQL
+    } else {
+        MIGRATION_V1_SQL
+    };
+    let marker = format!(
+        "CREATE{} FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$",
+        if migration == MIGRATION_V2_SQL {
+            " OR REPLACE"
+        } else {
+            ""
+        }
+    );
+    let start = migration.find(&marker)? + marker.len();
+    let body = &migration[start..];
     let end = body.find("\n$$;")?;
     Some(&body[..end])
 }
@@ -1434,20 +1534,76 @@ fn terminal_write(
             .ok_or(PostgresTerminalError::InvalidSource)?,
     )
     .map_err(|_| PostgresTerminalError::InvalidSource)?;
-    let history = crate::history_store::fact_from_source_item(
+    let history_type = match terminal.payload().status {
+        TerminalStatus::Completed => crate::history_store::HistoryType::FunctionCompleted,
+        TerminalStatus::Failed => crate::history_store::HistoryType::FunctionFailed,
+        TerminalStatus::Cancelled => crate::history_store::HistoryType::FunctionCancelled,
+    };
+    let mut history = crate::history_store::fact_from_source_item(
         source,
         &id,
         terminal.payload().attempt,
         terminal.payload().group_id.as_deref(),
-        crate::history_store::HistoryType::FunctionCancelled,
+        history_type,
     )
     .map_err(|_| PostgresTerminalError::InvalidSource)?;
     let t = terminal.payload();
+    if t.status != TerminalStatus::Cancelled {
+        let (output, raw_output, size_bytes) = if let Some(history_result) = &t.history_result {
+            let size_bytes = history_result.raw_output.as_str().map_or_else(
+                || serde_json::to_vec(&history_result.raw_output).map_or(0, |value| value.len()),
+                |value| value.len(),
+            );
+            (
+                history_result.output.clone(),
+                history_result.raw_output.clone(),
+                size_bytes,
+            )
+        } else {
+            let raw_output = match &t.output {
+                native_step_state::terminal::TerminalOutputV1::Object(raw)
+                | native_step_state::terminal::TerminalOutputV1::RawJson(raw) => {
+                    serde_json::from_str(raw)
+                        .unwrap_or_else(|_| serde_json::Value::String(raw.clone()))
+                }
+                native_step_state::terminal::TerminalOutputV1::Text(text) => {
+                    serde_json::Value::String(text.clone())
+                }
+                native_step_state::terminal::TerminalOutputV1::Absent
+                | native_step_state::terminal::TerminalOutputV1::Empty => serde_json::Value::Null,
+            };
+            let size_bytes = match &t.output {
+                native_step_state::terminal::TerminalOutputV1::Object(raw)
+                | native_step_state::terminal::TerminalOutputV1::RawJson(raw) => raw.len(),
+                native_step_state::terminal::TerminalOutputV1::Text(text) => text.len(),
+                native_step_state::terminal::TerminalOutputV1::Absent
+                | native_step_state::terminal::TerminalOutputV1::Empty => 0,
+            };
+            (t.finish_output.clone(), raw_output, size_bytes)
+        };
+        history.result = Some(crate::history_store::HistoryResult {
+            duration_ms: 0,
+            error_code: None,
+            framework: None,
+            response_headers: None,
+            output,
+            raw_output,
+            platform: None,
+            sdk_language: String::new(),
+            sdk_version: String::new(),
+            size_bytes: i64::try_from(size_bytes).unwrap_or(i64::MAX),
+            stack: None,
+        });
+    }
     Ok(TerminalWrite {
-        operation_key: format!("function-terminal:{}:Cancelled", source.identity().run_id),
+        operation_key: format!(
+            "function-terminal:{}:{}",
+            source.identity().run_id,
+            t.status.as_str()
+        ),
         finish: TerminalFinish {
             run_id: Ulid::from_bytes(t.source.run_id),
-            status: TerminalStatus::Cancelled,
+            status: t.status,
             completed_step_count: 0,
             created_at: t.finished_at.clone(),
             created_at_ms: t.finished_at_ms,
@@ -1461,6 +1617,7 @@ fn terminal_write(
 struct TraceRef {
     trace_id: String,
     root_span_id: String,
+    output_span_id: Option<String>,
 }
 
 async fn project_cancelled_trace(
@@ -1565,7 +1722,522 @@ async fn project_cancelled_trace(
     Ok(TraceRef {
         trace_id,
         root_span_id,
+        output_span_id: None,
     })
+}
+
+async fn project_finished_trace(
+    tx: &mut PgConnection,
+    parent: &RetainedParent,
+    terminal: &TerminalPayload,
+) -> Result<TraceRef, PostgresTerminalError> {
+    let identity = parent.source.identity();
+    let trace_id = crate::run_trace::trace_id(&identity.run_id);
+    let root_span_id = crate::run_trace::root_span_id(&identity.run_id);
+    let queued_at = parent.source.scheduled_at_ms();
+    let ended_at = terminal.payload().finished_at_ms;
+    let status = terminal.payload().status;
+    let (run_status, span_status) = match status {
+        TerminalStatus::Completed => (crate::run_trace::RUN_COMPLETED, "Completed"),
+        TerminalStatus::Failed => (crate::run_trace::RUN_FAILED, "Failed"),
+        TerminalStatus::Cancelled => return Err(PostgresTerminalError::InvalidSource),
+    };
+    if queued_at < 0 || ended_at < queued_at || ended_at > MAX_EXACT_MS {
+        return Err(PostgresTerminalError::InvalidSource);
+    }
+    let run = sqlx::query(
+        "SELECT account_id,workspace_id,app_id,function_id,trace_id,queued_at,started_at,status,ended_at,trigger_ids
+         FROM trace_runs WHERE run_id=$1 FOR UPDATE",
+    )
+    .bind(&identity.run_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let started_at: i64 = run.try_get("started_at")?;
+    if run.try_get::<String, _>("account_id")? != identity.account_id
+        || run.try_get::<String, _>("workspace_id")? != identity.env_id
+        || run.try_get::<String, _>("app_id")? != identity.app_id
+        || run.try_get::<String, _>("function_id")? != identity.function_id
+        || run.try_get::<Vec<u8>, _>("trace_id")? != trace_id.as_bytes()
+        || run.try_get::<i64, _>("queued_at")? != queued_at
+        || started_at < queued_at
+        || started_at > ended_at
+        || run.try_get::<i32, _>("status")? != crate::run_trace::RUN_RUNNING as i32
+        || run.try_get::<Vec<u8>, _>("trigger_ids")? != parent.source.internal_event_id().as_bytes()
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    let root = sqlx::query(
+        "SELECT span_id,parent_span_id,name,dynamic_span_id,account_id,app_id,function_id,run_id,env_id,status
+         FROM spans WHERE trace_id=$1 AND span_id=$2 FOR UPDATE",
+    )
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    if root.try_get::<String, _>("span_id")? != root_span_id
+        || root
+            .try_get::<Option<String>, _>("parent_span_id")?
+            .is_some()
+        || root.try_get::<String, _>("name")? != "executor.run"
+        || root
+            .try_get::<Option<String>, _>("dynamic_span_id")?
+            .as_deref()
+            != Some(root_span_id.as_str())
+        || root.try_get::<String, _>("account_id")? != identity.account_id
+        || root.try_get::<String, _>("app_id")? != identity.app_id
+        || root.try_get::<String, _>("function_id")? != identity.function_id
+        || root.try_get::<String, _>("run_id")? != identity.run_id
+        || root.try_get::<String, _>("env_id")? != identity.env_id
+        || root.try_get::<Option<String>, _>("status")?.as_deref() != Some("Running")
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    let output = terminal.payload().finish_output.as_bytes().to_vec();
+    let output_json = serde_json::from_str::<serde_json::Value>(&terminal.payload().finish_output)
+        .unwrap_or_else(|_| serde_json::Value::String(terminal.payload().finish_output.clone()));
+    let root_attributes = serde_json::json!({
+        "dynamic.status": span_status,
+        "run.id": identity.run_id,
+        "function.id": identity.function_id,
+        "app.id": identity.app_id,
+        "account.id": identity.account_id,
+        "env.id": identity.env_id,
+        "queued_at": queued_at,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "output.id": crate::run_trace::span_output_id(&identity.run_id, &trace_id, &root_span_id),
+    });
+    let trace_update = sqlx::query(
+        "UPDATE trace_runs SET status=$1,ended_at=$2,output=$3
+         WHERE run_id=$4 AND account_id=$5 AND workspace_id=$6 AND app_id=$7 AND function_id=$8
+           AND trace_id=$9 AND status=$10",
+    )
+    .bind(run_status)
+    .bind(ended_at)
+    .bind(&output)
+    .bind(&identity.run_id)
+    .bind(&identity.account_id)
+    .bind(&identity.env_id)
+    .bind(&identity.app_id)
+    .bind(&identity.function_id)
+    .bind(trace_id.as_bytes())
+    .bind(crate::run_trace::RUN_RUNNING)
+    .execute(&mut *tx)
+    .await?;
+    if trace_update.rows_affected() != 1 {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let root_update = sqlx::query(
+        "UPDATE spans SET end_time=TIMESTAMP WITH TIME ZONE 'epoch' + ($1::double precision * INTERVAL '1 millisecond'),
+             attributes=COALESCE(attributes,'{}'::jsonb) || $2::jsonb,output=$3::jsonb,status=$4
+         WHERE trace_id=$5 AND span_id=$6 AND parent_span_id IS NULL AND name='executor.run'
+           AND dynamic_span_id=$6 AND account_id=$7 AND app_id=$8 AND function_id=$9
+           AND run_id=$10 AND env_id=$11 AND status='Running'",
+    )
+    .bind(ended_at)
+    .bind(root_attributes.to_string())
+    .bind(output_json.to_string())
+    .bind(span_status)
+    .bind(&trace_id)
+    .bind(&root_span_id)
+    .bind(&identity.account_id)
+    .bind(&identity.app_id)
+    .bind(&identity.function_id)
+    .bind(&identity.run_id)
+    .bind(&identity.env_id)
+    .execute(&mut *tx)
+    .await?;
+    if root_update.rows_affected() != 1 {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    let final_output = crate::run_trace::finalization_output(
+        run_status,
+        terminal.payload().finish_output.as_bytes(),
+        terminal.payload().error_json.as_deref().map(str::as_bytes),
+    )?;
+    let expected_final_output: serde_json::Value =
+        serde_json::from_str(&final_output).map_err(|_| PostgresTerminalError::InvalidSource)?;
+    let output_span_id = match terminal.payload().group_id.as_deref() {
+        Some(group_id) => {
+            let attempt = u32::try_from(terminal.payload().attempt)
+                .map_err(|_| PostgresTerminalError::Conflict)?;
+            let execution_span_id = crate::run_trace::execution_attempt_span_id(group_id, attempt);
+            let is_output = verify_execution_output_span(
+                tx,
+                parent,
+                terminal,
+                &trace_id,
+                &root_span_id,
+                &execution_span_id,
+                span_status,
+                &expected_final_output,
+            )
+            .await?;
+            if is_output {
+                let has_finalization: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM spans WHERE run_id=$1 AND trace_id=$2 AND name='Finalization')",
+                )
+                .bind(&identity.run_id)
+                .bind(&trace_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if has_finalization {
+                    return Err(PostgresTerminalError::Conflict);
+                }
+                execution_span_id
+            } else {
+                project_finalization_output_span(
+                    tx,
+                    parent,
+                    terminal,
+                    &trace_id,
+                    &root_span_id,
+                    span_status,
+                    queued_at,
+                    ended_at,
+                    &expected_final_output,
+                )
+                .await?
+            }
+        }
+        None => {
+            project_finalization_output_span(
+                tx,
+                parent,
+                terminal,
+                &trace_id,
+                &root_span_id,
+                span_status,
+                queued_at,
+                ended_at,
+                &expected_final_output,
+            )
+            .await?
+        }
+    };
+
+    Ok(TraceRef {
+        trace_id,
+        root_span_id,
+        output_span_id: Some(output_span_id),
+    })
+}
+
+async fn project_finalization_output_span(
+    tx: &mut PgConnection,
+    parent: &RetainedParent,
+    terminal: &TerminalPayload,
+    trace_id: &str,
+    root_span_id: &str,
+    span_status: &str,
+    queued_at: i64,
+    ended_at: i64,
+    expected_output: &serde_json::Value,
+) -> Result<String, PostgresTerminalError> {
+    let identity = parent.source.identity();
+    let span_id = crate::run_trace::finalization_span_id(&identity.run_id);
+    let output_id = crate::run_trace::span_output_id(&identity.run_id, trace_id, &span_id);
+    let attributes = serde_json::json!({
+        "dynamic.status": span_status,
+        "run.id": identity.run_id,
+        "function.id": identity.function_id,
+        "app.id": identity.app_id,
+        "account.id": identity.account_id,
+        "env.id": identity.env_id,
+        "is.function.output": true,
+        "step.attempt": 0,
+        "queued_at": queued_at,
+        "started_at": queued_at,
+        "ended_at": ended_at,
+        "output.id": output_id,
+    });
+    let other_finalization: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM spans WHERE run_id=$1 AND trace_id=$2 AND name='Finalization' AND span_id<>$3)",
+    )
+    .bind(&identity.run_id)
+    .bind(trace_id)
+    .bind(&span_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if other_finalization {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    sqlx::query(
+        "INSERT INTO spans
+         (span_id,trace_id,parent_span_id,name,start_time,end_time,attributes,links,dynamic_span_id,
+          account_id,app_id,function_id,run_id,env_id,output,status,input,event_ids,is_deferred)
+         VALUES ($1,$2,$3,'Finalization',
+           TIMESTAMP WITH TIME ZONE 'epoch' + ($4::double precision * INTERVAL '1 millisecond'),
+           TIMESTAMP WITH TIME ZONE 'epoch' + ($5::double precision * INTERVAL '1 millisecond'),
+           $6::jsonb,NULL,$1,$7,$8,$9,$10,$11,$12::jsonb,$13,NULL,NULL,FALSE)
+         ON CONFLICT(trace_id,span_id) DO NOTHING",
+    )
+    .bind(&span_id)
+    .bind(trace_id)
+    .bind(root_span_id)
+    .bind(queued_at)
+    .bind(ended_at)
+    .bind(attributes.to_string())
+    .bind(&identity.account_id)
+    .bind(&identity.app_id)
+    .bind(&identity.function_id)
+    .bind(&identity.run_id)
+    .bind(&identity.env_id)
+    .bind(expected_output.to_string())
+    .bind(span_status)
+    .execute(&mut *tx)
+    .await?;
+    verify_finalization_output_span(
+        tx,
+        parent,
+        terminal,
+        trace_id,
+        root_span_id,
+        &span_id,
+        span_status,
+        queued_at,
+        ended_at,
+        expected_output,
+    )
+    .await?;
+    Ok(span_id)
+}
+
+async fn verify_finalization_output_span(
+    tx: &mut PgConnection,
+    parent: &RetainedParent,
+    _terminal: &TerminalPayload,
+    trace_id: &str,
+    root_span_id: &str,
+    span_id: &str,
+    span_status: &str,
+    queued_at: i64,
+    ended_at: i64,
+    expected_output: &serde_json::Value,
+) -> Result<(), PostgresTerminalError> {
+    let identity = parent.source.identity();
+    let row = sqlx::query(
+        "SELECT span_id,trace_id,parent_span_id,name,dynamic_span_id,account_id,app_id,function_id,
+                run_id,env_id,status,output::text AS output_json,attributes::text AS attributes_json,
+                round(EXTRACT(EPOCH FROM start_time)*1000)::bigint AS start_time_ms,
+                round(EXTRACT(EPOCH FROM end_time)*1000)::bigint AS end_time_ms
+         FROM spans WHERE trace_id=$1 AND span_id=$2 FOR UPDATE",
+    )
+    .bind(trace_id)
+    .bind(span_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let output: serde_json::Value = serde_json::from_str(&row.try_get::<String, _>("output_json")?)
+        .map_err(|_| PostgresTerminalError::Conflict)?;
+    let attributes: serde_json::Value =
+        serde_json::from_str(&row.try_get::<String, _>("attributes_json")?)
+            .map_err(|_| PostgresTerminalError::Conflict)?;
+    let expected_attributes = serde_json::json!({
+        "dynamic.status": span_status,
+        "run.id": identity.run_id,
+        "function.id": identity.function_id,
+        "app.id": identity.app_id,
+        "account.id": identity.account_id,
+        "env.id": identity.env_id,
+        "is.function.output": true,
+        "step.attempt": 0,
+        "queued_at": queued_at,
+        "started_at": queued_at,
+        "ended_at": ended_at,
+        "output.id": crate::run_trace::span_output_id(&identity.run_id, trace_id, span_id),
+    });
+    if row.try_get::<String, _>("span_id")? != span_id
+        || row.try_get::<String, _>("trace_id")? != trace_id
+        || row
+            .try_get::<Option<String>, _>("parent_span_id")?
+            .as_deref()
+            != Some(root_span_id)
+        || row.try_get::<String, _>("name")? != "Finalization"
+        || row
+            .try_get::<Option<String>, _>("dynamic_span_id")?
+            .as_deref()
+            != Some(span_id)
+        || row.try_get::<String, _>("account_id")? != identity.account_id
+        || row.try_get::<String, _>("app_id")? != identity.app_id
+        || row.try_get::<String, _>("function_id")? != identity.function_id
+        || row.try_get::<String, _>("run_id")? != identity.run_id
+        || row.try_get::<String, _>("env_id")? != identity.env_id
+        || row.try_get::<Option<String>, _>("status")?.as_deref() != Some(span_status)
+        || output != *expected_output
+        || attributes != expected_attributes
+        || row.try_get::<i64, _>("start_time_ms")? != queued_at
+        || row.try_get::<i64, _>("end_time_ms")? != ended_at
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    Ok(())
+}
+
+async fn verify_execution_output_span(
+    tx: &mut PgConnection,
+    parent: &RetainedParent,
+    terminal: &TerminalPayload,
+    trace_id: &str,
+    root_span_id: &str,
+    span_id: &str,
+    span_status: &str,
+    expected_output: &serde_json::Value,
+) -> Result<bool, PostgresTerminalError> {
+    let identity = parent.source.identity();
+    let Some(row) = sqlx::query(
+        "SELECT span_id,trace_id,parent_span_id,name,dynamic_span_id,account_id,app_id,function_id,
+                run_id,env_id,status,output::text AS output_json,attributes::text AS attributes_json,
+                round(EXTRACT(EPOCH FROM start_time)*1000)::bigint AS start_time_ms,
+                round(EXTRACT(EPOCH FROM end_time)*1000)::bigint AS end_time_ms
+         FROM spans WHERE trace_id=$1 AND span_id=$2 FOR UPDATE",
+    )
+    .bind(trace_id)
+    .bind(span_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let output: Option<String> = row.try_get("output_json")?;
+    let output = output
+        .map(|value| serde_json::from_str::<serde_json::Value>(&value))
+        .transpose()
+        .map_err(|_| PostgresTerminalError::Conflict)?;
+    let attributes: serde_json::Value =
+        serde_json::from_str(&row.try_get::<String, _>("attributes_json")?)
+            .map_err(|_| PostgresTerminalError::Conflict)?;
+    let group_id = terminal
+        .payload()
+        .group_id
+        .as_deref()
+        .ok_or(PostgresTerminalError::Conflict)?;
+    let attempt = terminal.payload().attempt;
+    let output_id = crate::run_trace::span_output_id(&identity.run_id, trace_id, span_id);
+    let is_function_output = match attributes.get("is.function.output") {
+        None => false,
+        Some(serde_json::Value::Bool(is_output)) => *is_output,
+        Some(_) => return Err(PostgresTerminalError::Conflict),
+    };
+    let parent_span_id: Option<String> = row.try_get("parent_span_id")?;
+    let start_time_ms: i64 = row.try_get("start_time_ms")?;
+    let end_time_ms: i64 = row.try_get("end_time_ms")?;
+    let stored_status: Option<String> = row.try_get("status")?;
+    let output_id_matches = match (&output, attributes.get("output.id")) {
+        (Some(_), Some(serde_json::Value::String(stored))) => stored == &output_id,
+        (None, None) => true,
+        _ => false,
+    };
+    if row.try_get::<String, _>("span_id")? != span_id
+        || row.try_get::<String, _>("trace_id")? != trace_id
+        || row.try_get::<String, _>("name")? != "executor.execution"
+        || row
+            .try_get::<Option<String>, _>("dynamic_span_id")?
+            .as_deref()
+            != Some(span_id)
+        || row.try_get::<String, _>("account_id")? != identity.account_id
+        || row.try_get::<String, _>("app_id")? != identity.app_id
+        || row.try_get::<String, _>("function_id")? != identity.function_id
+        || row.try_get::<String, _>("run_id")? != identity.run_id
+        || row.try_get::<String, _>("env_id")? != identity.env_id
+        || attributes.get("run.id").and_then(serde_json::Value::as_str)
+            != Some(identity.run_id.as_str())
+        || attributes
+            .get("function.id")
+            .and_then(serde_json::Value::as_str)
+            != Some(identity.function_id.as_str())
+        || attributes.get("app.id").and_then(serde_json::Value::as_str)
+            != Some(identity.app_id.as_str())
+        || attributes
+            .get("account.id")
+            .and_then(serde_json::Value::as_str)
+            != Some(identity.account_id.as_str())
+        || attributes.get("env.id").and_then(serde_json::Value::as_str)
+            != Some(identity.env_id.as_str())
+        || attributes
+            .get("group.id")
+            .and_then(serde_json::Value::as_str)
+            != Some(group_id)
+        || attributes
+            .get("step.attempt")
+            .and_then(serde_json::Value::as_i64)
+            != Some(attempt)
+        || !output_id_matches
+        || attributes
+            .get("started_at")
+            .and_then(serde_json::Value::as_i64)
+            != Some(start_time_ms)
+        || attributes
+            .get("ended_at")
+            .and_then(serde_json::Value::as_i64)
+            != Some(end_time_ms)
+        || parent_span_id.is_none()
+        || start_time_ms < parent.source.scheduled_at_ms()
+        || end_time_ms < start_time_ms
+        || end_time_ms > terminal.payload().finished_at_ms
+        || !matches!(
+            stored_status.as_deref(),
+            Some("Completed" | "Errored" | "Failed")
+        )
+        || attributes
+            .get("dynamic.status")
+            .and_then(serde_json::Value::as_str)
+            != stored_status.as_deref()
+        || (is_function_output && output.is_none())
+        || (is_function_output
+            && (stored_status.as_deref() != Some(span_status)
+                || attributes
+                    .get("dynamic.status")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(span_status)
+                || output.as_ref() != Some(expected_output)))
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let Some(parent_span_id) = parent_span_id else {
+        return Err(PostgresTerminalError::Conflict);
+    };
+    let parent_row = sqlx::query(
+        "SELECT span_id,parent_span_id,name,account_id,app_id,function_id,run_id,env_id,
+                attributes::text AS attributes_json
+         FROM spans WHERE trace_id=$1 AND span_id=$2",
+    )
+    .bind(trace_id)
+    .bind(&parent_span_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let parent_attributes: serde_json::Value =
+        serde_json::from_str(&parent_row.try_get::<String, _>("attributes_json")?)
+            .map_err(|_| PostgresTerminalError::Conflict)?;
+    if parent_row.try_get::<String, _>("span_id")? != parent_span_id
+        || parent_row
+            .try_get::<Option<String>, _>("parent_span_id")?
+            .as_deref()
+            != Some(root_span_id)
+        || parent_row.try_get::<String, _>("name")? != "executor.step.discovery"
+        || parent_row.try_get::<String, _>("account_id")? != identity.account_id
+        || parent_row.try_get::<String, _>("app_id")? != identity.app_id
+        || parent_row.try_get::<String, _>("function_id")? != identity.function_id
+        || parent_row.try_get::<String, _>("run_id")? != identity.run_id
+        || parent_row.try_get::<String, _>("env_id")? != identity.env_id
+        || parent_attributes
+            .get("group.id")
+            .and_then(serde_json::Value::as_str)
+            != Some(group_id)
+        || parent_attributes
+            .get("direct.execution.group")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    Ok(is_function_output)
 }
 
 fn cancelled_trace_attributes(
@@ -1770,7 +2442,7 @@ async fn validate_sealed_receipt(
     parent: &RetainedParent,
     pauses: &[CancelPauseEvidence],
     receipt_id: i64,
-    evidence: &CancelProjectionEvidenceV1,
+    evidence: &TerminalProjectionEvidenceV1,
     binding: &TerminalReceiptBinding,
     links: &[Link],
 ) -> Result<(), PostgresTerminalError> {
@@ -1821,7 +2493,7 @@ async fn verify_replay(
     parent: &RetainedParent,
     pauses: &[CancelPauseEvidence],
     row: sqlx::postgres::PgRow,
-) -> Result<PostgresConfirmedCancellation, PostgresTerminalError> {
+) -> Result<PostgresConfirmedTerminal, PostgresTerminalError> {
     let receipt_id: i64 = row.try_get("receipt_id")?;
     let payload: Vec<u8> = row.try_get("payload")?;
     let payload_sha: String = row.try_get("payload_sha256")?;
@@ -1836,7 +2508,7 @@ async fn verify_replay(
     {
         return Err(PostgresTerminalError::Conflict);
     }
-    let evidence: CancelProjectionEvidenceV1 =
+    let evidence: TerminalProjectionEvidenceV1 =
         serde_json::from_slice(&evidence_bytes).map_err(|_| PostgresTerminalError::Conflict)?;
     if serde_json::to_vec(&evidence).map_err(|_| PostgresTerminalError::Conflict)? != evidence_bytes
         || evidence.v != 1
@@ -1869,8 +2541,19 @@ async fn verify_replay(
     let trace = TraceRef {
         trace_id: evidence.trace_id.clone(),
         root_span_id: evidence.root_span_id.clone(),
+        output_span_id: evidence.trace_output_span_id.clone(),
     };
-    verify_cancelled_trace(tx, parent, terminal, &trace).await?;
+    if terminal.payload().status == TerminalStatus::Cancelled {
+        if pauses.is_empty() {
+            return Err(PostgresTerminalError::Conflict);
+        }
+        verify_cancelled_trace(tx, parent, terminal, &trace).await?;
+    } else {
+        if !pauses.is_empty() || !evidence.cancel_pauses.is_empty() {
+            return Err(PostgresTerminalError::Conflict);
+        }
+        verify_finished_trace(tx, parent, terminal, &trace).await?;
+    }
     let finish_row_id = evidence.finish_row_id;
     let links = expected_links(parent, finish_row_id, pauses, &trace);
     validate_sealed_receipt(
@@ -1883,12 +2566,198 @@ async fn verify_replay(
             &terminal_write(&parent.source, &parent.witness, terminal)?,
         )
         .await?;
-    Ok(PostgresConfirmedCancellation {
+    Ok(PostgresConfirmedTerminal {
         terminal: terminal.clone(),
         receipt_id,
         binding,
         replayed: true,
     })
+}
+
+async fn verify_finished_trace(
+    tx: &mut PgConnection,
+    parent: &RetainedParent,
+    terminal: &TerminalPayload,
+    trace: &TraceRef,
+) -> Result<(), PostgresTerminalError> {
+    let identity = parent.source.identity();
+    let (run_status, span_status) = match terminal.payload().status {
+        TerminalStatus::Completed => (crate::run_trace::RUN_COMPLETED, "Completed"),
+        TerminalStatus::Failed => (crate::run_trace::RUN_FAILED, "Failed"),
+        TerminalStatus::Cancelled => return Err(PostgresTerminalError::Conflict),
+    };
+    let run = sqlx::query(
+        "SELECT account_id,workspace_id,app_id,function_id,trace_id,status,output,queued_at,ended_at,trigger_ids
+         FROM trace_runs WHERE run_id=$1",
+    )
+    .bind(&identity.run_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let output: Option<Vec<u8>> = run.try_get("output")?;
+    if run.try_get::<String, _>("account_id")? != identity.account_id
+        || run.try_get::<String, _>("workspace_id")? != identity.env_id
+        || run.try_get::<String, _>("app_id")? != identity.app_id
+        || run.try_get::<String, _>("function_id")? != identity.function_id
+        || run.try_get::<Vec<u8>, _>("trace_id")? != trace.trace_id.as_bytes()
+        || run.try_get::<i32, _>("status")? != run_status as i32
+        || output.as_deref() != Some(terminal.payload().finish_output.as_bytes())
+        || run.try_get::<i64, _>("queued_at")? != parent.source.scheduled_at_ms()
+        || run.try_get::<i64, _>("ended_at")? != terminal.payload().finished_at_ms
+        || run.try_get::<Vec<u8>, _>("trigger_ids")? != parent.source.internal_event_id().as_bytes()
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let span = sqlx::query(
+        "SELECT span_id,trace_id,parent_span_id,name,dynamic_span_id,account_id,app_id,function_id,
+                run_id,env_id,status,output::text AS output_json,attributes::text AS attributes_json,
+                round(EXTRACT(EPOCH FROM end_time)*1000)::bigint AS end_time_ms
+         FROM spans WHERE trace_id=$1 AND span_id=$2",
+    )
+    .bind(&trace.trace_id)
+    .bind(&trace.root_span_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let output_json: Option<String> = span.try_get("output_json")?;
+    let stored_output = output_json
+        .map(|value| serde_json::from_str::<serde_json::Value>(&value))
+        .transpose()
+        .map_err(|_| PostgresTerminalError::Conflict)?;
+    let expected_output: serde_json::Value =
+        serde_json::from_str(&terminal.payload().finish_output).unwrap_or_else(|_| {
+            serde_json::Value::String(terminal.payload().finish_output.clone())
+        });
+    let attrs_json: Option<String> = span.try_get("attributes_json")?;
+    let attrs = attrs_json
+        .map(|value| serde_json::from_str::<serde_json::Value>(&value))
+        .transpose()
+        .map_err(|_| PostgresTerminalError::Conflict)?
+        .ok_or(PostgresTerminalError::Conflict)?;
+    let expected_output_id =
+        crate::run_trace::span_output_id(&identity.run_id, &trace.trace_id, &trace.root_span_id);
+    if span.try_get::<String, _>("span_id")? != trace.root_span_id
+        || span.try_get::<String, _>("trace_id")? != trace.trace_id
+        || span
+            .try_get::<Option<String>, _>("parent_span_id")?
+            .is_some()
+        || span.try_get::<String, _>("name")? != "executor.run"
+        || span
+            .try_get::<Option<String>, _>("dynamic_span_id")?
+            .as_deref()
+            != Some(trace.root_span_id.as_str())
+        || span.try_get::<String, _>("account_id")? != identity.account_id
+        || span.try_get::<String, _>("app_id")? != identity.app_id
+        || span.try_get::<String, _>("function_id")? != identity.function_id
+        || span.try_get::<String, _>("run_id")? != identity.run_id
+        || span.try_get::<String, _>("env_id")? != identity.env_id
+        || span.try_get::<Option<String>, _>("status")?.as_deref() != Some(span_status)
+        || stored_output.as_ref() != Some(&expected_output)
+        || span.try_get::<i64, _>("end_time_ms")? != terminal.payload().finished_at_ms
+        || attrs
+            .get("dynamic.status")
+            .and_then(serde_json::Value::as_str)
+            != Some(span_status)
+        || attrs.get("run.id").and_then(serde_json::Value::as_str) != Some(identity.run_id.as_str())
+        || attrs.get("output.id").and_then(serde_json::Value::as_str)
+            != Some(expected_output_id.as_str())
+        || attrs.get("ended_at").and_then(serde_json::Value::as_i64)
+            != Some(terminal.payload().finished_at_ms)
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let output_span_id = trace
+        .output_span_id
+        .as_deref()
+        .ok_or(PostgresTerminalError::Conflict)?;
+    let final_output = crate::run_trace::finalization_output(
+        run_status,
+        terminal.payload().finish_output.as_bytes(),
+        terminal.payload().error_json.as_deref().map(str::as_bytes),
+    )?;
+    let expected_final_output: serde_json::Value =
+        serde_json::from_str(&final_output).map_err(|_| PostgresTerminalError::InvalidSource)?;
+    let current_execution_span = terminal
+        .payload()
+        .group_id
+        .as_deref()
+        .map(|group_id| {
+            u32::try_from(terminal.payload().attempt)
+                .map(|attempt| crate::run_trace::execution_attempt_span_id(group_id, attempt))
+                .map_err(|_| PostgresTerminalError::Conflict)
+        })
+        .transpose()?;
+    let canonical_finalization_span = crate::run_trace::finalization_span_id(&identity.run_id);
+    if Some(output_span_id) == current_execution_span.as_deref() {
+        if !verify_execution_output_span(
+            tx,
+            parent,
+            terminal,
+            &trace.trace_id,
+            &trace.root_span_id,
+            output_span_id,
+            span_status,
+            &expected_final_output,
+        )
+        .await?
+        {
+            return Err(PostgresTerminalError::Conflict);
+        }
+        let has_finalization: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM spans WHERE run_id=$1 AND trace_id=$2 AND name='Finalization')",
+        )
+        .bind(&identity.run_id)
+        .bind(&trace.trace_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_finalization {
+            return Err(PostgresTerminalError::Conflict);
+        }
+    } else if output_span_id == canonical_finalization_span {
+        if let Some(execution_span_id) = current_execution_span {
+            if verify_execution_output_span(
+                tx,
+                parent,
+                terminal,
+                &trace.trace_id,
+                &trace.root_span_id,
+                &execution_span_id,
+                span_status,
+                &expected_final_output,
+            )
+            .await?
+            {
+                return Err(PostgresTerminalError::Conflict);
+            }
+        }
+        let other_finalization: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM spans WHERE run_id=$1 AND trace_id=$2 AND name='Finalization' AND span_id<>$3)",
+        )
+        .bind(&identity.run_id)
+        .bind(&trace.trace_id)
+        .bind(&canonical_finalization_span)
+        .fetch_one(&mut *tx)
+        .await?;
+        if other_finalization {
+            return Err(PostgresTerminalError::Conflict);
+        }
+        verify_finalization_output_span(
+            tx,
+            parent,
+            terminal,
+            &trace.trace_id,
+            &trace.root_span_id,
+            &canonical_finalization_span,
+            span_status,
+            parent.source.scheduled_at_ms(),
+            terminal.payload().finished_at_ms,
+            &expected_final_output,
+        )
+        .await?;
+    } else {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    Ok(())
 }
 
 async fn verify_cancelled_trace(
@@ -2081,6 +2950,7 @@ mod tests {
         pool: &PgPool,
         source: &ScheduleSource,
         run: &ScheduledRunRow,
+        status: TerminalStatus,
         add_cancel_pause: bool,
     ) -> TerminalPayload {
         let store = PostgresScheduleStore::new(pool.clone());
@@ -2146,7 +3016,7 @@ mod tests {
         let terminal = TerminalPayload::new(
             &binding,
             TerminalInputV1 {
-                status: TerminalStatus::Cancelled,
+                status,
                 finished_at_ms,
                 finished_at,
                 output: TerminalOutputV1::Absent,
@@ -2159,6 +3029,182 @@ mod tests {
         )
         .unwrap();
         terminal
+    }
+
+    async fn seed_running_trace(pool: &PgPool, source: &ScheduleSource) {
+        sqlx::query("UPDATE native_run_status SET status='running' WHERE run_id=$1")
+            .bind(
+                Ulid::from_string(&source.identity().run_id)
+                    .unwrap()
+                    .to_bytes()
+                    .as_slice(),
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        let identity = source.identity();
+        let queued_at = source.scheduled_at_ms();
+        let started_at = queued_at + 1_500;
+        let trace_id = crate::run_trace::trace_id(&identity.run_id);
+        let root_span_id = crate::run_trace::root_span_id(&identity.run_id);
+        let output_id =
+            crate::run_trace::span_output_id(&identity.run_id, &trace_id, &root_span_id);
+        let attrs = serde_json::json!({
+            "dynamic.status":"Running",
+            "run.id":identity.run_id,
+            "function.id":identity.function_id,
+            "app.id":identity.app_id,
+            "account.id":identity.account_id,
+            "env.id":identity.env_id,
+            "queued_at":queued_at,
+            "started_at":started_at,
+            "output.id":output_id,
+        });
+        sqlx::query(
+            "INSERT INTO trace_runs
+             (run_id,account_id,workspace_id,app_id,function_id,trace_id,queued_at,started_at,ended_at,
+              status,source_id,trigger_ids,output,is_debounce,batch_id,cron_schedule,has_ai)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,'',$10,NULL,FALSE,NULL,NULL,FALSE)",
+        )
+        .bind(&identity.run_id)
+        .bind(&identity.account_id)
+        .bind(&identity.env_id)
+        .bind(&identity.app_id)
+        .bind(&identity.function_id)
+        .bind(trace_id.as_bytes())
+        .bind(queued_at)
+        .bind(started_at)
+        .bind(crate::run_trace::RUN_RUNNING)
+        .bind(source.internal_event_id().as_bytes())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id,trace_id,parent_span_id,name,start_time,end_time,attributes,links,dynamic_span_id,
+              account_id,app_id,function_id,run_id,env_id,output,status,input,event_ids,is_deferred)
+             VALUES ($1,$2,NULL,'executor.run',
+               TIMESTAMP WITH TIME ZONE 'epoch' + ($3::double precision * INTERVAL '1 millisecond'),
+               TIMESTAMP WITH TIME ZONE 'epoch' + ($3::double precision * INTERVAL '1 millisecond'),
+               $4::jsonb,NULL,$1,$5,$6,$7,$8,$9,NULL,'Running',NULL,NULL,FALSE)",
+        )
+        .bind(&root_span_id)
+        .bind(&trace_id)
+        .bind(started_at)
+        .bind(attrs.to_string())
+        .bind(&identity.account_id)
+        .bind(&identity.app_id)
+        .bind(&identity.function_id)
+        .bind(&identity.run_id)
+        .bind(&identity.env_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_sdk_terminal_output_span(
+        pool: &PgPool,
+        source: &ScheduleSource,
+        terminal: &TerminalPayload,
+        is_function_output: bool,
+    ) -> String {
+        let identity = source.identity();
+        let trace_id = crate::run_trace::trace_id(&identity.run_id);
+        let root_span_id = crate::run_trace::root_span_id(&identity.run_id);
+        let group_id = terminal.payload().group_id.as_deref().unwrap();
+        let attempt = u32::try_from(terminal.payload().attempt).unwrap();
+        let execution_span_id = crate::run_trace::execution_attempt_span_id(group_id, attempt);
+        let discovery_span_id = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+        let started_at = source.scheduled_at_ms() + 1_600;
+        let ended_at = terminal.payload().finished_at_ms - 100;
+        let output = if is_function_output {
+            crate::run_trace::finalization_output(
+                crate::run_trace::RUN_COMPLETED,
+                terminal.payload().finish_output.as_bytes(),
+                None,
+            )
+            .unwrap()
+        } else {
+            r#"{"data":{"step":"intermediate result"}}"#.to_owned()
+        };
+        let output_id =
+            crate::run_trace::span_output_id(&identity.run_id, &trace_id, &execution_span_id);
+        let discovery_attributes = serde_json::json!({
+            "dynamic.status":"Queued",
+            "run.id":identity.run_id,
+            "function.id":identity.function_id,
+            "app.id":identity.app_id,
+            "account.id":identity.account_id,
+            "env.id":identity.env_id,
+            "group.id":group_id,
+            "queued_at":started_at,
+            "direct.execution.group":true,
+        });
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id,trace_id,parent_span_id,name,start_time,end_time,attributes,links,dynamic_span_id,
+              account_id,app_id,function_id,run_id,env_id,output,status,input,event_ids,is_deferred)
+             VALUES ($1,$2,$3,'executor.step.discovery',
+               TIMESTAMP WITH TIME ZONE 'epoch' + ($4::double precision * INTERVAL '1 millisecond'),
+               TIMESTAMP WITH TIME ZONE 'epoch' + ($4::double precision * INTERVAL '1 millisecond'),
+               $5::jsonb,NULL,$1,$6,$7,$8,$9,$10,NULL,'Queued',NULL,NULL,FALSE)",
+        )
+        .bind(&discovery_span_id)
+        .bind(&trace_id)
+        .bind(&root_span_id)
+        .bind(started_at)
+        .bind(discovery_attributes.to_string())
+        .bind(&identity.account_id)
+        .bind(&identity.app_id)
+        .bind(&identity.function_id)
+        .bind(&identity.run_id)
+        .bind(&identity.env_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut output_attributes = serde_json::json!({
+            "dynamic.status":"Completed",
+            "run.id":identity.run_id,
+            "function.id":identity.function_id,
+            "app.id":identity.app_id,
+            "account.id":identity.account_id,
+            "env.id":identity.env_id,
+            "group.id":group_id,
+            "step.attempt":terminal.payload().attempt,
+            "started_at":started_at,
+            "ended_at":ended_at,
+            "response.status_code":200,
+            "response.output_size":output.len(),
+            "output.id":output_id,
+        });
+        if is_function_output {
+            output_attributes["is.function.output"] = true.into();
+        }
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id,trace_id,parent_span_id,name,start_time,end_time,attributes,links,dynamic_span_id,
+              account_id,app_id,function_id,run_id,env_id,output,status,input,event_ids,is_deferred)
+             VALUES ($1,$2,$3,'executor.execution',
+               TIMESTAMP WITH TIME ZONE 'epoch' + ($4::double precision * INTERVAL '1 millisecond'),
+               TIMESTAMP WITH TIME ZONE 'epoch' + ($5::double precision * INTERVAL '1 millisecond'),
+               $6::jsonb,NULL,$1,$7,$8,$9,$10,$11,$12::jsonb,'Completed',NULL,NULL,FALSE)",
+        )
+        .bind(&execution_span_id)
+        .bind(&trace_id)
+        .bind(&discovery_span_id)
+        .bind(started_at)
+        .bind(ended_at)
+        .bind(output_attributes.to_string())
+        .bind(&identity.account_id)
+        .bind(&identity.app_id)
+        .bind(&identity.function_id)
+        .bind(&identity.run_id)
+        .bind(&identity.env_id)
+        .bind(output)
+        .execute(pool)
+        .await
+        .unwrap();
+        execution_span_id
     }
 
     #[tokio::test]
@@ -2180,10 +3226,36 @@ mod tests {
             require_pg17(&pool).await;
             let store = PostgresTerminalStore::new(pool.clone());
             store.migrate().await.unwrap();
+            let terminal_versions: Vec<i64> = sqlx::query_scalar(
+                "SELECT version FROM inngest_rust_terminal_migrations ORDER BY version",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(terminal_versions, [1, 2]);
+            if database_index == 0 {
+                sqlx::query("DELETE FROM inngest_rust_terminal_migrations WHERE version=2")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                store.migrate().await.unwrap();
+                let upgraded_versions: Vec<i64> = sqlx::query_scalar(
+                    "SELECT version FROM inngest_rust_terminal_migrations ORDER BY version",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert_eq!(upgraded_versions, [1, 2]);
+            }
             let (uncancelled_source, uncancelled_run) = seed_cancellable_run(&pool).await;
-            let uncancelled_terminal =
-                settle_and_build_terminal(&pool, &uncancelled_source, &uncancelled_run, false)
-                    .await;
+            let uncancelled_terminal = settle_and_build_terminal(
+                &pool,
+                &uncancelled_source,
+                &uncancelled_run,
+                TerminalStatus::Cancelled,
+                false,
+            )
+            .await;
             assert!(matches!(
                 store.project_cancelled(&uncancelled_terminal).await,
                 Err(PostgresTerminalError::MissingConsumedCancel)
@@ -2206,7 +3278,9 @@ mod tests {
             assert_eq!(receipts, 0);
 
             let (source, run) = seed_cancellable_run(&pool).await;
-            let terminal = settle_and_build_terminal(&pool, &source, &run, true).await;
+            let terminal =
+                settle_and_build_terminal(&pool, &source, &run, TerminalStatus::Cancelled, true)
+                    .await;
             let confirmed = store.project_cancelled(&terminal).await.unwrap();
             assert!(!confirmed.replayed);
             assert_eq!(confirmed.terminal.as_bytes(), terminal.as_bytes());
@@ -2229,6 +3303,324 @@ mod tests {
             assert_eq!(
                 (receipts, anchors, links, finishes, histories),
                 (1, 1, 8, 1, 1)
+            );
+
+            for terminal_status in [TerminalStatus::Completed, TerminalStatus::Failed] {
+                let (finished_source, finished_run) = seed_cancellable_run(&pool).await;
+                let finished_terminal = settle_and_build_terminal(
+                    &pool,
+                    &finished_source,
+                    &finished_run,
+                    terminal_status,
+                    false,
+                )
+                .await;
+                assert!(
+                    finished_terminal
+                        .payload()
+                        .all_generated_events()
+                        .next()
+                        .is_none()
+                );
+                assert!(matches!(
+                    store.project_non_cancelled(&finished_terminal).await,
+                    Err(PostgresTerminalError::Conflict)
+                ));
+                seed_running_trace(&pool, &finished_source).await;
+                let projected = store
+                    .project_non_cancelled(&finished_terminal)
+                    .await
+                    .unwrap();
+                assert!(!projected.replayed);
+                let replay = store
+                    .project_non_cancelled(&finished_terminal)
+                    .await
+                    .unwrap();
+                assert!(replay.replayed);
+                assert_eq!(replay.receipt_id, projected.receipt_id);
+                assert_eq!(replay.binding.as_bytes(), projected.binding.as_bytes());
+
+                let run_id = Ulid::from_string(&finished_source.identity().run_id)
+                    .unwrap()
+                    .to_bytes();
+                let (status, receipt_count, sealed, link_count, finish_status, history_type):
+                    (String, i64, bool, i64, String, String) = sqlx::query_as(
+                    "SELECT n.status,
+                            (SELECT count(*)::bigint FROM native_finalizations WHERE run_id=n.run_id),
+                            (SELECT sealed FROM native_terminal_anchors WHERE run_id=n.run_id),
+                            (SELECT count(*)::bigint FROM native_terminal_links WHERE receipt_run_id=n.run_id),
+                            (SELECT status FROM function_finishes WHERE run_id=n.run_id),
+                            (SELECT type FROM history WHERE run_id=n.run_id AND type=$2)
+                     FROM native_run_status n WHERE n.run_id=$1",
+                )
+                .bind(run_id.as_slice())
+                .bind(match terminal_status {
+                    TerminalStatus::Completed => "FunctionCompleted",
+                    TerminalStatus::Failed => "FunctionFailed",
+                    TerminalStatus::Cancelled => unreachable!(),
+                })
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(status, terminal_status.native_status());
+                assert_eq!((receipt_count, sealed, link_count), (1, true, 7));
+                assert_eq!(finish_status, terminal_status.as_str());
+                assert_eq!(
+                    history_type,
+                    match terminal_status {
+                        TerminalStatus::Completed => "FunctionCompleted",
+                        TerminalStatus::Failed => "FunctionFailed",
+                        TerminalStatus::Cancelled => unreachable!(),
+                    }
+                );
+                let pause_count: i64 = sqlx::query_scalar(
+                    "SELECT count(*)::bigint FROM native_pauses WHERE run_id=$1",
+                )
+                .bind(&finished_source.identity().run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(pause_count, 0);
+            }
+
+            let (sdk_output_source, sdk_output_run) = seed_cancellable_run(&pool).await;
+            let sdk_output_terminal = settle_and_build_terminal(
+                &pool,
+                &sdk_output_source,
+                &sdk_output_run,
+                TerminalStatus::Completed,
+                false,
+            )
+            .await;
+            seed_running_trace(&pool, &sdk_output_source).await;
+            let sdk_output_span_id = seed_sdk_terminal_output_span(
+                &pool,
+                &sdk_output_source,
+                &sdk_output_terminal,
+                true,
+            )
+            .await;
+            let sdk_output_projection = store
+                .project_non_cancelled(&sdk_output_terminal)
+                .await
+                .unwrap();
+            assert!(!sdk_output_projection.replayed);
+            let sdk_output_replay = store
+                .project_non_cancelled(&sdk_output_terminal)
+                .await
+                .unwrap();
+            assert!(sdk_output_replay.replayed);
+            let evidence: TerminalProjectionEvidenceV1 = serde_json::from_slice(
+                &sqlx::query_scalar::<_, Vec<u8>>(
+                    "SELECT match_evidence FROM native_finalizations WHERE run_id=$1",
+                )
+                .bind(
+                    Ulid::from_string(&sdk_output_source.identity().run_id)
+                        .unwrap()
+                        .to_bytes()
+                        .as_slice(),
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                evidence.trace_output_span_id.as_deref(),
+                Some(sdk_output_span_id.as_str())
+            );
+            let sdk_output_trace_id =
+                crate::run_trace::trace_id(&sdk_output_source.identity().run_id);
+            sqlx::query("UPDATE spans SET output='{}'::jsonb WHERE trace_id=$1 AND span_id=$2")
+                .bind(&sdk_output_trace_id)
+                .bind(&sdk_output_span_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.project_non_cancelled(&sdk_output_terminal).await,
+                Err(PostgresTerminalError::Conflict)
+            ));
+
+            let (step_output_source, step_output_run) = seed_cancellable_run(&pool).await;
+            let step_output_terminal = settle_and_build_terminal(
+                &pool,
+                &step_output_source,
+                &step_output_run,
+                TerminalStatus::Completed,
+                false,
+            )
+            .await;
+            seed_running_trace(&pool, &step_output_source).await;
+            let step_attempt_span_id = seed_sdk_terminal_output_span(
+                &pool,
+                &step_output_source,
+                &step_output_terminal,
+                false,
+            )
+            .await;
+            let step_output_projection = store
+                .project_non_cancelled(&step_output_terminal)
+                .await
+                .unwrap();
+            assert!(!step_output_projection.replayed);
+            let step_output_replay = store
+                .project_non_cancelled(&step_output_terminal)
+                .await
+                .unwrap();
+            assert!(step_output_replay.replayed);
+            let step_output_evidence: TerminalProjectionEvidenceV1 = serde_json::from_slice(
+                &sqlx::query_scalar::<_, Vec<u8>>(
+                    "SELECT match_evidence FROM native_finalizations WHERE run_id=$1",
+                )
+                .bind(
+                    Ulid::from_string(&step_output_source.identity().run_id)
+                        .unwrap()
+                        .to_bytes()
+                        .as_slice(),
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let expected_finalization_span =
+                crate::run_trace::finalization_span_id(&step_output_source.identity().run_id);
+            assert_eq!(
+                step_output_evidence.trace_output_span_id.as_deref(),
+                Some(expected_finalization_span.as_str())
+            );
+            assert_ne!(
+                step_output_evidence.trace_output_span_id.as_deref(),
+                Some(step_attempt_span_id.as_str()),
+                "an ordinary step output must not become the function's terminal output"
+            );
+
+            let (cancel_race_source, cancel_race_run) = seed_cancellable_run(&pool).await;
+            let cancel_race_terminal = settle_and_build_terminal(
+                &pool,
+                &cancel_race_source,
+                &cancel_race_run,
+                TerminalStatus::Completed,
+                true,
+            )
+            .await;
+            seed_running_trace(&pool, &cancel_race_source).await;
+            assert!(matches!(
+                store.project_non_cancelled(&cancel_race_terminal).await,
+                Err(PostgresTerminalError::Conflict)
+            ));
+            let (cancel_race_status, cancel_race_receipts): (String, i64) = sqlx::query_as(
+                "SELECT status,
+                        (SELECT count(*)::bigint FROM native_finalizations WHERE run_id=native_run_status.run_id)
+                 FROM native_run_status WHERE run_id=$1",
+            )
+            .bind(
+                Ulid::from_string(&cancel_race_source.identity().run_id)
+                    .unwrap()
+                    .to_bytes()
+                    .as_slice(),
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                (cancel_race_status.as_str(), cancel_race_receipts),
+                ("running", 0)
+            );
+
+            let (queued_root_source, queued_root_run) = seed_cancellable_run(&pool).await;
+            let queued_root_terminal = settle_and_build_terminal(
+                &pool,
+                &queued_root_source,
+                &queued_root_run,
+                TerminalStatus::Completed,
+                false,
+            )
+            .await;
+            seed_running_trace(&pool, &queued_root_source).await;
+            sqlx::query("UPDATE spans SET status='Queued' WHERE span_id=$1")
+                .bind(crate::run_trace::root_span_id(
+                    &queued_root_source.identity().run_id,
+                ))
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.project_non_cancelled(&queued_root_terminal).await,
+                Err(PostgresTerminalError::Conflict)
+            ));
+            let (queued_root_status, queued_root_receipts): (String, i64) = sqlx::query_as(
+                "SELECT status,
+                        (SELECT count(*)::bigint FROM native_finalizations WHERE run_id=native_run_status.run_id)
+                 FROM native_run_status WHERE run_id=$1",
+            )
+            .bind(
+                Ulid::from_string(&queued_root_source.identity().run_id)
+                    .unwrap()
+                    .to_bytes()
+                    .as_slice(),
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                (queued_root_status.as_str(), queued_root_receipts),
+                ("running", 0)
+            );
+
+            let (missing_trace_source, missing_trace_run) = seed_cancellable_run(&pool).await;
+            let missing_trace_terminal = settle_and_build_terminal(
+                &pool,
+                &missing_trace_source,
+                &missing_trace_run,
+                TerminalStatus::Completed,
+                false,
+            )
+            .await;
+            sqlx::query("UPDATE native_run_status SET status='running' WHERE run_id=$1")
+                .bind(
+                    Ulid::from_string(&missing_trace_source.identity().run_id)
+                        .unwrap()
+                        .to_bytes()
+                        .as_slice(),
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.project_non_cancelled(&missing_trace_terminal).await,
+                Err(PostgresTerminalError::Conflict)
+            ));
+            let (
+                missing_trace_status,
+                missing_trace_receipts,
+                missing_trace_finishes,
+                missing_trace_history,
+            ): (String, i64, i64, i64) = sqlx::query_as(
+                "SELECT status,
+                        (SELECT count(*)::bigint FROM native_finalizations WHERE run_id=native_run_status.run_id),
+                        (SELECT count(*)::bigint FROM function_finishes WHERE run_id=native_run_status.run_id),
+                        (SELECT count(*)::bigint FROM history WHERE run_id=native_run_status.run_id AND type='FunctionCompleted')
+                 FROM native_run_status WHERE run_id=$1",
+            )
+            .bind(
+                Ulid::from_string(&missing_trace_source.identity().run_id)
+                    .unwrap()
+                    .to_bytes()
+                    .as_slice(),
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                (
+                    missing_trace_status.as_str(),
+                    missing_trace_receipts,
+                    missing_trace_finishes,
+                    missing_trace_history
+                ),
+                ("running", 0, 0, 0)
             );
             let delete = sqlx::query("DELETE FROM events WHERE rust_row_id=(SELECT event_row_id FROM native_terminal_links WHERE receipt_run_id=$1 AND kind='event')")
                 .bind(Ulid::from_string(&source.identity().run_id).unwrap().to_bytes().as_slice())
