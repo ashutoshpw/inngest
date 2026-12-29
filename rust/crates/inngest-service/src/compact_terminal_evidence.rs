@@ -2773,13 +2773,114 @@ mod tests {
     };
     use serde_json::{Value, json};
     use sqlx::sqlite::SqlitePoolOptions;
-    use std::collections::VecDeque;
+    use std::{
+        collections::VecDeque,
+        net::{SocketAddr, TcpListener},
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
 
-    struct FixedVersionedClock(VecDeque<i64>);
+    struct DisposableValkey {
+        child: Child,
+        _directory: tempfile::TempDir,
+        address: SocketAddr,
+        password: String,
+    }
+
+    impl Drop for DisposableValkey {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl DisposableValkey {
+        async fn start() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let password = uuid::Uuid::new_v4().to_string();
+            let binary = std::env::var_os("NATIVE_SCHEDULE_VALKEY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from("/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server")
+                });
+            let child = Command::new(binary)
+                .args([
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    &address.port().to_string(),
+                    "--requirepass",
+                    &password,
+                    "--appendonly",
+                    "yes",
+                    "--appendfsync",
+                    "always",
+                    "--save",
+                    "",
+                    "--dir",
+                    directory.path().to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let valkey = Self {
+                child,
+                _directory: directory,
+                address,
+                password,
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if native_step_state::schedule::ScheduleClient::connect(&valkey.config())
+                    .await
+                    .is_ok()
+                {
+                    return valkey;
+                }
+                assert!(Instant::now() < deadline, "Valkey did not start");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        fn config(&self) -> native_step_state::schedule::ScheduleStoreConfig {
+            native_step_state::schedule::ScheduleStoreConfig {
+                address: self.address,
+                username: None,
+                password: self.password.clone(),
+                uri: None,
+            }
+        }
+
+        async fn connection(&self) -> redis::aio::MultiplexedConnection {
+            redis::Client::open(format!(
+                "redis://:{}@{}:{}/",
+                self.password,
+                self.address.ip(),
+                self.address.port()
+            ))
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap()
+        }
+    }
+
+    struct FixedVersionedClock {
+        times: VecDeque<i64>,
+        sampled: Vec<i64>,
+    }
 
     impl FixedVersionedClock {
         fn new(times: impl IntoIterator<Item = i64>) -> Self {
-            Self(times.into_iter().collect())
+            Self {
+                times: times.into_iter().collect(),
+                sampled: Vec::new(),
+            }
         }
     }
 
@@ -2787,8 +2888,276 @@ mod tests {
         async fn sampled_valkey_time_ms(
             &mut self,
         ) -> Result<i64, crate::schedule_dispatch::PrepareError> {
-            Ok(self.0.pop_front().expect("test clock sample"))
+            let now = self.times.pop_front().expect("test clock sample");
+            self.sampled.push(now);
+            Ok(now)
         }
+    }
+
+    struct ExpiringProofClock {
+        pool: sqlx::SqlitePool,
+        times: VecDeque<i64>,
+        sampled: Vec<i64>,
+        witness_before_final_cas: Option<(Option<String>, Option<String>)>,
+    }
+
+    impl ExpiringProofClock {
+        fn new(pool: sqlx::SqlitePool, times: impl IntoIterator<Item = i64>) -> Self {
+            Self {
+                pool,
+                times: times.into_iter().collect(),
+                sampled: Vec::new(),
+                witness_before_final_cas: None,
+            }
+        }
+    }
+
+    impl crate::schedule_dispatch::VersionedPreparationClock for ExpiringProofClock {
+        async fn sampled_valkey_time_ms(
+            &mut self,
+        ) -> Result<i64, crate::schedule_dispatch::PrepareError> {
+            let now = self.times.pop_front().expect("test clock sample");
+            self.sampled.push(now);
+            if self.times.is_empty() {
+                self.witness_before_final_cas = Some(
+                    sqlx::query_as(
+                        "SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2",
+                    )
+                    .fetch_one(&self.pool)
+                    .await
+                    .expect("the witness should be durable before the final claim check"),
+                );
+            }
+            Ok(now)
+        }
+    }
+
+    async fn replay_versioned_state_queue_gap(
+        pool: &sqlx::SqlitePool,
+        valkey: &DisposableValkey,
+        outbox_id: i64,
+        key_prefix: &str,
+        expected_version: u64,
+    ) {
+        let outbox =
+            sqlx::query("SELECT id, payload FROM native_outbox WHERE id=? AND kind='schedule_run'")
+                .bind(outbox_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let outbox_id: i64 = outbox.try_get("id").unwrap();
+        let source_payload: String = outbox.try_get("payload").unwrap();
+        let source = VersionedScheduleSource::from_bytes(source_payload.as_bytes()).unwrap();
+        let run_id = source.identity().run_id.as_str();
+        let source_document: Value = serde_json::from_slice(source_payload.as_bytes()).unwrap();
+        let source_version = source_document["v"].as_u64().unwrap();
+        assert_eq!(source_version, expected_version);
+        if expected_version == 2 {
+            assert_eq!(source_document["provenance"]["generated_index"], 256);
+        }
+        let ordered_event_ids = source.internal_event_ids();
+        assert_eq!(
+            ordered_event_ids.len(),
+            if expected_version == 2 { 1 } else { 3 },
+            "the source fixture must retain the full ordered versioned event list"
+        );
+
+        // The fixture builders install a witness to satisfy SQL ownership
+        // triggers. Reset this test row so the dormant preparer must persist it.
+        sqlx::query("DROP TRIGGER native_outbox_prepared_immutable")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE native_outbox SET prepared_payload=NULL,prepared_sha256=NULL WHERE id=?",
+        )
+        .bind(outbox_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let mut schedule_client =
+            native_step_state::schedule::ScheduleClient::connect(&valkey.config())
+                .await
+                .unwrap();
+        let first =
+            match crate::schedule_dispatch::prepare_next_versioned(pool, &mut schedule_client)
+                .await
+                .unwrap()
+            {
+                crate::schedule_dispatch::VersionedPrepareResult::Ready(ready) => ready,
+                _ => panic!("expected a persisted versioned witness"),
+            };
+        assert!(first.inserted());
+        assert_eq!(first.claim().id, outbox_id);
+        assert_eq!(first.claim().run_id, run_id);
+        let first_witness = first.witness().as_bytes().to_vec();
+        let first_digest = first.witness().digest().to_owned();
+        let stored: (String, String) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=?")
+                .bind(outbox_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.0.as_bytes(), first_witness);
+        assert_eq!(stored.1, first_digest);
+
+        let (first_create, first_item, first_job_id) =
+            crate::schedule_dispatch::direct::build_direct_inputs_versioned_for_test(
+                source_payload.as_bytes(),
+                &first_witness,
+                &first_digest,
+            )
+            .unwrap();
+        assert_eq!(first_create.identifier.run_id, run_id);
+        assert_eq!(first_create.events.len(), ordered_event_ids.len());
+        assert_eq!(first_create.identifier.event_ids, ordered_event_ids);
+        assert_eq!(first_item.identifier.event_ids, ordered_event_ids);
+        assert_eq!(first_item.kind, native_step_state::queue_item::KIND_START);
+        assert_eq!(first_item.job_id.as_deref(), Some(first_job_id.as_str()));
+
+        let connection = valkey.connection().await;
+        let state_keys = native_step_state::run_state::RunStateKeys {
+            prefix: format!("{key_prefix}:state"),
+            sharded: true,
+        };
+        let queue_keys = native_step_state::queue_store::QueueKeys {
+            prefix: format!("{key_prefix}:queue"),
+        };
+        let queue_item_key = queue_keys.queue_item();
+        let state =
+            native_step_state::run_state::RunStateStore::new_direct(connection.clone(), state_keys);
+        let queue = native_step_state::queue_store::QueueStore::new_direct(connection, queue_keys);
+        match state.create(first_create.clone()).await.unwrap() {
+            native_step_state::run_state::Created::New(created) => {
+                assert_eq!(created.metadata.identifier, first_create.identifier);
+                assert_eq!(
+                    created.events,
+                    first_create
+                        .events
+                        .iter()
+                        .map(|event| String::from_utf8(event.clone()).unwrap())
+                        .collect::<Vec<_>>()
+                );
+            }
+            _ => panic!("the first state write should create the run"),
+        }
+
+        // Model a crash after durable state creation and before queue enqueue.
+        sqlx::query("UPDATE native_outbox SET claim_until_ms=0 WHERE id=?")
+            .bind(outbox_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let retry =
+            match crate::schedule_dispatch::prepare_next_versioned(pool, &mut schedule_client)
+                .await
+                .unwrap()
+            {
+                crate::schedule_dispatch::VersionedPrepareResult::Ready(ready) => ready,
+                _ => panic!("the expired claim should replay its stored witness"),
+            };
+        assert!(!retry.inserted());
+        assert_eq!(retry.claim().id, outbox_id);
+        assert_eq!(retry.claim().run_id, run_id);
+        assert_eq!(retry.witness().as_bytes(), first_witness);
+        let stored_after_retry: (String, String) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=?")
+                .bind(outbox_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_after_retry.0.as_bytes(), first_witness);
+        assert_eq!(stored_after_retry.1, first_digest);
+
+        let (retry_create, retry_item, retry_job_id) =
+            crate::schedule_dispatch::direct::build_direct_inputs_versioned_for_test(
+                source_payload.as_bytes(),
+                retry.witness().as_bytes(),
+                retry.witness().digest(),
+            )
+            .unwrap();
+        assert_eq!(retry_create.identifier, first_create.identifier);
+        assert_eq!(retry_create.events, first_create.events);
+        assert_eq!(retry_item.identifier.event_ids, ordered_event_ids);
+        assert_eq!(retry_item.kind, native_step_state::queue_item::KIND_START);
+        assert_eq!(retry_job_id, first_job_id);
+        match state.create(retry_create).await.unwrap() {
+            native_step_state::run_state::Created::Exists { run_id, state } => {
+                assert_eq!(run_id, first_create.identifier.run_id);
+                let state = state.expect("the pre-enqueue run state must be readable");
+                assert_eq!(state.metadata.identifier, first_create.identifier);
+                assert_eq!(state.events.len(), first_create.events.len());
+            }
+            _ => panic!("retry should verify the existing run state"),
+        }
+
+        let now_ms = schedule_client.server_time_ms().await.unwrap();
+        let enqueued = queue
+            .enqueue(retry_item.clone(), source.scheduled_at_ms(), now_ms, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            enqueued.data.kind,
+            native_step_state::queue_item::KIND_START
+        );
+        assert_eq!(enqueued.data.identifier.event_ids, ordered_event_ids);
+        let expected_queue_id = native_step_state::queue_item::hash_id(&first_job_id);
+        assert_eq!(enqueued.id, expected_queue_id);
+        assert_ne!(enqueued.id, first_job_id);
+        assert_eq!(enqueued.data.job_id.as_deref(), Some(first_job_id.as_str()));
+
+        let mut stored_connection = valkey.connection().await;
+        let stored_json: String = redis::cmd("HGET")
+            .arg(&queue_item_key)
+            .arg(&expected_queue_id)
+            .query_async(&mut stored_connection)
+            .await
+            .unwrap();
+        let stored_item: Value = serde_json::from_str(&stored_json).unwrap();
+        assert_eq!(stored_item["id"].as_str(), Some(expected_queue_id.as_str()));
+        assert!(
+            stored_item["data"]
+                .as_object()
+                .unwrap()
+                .get("job_id")
+                .is_none()
+        );
+
+        let loaded = queue.load(&expected_queue_id).await.unwrap();
+        assert_eq!(loaded.id, expected_queue_id);
+        assert_eq!(
+            loaded.data.job_id.as_deref(),
+            Some(expected_queue_id.as_str()),
+            "queue reads restore the omitted job ID from the hashed queue item ID"
+        );
+        assert!(matches!(
+            queue
+                .enqueue(
+                    retry_item,
+                    source.scheduled_at_ms(),
+                    now_ms,
+                    None,
+                )
+                .await,
+            Err(native_step_state::queue_store::QueueError::ItemExists { run_id: Some(id), .. }) if id == run_id
+        ));
+        let queued = queue
+            .run_jobs(run_id, &source.identity().env_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            queued.len(),
+            1,
+            "the idempotent retry must leave one start item"
+        );
+        assert_eq!(
+            queued[0].data.kind,
+            native_step_state::queue_item::KIND_START
+        );
+        assert_eq!(queued[0].data.identifier.event_ids, ordered_event_ids);
+        assert_eq!(queued[0].id, expected_queue_id);
+        assert_eq!(queued[0].data.job_id.as_deref(), Some(enqueued.id.as_str()));
     }
 
     async fn claim_versioned_public_source(
@@ -5670,9 +6039,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inactive_versioned_outbox_preparation_lost_claim_returns_no_witness() {
+    async fn inactive_versioned_state_queue_gap_replays_v2_index_256() {
+        let valkey = DisposableValkey::start().await;
+
+        let (v2_pool, v2_terminal, _) = seed_v32_internal_child_fixture().await;
+        set_v32_parent_direct_owner(&v2_pool, &v2_terminal).await;
+        replay_versioned_state_queue_gap(
+            &v2_pool,
+            &valkey,
+            2,
+            &format!("rust-gap-v2-{}", uuid::Uuid::new_v4()),
+            2,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inactive_versioned_outbox_expiry_after_proof_loses_claim_and_retries_witness() {
         const CLAIM_TIME_MS: i64 = 1_900_000_000_000;
-        let (pool, terminal, _child_run_id) = seed_v32_internal_child_fixture().await;
+        let (pool, terminal, child_run_id) = seed_v32_internal_child_fixture().await;
         set_v32_parent_direct_owner(&pool, &terminal).await;
         sqlx::query("DROP TRIGGER native_outbox_prepared_immutable")
             .execute(&pool)
@@ -5689,19 +6074,97 @@ mod tests {
             .unwrap()
             .expect("versioned child should be claimable");
         assert_eq!(claim.id, 2);
-        let mut clock = FixedVersionedClock::new([claim.deadline_ms - 1, claim.deadline_ms + 1]);
+
+        // The first sample timestamps the candidate, the second persists it
+        // while the claim is live, and the fresh post-proof sample is expired.
+        let mut clock = ExpiringProofClock::new(
+            pool.clone(),
+            [
+                claim.deadline_ms - 3,
+                claim.deadline_ms - 2,
+                claim.deadline_ms + 1,
+            ],
+        );
         assert!(matches!(
-            crate::schedule_dispatch::prepare_claim_versioned(&pool, claim, &mut clock)
+            crate::schedule_dispatch::prepare_claim_versioned(&pool, claim.clone(), &mut clock)
                 .await
                 .unwrap(),
             crate::schedule_dispatch::VersionedPrepareResult::LostClaim
         ));
-        let prepared: (Option<String>, Option<String>) =
+        assert_eq!(
+            clock.sampled,
+            [
+                claim.deadline_ms - 3,
+                claim.deadline_ms - 2,
+                claim.deadline_ms + 1,
+            ],
+            "the final CAS must use a fresh sample after proof with the stored witness unchanged"
+        );
+
+        let stored: (Option<String>, Option<String>) =
             sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(prepared, (None, None));
+        let witness_before_final_cas = clock
+            .witness_before_final_cas
+            .expect("the final sample should observe the durable witness after proof");
+        assert_eq!(stored, witness_before_final_cas);
+        let stored_payload = stored.0.expect("the live claim persisted its witness");
+        let stored_sha256 = stored.1.expect("the persisted witness has a digest");
+        assert_eq!(stored_sha256, sha256(stored_payload.as_bytes()));
+
+        let (outcome, completed_at, recovery_halt): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT outcome,completed_at,recovery_halt FROM native_outbox WHERE id=2",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((outcome, completed_at, recovery_halt), (None, None, None));
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM native_run_status WHERE run_id=?")
+                .bind(child_run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "queued", "preparation must not dispatch the child");
+
+        let retry_claim = crate::schedule_store::claim_next(&pool, claim.deadline_ms)
+            .await
+            .unwrap()
+            .expect("expired prepared claim should be reclaimable by its owner");
+        assert_eq!(retry_claim.id, 2);
+        assert_eq!(retry_claim.attempts, claim.attempts + 1);
+        let mut retry_clock = FixedVersionedClock::new([retry_claim.deadline_ms - 1]);
+        let retry = match crate::schedule_dispatch::prepare_claim_versioned(
+            &pool,
+            retry_claim,
+            &mut retry_clock,
+        )
+        .await
+        .unwrap()
+        {
+            crate::schedule_dispatch::VersionedPrepareResult::Ready(ready) => ready,
+            _ => panic!("the valid retry should return its stored witness"),
+        };
+        assert!(!retry.inserted());
+        assert_eq!(retry.witness().as_bytes(), stored_payload.as_bytes());
+        assert_eq!(
+            retry.witness().source_digest(),
+            sha256(claim.source_payload.as_bytes())
+        );
+        assert_eq!(retry_clock.sampled, [retry.claim().deadline_ms - 1]);
+
+        let after_retry: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(after_retry, (Some(stored_payload), Some(stored_sha256)));
     }
 
     #[tokio::test]
@@ -6151,7 +6614,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inactive_versioned_lookup_replays_mixed_v1_v2_v4_siblings_with_primary_binding() {
+    async fn inactive_versioned_state_queue_gap_replays_mixed_v1_v2_v4_siblings_with_primary_binding()
+     {
         let (pool, v2_terminal) =
             seed_v31_reader_fixture_with_input_count(V31FixtureMutation::None, 16).await;
         let evidence_bytes: String =
@@ -6337,6 +6801,16 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+
+        let valkey = DisposableValkey::start().await;
+        replay_versioned_state_queue_gap(
+            &pool,
+            &valkey,
+            outbox.id,
+            &format!("rust-gap-mixed-v4-{}", uuid::Uuid::new_v4()),
+            4,
+        )
+        .await;
 
         assert!(source.members.iter().any(|member| matches!(
             member.provenance.as_ref(),

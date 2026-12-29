@@ -771,6 +771,15 @@ fn build_direct_inputs_versioned(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn build_direct_inputs_versioned_for_test(
+    source_payload: &[u8],
+    witness_payload: &[u8],
+    witness_sha256: &str,
+) -> Result<(CreateState, Item, String), DirectScheduleError> {
+    build_direct_inputs_versioned(source_payload, witness_payload, witness_sha256)
+}
+
 struct DirectScheduleFacts<'a> {
     identity: &'a RunIdentity,
     function_version: u32,
