@@ -3,7 +3,28 @@ use sqlx::{Sqlite, Transaction};
 
 pub(crate) async fn validate_storage(tx: &mut Transaction<'_, Sqlite>) -> Result<(), String> {
     let invalid: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(
+        // The migration views on both sides of association validation are
+        // compound queries. Materialize them once so the per-receipt
+        // bidirectional comparison does not repeatedly rescan the view.
+        "WITH terminal_v1_receipts AS MATERIALIZED (
+           SELECT f.run_id FROM native_finalizations f
+           JOIN native_terminal_anchors a ON a.run_id=f.run_id
+           WHERE a.legacy_unknown=0 AND a.sealed=1 AND json_extract(f.payload,'$.v')=1
+         ), terminal_expected_links AS MATERIALIZED (
+           SELECT e.receipt_run_id,e.kind,e.role,e.target_rowid,e.target_json
+           FROM native_terminal_expected_links e
+           JOIN terminal_v1_receipts d ON d.run_id=e.receipt_run_id
+         ), terminal_actual_links AS MATERIALIZED (
+           SELECT l.receipt_run_id,l.kind,l.role,l.target_rowid,
+             CASE WHEN l.target_id IS NULL THEN NULL ELSE
+               (SELECT json_group_array((instr('0123456789ABCDEF',substr(hex(l.target_id),2*key+1,1))-1)*16+
+                                        instr('0123456789ABCDEF',substr(hex(l.target_id),2*key+2,1))-1)
+                FROM json_each('[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]'))
+             END target_json
+           FROM native_terminal_links l
+           JOIN terminal_v1_receipts d ON d.run_id=l.receipt_run_id
+         )
+         SELECT EXISTS(
           SELECT 1 FROM native_finalizations r WHERE NOT EXISTS(
             SELECT 1 FROM native_terminal_anchors a WHERE a.run_id IS r.run_id AND a.receipt_rowid=r.rowid)
           UNION ALL SELECT 1 FROM native_terminal_anchors a WHERE NOT EXISTS(
@@ -17,10 +38,17 @@ pub(crate) async fn validate_storage(tx: &mut Transaction<'_, Sqlite>) -> Result
             (kind='source' AND typeof(target_rowid)='integer' AND target_rowid>0 AND target_id IS NULL)
             OR (kind='status' AND target_rowid IS NULL AND typeof(target_id)='blob' AND length(target_id)=16)
             OR (kind IN ('run','event','finish') AND typeof(target_rowid)='integer' AND typeof(target_id)='blob' AND length(target_id)=16))
-          UNION ALL SELECT 1 FROM native_terminal_invalid_associations x
-            JOIN native_terminal_anchors a ON a.run_id=x.run_id
-            JOIN native_finalizations f ON f.run_id=x.run_id
-            WHERE a.legacy_unknown=0 AND a.sealed=1 AND json_extract(f.payload,'$.v')=1
+          UNION ALL SELECT 1 FROM terminal_v1_receipts d WHERE
+            EXISTS(SELECT 1 FROM terminal_expected_links e
+              WHERE e.receipt_run_id=d.run_id AND NOT EXISTS(
+                SELECT 1 FROM terminal_actual_links l
+                WHERE l.receipt_run_id=e.receipt_run_id AND l.kind=e.kind AND l.role=e.role
+                  AND l.target_rowid IS e.target_rowid AND l.target_json IS e.target_json))
+            OR EXISTS(SELECT 1 FROM terminal_actual_links l
+              WHERE l.receipt_run_id=d.run_id AND NOT EXISTS(
+                SELECT 1 FROM terminal_expected_links e
+                WHERE e.receipt_run_id=l.receipt_run_id AND e.kind=l.kind AND e.role=l.role
+                  AND e.target_rowid IS l.target_rowid AND e.target_json IS l.target_json))
           UNION ALL SELECT 1 FROM native_terminal_documents d
             JOIN native_terminal_anchors a ON a.run_id=d.run_id
             WHERE a.legacy_unknown=0 AND a.sealed=1 AND NOT EXISTS(
@@ -67,9 +95,7 @@ pub(crate) async fn validate_storage(tx: &mut Transaction<'_, Sqlite>) -> Result
                 AND ev.role=CASE WHEN s.role='parent' THEN 'parent' ELSE 'generated:'||(
                   SELECT json_extract(m.item,'$.generated_index') FROM native_terminal_matches m WHERE m.run_id=s.run_id AND m.role=s.role) END)
           UNION ALL SELECT 1 FROM native_terminal_invalid_snapshots s
-            JOIN native_terminal_anchors a ON a.run_id=s.run_id
-            JOIN native_finalizations f ON f.run_id=s.run_id
-            WHERE a.legacy_unknown=0 AND a.sealed=1 AND json_extract(f.payload,'$.v')=1
+            WHERE s.run_id IN (SELECT run_id FROM terminal_v1_receipts)
               AND NOT (s.kind='run' AND EXISTS(
               SELECT 1 FROM native_terminal_skipped d WHERE d.receipt_run_id=s.run_id AND d.role=s.role))
           UNION ALL SELECT 1 FROM native_terminal_links l WHERE kind='finish'
@@ -1159,6 +1185,40 @@ mod tests {
                 .unwrap();
             verify.commit().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn global_validation_rejects_an_unrelated_invalid_receipt_association() {
+        let (_dir, pool) = db(true, true, true).await;
+        let mut c = pool.acquire().await.unwrap();
+        let evidence = fixture(&mut c, false).await;
+        seal(&mut c, &evidence).await.unwrap();
+
+        let unrelated = [0x99_u8; 16];
+        sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?, '{\"v\":1}')")
+            .bind(unrelated.as_slice())
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        exec(&mut c, "DROP TRIGGER native_terminal_anchor_update").await;
+        sqlx::query("UPDATE native_terminal_anchors SET sealed=1 WHERE run_id=?")
+            .bind(unrelated.as_slice())
+            .execute(&mut *c)
+            .await
+            .unwrap();
+
+        let invalid_association: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_terminal_invalid_associations WHERE run_id=?)",
+        )
+        .bind(unrelated.as_slice())
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+        assert_eq!(invalid_association, 1);
+
+        let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert!(super::validate_storage(&mut tx).await.is_err());
+        tx.rollback().await.unwrap();
     }
 
     #[tokio::test]
