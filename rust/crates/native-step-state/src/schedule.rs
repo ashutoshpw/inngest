@@ -570,6 +570,11 @@ impl VersionedScheduleSource {
         }
     }
 
+    /// Ordered, de-duplicated internal event IDs carried by this run.
+    pub fn internal_event_ids(&self) -> Vec<String> {
+        source_internal_event_ids(self.internal_event_id(), self.batch())
+    }
+
     pub fn run_id(&self) -> &str {
         &self.identity().run_id
     }
@@ -621,6 +626,27 @@ impl VersionedScheduleSource {
         }
     }
 
+    /// The external event identity used for the run's initial queue job.
+    /// Internal V2 uses its single event ID; V4 uses the batch ID.
+    pub fn effective_event_id(&self) -> Result<String, ScheduleError> {
+        match &self.source {
+            VersionedScheduleSourceWire::PublicV1(source) => Ok(source
+                .batch
+                .as_ref()
+                .map_or_else(|| source.event.id.clone(), |batch| batch.id.clone())),
+            VersionedScheduleSourceWire::InternalV2(_) => Ok(self.event()?.id),
+            VersionedScheduleSourceWire::RerunV3(source) => {
+                Ok(source.schedule.identity.run_id.clone())
+            }
+            VersionedScheduleSourceWire::InternalBatchV4(source) => source
+                .schedule
+                .batch
+                .as_ref()
+                .map(|batch| batch.id.clone())
+                .ok_or(ScheduleError::InvalidSource),
+        }
+    }
+
     fn received_at_ms(&self) -> i64 {
         match &self.source {
             VersionedScheduleSourceWire::PublicV1(source) => source.received_at_ms,
@@ -630,7 +656,7 @@ impl VersionedScheduleSource {
         }
     }
 
-    pub(crate) fn scheduled_at_ms(&self) -> i64 {
+    pub fn scheduled_at_ms(&self) -> i64 {
         match &self.source {
             VersionedScheduleSourceWire::PublicV1(source) => source.scheduled_at_ms,
             VersionedScheduleSourceWire::InternalV2(source) => source.scheduled_at_ms,
@@ -639,14 +665,14 @@ impl VersionedScheduleSource {
         }
     }
 
-    pub(crate) fn original_run_id(&self) -> Option<&str> {
+    pub fn original_run_id(&self) -> Option<&str> {
         match &self.source {
             VersionedScheduleSourceWire::RerunV3(source) => Some(&source.rerun.original_run_id),
             _ => None,
         }
     }
 
-    fn rerun_from_step(&self) -> Option<&RerunFromStepV1> {
+    pub fn rerun_from_step(&self) -> Option<&RerunFromStepV1> {
         match &self.source {
             VersionedScheduleSourceWire::RerunV3(source) => source.from_step.as_ref(),
             _ => None,

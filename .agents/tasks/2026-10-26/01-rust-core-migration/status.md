@@ -1437,3 +1437,23 @@ inactive_versioned_lookup_replays -- --test-threads=1` passes 3/3. These tests
 exercise `schedule_dispatch::prepare_claim_versioned`. Both commands use
 `NATIVE_SCHEDULE_VALKEY=/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server`
 and `flock /tmp/inngest-rust-core-01-cargo.lock`.
+
+## 2026-12-29: inactive versioned direct schedule inputs
+
+Added a dormant direct-input builder for canonical versioned schedule sources
+and prepared witnesses. It checks the source and witness digests and their run
+binding, then builds state and the initial start item with the full ordered
+internal event IDs. Coverage includes V2 generated index 256, mixed V1/V2 V4
+ordering and batch identity, tampering, and equivalence with the legacy V1
+builder. The active direct consumer remains on its legacy builder; versioned
+end-to-end replay remains pending.
+
+Validation uses the exact staged candidate exported from an alternate Git index
+rooted at `HEAD`; `git diff --cached --check` and
+`cargo +1.94.0 fmt --all -- --check` pass. From that export's `rust/` directory,
+`cargo +1.94.0 test --locked --offline -p inngest-service --lib
+direct_schedule -- --test-threads=1` passes 4/4, and
+`cargo +1.94.0 test --locked --offline -p inngest-service --test direct_schedule
+-- --test-threads=1` passes 11/11. Both commands use
+`NATIVE_SCHEDULE_VALKEY=/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server`
+and `flock /tmp/inngest-rust-core-01-cargo.lock`.

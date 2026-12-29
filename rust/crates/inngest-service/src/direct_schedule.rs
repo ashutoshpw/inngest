@@ -11,6 +11,7 @@ use crate::{
     direct_backend::DirectScheduleAuthority, schedule_authority::ScheduleAuthorityRepository,
 };
 use native_step_state::{
+    RunIdentity,
     pause_store::PauseKeys,
     queue_item::{Item, PayloadEdge, QueueItem, hash_id},
     queue_store::{QueueError, QueueKeys, QueueStore},
@@ -18,7 +19,10 @@ use native_step_state::{
         CreateState, Created, Identifier, MemoizedStep, RUN_STATUS_SCHEDULED, RunState,
         RunStateError, RunStateKeys, RunStateStore,
     },
-    schedule::{PreparedScheduleV1, ScheduleSource},
+    schedule::{
+        PreparedScheduleV1, RerunFromStepV1, ScheduleSource, VersionedPreparedScheduleV1,
+        VersionedScheduleSource,
+    },
 };
 use redis::aio::ConnectionLike;
 use serde_json::{Value, value::RawValue};
@@ -704,6 +708,123 @@ fn build_direct_inputs(
     source: &ScheduleSource,
     witness: &PreparedScheduleV1,
 ) -> Result<(CreateState, Item, String), DirectScheduleError> {
+    let effective_event_id = source
+        .effective_event_id()
+        .map_err(|_| DirectScheduleError::InvalidSource)?;
+    build_direct_inputs_from_facts(
+        DirectScheduleFacts {
+            identity: source.identity(),
+            function_version: source.function().version,
+            internal_event_id: source.internal_event_id(),
+            original_run_id: source.original_run_id(),
+            rerun_from_step: source.rerun_from_step(),
+            scheduled_at_ms: source.scheduled_at_ms(),
+            effective_event_id,
+            internal_event_ids: None,
+        },
+        witness,
+    )
+}
+
+/// Private opt-in path for callers that already chose the versioned codecs.
+/// It validates both stored digests and their canonical source-to-witness
+/// binding, but is deliberately not called by the active direct consumer.
+#[allow(dead_code)]
+fn build_direct_inputs_versioned(
+    source_payload: &[u8],
+    witness_payload: &[u8],
+    witness_sha256: &str,
+) -> Result<(CreateState, Item, String), DirectScheduleError> {
+    let source = VersionedScheduleSource::from_bytes(source_payload)
+        .map_err(|_| DirectScheduleError::InvalidSource)?;
+    let canonical_source = source
+        .to_bytes()
+        .map_err(|_| DirectScheduleError::InvalidSource)?;
+    if canonical_source.as_slice() != source_payload {
+        return Err(DirectScheduleError::InvalidSource);
+    }
+    let source_sha256 = format!("{:x}", Sha256::digest(&canonical_source));
+    let calculated_witness_sha256 = format!("{:x}", Sha256::digest(witness_payload));
+    if calculated_witness_sha256 != witness_sha256 {
+        return Err(DirectScheduleError::InvalidWitness);
+    }
+    let witness = PreparedScheduleV1::from_bytes_versioned(witness_payload, witness_sha256)
+        .map_err(|_| DirectScheduleError::InvalidWitness)?;
+    if witness.source_digest() != source_sha256 || witness.run_id() != source.run_id() {
+        return Err(DirectScheduleError::InvalidWitness);
+    }
+    let effective_event_id = source
+        .effective_event_id()
+        .map_err(|_| DirectScheduleError::InvalidSource)?;
+    build_direct_inputs_from_facts(
+        DirectScheduleFacts {
+            identity: source.identity(),
+            function_version: source.function().version,
+            internal_event_id: source.internal_event_id(),
+            original_run_id: source.original_run_id(),
+            rerun_from_step: source.rerun_from_step(),
+            scheduled_at_ms: source.scheduled_at_ms(),
+            effective_event_id,
+            internal_event_ids: Some(source.internal_event_ids()),
+        },
+        &witness,
+    )
+}
+
+struct DirectScheduleFacts<'a> {
+    identity: &'a RunIdentity,
+    function_version: u32,
+    internal_event_id: &'a str,
+    original_run_id: Option<&'a str>,
+    rerun_from_step: Option<&'a RerunFromStepV1>,
+    scheduled_at_ms: i64,
+    effective_event_id: String,
+    /// Versioned witnesses always include the complete ordered event ID list.
+    /// Legacy witnesses keep their existing compatibility rules.
+    internal_event_ids: Option<Vec<String>>,
+}
+
+trait DirectScheduleWitness {
+    fn metadata(&self) -> &std::collections::BTreeMap<String, String>;
+    fn events(&self) -> &str;
+    fn queue_item(&self) -> &str;
+    fn item_id(&self) -> &str;
+}
+
+impl DirectScheduleWitness for PreparedScheduleV1 {
+    fn metadata(&self) -> &std::collections::BTreeMap<String, String> {
+        PreparedScheduleV1::metadata(self)
+    }
+    fn events(&self) -> &str {
+        PreparedScheduleV1::events(self)
+    }
+    fn queue_item(&self) -> &str {
+        PreparedScheduleV1::queue_item(self)
+    }
+    fn item_id(&self) -> &str {
+        PreparedScheduleV1::item_id(self)
+    }
+}
+
+impl DirectScheduleWitness for VersionedPreparedScheduleV1 {
+    fn metadata(&self) -> &std::collections::BTreeMap<String, String> {
+        VersionedPreparedScheduleV1::metadata(self)
+    }
+    fn events(&self) -> &str {
+        VersionedPreparedScheduleV1::events(self)
+    }
+    fn queue_item(&self) -> &str {
+        VersionedPreparedScheduleV1::queue_item(self)
+    }
+    fn item_id(&self) -> &str {
+        VersionedPreparedScheduleV1::item_id(self)
+    }
+}
+
+fn build_direct_inputs_from_facts(
+    source: DirectScheduleFacts<'_>,
+    witness: &impl DirectScheduleWitness,
+) -> Result<(CreateState, Item, String), DirectScheduleError> {
     let metadata = witness.metadata();
     let identifier: Identifier = serde_json::from_str(
         metadata
@@ -734,7 +855,7 @@ fn build_direct_inputs(
     if events.is_empty() {
         return Err(DirectScheduleError::InvalidWitness);
     }
-    let rerun_from_step = source.rerun_from_step();
+    let rerun_from_step = source.rerun_from_step;
     let steps = rerun_from_step.map_or_else(Vec::new, |from_step| {
         from_step
             .steps
@@ -764,7 +885,7 @@ fn build_direct_inputs(
         request_version,
         context: Some(context),
         span_id,
-        scheduled_at_ms: source.scheduled_at_ms(),
+        scheduled_at_ms: source.scheduled_at_ms,
     };
     let queue_item: QueueItem = serde_json::from_str(witness.queue_item())
         .map_err(|_| DirectScheduleError::InvalidWitness)?;
@@ -782,15 +903,12 @@ fn build_direct_inputs(
         .as_deref()
         .and_then(|payload| serde_json::from_str(payload.get()).ok())
         .ok_or(DirectScheduleError::InvalidWitness)?;
-    let effective_event_id = source
-        .effective_event_id()
-        .map_err(|_| DirectScheduleError::InvalidSource)?;
     let logical = format!(
         "{}-{}",
-        hash_id(&source.identity().function_id),
-        hash_id(&effective_event_id)
+        hash_id(&source.identity.function_id),
+        hash_id(&source.effective_event_id)
     );
-    let job_id = format!("{}:{logical}", source.identity().function_id);
+    let job_id = format!("{}:{logical}", source.identity.function_id);
     let expected_item_id = hash_id(&job_id);
     // The run-state metadata identifier retains Go's logical idempotency key;
     // the initial queue payload omits that field and recomputes its job key.
@@ -798,21 +916,25 @@ fn build_direct_inputs(
     queue_identifier.key.clear();
     if expected_item_id != witness.item_id()
         || queue_item.id != witness.item_id()
-        || identifier.run_id != source.identity().run_id
-        || identifier.function_id != source.identity().function_id
-        || identifier.account_id != source.identity().account_id
-        || identifier.env_id != source.identity().env_id
-        || identifier.app_id != source.identity().app_id
-        || identifier.original_run_id.as_deref() != source.original_run_id()
-        || identifier.function_version != i64::from(source.function().version)
-        || identifier.event_id != *source.internal_event_id()
+        || identifier.run_id != source.identity.run_id
+        || identifier.function_id != source.identity.function_id
+        || identifier.account_id != source.identity.account_id
+        || identifier.env_id != source.identity.env_id
+        || identifier.app_id != source.identity.app_id
+        || identifier.original_run_id.as_deref() != source.original_run_id
+        || identifier.function_version != i64::from(source.function_version)
+        || identifier.event_id != source.internal_event_id
+        || source
+            .internal_event_ids
+            .as_ref()
+            .is_some_and(|ids| identifier.event_ids.as_slice() != ids.as_slice())
         || queue_item.data.identifier != queue_identifier
         || queue_item.data.kind != native_step_state::queue_item::KIND_START
         || payload.edge.incoming != "$trigger"
         || payload.edge.outgoing != expected_outgoing
         || payload.edge.generator_step.as_str() != expected_generator.unwrap_or("")
-        || queue_item.function_id != source.identity().function_id
-        || queue_item.env_id != source.identity().env_id
+        || queue_item.function_id != source.identity.function_id
+        || queue_item.env_id != source.identity.env_id
     {
         return Err(DirectScheduleError::InvalidWitness);
     }
@@ -912,6 +1034,332 @@ mod tests {
         operation_store::StoreError,
         schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalError,
     };
+    use native_step_state::{
+        schedule::{
+            ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleFunction, ScheduleSourceV1,
+            prepare_source,
+        },
+        terminal::{
+            InternalBatchMemberVersioned, InternalScheduleBatchVersionedV4,
+            InternalSourceVersionedV2, TerminalProvenanceV2, TerminalProvenanceWire,
+            TerminalStatus,
+        },
+    };
+    use serde_json::{Value, json};
+
+    const NOW_MS: i64 = 1_700_000_000_000;
+    const EVENT_TS: i64 = 1_700_000_001_000;
+
+    fn identity(run_id: &str) -> RunIdentity {
+        RunIdentity {
+            run_id: run_id.into(),
+            function_id: "10000000-0000-4000-8000-000000000001".into(),
+            account_id: "10000000-0000-4000-8000-000000000002".into(),
+            env_id: "10000000-0000-4000-8000-000000000003".into(),
+            app_id: "10000000-0000-4000-8000-000000000004".into(),
+        }
+    }
+
+    fn schedule_source(run_id: &str) -> ScheduleSourceV1 {
+        ScheduleSourceV1 {
+            v: 1,
+            identity: identity(run_id),
+            internal_event_id: "01HF7YATZ8000000000000001C".into(),
+            function: ScheduleFunction {
+                version: 7,
+                name: "scheduled function".into(),
+                slug: "scheduled/function".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://127.0.0.1:9999/step".into(),
+                retries: 3,
+                priority_factor: None,
+            },
+            event: ScheduleEvent {
+                id: "primary-event".into(),
+                name: "test/scheduled".into(),
+                data: json!({"ordinal": 0}),
+                ts: NOW_MS,
+                v: None,
+                user: json!({}),
+                meta: None,
+            },
+            constraints: None,
+            received_at_ms: EVENT_TS,
+            scheduled_at_ms: EVENT_TS,
+            batch: None,
+        }
+    }
+
+    fn deferred_event(
+        identity: &RunIdentity,
+        function: &ScheduleFunction,
+    ) -> (String, ScheduleEvent) {
+        let event_id = "01HF7YATZ8000000000000001A";
+        let parent_run_id = "01HF7YAT000000000000000001";
+        let data = json!({
+            "_inngest": {
+                "fn_slug": function.slug,
+                "parent_app_id": identity.app_id,
+                "parent_defer_span": {
+                    "tp": format!("00-{}-{}-00", "1".repeat(32), "2".repeat(16)),
+                    "dstp": format!("00-{}-{}-00", "1".repeat(32), "3".repeat(16)),
+                    "dsid": "2".repeat(16)
+                },
+                "parent_fn_id": identity.function_id,
+                "parent_fn_slug": function.slug,
+                "parent_run_id": parent_run_id
+            }
+        });
+        let data_json = native_step_state::go_json::go_json(&data).unwrap();
+        let event_json = format!(
+            "{{\"id\":{},\"name\":\"inngest/deferred.schedule\",\"data\":{data_json},\"ts\":{EVENT_TS}}}",
+            serde_json::to_string(event_id).unwrap()
+        );
+        let event =
+            serde_json::from_str::<native_step_state::terminal::ProjectionEventV1>(&event_json)
+                .unwrap();
+        let mapped: ScheduleEvent = serde_json::from_str(&event.map_json().unwrap()).unwrap();
+        (event_json, mapped)
+    }
+
+    fn compact_provenance(
+        internal_event_id: &str,
+        external_event_id: &str,
+    ) -> TerminalProvenanceWire {
+        TerminalProvenanceWire::V2(TerminalProvenanceV2 {
+            v: 2,
+            parent_run_id: "01HF7YAT000000000000000001".into(),
+            parent_outbox_id: 1,
+            parent_source_sha256: "1".repeat(64),
+            parent_schedule_sha256: "2".repeat(64),
+            terminal_sha256: "3".repeat(64),
+            status: TerminalStatus::Completed,
+            generated_index: 256,
+            event_rowid: 1,
+            external_event_id: external_event_id.into(),
+            internal_event_id: internal_event_id.into(),
+        })
+    }
+
+    fn internal_v2_source(run_id: &str) -> InternalSourceVersionedV2 {
+        let identity = identity(run_id);
+        let function = schedule_source(run_id).function;
+        let (event_json, _) = deferred_event(&identity, &function);
+        InternalSourceVersionedV2 {
+            v: 2,
+            identity,
+            internal_event_id: "01HF7YATZ8000000000000001B".into(),
+            function,
+            event_json,
+            received_at_ms: EVENT_TS,
+            scheduled_at_ms: EVENT_TS,
+            provenance: compact_provenance(
+                "01HF7YATZ8000000000000001B",
+                "01HF7YATZ8000000000000001A",
+            ),
+        }
+    }
+
+    fn decoded_events(create: &CreateState) -> Vec<Value> {
+        create
+            .events
+            .iter()
+            .map(|event| serde_json::from_slice(event).unwrap())
+            .collect()
+    }
+
+    fn assert_start_item(create: &CreateState, item: &Item, job_id: &str, event_ids: &[&str]) {
+        assert_eq!(item.job_id.as_deref(), Some(job_id));
+        assert_eq!(item.kind, native_step_state::queue_item::KIND_START);
+        let mut expected_identifier = create.identifier.clone();
+        expected_identifier.key.clear();
+        assert_eq!(item.identifier, expected_identifier);
+        assert_eq!(item.env_id, create.identifier.env_id);
+        assert_eq!(
+            item.identifier
+                .event_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            event_ids
+        );
+        let payload: PayloadEdge =
+            serde_json::from_str(item.payload.as_deref().unwrap().get()).unwrap();
+        assert_eq!(payload.edge.incoming, "$trigger");
+    }
+
+    #[test]
+    fn direct_schedule_versioned_v2_index_256_builds_state_and_start_item() {
+        let source = internal_v2_source("01HF7YATZ8000000000000001D");
+        let source_bytes = source.to_bytes().unwrap();
+        let versioned = VersionedScheduleSource::from_bytes(&source_bytes).unwrap();
+        let witness =
+            native_step_state::schedule::prepare_source_versioned(&versioned, EVENT_TS).unwrap();
+        let (create, item, job_id) =
+            build_direct_inputs_versioned(&source_bytes, witness.as_bytes(), witness.digest())
+                .unwrap();
+
+        assert_eq!(create.identifier.run_id, source.identity.run_id);
+        assert_eq!(create.identifier.function_id, source.identity.function_id);
+        assert_eq!(create.identifier.account_id, source.identity.account_id);
+        assert_eq!(create.identifier.env_id, source.identity.env_id);
+        assert_eq!(create.identifier.app_id, source.identity.app_id);
+        assert_eq!(create.identifier.event_id, source.internal_event_id);
+        assert_eq!(
+            create.identifier.event_ids,
+            [source.internal_event_id.clone()]
+        );
+        assert_eq!(
+            decoded_events(&create)[0]["id"],
+            "01HF7YATZ8000000000000001A"
+        );
+        let expected_job = format!(
+            "{}:{}-{}",
+            source.identity.function_id,
+            hash_id(&source.identity.function_id),
+            hash_id("01HF7YATZ8000000000000001A")
+        );
+        assert_eq!(job_id, expected_job);
+        assert_start_item(&create, &item, &job_id, &["01HF7YATZ8000000000000001B"]);
+    }
+
+    #[test]
+    fn direct_schedule_versioned_mixed_v4_keeps_event_order_and_batch_job_identity() {
+        let mut schedule = schedule_source("01HF7YATZ8000000000000001D");
+        let (event_json, generated_event) = deferred_event(&schedule.identity, &schedule.function);
+        let generated_id = "01HF7YATZ8000000000000001A";
+        let generated_internal_id = "01HF7YATZ8000000000000001B";
+        schedule.batch = Some(ScheduleBatch {
+            id: "01HF7YATZ8000000000000001E".into(),
+            events: vec![ScheduleBatchEvent {
+                internal_event_id: generated_internal_id.into(),
+                event: generated_event,
+            }],
+        });
+        let source = InternalScheduleBatchVersionedV4 {
+            v: 4,
+            schedule,
+            members: vec![
+                InternalBatchMemberVersioned {
+                    event_json: None,
+                    provenance: None,
+                },
+                InternalBatchMemberVersioned {
+                    event_json: Some(event_json),
+                    provenance: Some(compact_provenance(generated_internal_id, generated_id)),
+                },
+            ],
+        };
+        let source_bytes = source.to_bytes().unwrap();
+        let versioned = VersionedScheduleSource::from_bytes(&source_bytes).unwrap();
+        let witness =
+            native_step_state::schedule::prepare_source_versioned(&versioned, EVENT_TS).unwrap();
+        let (create, item, job_id) =
+            build_direct_inputs_versioned(&source_bytes, witness.as_bytes(), witness.digest())
+                .unwrap();
+
+        assert_eq!(
+            decoded_events(&create)
+                .iter()
+                .map(|event| event["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["primary-event", generated_id]
+        );
+        assert_eq!(
+            create.identifier.event_ids,
+            [
+                source.schedule.internal_event_id.clone(),
+                generated_internal_id.into()
+            ]
+        );
+        let expected_job = format!(
+            "{}:{}-{}",
+            source.schedule.identity.function_id,
+            hash_id(&source.schedule.identity.function_id),
+            hash_id("01HF7YATZ8000000000000001E")
+        );
+        assert_eq!(job_id, expected_job);
+        assert_start_item(
+            &create,
+            &item,
+            &job_id,
+            &[
+                source.schedule.internal_event_id.as_str(),
+                generated_internal_id,
+            ],
+        );
+    }
+
+    #[test]
+    fn direct_schedule_versioned_builder_rejects_source_and_witness_tampering() {
+        let source = schedule_source("01HF7YATZ8000000000000001D");
+        let source_bytes = source.to_bytes().unwrap();
+        let prepared = prepare_source(&ScheduleSource::PublicV1(source.clone()), EVENT_TS).unwrap();
+
+        assert!(matches!(
+            build_direct_inputs_versioned(&source_bytes, prepared.as_bytes(), &"0".repeat(64)),
+            Err(DirectScheduleError::InvalidWitness)
+        ));
+        assert!(matches!(
+            build_direct_inputs_versioned(
+                &[source_bytes.as_slice(), b" "].concat(),
+                prepared.as_bytes(),
+                prepared.digest()
+            ),
+            Err(DirectScheduleError::InvalidSource)
+        ));
+
+        let mut changed_source = source;
+        changed_source.event.data = json!({"changed": true});
+        assert!(matches!(
+            build_direct_inputs_versioned(
+                &changed_source.to_bytes().unwrap(),
+                prepared.as_bytes(),
+                prepared.digest()
+            ),
+            Err(DirectScheduleError::InvalidWitness)
+        ));
+
+        let mut changed_witness = prepared.as_bytes().to_vec();
+        let marker = b"$trigger";
+        let offset = changed_witness
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .unwrap();
+        changed_witness[offset..offset + marker.len()].copy_from_slice(b"bad-edge");
+        let changed_witness_sha = format!("{:x}", Sha256::digest(&changed_witness));
+        assert!(matches!(
+            build_direct_inputs_versioned(&source_bytes, &changed_witness, &changed_witness_sha),
+            Err(DirectScheduleError::InvalidWitness)
+        ));
+    }
+
+    #[test]
+    fn direct_schedule_public_v1_inputs_match_the_legacy_builder() {
+        let source = schedule_source("01HF7YATZ8000000000000001D");
+        let source_bytes = source.to_bytes().unwrap();
+        let legacy_source = ScheduleSource::PublicV1(source);
+        let witness = prepare_source(&legacy_source, EVENT_TS).unwrap();
+
+        let legacy = build_direct_inputs(&legacy_source, &witness).unwrap();
+        let versioned =
+            build_direct_inputs_versioned(&source_bytes, witness.as_bytes(), witness.digest())
+                .unwrap();
+
+        assert_eq!(legacy.0.identifier, versioned.0.identifier);
+        assert_eq!(legacy.0.events, versioned.0.events);
+        assert_eq!(legacy.0.request_version, versioned.0.request_version);
+        assert_eq!(legacy.0.context, versioned.0.context);
+        assert_eq!(legacy.0.span_id, versioned.0.span_id);
+        assert_eq!(legacy.0.scheduled_at_ms, versioned.0.scheduled_at_ms);
+        assert_eq!(legacy.1.job_id, versioned.1.job_id);
+        assert_eq!(
+            serde_json::to_value(legacy.1).unwrap(),
+            serde_json::to_value(versioned.1).unwrap()
+        );
+        assert_eq!(legacy.2, versioned.2);
+    }
 
     #[tokio::test]
     async fn cancellation_batch_joins_siblings_after_one_finalizer_errors() {
