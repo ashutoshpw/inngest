@@ -4,9 +4,10 @@ use native_step_state::{
     go_json::go_json,
     schedule::MAX_BATCH_EVENTS,
     terminal::{
-        CompactDeferredEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2, CompactProjectionV2,
-        MAX_COMPACT_FINALIZE_EVENTS, MAX_COMPACT_INPUT_BYTES, ProjectionEventV1, TerminalError,
-        TerminalOutputV1, TerminalStatus,
+        CompactDeferredEventV2, CompactGeneratedEventV2, CompactGeneratedRefV2,
+        CompactLifecycleKindV2, CompactProjectionV2, MAX_COMPACT_FINALIZE_EVENTS,
+        MAX_COMPACT_INPUT_BYTES, ProjectionEventV1, TerminalError, TerminalOutputV1,
+        TerminalStatus,
     },
 };
 use serde::Deserialize;
@@ -192,6 +193,65 @@ fn normalized_generated(projection: &CompactProjectionV2) -> Vec<Value> {
     events
 }
 
+fn generated_by_index(projection: &CompactProjectionV2) -> Vec<CompactGeneratedEventV2> {
+    (0..projection.generated_count())
+        .map(|index| projection.generated_at(index).unwrap().unwrap())
+        .collect()
+}
+
+fn generated_by_cursor(projection: &CompactProjectionV2) -> Vec<CompactGeneratedEventV2> {
+    projection
+        .generated_cursor()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+fn large_index_projection(input_count: usize) -> CompactProjectionV2 {
+    let finished_at_ms = 1_700_000_001_000_i64;
+    let parent_run_id = Ulid::from_parts(finished_at_ms as u64 - 1, 7).to_string();
+    let mut input_events = Vec::with_capacity(input_count);
+    let mut lifecycle = Vec::with_capacity(input_count * 2);
+    for index in 0..input_count {
+        let raw = serde_json::to_string(&json!({
+            "id": format!("input-{index}"),
+            "name": "test/batched",
+            "data": {"_inngest": {"correlation_id": format!("corr-{index}")}},
+            "ts": finished_at_ms - 1,
+        }))
+        .unwrap();
+        input_events.push(ProjectionEventV1::from_json(&raw).unwrap());
+
+        let finished_ordinal = index as u128 + 1;
+        lifecycle.push(CompactGeneratedRefV2 {
+            input_index: u16::try_from(index).unwrap(),
+            kind: CompactLifecycleKindV2::Finished,
+            external_id: Ulid::from_parts(finished_at_ms as u64, finished_ordinal).to_string(),
+            internal_id: Ulid::from_parts(finished_at_ms as u64, 20_000 + finished_ordinal)
+                .to_string(),
+        });
+        lifecycle.push(CompactGeneratedRefV2 {
+            input_index: u16::try_from(index).unwrap(),
+            kind: CompactLifecycleKindV2::Failed,
+            external_id: parent_run_id.clone(),
+            internal_id: Ulid::from_parts(finished_at_ms as u64, 30_000 + finished_ordinal)
+                .to_string(),
+        });
+    }
+    CompactProjectionV2::new(
+        TerminalStatus::Failed,
+        finished_at_ms,
+        "test/function".into(),
+        parent_run_id,
+        input_events,
+        TerminalOutputV1::Absent,
+        None,
+        lifecycle,
+        vec![],
+    )
+    .unwrap()
+}
+
 #[test]
 fn compact_projection_matches_go_order_ids_and_payloads_for_all_statuses() {
     let fixture = fixture();
@@ -212,6 +272,35 @@ fn compact_projection_matches_go_order_ids_and_payloads_for_all_statuses() {
             case.name
         );
     }
+}
+
+#[test]
+fn compact_projection_matches_independent_v2_serialized_byte_golden() {
+    let finished_at_ms = 1_700_000_001_000_i64;
+    let input = ProjectionEventV1::from_json(
+        r#"{"id":"golden-input","name":"test/golden","data":{"n":1},"ts":1700000000000}"#,
+    )
+    .unwrap();
+    let projection = CompactProjectionV2::new(
+        TerminalStatus::Completed,
+        finished_at_ms,
+        "test/function".into(),
+        "01HF7YAT000000000000000001".into(),
+        vec![input],
+        TerminalOutputV1::Absent,
+        None,
+        vec![CompactGeneratedRefV2 {
+            input_index: 0,
+            kind: CompactLifecycleKindV2::Finished,
+            external_id: "01HF7YATZ8000000000000001A".into(),
+            internal_id: "01HF7YATZ8000000000000001B".into(),
+        }],
+        vec![],
+    )
+    .unwrap();
+
+    let golden = include_str!("fixtures/compact-projection-v2-golden.json").trim_end();
+    assert_eq!(projection.as_bytes().unwrap().as_slice(), golden.as_bytes());
 }
 
 #[test]
@@ -363,6 +452,47 @@ fn compact_projection_accepts_admitted_small_batch_with_more_than_v1_count_and_n
     assert!(event_count > 22);
     assert!(MAX_COMPACT_FINALIZE_EVENTS >= MAX_BATCH_EVENTS * 2 + 20);
     assert!(projection.as_bytes().unwrap().len() < expanded_wire_bytes);
+    assert_eq!(
+        generated_by_cursor(&projection),
+        generated_by_index(&projection)
+    );
+}
+
+#[test]
+fn compact_projection_cursor_preserves_generated_indices_above_u8() {
+    let projection = large_index_projection(140);
+    let cursor = generated_by_cursor(&projection);
+    let indexed = generated_by_index(&projection);
+    assert_eq!(cursor.len(), 280);
+    assert_eq!(cursor, indexed);
+    assert_eq!(cursor[255].generated_index, 255);
+    assert_eq!(cursor[256].generated_index, 256);
+}
+
+#[test]
+fn compact_projection_cursor_stops_on_consumer_error_and_preflights_projection_errors() {
+    let fixture = fixture();
+    let projection = compact_case(&fixture, &fixture.cases[1]);
+    let mut consumed = 0;
+    assert_eq!(
+        projection
+            .for_each_generated(|_| {
+                consumed += 1;
+                Err(TerminalError::DeliveryBlocked)
+            })
+            .unwrap_err(),
+        TerminalError::DeliveryBlocked
+    );
+    assert_eq!(consumed, 1);
+
+    let mut invalid = compact_case(&fixture, &fixture.cases[0]);
+    invalid.output = TerminalOutputV1::Object("not json".into());
+    let indexed_error = invalid.generated_at(0).unwrap_err();
+    let cursor_error = match invalid.generated_cursor() {
+        Ok(_) => panic!("invalid projection unexpectedly created a cursor"),
+        Err(error) => error,
+    };
+    assert_eq!(cursor_error, indexed_error);
 }
 
 #[test]

@@ -142,14 +142,49 @@ impl CompactProjectionV2 {
         &self,
         mut emit: impl FnMut(CompactGeneratedEventV2) -> Result<(), TerminalError>,
     ) -> Result<(), TerminalError> {
-        self.validate()?;
-        for index in 0..self.generated_count() {
-            let event = self
-                .generated_at_validated(index as u16)?
-                .ok_or(TerminalError::InvalidIdentity)?;
-            emit(event)?;
+        for event in self.generated_cursor()? {
+            emit(event?)?;
         }
         Ok(())
+    }
+
+    /// Create a fallible pull cursor over the ordered lifecycle-then-deferred
+    /// stream. The shared Go reflection array is encoded once and held by the
+    /// cursor; each call to `next` materializes at most one generated event.
+    pub fn generated_cursor(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<CompactGeneratedEventV2, TerminalError>> + '_,
+        TerminalError,
+    > {
+        self.generated_cursor_internal()
+    }
+
+    pub(super) fn generated_cursor_internal(
+        &self,
+    ) -> Result<CompactGeneratedCursor<'_>, TerminalError> {
+        self.generated_cursor_with_reflection(ProjectionEventV1::reflection_json)
+    }
+
+    fn generated_cursor_with_reflection(
+        &self,
+        mut reflect: impl FnMut(&ProjectionEventV1) -> Result<String, TerminalError>,
+    ) -> Result<CompactGeneratedCursor<'_>, TerminalError> {
+        self.validate()?;
+        let (finish_output, result_json) = projection::output(&self.output)?;
+        if finish_output.len() > super::MAX_FINISH_BYTES {
+            return Err(TerminalError::FinishOversize);
+        }
+        let error_json = validate_error_json(self.error_json.as_deref())?;
+        let reflected_input_events_json = reflection_events_json(&self.input_events, &mut reflect)?;
+        Ok(CompactGeneratedCursor {
+            projection: self,
+            next_index: 0,
+            failed: false,
+            reflected_input_events_json,
+            result_json,
+            error_json,
+        })
     }
 
     /// Number of events in the ordered lifecycle-then-deferred stream.
@@ -210,17 +245,36 @@ impl CompactProjectionV2 {
         generated_index: u16,
         reference: &CompactGeneratedRefV2,
     ) -> Result<CompactGeneratedEventV2, TerminalError> {
+        let (finish_output, result_json) = projection::output(&self.output)?;
+        if finish_output.len() > super::MAX_FINISH_BYTES {
+            return Err(TerminalError::FinishOversize);
+        }
+        let error_json = validate_error_json(self.error_json.as_deref())?;
+        let reflected_input_events_json =
+            reflection_events_json(&self.input_events, ProjectionEventV1::reflection_json)?;
+        self.materialize_lifecycle_prepared(
+            generated_index,
+            reference,
+            &reflected_input_events_json,
+            result_json.as_deref(),
+            error_json.as_deref(),
+        )
+    }
+
+    fn materialize_lifecycle_prepared(
+        &self,
+        generated_index: u16,
+        reference: &CompactGeneratedRefV2,
+        reflected_input_events_json: &str,
+        result_json: Option<&str>,
+        error_json: Option<&str>,
+    ) -> Result<CompactGeneratedEventV2, TerminalError> {
         let event = &self.input_events[usize::from(reference.input_index)];
         let name = match reference.kind {
             CompactLifecycleKindV2::Finished => "inngest/function.finished",
             CompactLifecycleKindV2::Failed => "inngest/function.failed",
             CompactLifecycleKindV2::Cancelled => "inngest/function.cancelled",
         };
-        let (finish_output, result) = projection::output(&self.output)?;
-        if finish_output.len() > super::MAX_FINISH_BYTES {
-            return Err(TerminalError::FinishOversize);
-        }
-        let error = validate_error_json(self.error_json.as_deref())?;
         let mut data = BTreeMap::from([
             (
                 "_inngest",
@@ -230,28 +284,18 @@ impl CompactProjectionV2 {
                 ),
             ),
             ("event", event.map_json()?),
-            (
-                "events",
-                format!(
-                    "[{}]",
-                    self.input_events
-                        .iter()
-                        .map(ProjectionEventV1::reflection_json)
-                        .collect::<Result<Vec<_>, _>>()?
-                        .join(",")
-                ),
-            ),
+            ("events", reflected_input_events_json.to_owned()),
             ("function_id", projection::quote(&self.function_slug)?),
             ("run_id", projection::quote(&self.parent_run_id)?),
         ]);
         if let Some(correlation_id) = projection::invoke_correlation_id(event) {
             data.insert("correlation_id", projection::quote(correlation_id)?);
         }
-        if let Some(result) = result {
-            data.insert("result", result);
+        if let Some(result) = result_json {
+            data.insert("result", result.to_owned());
         }
-        if let Some(error) = error {
-            data.insert("error", error);
+        if let Some(error) = error_json {
+            data.insert("error", error.to_owned());
         }
         let data = projection::object(data);
         let event_json = format!(
@@ -321,7 +365,6 @@ impl CompactProjectionV2 {
                 return Err(TerminalError::PayloadOversize);
             }
             let mapped = event.map_json()?;
-            event.reflection_json()?;
             debug_assert_eq!(mapped.len(), mapped_bytes);
         }
         match &self.output {
@@ -375,6 +418,78 @@ impl CompactProjectionV2 {
         }
         Ok(())
     }
+}
+
+/// A bounded pull iterator. It keeps only the compact projection, its one
+/// shared reflection array, and one event while `next` is running.
+#[derive(Debug)]
+pub(crate) struct CompactGeneratedCursor<'a> {
+    projection: &'a CompactProjectionV2,
+    next_index: usize,
+    failed: bool,
+    reflected_input_events_json: String,
+    result_json: Option<String>,
+    error_json: Option<String>,
+}
+
+impl Iterator for CompactGeneratedCursor<'_> {
+    type Item = Result<CompactGeneratedEventV2, TerminalError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.next_index >= self.projection.generated_count() {
+            return None;
+        }
+
+        let generated_index = match u16::try_from(self.next_index) {
+            Ok(index) => index,
+            Err(_) => {
+                self.failed = true;
+                return Some(Err(TerminalError::InvalidIdentity));
+            }
+        };
+        let result = if usize::from(generated_index) < self.projection.lifecycle.len() {
+            self.projection.materialize_lifecycle_prepared(
+                generated_index,
+                &self.projection.lifecycle[usize::from(generated_index)],
+                &self.reflected_input_events_json,
+                self.result_json.as_deref(),
+                self.error_json.as_deref(),
+            )
+        } else {
+            self.projection
+                .generated_at_validated(generated_index)
+                .and_then(|event| event.ok_or(TerminalError::InvalidIdentity))
+        };
+
+        match result {
+            Ok(event) => {
+                self.next_index += 1;
+                Some(Ok(event))
+            }
+            Err(error) => {
+                self.failed = true;
+                Some(Err(error))
+            }
+        }
+    }
+}
+
+impl std::iter::FusedIterator for CompactGeneratedCursor<'_> {}
+
+fn reflection_events_json(
+    input_events: &[ProjectionEventV1],
+    mut reflect: impl FnMut(&ProjectionEventV1) -> Result<String, TerminalError>,
+) -> Result<String, TerminalError> {
+    let mut json = String::new();
+    json.push('[');
+    for (index, event) in input_events.iter().enumerate() {
+        if index != 0 {
+            json.push(',');
+        }
+        json.push_str(&reflect(event)?);
+    }
+    json.push(']');
+    Ok(json)
 }
 
 fn expected_lifecycle(
@@ -785,6 +900,7 @@ mod tests {
     use super::{projection_event_map_sizes, serialize_capped};
     use crate::terminal::ProjectionEventV1;
     use serde_json::json;
+    use std::cell::Cell;
     use ulid::Ulid;
 
     #[test]
@@ -842,5 +958,51 @@ mod tests {
         )
         .unwrap();
         assert!(!compact.as_bytes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn generated_cursor_builds_the_shared_reflection_list_once_per_stream() {
+        let finished_at_ms = 1_700_000_000_000_i64;
+        let input_events = (0..3)
+            .map(|index| {
+                let raw = serde_json::to_string(&json!({
+                    "id": format!("input-{index}"),
+                    "name": "test/input",
+                    "data": {"payload": index},
+                    "ts": finished_at_ms - 1,
+                }))
+                .unwrap();
+                ProjectionEventV1::from_json(&raw).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let compact = super::CompactProjectionV2::new(
+            super::TerminalStatus::Completed,
+            finished_at_ms,
+            "test/function".into(),
+            Ulid::from_parts(finished_at_ms as u64 - 1, 1).to_string(),
+            input_events,
+            super::TerminalOutputV1::Absent,
+            None,
+            vec![super::CompactGeneratedRefV2 {
+                input_index: 0,
+                kind: super::CompactLifecycleKindV2::Finished,
+                external_id: Ulid::from_parts(finished_at_ms as u64, 2).to_string(),
+                internal_id: Ulid::from_parts(finished_at_ms as u64, 3).to_string(),
+            }],
+            vec![],
+        )
+        .unwrap();
+
+        let reflection_calls = Cell::new(0);
+        let mut cursor = compact
+            .generated_cursor_with_reflection(|event| {
+                reflection_calls.set(reflection_calls.get() + 1);
+                event.reflection_json()
+            })
+            .unwrap();
+        assert_eq!(reflection_calls.get(), compact.input_events.len());
+        assert!(cursor.next().unwrap().is_ok());
+        assert!(cursor.next().is_none());
+        assert_eq!(reflection_calls.get(), compact.input_events.len());
     }
 }

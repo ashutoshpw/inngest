@@ -8,7 +8,7 @@ mod provenance_codec;
 use crate::{
     RunIdentity,
     operation::{self, OperationKind, SourceAuthority, SourceFacts, StorageEnvelopeV1},
-    schedule::{ScheduleEvent, ScheduleFunction, ScheduleSourceV1},
+    schedule::{ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceV1},
 };
 pub use compact_projection::{
     CompactDeferredEventV2, CompactGeneratedEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
@@ -222,115 +222,28 @@ impl TerminalBinding {
         {
             return Err(TerminalError::InvalidSource);
         }
-        let v: Value = serde_json::from_str(&facts.source_payload)
+        let source = ScheduleSource::from_bytes_versioned(facts.source_payload.as_bytes())
             .map_err(|_| TerminalError::InvalidSource)?;
-        let (
-            identity,
-            internal,
-            function,
-            event,
-            scheduled_at_ms,
-            expected_event_ids,
-            original_run_id,
-            effective_event_id,
-        ) = match v.get("v").and_then(Value::as_u64) {
-            Some(1) => {
-                let s = ScheduleSourceV1::from_bytes(facts.source_payload.as_bytes())
-                    .map_err(|_| TerminalError::InvalidSource)?;
-                if s.to_bytes().map_err(|_| TerminalError::InvalidSource)?
-                    != facts.source_payload.as_bytes()
-                {
-                    return Err(TerminalError::NonCanonical);
-                }
-                let e = ProjectionEventV1::from_json(
-                    &serde_json::to_string(&s.event).map_err(|_| TerminalError::InvalidSource)?,
-                )?;
-                (
-                    s.identity,
-                    s.internal_event_id.clone(),
-                    s.function,
-                    e,
-                    s.scheduled_at_ms,
-                    crate::schedule::source_internal_event_ids(
-                        &s.internal_event_id,
-                        s.batch.as_ref(),
-                    ),
-                    None,
-                    s.batch
-                        .as_ref()
-                        .map_or_else(|| s.event.id.clone(), |batch| batch.id.clone()),
-                )
-            }
-            Some(2) => {
-                let s = InternalSourceV2::from_bytes(
-                    facts.source_payload.as_bytes(),
-                    &facts.source_sha256,
-                )?;
-                let e = ProjectionEventV1::from_json(&s.event_json)?;
-                let effective_event_id = e.id.clone();
-                (
-                    s.identity,
-                    s.internal_event_id.clone(),
-                    s.function,
-                    e,
-                    s.scheduled_at_ms,
-                    vec![s.internal_event_id.clone()],
-                    None,
-                    effective_event_id,
-                )
-            }
-            Some(3) => {
-                let s = crate::schedule::ScheduleSourceRerunV3::from_bytes(
-                    facts.source_payload.as_bytes(),
-                )
-                .map_err(|_| TerminalError::InvalidSource)?;
-                let schedule = s.schedule;
-                let e = ProjectionEventV1::from_json(
-                    &serde_json::to_string(&schedule.event)
-                        .map_err(|_| TerminalError::InvalidSource)?,
-                )?;
-                let effective_event_id = schedule.identity.run_id.clone();
-                (
-                    schedule.identity,
-                    schedule.internal_event_id.clone(),
-                    schedule.function,
-                    e,
-                    schedule.scheduled_at_ms,
-                    vec![schedule.internal_event_id],
-                    Some(s.rerun.original_run_id),
-                    effective_event_id,
-                )
-            }
-            Some(4) => {
-                let source = InternalScheduleBatchV4::from_bytes(
-                    facts.source_payload.as_bytes(),
-                    &facts.source_sha256,
-                )?;
-                let schedule = source.schedule;
-                let batch = schedule
-                    .batch
-                    .as_ref()
-                    .ok_or(TerminalError::InvalidSource)?;
-                let event = ProjectionEventV1::from_json(
-                    &serde_json::to_string(&schedule.event)
-                        .map_err(|_| TerminalError::InvalidSource)?,
-                )?;
-                let effective_event_id = batch.id.clone();
-                (
-                    schedule.identity,
-                    schedule.internal_event_id.clone(),
-                    schedule.function,
-                    event,
-                    schedule.scheduled_at_ms,
-                    crate::schedule::source_internal_event_ids(
-                        &schedule.internal_event_id,
-                        schedule.batch.as_ref(),
-                    ),
-                    None,
-                    effective_event_id,
-                )
-            }
-            _ => return Err(TerminalError::InvalidSource),
+        let identity = source.identity().clone();
+        let internal = source.internal_event_id().to_owned();
+        let function = source.function().clone();
+        let event = match source.internal_event_json() {
+            Some(raw) => ProjectionEventV1::from_json(raw)?,
+            None => ProjectionEventV1::from_json(
+                &serde_json::to_string(&source.event().map_err(|_| TerminalError::InvalidSource)?)
+                    .map_err(|_| TerminalError::InvalidSource)?,
+            )?,
+        };
+        let scheduled_at_ms = source.scheduled_at_ms();
+        let expected_event_ids =
+            crate::schedule::source_internal_event_ids(&internal, source.batch());
+        let original_run_id = source.original_run_id().map(str::to_owned);
+        let effective_event_id = if original_run_id.is_some() {
+            identity.run_id.clone()
+        } else {
+            source
+                .batch()
+                .map_or_else(|| event.id.clone(), |batch| batch.id.clone())
         };
         if operation::run_bytes(&identity.run_id) != Some(facts.run_id) {
             return Err(TerminalError::InvalidSource);

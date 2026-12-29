@@ -574,6 +574,15 @@ impl VersionedScheduleSource {
         &self.identity().run_id
     }
 
+    /// Return the exact event JSON stored by the single internal source.
+    /// Public and batch sources store events as typed schedule records instead.
+    pub(crate) fn internal_event_json(&self) -> Option<&str> {
+        match &self.source {
+            VersionedScheduleSourceWire::InternalV2(source) => Some(&source.event_json),
+            _ => None,
+        }
+    }
+
     pub fn event(&self) -> Result<ScheduleEvent, ScheduleError> {
         match &self.source {
             VersionedScheduleSourceWire::PublicV1(source) => Ok(source.event.clone()),
@@ -603,7 +612,7 @@ impl VersionedScheduleSource {
         }
     }
 
-    fn batch(&self) -> Option<&ScheduleBatch> {
+    pub(crate) fn batch(&self) -> Option<&ScheduleBatch> {
         match &self.source {
             VersionedScheduleSourceWire::PublicV1(source) => source.batch.as_ref(),
             VersionedScheduleSourceWire::InternalV2(_)
@@ -621,7 +630,7 @@ impl VersionedScheduleSource {
         }
     }
 
-    fn scheduled_at_ms(&self) -> i64 {
+    pub(crate) fn scheduled_at_ms(&self) -> i64 {
         match &self.source {
             VersionedScheduleSourceWire::PublicV1(source) => source.scheduled_at_ms,
             VersionedScheduleSourceWire::InternalV2(source) => source.scheduled_at_ms,
@@ -630,7 +639,7 @@ impl VersionedScheduleSource {
         }
     }
 
-    fn original_run_id(&self) -> Option<&str> {
+    pub(crate) fn original_run_id(&self) -> Option<&str> {
         match &self.source {
             VersionedScheduleSourceWire::RerunV3(source) => Some(&source.rerun.original_run_id),
             _ => None,
