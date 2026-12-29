@@ -16,6 +16,9 @@ const SIGNAL_INDEX_MIGRATION_SQL: &str =
 const SIGNAL_REPLACEMENT_MIGRATION_VERSION: i64 = 2;
 const SIGNAL_REPLACEMENT_MIGRATION_SQL: &str =
     include_str!("../postgres_migrations/000006_native_signal_pause_replacement.sql");
+const SIGNAL_WORKSPACE_MIGRATION_VERSION: i64 = 3;
+const SIGNAL_WORKSPACE_MIGRATION_SQL: &str =
+    include_str!("../postgres_migrations/000008_native_signal_pause_workspace.sql");
 const MAX_RESUME_DATA: usize = 65_000;
 const MAX_EXACT_MS: i64 = (1_i64 << 53) - 1;
 
@@ -87,7 +90,11 @@ impl PostgresPauseStore {
                 })?;
         if !ledger_exists {
             let artifact_exists: bool = sqlx::query_scalar(
-                "SELECT to_regclass('native_pauses_pending_signal_unique') IS NOT NULL",
+                "SELECT to_regclass('native_pauses_pending_signal_unique') IS NOT NULL
+                     OR EXISTS (SELECT 1 FROM information_schema.columns
+                                WHERE table_schema=current_schema()
+                                  AND table_name='native_pauses'
+                                  AND column_name='workspace_id')",
             )
             .fetch_one(&mut *tx)
             .await
@@ -117,7 +124,7 @@ impl PostgresPauseStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(|error| format!("could not read signal-pause migration ledger: {error}"))?;
-        if rows.len() > 2
+        if rows.len() > 3
             || rows
                 .iter()
                 .enumerate()
@@ -130,6 +137,10 @@ impl PostgresPauseStore {
             (
                 SIGNAL_REPLACEMENT_MIGRATION_VERSION,
                 SIGNAL_REPLACEMENT_MIGRATION_SQL,
+            ),
+            (
+                SIGNAL_WORKSPACE_MIGRATION_VERSION,
+                SIGNAL_WORKSPACE_MIGRATION_SQL,
             ),
         ];
         for (index, (version, stored)) in rows.iter().enumerate() {
@@ -174,8 +185,17 @@ impl PostgresPauseStore {
                 format!("could not record signal-pause migration {version}: {error}")
             })?;
         }
-        validate_signal_index(&mut tx).await?;
+        let workspace_scoped = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM inngest_rust_pause_migrations WHERE version=3)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| format!("could not inspect signal-pause workspace migration: {error}"))?;
+        validate_signal_index(&mut tx, workspace_scoped).await?;
         validate_signal_shape(&mut tx).await?;
+        if workspace_scoped {
+            validate_workspace_column(&mut tx).await?;
+        }
         tx.commit()
             .await
             .map_err(|error| format!("could not commit signal-pause migration: {error}"))
@@ -212,13 +232,15 @@ impl PostgresPauseStore {
             return Err(PostgresPauseError::InvalidPause);
         }
         let mut tx = self.pool.begin().await?;
+        let workspace_id =
+            validate_legacy_run(&mut tx, pause.run_id, pause.function_id, pause.account_id).await?;
+        let signal_lock_key = format!("{workspace_id}:{}", pause.signal_id.unwrap());
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(pause.signal_id.expect("validated signal id"))
+            .bind(&signal_lock_key)
             .execute(&mut *tx)
             .await?;
-        validate_legacy_run(&mut tx, pause.run_id, pause.function_id, pause.account_id).await?;
         let same_step = sqlx::query(
-            "SELECT signal_id,state,opcode,function_id,account_id,expires_at_ms
+            "SELECT signal_id,state,opcode,function_id,account_id,workspace_id,expires_at_ms
              FROM native_pauses WHERE run_id=$1 AND step_id=$2 FOR UPDATE",
         )
         .bind(pause.run_id)
@@ -231,11 +253,13 @@ impl PostgresPauseStore {
             let opcode: String = row.try_get("opcode")?;
             let function_id: String = row.try_get("function_id")?;
             let account_id: String = row.try_get("account_id")?;
+            let stored_workspace_id: String = row.try_get("workspace_id")?;
             let expires_at_ms: i64 = row.try_get("expires_at_ms")?;
             if signal_id.as_deref() != pause.signal_id
                 || opcode != "WaitForSignal"
                 || function_id != pause.function_id
                 || account_id != pause.account_id
+                || stored_workspace_id != workspace_id
                 || !matches!(state.as_str(), "pending" | "consumed" | "timed_out")
             {
                 return Err(PostgresPauseError::InvalidSource);
@@ -244,9 +268,11 @@ impl PostgresPauseStore {
             return Ok(SignalWrite::Written(expires_at_ms));
         }
         let waiting = sqlx::query(
-            "SELECT run_id, step_id, function_id, account_id, expires_at_ms FROM native_pauses
-             WHERE signal_id=$1 AND state='pending' FOR UPDATE",
+            "SELECT run_id, step_id, function_id, account_id, workspace_id, expires_at_ms
+             FROM native_pauses
+             WHERE workspace_id=$1 AND signal_id=$2 AND state='pending' FOR UPDATE",
         )
+        .bind(&workspace_id)
         .bind(pause.signal_id.expect("validated signal id"))
         .fetch_optional(&mut *tx)
         .await?;
@@ -255,7 +281,11 @@ impl PostgresPauseStore {
             let step_id: String = row.try_get("step_id")?;
             let function_id: String = row.try_get("function_id")?;
             let account_id: String = row.try_get("account_id")?;
+            let stored_workspace_id: String = row.try_get("workspace_id")?;
             let expires_at_ms: i64 = row.try_get("expires_at_ms")?;
+            if stored_workspace_id != workspace_id {
+                return Err(PostgresPauseError::InvalidSource);
+            }
             if run_id == pause.run_id && step_id == pause.step_id {
                 if function_id != pause.function_id || account_id != pause.account_id {
                     return Err(PostgresPauseError::InvalidSource);
@@ -270,7 +300,7 @@ impl PostgresPauseStore {
             let released = sqlx::query(
                 "UPDATE native_pauses SET signal_id=NULL
                  WHERE run_id=$1 AND step_id=$2 AND signal_id=$3 AND state='pending'
-                   AND function_id=$5 AND account_id=$6
+                   AND function_id=$5 AND account_id=$6 AND workspace_id=$7
                    AND EXISTS (
                      SELECT 1 FROM native_run_owners ro
                      JOIN native_run_status n ON n.run_id=$4
@@ -291,6 +321,7 @@ impl PostgresPauseStore {
             )
             .bind(&function_id)
             .bind(&account_id)
+            .bind(&workspace_id)
             .execute(&mut *tx)
             .await?;
             if released.rows_affected() != 1 {
@@ -299,15 +330,16 @@ impl PostgresPauseStore {
         }
         sqlx::query(
             "INSERT INTO native_pauses
-             (run_id,step_id,function_id,account_id,event_name,expression,trigger_event,
+             (run_id,step_id,function_id,account_id,workspace_id,event_name,expression,trigger_event,
               created_at_ms,expires_at_ms,state,opcode,signal_id)
-             VALUES ($1,$2,$3,$4,NULL,$5,$6,$7,$8,'pending','WaitForSignal',$9)
+             VALUES ($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9,'pending','WaitForSignal',$10)
              ON CONFLICT (run_id,step_id) DO NOTHING",
         )
         .bind(pause.run_id)
         .bind(pause.step_id)
         .bind(pause.function_id)
         .bind(pause.account_id)
+        .bind(&workspace_id)
         .bind(pause.expression)
         .bind(pause.trigger_event)
         .bind(now_ms)
@@ -316,7 +348,7 @@ impl PostgresPauseStore {
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query(
-            "SELECT signal_id,state,opcode,function_id,account_id,expires_at_ms
+            "SELECT signal_id,state,opcode,function_id,account_id,workspace_id,expires_at_ms
              FROM native_pauses WHERE run_id=$1 AND step_id=$2 FOR UPDATE",
         )
         .bind(pause.run_id)
@@ -328,12 +360,14 @@ impl PostgresPauseStore {
         let opcode: String = row.try_get("opcode")?;
         let function_id: String = row.try_get("function_id")?;
         let account_id: String = row.try_get("account_id")?;
+        let stored_workspace_id: String = row.try_get("workspace_id")?;
         let expires_at_ms: i64 = row.try_get("expires_at_ms")?;
         if signal_id.as_deref() != pause.signal_id
             || state != "pending"
             || opcode != "WaitForSignal"
             || function_id != pause.function_id
             || account_id != pause.account_id
+            || stored_workspace_id != workspace_id
         {
             return Err(PostgresPauseError::InvalidSource);
         }
@@ -345,11 +379,16 @@ impl PostgresPauseStore {
     /// returned run ID is the wake request; repeat calls see no pending row.
     pub(crate) async fn resume_signal(
         &self,
+        workspace_id: &str,
         signal_id: &str,
         data: Option<&serde_json::value::RawValue>,
         now_ms: i64,
     ) -> Result<Option<ResumedSignal>, PostgresPauseError> {
-        if signal_id.is_empty() || now_ms < 0 || now_ms > MAX_EXACT_MS {
+        if uuid::Uuid::parse_str(workspace_id).is_err()
+            || signal_id.is_empty()
+            || now_ms < 0
+            || now_ms > MAX_EXACT_MS
+        {
             return Err(PostgresPauseError::InvalidPause);
         }
         let null = serde_json::value::RawValue::from_string("null".into()).expect("null is JSON");
@@ -372,17 +411,19 @@ impl PostgresPauseStore {
         if resume_data.len() > MAX_RESUME_DATA {
             return Err(PostgresPauseError::TooLarge);
         }
+        let signal_lock_key = format!("{workspace_id}:{signal_id}");
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(signal_id)
+            .bind(&signal_lock_key)
             .execute(&mut *tx)
             .await?;
         let row = sqlx::query(
-            "SELECT run_id,step_id,function_id,account_id,expires_at_ms
+            "SELECT run_id,step_id,function_id,account_id,workspace_id,expires_at_ms
              FROM native_pauses
-             WHERE signal_id=$1 AND opcode='WaitForSignal' AND state='pending'
-               AND expires_at_ms >= $2",
+             WHERE workspace_id=$1 AND signal_id=$2
+               AND opcode='WaitForSignal' AND state='pending' AND expires_at_ms >= $3",
         )
+        .bind(workspace_id)
         .bind(signal_id)
         .bind(now_ms)
         .fetch_optional(&mut *tx)
@@ -395,12 +436,18 @@ impl PostgresPauseStore {
         let step_id: String = row.try_get("step_id")?;
         let function_id: String = row.try_get("function_id")?;
         let account_id: String = row.try_get("account_id")?;
-        validate_legacy_run(&mut tx, &run_id, &function_id, &account_id).await?;
+        let stored_workspace_id: String = row.try_get("workspace_id")?;
+        let retained_workspace_id =
+            validate_legacy_run(&mut tx, &run_id, &function_id, &account_id).await?;
+        if stored_workspace_id != workspace_id || retained_workspace_id != workspace_id {
+            return Err(PostgresPauseError::InvalidSource);
+        }
         let locked = sqlx::query(
-            "SELECT run_id,step_id,function_id,account_id FROM native_pauses
-             WHERE signal_id=$1 AND opcode='WaitForSignal' AND state='pending'
-               AND expires_at_ms >= $2 FOR UPDATE",
+            "SELECT run_id,step_id,function_id,account_id,workspace_id FROM native_pauses
+             WHERE workspace_id=$1 AND signal_id=$2
+               AND opcode='WaitForSignal' AND state='pending' AND expires_at_ms >= $3 FOR UPDATE",
         )
+        .bind(workspace_id)
         .bind(signal_id)
         .bind(now_ms)
         .fetch_optional(&mut *tx)
@@ -413,17 +460,19 @@ impl PostgresPauseStore {
             || locked.try_get::<String, _>("step_id")? != step_id
             || locked.try_get::<String, _>("function_id")? != function_id
             || locked.try_get::<String, _>("account_id")? != account_id
+            || locked.try_get::<String, _>("workspace_id")? != workspace_id
         {
             return Err(PostgresPauseError::InvalidSource);
         }
         let consumed = sqlx::query(
             "UPDATE native_pauses SET state='consumed',resume_data=$1
-             WHERE run_id=$2 AND step_id=$3 AND signal_id=$4 AND opcode='WaitForSignal'
-               AND state='pending' AND expires_at_ms >= $5",
+             WHERE run_id=$2 AND step_id=$3 AND workspace_id=$4 AND signal_id=$5
+               AND opcode='WaitForSignal' AND state='pending' AND expires_at_ms >= $6",
         )
         .bind(&resume_data)
         .bind(&run_id)
         .bind(&step_id)
+        .bind(workspace_id)
         .bind(signal_id)
         .bind(now_ms)
         .execute(&mut *tx)
@@ -437,6 +486,7 @@ impl PostgresPauseStore {
             &step_id,
             &function_id,
             &account_id,
+            workspace_id,
             now_ms,
             &resume_data,
         )
@@ -455,7 +505,7 @@ async fn validate_legacy_run(
     run_id: &str,
     function_id: &str,
     account_id: &str,
-) -> Result<(), PostgresPauseError> {
+) -> Result<String, PostgresPauseError> {
     let run_bytes = ulid::Ulid::from_string(run_id)
         .map_err(|_| PostgresPauseError::InvalidSource)?
         .to_bytes();
@@ -497,6 +547,7 @@ async fn validate_legacy_run(
         .to_bytes()
         .map_err(|_| PostgresPauseError::InvalidSource)?
         != source_bytes.as_bytes()
+        || source.internal_batch().is_some()
         || source.identity().run_id != run_id
         || source.identity().function_id != function_id
         || source.identity().account_id != account_id
@@ -618,7 +669,7 @@ async fn validate_legacy_run(
     if terminal {
         return Err(PostgresPauseError::InvalidSource);
     }
-    Ok(())
+    Ok(source.identity().env_id.clone())
 }
 
 async fn finish_signal_span(
@@ -627,6 +678,7 @@ async fn finish_signal_span(
     step_id: &str,
     function_id: &str,
     account_id: &str,
+    workspace_id: &str,
     ended_at_ms: i64,
     resume_data: &str,
 ) -> Result<(), PostgresPauseError> {
@@ -662,12 +714,17 @@ async fn finish_signal_span(
             != Some(root_span_id.as_str())
         || span.try_get::<String, _>("span_account_id")? != account_id
         || span.try_get::<String, _>("span_function_id")? != function_id
+        || span.try_get::<Option<String>, _>("span_env_id")?.as_deref() != Some(workspace_id)
         || span.try_get::<String, _>("trace_account_id")? != account_id
         || span.try_get::<String, _>("trace_function_id")? != function_id
         || span.try_get::<Option<String>, _>("span_app_id")?
             != span.try_get::<Option<String>, _>("trace_app_id")?
         || span.try_get::<Option<String>, _>("span_env_id")?
             != span.try_get::<Option<String>, _>("trace_workspace_id")?
+        || span
+            .try_get::<Option<String>, _>("trace_workspace_id")?
+            .as_deref()
+            != Some(workspace_id)
     {
         return Err(PostgresPauseError::InvalidSource);
     }
@@ -784,7 +841,10 @@ fn normalize_sql_predicate(predicate: &str) -> String {
         .collect()
 }
 
-async fn validate_signal_index(tx: &mut PgConnection) -> Result<(), String> {
+async fn validate_signal_index(
+    tx: &mut PgConnection,
+    workspace_scoped: bool,
+) -> Result<(), String> {
     let row = sqlx::query(
         "SELECT table_class.relname,access_method.amname,index_info.indisunique,
                 index_info.indisvalid,index_info.indisready,index_info.indnkeyatts,
@@ -814,17 +874,38 @@ async fn validate_signal_index(tx: &mut PgConnection) -> Result<(), String> {
     let keys: Vec<String> = row
         .try_get(7)
         .map_err(|error| format!("could not read PostgreSQL signal index keys: {error}"))?;
+    let expected_keys = if workspace_scoped {
+        vec!["workspace_id", "signal_id"]
+    } else {
+        vec!["signal_id"]
+    };
     let matches = row.try_get::<String, _>(0).ok().as_deref() == Some("native_pauses")
         && row.try_get::<String, _>(1).ok().as_deref() == Some("btree")
         && row.try_get::<bool, _>(2).unwrap_or(false)
         && row.try_get::<bool, _>(3).unwrap_or(false)
         && row.try_get::<bool, _>(4).unwrap_or(false)
-        && row.try_get::<i16, _>(5).unwrap_or_default() == 1
-        && row.try_get::<i16, _>(6).unwrap_or_default() == 1
-        && keys == ["signal_id"]
+        && row.try_get::<i16, _>(5).unwrap_or_default() == expected_keys.len() as i16
+        && row.try_get::<i16, _>(6).unwrap_or_default() == expected_keys.len() as i16
+        && keys == expected_keys
         && normalize_sql_predicate(&predicate) == "signal_idisnotnullandstate='pending'::text";
     if !matches {
         return Err("PostgreSQL pending-signal index does not match its migration".into());
+    }
+    Ok(())
+}
+
+async fn validate_workspace_column(tx: &mut PgConnection) -> Result<(), String> {
+    let columns: Vec<(String, Option<i32>, String, Option<String>)> = sqlx::query_as(
+        "SELECT data_type,character_maximum_length,is_nullable,column_default
+         FROM information_schema.columns
+         WHERE table_schema=current_schema() AND table_name='native_pauses'
+           AND column_name='workspace_id'",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|error| format!("could not inspect signal-pause workspace column: {error}"))?;
+    if columns.as_slice() != [("character".into(), Some(36), "NO".into(), None)] {
+        return Err("PostgreSQL signal-pause workspace column does not match its migration".into());
     }
     Ok(())
 }
@@ -875,6 +956,11 @@ mod tests {
     };
     use std::{env, time::Duration};
 
+    const TERMINAL_V1: &str =
+        include_str!("../postgres_migrations/000004_native_terminal_projection.sql");
+    const TERMINAL_V2: &str =
+        include_str!("../postgres_migrations/000007_native_terminal_completed_failed.sql");
+
     async fn database(uri: &str) -> PgPool {
         PgPoolOptions::new()
             .max_connections(4)
@@ -884,9 +970,77 @@ mod tests {
             .unwrap()
     }
 
+    async fn install_pause_v2_only(pool: &PgPool) {
+        crate::postgres_schedule_store::PostgresScheduleStore::new(pool.clone())
+            .migrate()
+            .await
+            .unwrap();
+        crate::postgres_history::migrate(pool).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE inngest_rust_terminal_migrations (
+                version BIGINT PRIMARY KEY,
+                checksum BYTEA NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(TERMINAL_V1).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO inngest_rust_terminal_migrations(version,checksum) VALUES (1,$1)")
+            .bind(Sha256::digest(TERMINAL_V1.as_bytes()).to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(TERMINAL_V2).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO inngest_rust_terminal_migrations(version,checksum) VALUES (2,$1)")
+            .bind(Sha256::digest(TERMINAL_V2.as_bytes()).to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE inngest_rust_pause_migrations (
+                version BIGINT PRIMARY KEY,
+                checksum BYTEA NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(SIGNAL_INDEX_MIGRATION_SQL)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO inngest_rust_pause_migrations(version,checksum) VALUES (1,$1)")
+            .bind(Sha256::digest(SIGNAL_INDEX_MIGRATION_SQL.as_bytes()).to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(SIGNAL_REPLACEMENT_MIGRATION_SQL)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO inngest_rust_pause_migrations(version,checksum) VALUES (2,$1)")
+            .bind(Sha256::digest(SIGNAL_REPLACEMENT_MIGRATION_SQL.as_bytes()).to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     async fn seed_legacy_run(pool: &PgPool) -> ScheduleSource {
-        let (event, reservation, run) = fixture();
-        let source = ScheduleSource::from_bytes(run.source_payload.as_bytes()).unwrap();
+        seed_legacy_run_in_workspace(pool, "00000000-0000-4000-8000-000000000001").await
+    }
+
+    async fn seed_legacy_run_in_workspace(pool: &PgPool, workspace_id: &str) -> ScheduleSource {
+        let (event, mut reservation, mut run) = fixture();
+        let mut public: native_step_state::schedule::ScheduleSourceV1 =
+            serde_json::from_str(&run.source_payload).unwrap();
+        public.identity.env_id = workspace_id.to_owned();
+        let source = ScheduleSource::PublicV1(public);
+        run.workspace_id = workspace_id.to_owned();
+        run.source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+        reservation.workspace_id = workspace_id.to_owned();
         let repository = PostgresEventRunRepository;
         let mut connection = pool.acquire().await.unwrap();
         let mut tx = connection.begin().await.unwrap();
@@ -1000,6 +1154,8 @@ mod tests {
                 .unwrap();
             let first = seed_legacy_run(&pool).await;
             let second = seed_legacy_run(&pool).await;
+            let other_workspace =
+                seed_legacy_run_in_workspace(&pool, "00000000-0000-4000-8000-000000000002").await;
             let store = PostgresPauseStore::new(pool.clone());
             let now = first.scheduled_at_ms() + 10_000;
             let first_pause = signal_pause(&first, "wait", "approve", now + 60_000);
@@ -1030,6 +1186,12 @@ mod tests {
                 store.create_signal(&second_pause, true, now).await.unwrap(),
                 SignalWrite::Written(now + 120_000)
             );
+            let other_pause = signal_pause(&other_workspace, "wait", "approve", now + 150_000);
+            assert_eq!(
+                store.create_signal(&other_pause, false, now).await.unwrap(),
+                SignalWrite::Written(now + 150_000),
+                "the same signal ID is independent in another workspace"
+            );
             let old_signal: Option<String> = sqlx::query_scalar(
                 "SELECT signal_id FROM native_pauses WHERE run_id=$1 AND step_id='wait'",
             )
@@ -1043,10 +1205,29 @@ mod tests {
             );
 
             add_wait_span(&pool, &second).await;
+            add_wait_span(&pool, &other_workspace).await;
             let raw =
                 serde_json::value::RawValue::from_string(r#"{"approved":true}"#.into()).unwrap();
+            assert_eq!(
+                store
+                    .resume_signal(
+                        "00000000-0000-4000-8000-000000000003",
+                        "approve",
+                        Some(&raw),
+                        now + 1,
+                    )
+                    .await
+                    .unwrap(),
+                None,
+                "a different workspace cannot consume the signal"
+            );
             let resumed = store
-                .resume_signal("approve", Some(&raw), now + 1)
+                .resume_signal(
+                    "00000000-0000-4000-8000-000000000001",
+                    "approve",
+                    Some(&raw),
+                    now + 1,
+                )
                 .await
                 .unwrap()
                 .unwrap();
@@ -1058,11 +1239,28 @@ mod tests {
             );
             assert_eq!(
                 store
-                    .resume_signal("approve", Some(&raw), now + 2)
+                    .resume_signal(
+                        "00000000-0000-4000-8000-000000000001",
+                        "approve",
+                        Some(&raw),
+                        now + 2,
+                    )
                     .await
                     .unwrap(),
                 None
             );
+            let other_resumed = store
+                .resume_signal(
+                    "00000000-0000-4000-8000-000000000002",
+                    "approve",
+                    Some(&raw),
+                    now + 3,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(other_resumed.run_id, other_workspace.identity().run_id);
+            assert_eq!(other_resumed.step_id, "wait");
 
             let persisted: (String, String, String) = sqlx::query_as(
                 "SELECT p.state,p.resume_data,s.status FROM native_pauses p
@@ -1087,7 +1285,15 @@ mod tests {
                 SignalWrite::Written(_)
             ));
             assert_eq!(
-                store.resume_signal("later", None, now + 6).await.unwrap(),
+                store
+                    .resume_signal(
+                        "00000000-0000-4000-8000-000000000001",
+                        "later",
+                        None,
+                        now + 6,
+                    )
+                    .await
+                    .unwrap(),
                 None
             );
 
@@ -1155,5 +1361,262 @@ mod tests {
         .await
         .unwrap();
         assert!(PostgresPauseStore::new(pool).migrate().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn postgres_signal_pause_workspace_backfill_is_exact_and_unknown_owner_rolls_back() {
+        let Some(backfill_uri) = env::var("RUST_PAUSE_BACKFILL_TEST_URI").ok() else {
+            eprintln!(
+                "skipping PostgreSQL pause workspace backfill test; run rust/scripts/test-postgres-history.sh"
+            );
+            return;
+        };
+        let Some(unknown_owner_uri) = env::var("RUST_PAUSE_UNKNOWN_OWNER_TEST_URI").ok() else {
+            eprintln!(
+                "skipping PostgreSQL pause ownership rollback test; run rust/scripts/test-postgres-history.sh"
+            );
+            return;
+        };
+
+        let backfill_pool = database(&backfill_uri).await;
+        install_pause_v2_only(&backfill_pool).await;
+        let source = seed_legacy_run(&backfill_pool).await;
+        let now = source.scheduled_at_ms() + 10_000;
+        sqlx::query(
+            "INSERT INTO native_pauses
+             (run_id,step_id,function_id,account_id,event_name,expression,trigger_event,
+              created_at_ms,expires_at_ms,state,opcode,signal_id)
+             VALUES ($1,'wait',$2,$3,NULL,NULL,'{}',$4,$5,'pending','WaitForSignal','backfill')",
+        )
+        .bind(&source.identity().run_id)
+        .bind(&source.identity().function_id)
+        .bind(&source.identity().account_id)
+        .bind(now)
+        .bind(now + 60_000)
+        .execute(&backfill_pool)
+        .await
+        .unwrap();
+        for version in [2_u32, 3, 4] {
+            let run_id = ulid::Ulid::new().to_string();
+            let identity = serde_json::json!({
+                "runId": run_id,
+                "accountId": source.identity().account_id,
+                "functionId": source.identity().function_id,
+                "envId": source.identity().env_id,
+            });
+            let retained_source = if version <= 2 {
+                serde_json::json!({"v": version, "identity": identity})
+            } else {
+                serde_json::json!({
+                    "v": version,
+                    "schedule": {"v": 1, "identity": identity}
+                })
+            };
+            sqlx::query(
+                "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+                 VALUES ($1,$2,$3,'schedule_run',$4)",
+            )
+            .bind(&source.identity().account_id)
+            .bind(&source.identity().env_id)
+            .bind(format!("schedule:{run_id}"))
+            .bind(retained_source.to_string())
+            .execute(&backfill_pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO native_pauses
+                 (run_id,step_id,function_id,account_id,event_name,expression,trigger_event,
+                  created_at_ms,expires_at_ms,state,opcode,signal_id)
+                 VALUES ($1,$2,$3,$4,NULL,NULL,'{}',$5,$6,'pending','WaitForSignal',$7)",
+            )
+            .bind(&run_id)
+            .bind(format!("wait-v{version}"))
+            .bind(&source.identity().function_id)
+            .bind(&source.identity().account_id)
+            .bind(now)
+            .bind(now + 60_000)
+            .bind(format!("backfill-v{version}"))
+            .execute(&backfill_pool)
+            .await
+            .unwrap();
+        }
+        PostgresPauseStore::new(backfill_pool.clone())
+            .migrate()
+            .await
+            .unwrap();
+        let workspace_id: String = sqlx::query_scalar(
+            "SELECT workspace_id FROM native_pauses WHERE run_id=$1 AND step_id='wait'",
+        )
+        .bind(&source.identity().run_id)
+        .fetch_one(&backfill_pool)
+        .await
+        .unwrap();
+        assert_eq!(workspace_id, source.identity().env_id);
+        let versioned_workspaces: Vec<String> = sqlx::query_scalar(
+            "SELECT workspace_id FROM native_pauses WHERE signal_id LIKE 'backfill-v%' ORDER BY signal_id",
+        )
+        .fetch_all(&backfill_pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            versioned_workspaces,
+            vec![source.identity().env_id.clone(); 3],
+            "all supported retained-source identity paths backfill the same tenant"
+        );
+        let versions: Vec<i64> = sqlx::query_scalar(
+            "SELECT version FROM inngest_rust_pause_migrations ORDER BY version",
+        )
+        .fetch_all(&backfill_pool)
+        .await
+        .unwrap();
+        assert_eq!(versions, [1, 2, 3]);
+
+        let unknown_pool = database(&unknown_owner_uri).await;
+        install_pause_v2_only(&unknown_pool).await;
+        let unknown_run_id = ulid::Ulid::new().to_string();
+        sqlx::query(
+            "INSERT INTO native_pauses
+             (run_id,step_id,function_id,account_id,event_name,expression,trigger_event,
+              created_at_ms,expires_at_ms,state,opcode,signal_id)
+             VALUES ($1,'orphan','00000000-0000-4000-8000-000000000099',
+               '00000000-0000-4000-8000-000000000098',NULL,NULL,'{}',1,60001,
+               'pending','WaitForSignal','unknown-owner')",
+        )
+        .bind(&unknown_run_id)
+        .execute(&unknown_pool)
+        .await
+        .unwrap();
+        let mismatched_run_id = ulid::Ulid::new().to_string();
+        let mismatched_source_run_id = ulid::Ulid::new().to_string();
+        let mismatched_source = serde_json::json!({
+            "v": 1,
+            "identity": {
+                "runId": mismatched_source_run_id,
+                "accountId": "00000000-0000-4000-8000-000000000098",
+                "functionId": "00000000-0000-4000-8000-000000000099",
+                "envId": "00000000-0000-4000-8000-000000000097"
+            }
+        });
+        sqlx::query(
+            "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+             VALUES ('00000000-0000-4000-8000-000000000098',
+               '00000000-0000-4000-8000-000000000097',$1,'schedule_run',$2)",
+        )
+        .bind(format!("schedule:{mismatched_run_id}"))
+        .bind(mismatched_source.to_string())
+        .execute(&unknown_pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_pauses
+             (run_id,step_id,function_id,account_id,event_name,expression,trigger_event,
+              created_at_ms,expires_at_ms,state,opcode,signal_id)
+             VALUES ($1,'mismatched','00000000-0000-4000-8000-000000000099',
+               '00000000-0000-4000-8000-000000000098',NULL,NULL,'{}',1,60001,
+               'pending','WaitForSignal','mismatched-source')",
+        )
+        .bind(&mismatched_run_id)
+        .execute(&unknown_pool)
+        .await
+        .unwrap();
+        for (signal_id, run_id, retained_source) in [
+            {
+                let run_id = ulid::Ulid::new().to_string();
+                let conflicting_identity = ulid::Ulid::new().to_string();
+                (
+                    "v4-conflicting-top-level",
+                    run_id.clone(),
+                    serde_json::json!({
+                        "v": 4,
+                        "identity": {
+                            "runId": conflicting_identity,
+                            "accountId": "00000000-0000-4000-8000-000000000098",
+                            "functionId": "00000000-0000-4000-8000-000000000099",
+                            "envId": "00000000-0000-4000-8000-000000000097"
+                        },
+                        "schedule": {
+                            "v": 1,
+                            "identity": {
+                                "runId": run_id,
+                                "accountId": "00000000-0000-4000-8000-000000000098",
+                                "functionId": "00000000-0000-4000-8000-000000000099",
+                                "envId": "00000000-0000-4000-8000-000000000097"
+                            }
+                        }
+                    }),
+                )
+            },
+            {
+                let run_id = ulid::Ulid::new().to_string();
+                let wrong_nested_run_id = ulid::Ulid::new().to_string();
+                (
+                    "v4-wrong-nested-run-id",
+                    run_id,
+                    serde_json::json!({
+                        "v": 4,
+                        "schedule": {
+                            "v": 1,
+                            "identity": {
+                                "runId": wrong_nested_run_id,
+                                "accountId": "00000000-0000-4000-8000-000000000098",
+                                "functionId": "00000000-0000-4000-8000-000000000099",
+                                "envId": "00000000-0000-4000-8000-000000000097"
+                            }
+                        }
+                    }),
+                )
+            },
+        ] {
+            sqlx::query(
+                "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+                 VALUES ('00000000-0000-4000-8000-000000000098',
+                   '00000000-0000-4000-8000-000000000097',$1,'schedule_run',$2)",
+            )
+            .bind(format!("schedule:{run_id}"))
+            .bind(retained_source.to_string())
+            .execute(&unknown_pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO native_pauses
+                 (run_id,step_id,function_id,account_id,event_name,expression,trigger_event,
+                  created_at_ms,expires_at_ms,state,opcode,signal_id)
+                 VALUES ($1,$2,'00000000-0000-4000-8000-000000000099',
+                   '00000000-0000-4000-8000-000000000098',NULL,NULL,'{}',1,60001,
+                   'pending','WaitForSignal',$3)",
+            )
+            .bind(&run_id)
+            .bind(format!("step-{signal_id}"))
+            .bind(signal_id)
+            .execute(&unknown_pool)
+            .await
+            .unwrap();
+        }
+        assert!(
+            PostgresPauseStore::new(unknown_pool.clone())
+                .migrate()
+                .await
+                .is_err(),
+            "workspace migration must reject a pause with no exact retained owner"
+        );
+        let workspace_column_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                            WHERE table_schema=current_schema() AND table_name='native_pauses'
+                              AND column_name='workspace_id')",
+        )
+        .fetch_one(&unknown_pool)
+        .await
+        .unwrap();
+        let unknown_versions: Vec<i64> = sqlx::query_scalar(
+            "SELECT version FROM inngest_rust_pause_migrations ORDER BY version",
+        )
+        .fetch_all(&unknown_pool)
+        .await
+        .unwrap();
+        assert!(
+            !workspace_column_exists,
+            "failed migration rolls back its DDL"
+        );
+        assert_eq!(unknown_versions, [1, 2]);
     }
 }

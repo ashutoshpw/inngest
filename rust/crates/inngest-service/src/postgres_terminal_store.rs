@@ -110,7 +110,7 @@ struct TerminalProjectionEvidenceV1 {
     cancel_pauses: Vec<CancelPauseEvidence>,
     trace_id: String,
     root_span_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     trace_output_span_id: Option<String>,
 }
 
@@ -506,13 +506,14 @@ async fn validate_schema(tx: &mut PgConnection) -> Result<(), String> {
               'finish_row_id','pause_run_id','pause_step_id','trace_run_id','trace_id','span_id'))
             OR (table_name='native_pauses' AND column_name IN
              ('run_id','step_id','function_id','account_id','event_name','expression','trigger_event',
-              'created_at_ms','expires_at_ms','state','resume_data','applied','opcode','cancel','signal_id'))
+              'created_at_ms','expires_at_ms','state','resume_data','applied','opcode','cancel','signal_id',
+              'workspace_id'))
             OR (table_name='function_finishes' AND column_name='rust_row_id'))")
         .fetch_one(&mut *tx).await
         .map_err(|e| format!("could not inspect PostgreSQL terminal columns: {e}"))?;
-    if columns != 48 {
+    if !matches!(columns, 48 | 49) {
         return Err(format!(
-            "PostgreSQL terminal schema has {columns} required columns, expected 48"
+            "PostgreSQL terminal schema has {columns} recognized columns, expected 48 or 49"
         ));
     }
     let columns: Vec<(String, String, String, Option<i32>, String, String)> = sqlx::query_as(
@@ -957,10 +958,20 @@ fn terminal_columns_match(
         "YES",
         "NO"
     );
+    let mut scoped_expected = expected.clone();
+    scoped_expected.push((
+        "native_pauses".to_owned(),
+        "workspace_id".to_owned(),
+        "character".to_owned(),
+        Some(36),
+        "NO".to_owned(),
+        "NO".to_owned(),
+    ));
     expected.sort();
+    scoped_expected.sort();
     let mut actual = actual.to_vec();
     actual.sort();
-    actual == expected
+    actual == expected || actual == scoped_expected
 }
 
 fn terminal_constraint_signature(
@@ -1313,6 +1324,7 @@ async fn load_parent(
         .map_err(|_| PostgresTerminalError::InvalidSource)?
         != facts.source_payload.as_bytes()
         || source.identity().run_id != Ulid::from_bytes(facts.run_id).to_string()
+        || source.internal_batch().is_some()
         || source.batch_id().is_some()
     {
         return Err(PostgresTerminalError::InvalidSource);
@@ -1481,7 +1493,7 @@ async fn consumed_cancel_rows(
          JOIN function_runs fr ON fr.run_id=n.run_id AND fr.function_id=n.function_id
          JOIN functions fn ON fn.id=fr.function_id
          WHERE p.run_id=$1 AND p.function_id=$3 AND p.account_id=$4
-           AND p.cancel=TRUE AND p.state='consumed'
+           AND p.cancel=TRUE AND p.state='consumed' AND p.workspace_id=$7::text
            AND n.event_internal_id=$5 AND fr.event_id=$5 AND fr.function_version=$6
            AND fr.workspace_id=$7 AND fn.app_id=$8
          ORDER BY p.step_id FOR UPDATE OF p,n,fr",
@@ -2886,6 +2898,30 @@ mod tests {
         );
     }
 
+    async fn install_terminal_v1_only(pool: &PgPool) {
+        crate::postgres_schedule_store::PostgresScheduleStore::new(pool.clone())
+            .migrate()
+            .await
+            .unwrap();
+        crate::postgres_history::migrate(pool).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE inngest_rust_terminal_migrations (
+                version BIGINT PRIMARY KEY,
+                checksum BYTEA NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(MIGRATION_V1_SQL).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO inngest_rust_terminal_migrations(version,checksum) VALUES (1,$1)")
+            .bind(Sha256::digest(MIGRATION_V1_SQL.as_bytes()).to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     async fn seed_cancellable_run(pool: &PgPool) -> (ScheduleSource, ScheduledRunRow) {
         let (mut event, reservation, mut run) = crate::event_run_store::tests::fixture();
         let mut public: ScheduleSourceV1 = serde_json::from_str(&run.source_payload).unwrap();
@@ -2981,11 +3017,12 @@ mod tests {
             .unwrap();
         if add_cancel_pause {
             sqlx::query("INSERT INTO native_pauses
-                (run_id,step_id,function_id,account_id,event_name,expression,trigger_event,
+                (run_id,step_id,function_id,account_id,workspace_id,event_name,expression,trigger_event,
                  created_at_ms,expires_at_ms,state,resume_data,opcode,cancel)
-                VALUES ($1,'cancel:0',$2,$3,'app/cancel',NULL,'{}',$4,$5,'consumed',$6,'WaitForEvent',TRUE)")
+                VALUES ($1,'cancel:0',$2,$3,$4,'app/cancel',NULL,'{}',$5,$6,'consumed',$7,'WaitForEvent',TRUE)")
                 .bind(&source.identity().run_id).bind(&source.identity().function_id)
-                .bind(&source.identity().account_id).bind(sampled).bind(sampled + 60_000)
+                .bind(&source.identity().account_id).bind(&source.identity().env_id)
+                .bind(sampled).bind(sampled + 60_000)
                 .bind(r#"{"id":"cancel-event","name":"app/cancel","data":{},"ts":1}"#)
                 .execute(pool).await.unwrap();
         }
@@ -3674,5 +3711,64 @@ mod tests {
                 "terminal migration must reject constraint or trigger drift"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_v1_cancel_receipt_replays_after_terminal_migration_upgrade() {
+        let Some(uri) = env::var("RUST_TERMINAL_V1_UPGRADE_TEST_URI").ok() else {
+            eprintln!(
+                "skipping PostgreSQL v1 receipt replay test; run rust/scripts/test-postgres-history.sh"
+            );
+            return;
+        };
+        let pool = database(&uri).await;
+        require_pg17(&pool).await;
+        install_terminal_v1_only(&pool).await;
+        crate::postgres_pause_store::PostgresPauseStore::new(pool.clone())
+            .migrate()
+            .await
+            .unwrap();
+
+        let store = PostgresTerminalStore::new(pool.clone());
+        let (source, run) = seed_cancellable_run(&pool).await;
+        let terminal =
+            settle_and_build_terminal(&pool, &source, &run, TerminalStatus::Cancelled, true).await;
+        let projected = store.project_cancelled(&terminal).await.unwrap();
+        assert!(!projected.replayed);
+
+        let stored_evidence: Vec<u8> = sqlx::query_scalar(
+            "SELECT match_evidence FROM native_finalizations WHERE receipt_id=$1",
+        )
+        .bind(projected.receipt_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let evidence: serde_json::Value = serde_json::from_slice(&stored_evidence).unwrap();
+        assert!(
+            evidence.get("trace_output_span_id").is_none(),
+            "v1 evidence omits the optional output span field"
+        );
+
+        let v1_versions: Vec<i64> = sqlx::query_scalar(
+            "SELECT version FROM inngest_rust_terminal_migrations ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(v1_versions, [1]);
+
+        store.migrate().await.unwrap();
+        let replay = store.project_cancelled(&terminal).await.unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.receipt_id, projected.receipt_id);
+        assert_eq!(replay.binding.as_bytes(), projected.binding.as_bytes());
+        let replayed_evidence: Vec<u8> = sqlx::query_scalar(
+            "SELECT match_evidence FROM native_finalizations WHERE receipt_id=$1",
+        )
+        .bind(projected.receipt_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(replayed_evidence, stored_evidence);
     }
 }
