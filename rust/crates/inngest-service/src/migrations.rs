@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 27] = [
+const NATIVE_MIGRATIONS: [Migration; 29] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -138,6 +138,14 @@ const NATIVE_MIGRATIONS: [Migration; 27] = [
     Migration {
         version: 27,
         source: include_str!("../native_migrations/000027_terminal_deferred_events.sql"),
+    },
+    Migration {
+        version: 28,
+        source: include_str!("../native_migrations/000028_internal_batch_provenance.sql"),
+    },
+    Migration {
+        version: 29,
+        source: include_str!("../native_migrations/000029_terminal_batch_dispositions.sql"),
     },
 ];
 
@@ -710,7 +718,7 @@ mod tests {
             native_before,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27,
+                24, 25, 26, 27, 28, 29,
             ]
         );
         assert_eq!(
@@ -1140,7 +1148,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27,
+                24, 25, 26, 27, 28, 29,
             ]
         );
         let existing: (String, String, String) = sqlx::query_as(
@@ -1176,7 +1184,41 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        migrate(&pool).await.unwrap();
+        sqlx::raw_sql(GOOSE_LEDGER).execute(&pool).await.unwrap();
+        for migration in &MIGRATIONS {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(goose_up(migration.source).unwrap()))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO goose_db_version (version_id, is_applied) VALUES (?, 1)")
+                .bind(migration.version)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(
+            "CREATE TABLE native_schema_version (
+                 version INTEGER PRIMARY KEY NOT NULL,
+                 applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for migration in NATIVE_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= 25)
+        {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(migration.source))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO native_schema_version (version) VALUES (?)")
+                .bind(migration.version)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         let rerun_id = "01J7Y9W6GQ0000000000000003";
         sqlx::query(
             "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload)
@@ -1189,25 +1231,6 @@ mod tests {
                 "rerun": {}
             })
             .to_string(),
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // Recreate the index/ledger boundary left by a v25 installation.
-        sqlx::query("DELETE FROM native_schema_version WHERE version >= 26")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP INDEX native_outbox_schedule_run_id_expr")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "CREATE INDEX native_outbox_schedule_run_id_expr
-             ON native_outbox ((CASE WHEN json_valid(payload)
-                                    THEN json_extract(payload, '$.identity.runId') END))
-             WHERE kind = 'schedule_run'",
         )
         .execute(&pool)
         .await
@@ -1227,7 +1250,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 27);
+        assert_eq!(version, 29);
         pool.close().await;
     }
 
@@ -1313,7 +1336,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 27);
+        assert_eq!(version, 29);
         for table in [
             "native_direct_event_deliveries",
             "native_direct_signal_receipts",
@@ -1620,7 +1643,7 @@ mod tests {
                 "native_operation_intents",
             ),
             (
-                "INSERT INTO native_schema_version (version) VALUES (27)",
+                "INSERT INTO native_schema_version (version) VALUES (30)",
                 "newer than this binary",
             ),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
@@ -1852,7 +1875,7 @@ mod tests {
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27,
+                24, 25, 26, 27, 28, 29,
             ]
         );
         assert_eq!(
@@ -2150,7 +2173,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27,
+                24, 25, 26, 27, 28, 29,
             ]
         );
         let owner: (String, i64, String) = sqlx::query_as(

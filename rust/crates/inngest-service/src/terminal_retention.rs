@@ -40,6 +40,19 @@ pub(crate) async fn validate_storage(tx: &mut Transaction<'_, Sqlite>) -> Result
                 AND o.dedupe_key IS json_extract(m.item,'$.disposition.outbox.dedupe_key')
                 AND o.kind IS json_extract(m.item,'$.disposition.outbox.kind')
                 AND o.payload IS json_extract(m.item,'$.disposition.source_payload'))
+          UNION ALL SELECT 1 FROM native_terminal_matches m
+            JOIN native_terminal_anchors a ON a.run_id=m.run_id
+            WHERE a.legacy_unknown=0 AND a.sealed=1
+              AND json_extract(m.item,'$.disposition.kind') IN ('batch_scheduled','batch_started_and_held')
+              AND json_type(m.item,'$.disposition.scheduled')='object'
+              AND NOT EXISTS(SELECT 1 FROM native_outbox o
+                WHERE o.id=json_extract(m.item,'$.disposition.scheduled.outbox.id')
+                  AND o.account_id IS json_extract(m.item,'$.disposition.scheduled.outbox.account_id')
+                  AND o.workspace_id IS json_extract(m.item,'$.disposition.scheduled.outbox.workspace_id')
+                  AND o.dedupe_key IS json_extract(m.item,'$.disposition.scheduled.outbox.dedupe_key')
+                  AND o.kind IS json_extract(m.item,'$.disposition.scheduled.outbox.kind')
+                  AND o.payload IS json_extract(m.item,'$.disposition.scheduled.source_payload')
+                  AND o.payload IS json_extract(m.item,'$.disposition.scheduled.outbox.payload'))
           UNION ALL SELECT 1 FROM native_terminal_snapshots s
             JOIN native_terminal_anchors a ON a.run_id=s.run_id
             WHERE a.legacy_unknown=0 AND a.sealed=1 AND s.kind='run' AND NOT EXISTS(
@@ -144,8 +157,21 @@ pub(crate) async fn validate_receipt_storage(
               SELECT 1 FROM native_terminal_matches m
               WHERE m.run_id = d.receipt_run_id AND m.role = d.role
                 AND json_extract(m.item, '$.disposition.kind') = 'skipped')
+          UNION ALL SELECT 'batch_outbox' FROM native_terminal_matches m
+            WHERE m.run_id = ?
+              AND json_extract(m.item,'$.disposition.kind') IN ('batch_scheduled','batch_started_and_held')
+              AND json_type(m.item,'$.disposition.scheduled')='object'
+              AND NOT EXISTS(SELECT 1 FROM native_outbox o
+                WHERE o.id=json_extract(m.item,'$.disposition.scheduled.outbox.id')
+                  AND o.account_id IS json_extract(m.item,'$.disposition.scheduled.outbox.account_id')
+                  AND o.workspace_id IS json_extract(m.item,'$.disposition.scheduled.outbox.workspace_id')
+                  AND o.dedupe_key IS json_extract(m.item,'$.disposition.scheduled.outbox.dedupe_key')
+                  AND o.kind IS json_extract(m.item,'$.disposition.scheduled.outbox.kind')
+                  AND o.payload IS json_extract(m.item,'$.disposition.scheduled.source_payload')
+                  AND o.payload IS json_extract(m.item,'$.disposition.scheduled.outbox.payload'))
         ) LIMIT 1",
     )
+    .bind(run_id.as_slice())
     .bind(run_id.as_slice())
     .bind(run_id.as_slice())
     .bind(run_id.as_slice())
@@ -226,6 +252,186 @@ mod tests {
         drop(c);
         (dir, pool)
     }
+
+    async fn batch_seal_db() -> (TempDir, SqlitePool) {
+        let (dir, pool) = db(true, false, false).await;
+        let mut c = pool.acquire().await.unwrap();
+        for source in [
+            include_str!("../native_migrations/000016_batches.sql"),
+            include_str!("../native_migrations/000027_terminal_deferred_events.sql"),
+            include_str!("../native_migrations/000028_internal_batch_provenance.sql"),
+            include_str!("../native_migrations/000029_terminal_batch_dispositions.sql"),
+        ] {
+            exec(&mut c, source).await;
+        }
+        drop(c);
+        (dir, pool)
+    }
+
+    async fn held_batch_evidence(c: &mut SqliteConnection, held_kind: &str) -> (Value, String) {
+        let batch_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
+        let parent_run_id = crate::intake::ulid_string(&[1_u8; 16]);
+        let source = json!({"identity":{"runId": parent_run_id}}).to_string();
+        let mut evidence =
+            fixture_with_generated(c, true, false, "Completed", "raw text <>&", &source).await;
+        exec(c,&format!("INSERT INTO events(rowid,internal_id,received_at,event_id,event_name,event_data,event_user,event_ts) VALUES(2,{GENERATED},'received raw time','generated','inngest/function.finished',' {{\"x\": 1e0}} ','null','event raw time');
+          INSERT INTO native_terminal_links VALUES({RUN},'event','generated:0',2,{GENERATED});")).await;
+        sqlx::query(
+            "INSERT INTO native_batches(batch_id,function_id,batch_key,fire_at_ms,event_bytes)
+             VALUES(?, 'child', 'default', 200, 1)",
+        )
+        .bind(&batch_id)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+        let provenance = json!({
+            "v": 1,
+            "parent_run_id": parent_run_id,
+            "parent_outbox_id": 1,
+            "parent_source_sha256": "5".repeat(64),
+            "parent_schedule_sha256": "0".repeat(64),
+            "terminal_sha256": "1".repeat(64),
+            "status": "Completed",
+            "generated_index": 0,
+            "event_rowid": 2,
+            "external_event_id": "generated",
+            "internal_event_id": "pinned",
+        });
+        let source_provenance = json!({"event_json":"{}", "provenance": provenance});
+        sqlx::query(
+            "INSERT INTO native_batch_items(batch_id,seq,event_id,event_internal_id,event,source_provenance)
+             VALUES(?,0,'generated',x'04040404040404040404040404040404','{}',?)",
+        )
+        .bind(&batch_id)
+        .bind(source_provenance.to_string())
+        .execute(&mut *c)
+        .await
+        .unwrap();
+        let disposition = if held_kind == "batch_held" {
+            json!({"kind":"batch_held", "batch_id":batch_id})
+        } else {
+            json!({"kind":"batch_started_and_held", "held_batch_id":batch_id, "scheduled":null})
+        };
+        evidence["matches"] = json!([{
+            "generated_index":0,
+            "function_id":"child",
+            "app_id":"app",
+            "function_version":7,
+            "configuration_sha256":"2".repeat(64),
+            "matching_trigger_indices":[0],
+            "disposition":disposition
+        }]);
+        (evidence, batch_id)
+    }
+
+    async fn started_and_held_schedule_evidence(
+        c: &mut SqliteConnection,
+        source_version: u32,
+        scheduled_batch_id: &str,
+        conflicting_top_level_function_id: bool,
+    ) -> Value {
+        let (mut evidence, _held_batch_id) = held_batch_evidence(c, "batch_started_and_held").await;
+        let child_run_id = ulid::Ulid::from_bytes([3_u8; 16]).to_string();
+        let event_internal_id = ulid::Ulid::from_bytes([4_u8; 16]).to_string();
+        let batch_bytes = ulid::Ulid::from_string(scheduled_batch_id)
+            .unwrap()
+            .to_bytes();
+        let batch_hex = batch_bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let schedule = json!({
+            "identity": {
+                "runId": child_run_id,
+                "functionId": "child",
+                "accountId": "a",
+                "envId": "w",
+                "appId": "app"
+            },
+            "internal_event_id": event_internal_id,
+            "function": {"version": 7},
+            "event": {"id": "generated", "name": "test/batch", "data": {}, "ts": 2_000_000_000_000i64, "user": {}},
+            "received_at_ms": 2_000_000_000_000i64,
+            "scheduled_at_ms": 2_000_000_000_000i64,
+            "batch": {"id": scheduled_batch_id, "events": []}
+        });
+        let child_source = match source_version {
+            1 => {
+                let mut source = schedule.as_object().unwrap().clone();
+                source.insert("v".into(), json!(1));
+                serde_json::Value::Object(source).to_string()
+            }
+            4 => {
+                let mut source = json!({"v": 4, "schedule": schedule, "members": [{}]});
+                if conflicting_top_level_function_id {
+                    source["identity"] = json!({"functionId": "child"});
+                    source["schedule"]["identity"]["functionId"] = json!("forged");
+                }
+                source.to_string()
+            }
+            other => panic!("unsupported scheduled batch source version {other}"),
+        };
+        exec(
+            c,
+            &format!(
+                "INSERT INTO function_runs(rowid,run_id,run_started_at,function_id,function_version,trigger_type,event_id,batch_id,workspace_id)
+                 VALUES(2,{CHILD},'child raw time','child',7,'event',{GENERATED},x'{}','w');
+                 INSERT INTO native_run_status(rowid,run_id,function_id,event_internal_id,status)
+                 VALUES(2,{CHILD},'child',{GENERATED},'queued');",
+                batch_hex
+            ),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO native_outbox(id,account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256)
+             VALUES(2,'a','w',?,'schedule_run',?,'witness',?)",
+        )
+        .bind(format!("schedule:{child_run_id}"))
+        .bind(&child_source)
+        .bind("3".repeat(64))
+        .execute(&mut *c)
+        .await
+        .unwrap();
+        exec(
+            c,
+            &format!(
+                "INSERT INTO native_terminal_links VALUES
+                 ({RUN},'source','child:0:child',2,NULL),
+                 ({RUN},'status','child:0:child',NULL,{CHILD}),
+                 ({RUN},'run','child:0:child',2,{CHILD});"
+            ),
+        )
+        .await;
+        evidence["matches"][0]["disposition"]["scheduled"] = json!({
+            "batch_id": scheduled_batch_id,
+            "run_association": {
+                "rowid": 2,
+                "run_id": vec![3; 16],
+                "run_started_at": "child raw time",
+                "function_id": "child",
+                "function_version": 7,
+                "trigger_type": "event",
+                "event_id": vec![4; 16],
+                "batch_id": batch_bytes,
+                "original_run_id": null,
+                "cron": null,
+                "workspace_id": "w",
+                "original_row_json": "[]"
+            },
+            "internal_event_id": vec![4; 16],
+            "outbox": {
+                "id": 2,
+                "account_id": "a",
+                "workspace_id": "w",
+                "dedupe_key": format!("schedule:{child_run_id}"),
+                "kind": "schedule_run",
+                "payload": child_source
+            },
+            "source_payload": child_source,
+            "source_sha256": "3".repeat(64)
+        });
+        evidence
+    }
     fn run_snapshot(child: bool) -> Value {
         let run = vec![if child { 3 } else { 1 }; 16];
         let event = vec![if child { 4 } else { 2 }; 16];
@@ -281,16 +487,40 @@ mod tests {
         status: &str,
         output: &str,
     ) -> Value {
+        fixture_with_source(c, child, status, output, "source").await
+    }
+    async fn fixture_with_source(
+        c: &mut SqliteConnection,
+        child: bool,
+        status: &str,
+        output: &str,
+        parent_source: &str,
+    ) -> Value {
+        fixture_with_generated(c, child, child, status, output, parent_source).await
+    }
+    async fn fixture_with_generated(
+        c: &mut SqliteConnection,
+        generated_event: bool,
+        child: bool,
+        status: &str,
+        output: &str,
+        parent_source: &str,
+    ) -> Value {
         exec(c,&format!("INSERT INTO events(rowid,internal_id,received_at,event_id,event_name,event_data,event_user,event_ts) VALUES(1,{EVENT},'received raw time','external','input',' {{\"x\": 1e0}} ','null','event raw time');
         INSERT INTO function_runs(rowid,run_id,run_started_at,function_id,function_version,event_id,workspace_id) VALUES(1,{RUN},'run raw time','parent',7,{EVENT},'w');
-        INSERT INTO native_run_status(rowid,run_id,function_id,event_internal_id,status) VALUES(1,{RUN},'parent',{EVENT},'queued');
-        INSERT INTO native_outbox(id,account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256) VALUES(1,'a','w','parent','schedule_run','source','witness','{}');", "0".repeat(64))).await;
+        INSERT INTO native_run_status(rowid,run_id,function_id,event_internal_id,status) VALUES(1,{RUN},'parent',{EVENT},'queued');")).await;
+        sqlx::query("INSERT INTO native_outbox(id,account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256) VALUES(1,'a','w','parent','schedule_run',?,'witness',?)")
+            .bind(parent_source)
+            .bind("0".repeat(64))
+            .execute(&mut *c)
+            .await
+            .unwrap();
         let mut generated = vec![];
         let mut matches = vec![];
-        if child {
+        if generated_event {
             generated.push(json!({"generated_index":0,"external_id":"generated","internal_id":"pinned","publication_json":"{}","delivery_event_json":"{}","sql_data_json":" {\"x\": 1e0} ","sql_user_json":"null"}));
         }
-        let payload = json!({"v":1,"metadata_identifier":"{}","completed_step_count":0,"finished_at_ms":1893456000000i64,"output":{"representation":"Text","value":"raw text <>&"},"error_json":null,"source":{"authority":{"kind":"schedule","outbox_id":1},"run_id":vec![1;16],"source_payload":"source","source_sha256":"5".repeat(64),"schedule_sha256":"0".repeat(64)},"status":status,"finish_output":output,"finished_at":"2030-01-01T00:00:00.000Z","generated_events":generated});
+        let payload = json!({"v":1,"metadata_identifier":"{}","completed_step_count":0,"finished_at_ms":1893456000000i64,"output":{"representation":"Text","value":"raw text <>&"},"error_json":null,"source":{"authority":{"kind":"schedule","outbox_id":1},"run_id":vec![1;16],"source_payload":parent_source,"source_sha256":"5".repeat(64),"schedule_sha256":"0".repeat(64)},"status":status,"finish_output":output,"finished_at":"2030-01-01T00:00:00.000Z","generated_events":generated});
         sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
             .bind(vec![1u8; 16])
             .bind(payload.to_string())
@@ -315,7 +545,7 @@ mod tests {
             INSERT INTO native_terminal_links VALUES({RUN},'event','generated:0',2,{GENERATED}),({RUN},'source','child:0:child',2,NULL),({RUN},'status','child:0:child',NULL,{CHILD}),({RUN},'run','child:0:child',2,{CHILD});")).await;
             matches.push(json!({"generated_index":0,"function_id":"child","app_id":"app","function_version":7,"configuration_sha256":"2".repeat(64),"matching_trigger_indices":[0],"disposition":{"kind":"scheduled","reservation":{"account_id":"a","workspace_id":"w","function_id":"child","event_id":"generated","run_id":vec![3;16],"created_at_ms":100,"expires_at_ms":200},"run_association":run_snapshot(true),"internal_event_id":vec![4;16],"outbox":{"id":2,"account_id":"a","workspace_id":"w","dedupe_key":"child","kind":"schedule_run","payload":"child source"},"source_payload":"child source","source_sha256":"3".repeat(64)}}));
         }
-        json!({"v":1,"terminal_sha256":"1".repeat(64),"parent_run":run_snapshot(false),"parent_event":event_snapshot(false),"finish":{"rowid":1,"run_id":vec![1;16],"status":status,"completed_step_count":0,"created_at":"2030-01-01T00:00:00.000Z","output":output},"generated_events":if child {vec![event_snapshot(true)]} else {vec![]},"matches":matches})
+        json!({"v":1,"terminal_sha256":"1".repeat(64),"parent_run":run_snapshot(false),"parent_event":event_snapshot(false),"finish":{"rowid":1,"run_id":vec![1;16],"status":status,"completed_step_count":0,"created_at":"2030-01-01T00:00:00.000Z","output":output},"generated_events":if generated_event {vec![event_snapshot(true)]} else {vec![]},"matches":matches})
     }
     async fn seal(
         c: &mut SqliteConnection,
@@ -709,6 +939,117 @@ mod tests {
             drop(c);
             pool.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn batch_held_terminal_seal_binds_open_batch_member_provenance() {
+        for held_kind in ["batch_held", "batch_started_and_held"] {
+            let (_dir, pool) = batch_seal_db().await;
+            let mut c = pool.acquire().await.unwrap();
+            let (evidence, batch_id) = held_batch_evidence(&mut c, held_kind).await;
+            seal(&mut c, &evidence).await.unwrap();
+            let mut tx = c.begin().await.unwrap();
+            super::validate_receipt_storage(&mut tx, &[1_u8; 16])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let (_dir, pool) = batch_seal_db().await;
+            let mut c = pool.acquire().await.unwrap();
+            let (mut evidence, _) = held_batch_evidence(&mut c, held_kind).await;
+            if held_kind == "batch_held" {
+                evidence["matches"][0]["disposition"]["batch_id"] =
+                    json!("01ARZ3NDEKTSV4RRFFQ69G5FAX");
+            } else {
+                evidence["matches"][0]["disposition"]["held_batch_id"] =
+                    json!("01ARZ3NDEKTSV4RRFFQ69G5FAX");
+            }
+            let error = seal(&mut c, &evidence).await.unwrap_err();
+            assert!(error.to_string().contains("retention seal"), "{error}");
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT sealed FROM native_terminal_anchors WHERE run_id=?"
+                )
+                .bind([1_u8; 16].as_slice())
+                .fetch_one(&mut *c)
+                .await
+                .unwrap(),
+                0,
+                "the failed {held_kind} seal must not mark the anchor sealed (batch {batch_id})"
+            );
+
+            let (_dir, pool) = batch_seal_db().await;
+            let mut c = pool.acquire().await.unwrap();
+            let (evidence, _) = held_batch_evidence(&mut c, held_kind).await;
+            sqlx::query("UPDATE native_batch_items SET source_provenance=json_set(source_provenance,'$.provenance.terminal_sha256',?)")
+                .bind("2".repeat(64))
+                .execute(&mut *c)
+                .await
+                .unwrap();
+            let error = seal(&mut c, &evidence).await.unwrap_err();
+            assert!(error.to_string().contains("retention seal"), "{error}");
+        }
+
+        let (_dir, pool) = batch_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        let held_batch_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let evidence = started_and_held_schedule_evidence(&mut c, 4, held_batch_id, false).await;
+        let error = seal(&mut c, &evidence).await.unwrap_err();
+        assert!(error.to_string().contains("retention seal"), "{error}");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT sealed FROM native_terminal_anchors WHERE run_id=?"
+            )
+            .bind([1_u8; 16].as_slice())
+            .fetch_one(&mut *c)
+            .await
+            .unwrap(),
+            0,
+            "a scheduled receipt may not alias the batch holding its incoming member"
+        );
+
+        let (_dir, pool) = batch_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        let evidence =
+            started_and_held_schedule_evidence(&mut c, 4, "01ARZ3NDEKTSV4RRFFQ69G5FAW", true).await;
+        let error = seal(&mut c, &evidence).await.unwrap_err();
+        assert!(error.to_string().contains("retention seal"), "{error}");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT sealed FROM native_terminal_anchors WHERE run_id=?"
+            )
+            .bind([1_u8; 16].as_slice())
+            .fetch_one(&mut *c)
+            .await
+            .unwrap(),
+            0,
+            "a v4 receipt must bind its nested function identity rather than a conflicting top-level field"
+        );
+
+        let (_dir, pool) = batch_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        let evidence =
+            started_and_held_schedule_evidence(&mut c, 1, "01ARZ3NDEKTSV4RRFFQ69G5FAW", false)
+                .await;
+        seal(&mut c, &evidence).await.unwrap();
+        let mut tx = c.begin().await.unwrap();
+        super::validate_receipt_storage(&mut tx, &[1_u8; 16])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v29_preserves_single_event_scheduled_terminal_seals() {
+        let (_dir, pool) = batch_seal_db().await;
+        let mut c = pool.acquire().await.unwrap();
+        let evidence = fixture(&mut c, true).await;
+        seal(&mut c, &evidence).await.unwrap();
+        let mut tx = c.begin().await.unwrap();
+        super::validate_receipt_storage(&mut tx, &[1_u8; 16])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]
