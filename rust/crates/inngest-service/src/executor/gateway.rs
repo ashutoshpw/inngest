@@ -143,7 +143,7 @@ impl GatewayClient for ReqwestGatewayClient {
         for (name, value) in &request.headers {
             let name = header::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| GatewayTransportError::InvalidRequest)?;
-            let value = header::HeaderValue::from_str(&value)
+            let value = header::HeaderValue::from_str(value)
                 .map_err(|_| GatewayTransportError::InvalidRequest)?;
             headers.append(name, value);
         }
