@@ -212,8 +212,9 @@ mod tests {
     }
 
     fn server_config(address: SocketAddr, extra: &str, dir: &std::path::Path) -> String {
+        // Avoid Valkey's default 5s delay before starting diskless replica sync.
         format!(
-            "bind 127.0.0.1\nport {}\nprotected-mode no\nsave \"\"\nappendonly no\ndir {}\nlogfile {}\n{}",
+            "bind 127.0.0.1\nport {}\nprotected-mode no\nsave \"\"\nappendonly no\nrepl-diskless-sync-delay 0\ndir {}\nlogfile {}\n{}",
             address.port(),
             dir.display(),
             dir.join("valkey.log").display(),
@@ -249,35 +250,36 @@ mod tests {
         }
     }
 
-    async fn wait_for_master(
+    async fn wait_for_primary(
         target: &RedisConnectionTarget,
         timeout: Duration,
     ) -> redis::aio::MultiplexedConnection {
         let deadline = Instant::now() + timeout;
-        let mut last_error: String;
+        let mut last_error = "readiness deadline elapsed".to_owned();
         loop {
-            match target
-                .connect(Duration::from_millis(500), Duration::from_millis(500))
-                .await
-            {
-                Ok(mut connection) => {
-                    match RedisConnectionTarget::verify_standalone_primary(
-                        &mut connection,
-                        Duration::from_millis(500),
-                    )
-                    .await
-                    {
-                        Ok(()) => return connection,
-                        Err(error) => last_error = error.to_string(),
-                    }
-                }
-                Err(error) => last_error = error.to_string(),
-            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
-                Instant::now() < deadline,
-                "Sentinel did not resolve a writable primary: {last_error}"
+                !remaining.is_zero(),
+                "Redis did not resolve a writable primary: {last_error}"
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let attempt_timeout = remaining.min(Duration::from_millis(500));
+            let attempt = tokio::time::timeout(attempt_timeout, async {
+                let mut connection = target.connect(attempt_timeout, attempt_timeout).await?;
+                RedisConnectionTarget::verify_standalone_primary(&mut connection, attempt_timeout)
+                    .await?;
+                Ok::<_, RedisError>(connection)
+            })
+            .await;
+            match attempt {
+                Ok(Ok(connection)) => return connection,
+                Ok(Err(error)) => last_error = error.to_string(),
+                Err(_) => last_error = "primary readiness attempt timed out".to_owned(),
+            }
+            let delay =
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now()));
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
         }
     }
 
@@ -332,20 +334,17 @@ mod tests {
             ),
             false,
         );
-        let _sentinel = Server::start(
-            sentinel_config(sentinel_address, primary_address, sentinel_dir.path()),
-            true,
-        );
-        let target = sentinel_target(sentinel_address);
-
-        let mut primary = wait_for_master(&target, Duration::from_secs(12)).await;
-        let initial_master = sentinel_master_address(sentinel_address).await.unwrap();
-        assert_eq!(initial_master[0], "127.0.0.1");
-        assert_eq!(initial_master[1], primary_address.port().to_string());
+        // Register and verify the replica before Sentinel begins discovery.
+        let readiness_budget = Duration::from_secs(12);
+        let direct_readiness_started = Instant::now();
+        let direct_primary_target =
+            RedisConnectionTarget::Standalone(sentinel_seed(primary_address));
+        let mut direct_primary = wait_for_primary(&direct_primary_target, readiness_budget).await;
+        let direct_readiness_elapsed = direct_readiness_started.elapsed();
         redis::cmd("SET")
             .arg("sentinel-test-key")
             .arg("replicated-value")
-            .query_async::<()>(&mut primary)
+            .query_async::<()>(&mut direct_primary)
             .await
             .unwrap();
         let wait_data_deadline = Instant::now() + Duration::from_secs(5);
@@ -353,7 +352,7 @@ mod tests {
             let replicas: i64 = redis::cmd("WAIT")
                 .arg(1)
                 .arg(250)
-                .query_async(&mut primary)
+                .query_async(&mut direct_primary)
                 .await
                 .unwrap();
             if replicas >= 1 {
@@ -365,6 +364,24 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+
+        let _sentinel = Server::start(
+            sentinel_config(sentinel_address, primary_address, sentinel_dir.path()),
+            true,
+        );
+        let target = sentinel_target(sentinel_address);
+
+        let sentinel_readiness_budget = readiness_budget.saturating_sub(direct_readiness_elapsed);
+        let mut primary = wait_for_primary(&target, sentinel_readiness_budget).await;
+        let initial_master = sentinel_master_address(sentinel_address).await.unwrap();
+        assert_eq!(initial_master[0], "127.0.0.1");
+        assert_eq!(initial_master[1], primary_address.port().to_string());
+        let value: String = redis::cmd("GET")
+            .arg("sentinel-test-key")
+            .query_async(&mut primary)
+            .await
+            .unwrap();
+        assert_eq!(value, "replicated-value");
 
         let sentinel_replica_deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -475,7 +492,7 @@ mod tests {
             .await
             .is_err()
         );
-        let mut re_resolved = wait_for_master(&target, Duration::from_secs(8)).await;
+        let mut re_resolved = wait_for_primary(&target, Duration::from_secs(8)).await;
         let value: String = redis::cmd("GET")
             .arg("sentinel-test-key")
             .query_async(&mut re_resolved)
