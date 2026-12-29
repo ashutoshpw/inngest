@@ -1306,6 +1306,10 @@ impl PreparedScheduleV1 {
 }
 
 impl VersionedPreparedScheduleV1 {
+    /// Full run identity from the exact versioned source bound into this witness.
+    pub fn identity(&self) -> &RunIdentity {
+        self.witness.source.identity()
+    }
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -1811,8 +1815,50 @@ impl ScheduleClient {
         envelope: &ClaimEnvelope,
         policy: &mut impl BlockingPolicy,
     ) -> ScheduleOutcome {
-        let run = &w.witness.keys[0];
-        let queue = &w.witness.queue_keys[0];
+        self.apply_witness(
+            &w.bytes,
+            &w.digest,
+            &w.witness.keys,
+            &w.witness.queue_keys,
+            envelope,
+            policy,
+        )
+        .await
+    }
+
+    /// Inactive apply seam for a witness validated with the version-aware
+    /// source codec. The service deliberately does not call this until its own
+    /// source/provenance admission path is ready for these source versions.
+    /// The exact stored witness bytes, digest, and key lists go to the same Lua
+    /// operation as the legacy entry point.
+    pub async fn apply_versioned(
+        &mut self,
+        w: &VersionedPreparedScheduleV1,
+        envelope: &ClaimEnvelope,
+        policy: &mut impl BlockingPolicy,
+    ) -> ScheduleOutcome {
+        self.apply_witness(
+            &w.bytes,
+            &w.digest,
+            &w.witness.keys,
+            &w.witness.queue_keys,
+            envelope,
+            policy,
+        )
+        .await
+    }
+
+    async fn apply_witness(
+        &mut self,
+        bytes: &[u8],
+        digest: &str,
+        keys: &[String],
+        queue_keys: &[String],
+        envelope: &ClaimEnvelope,
+        policy: &mut impl BlockingPolicy,
+    ) -> ScheduleOutcome {
+        let run = &keys[0];
+        let queue = &queue_keys[0];
         if !matches!(policy.is_blocked(run, queue).await, Ok(false)) {
             return ScheduleOutcome::Blocked;
         }
@@ -1824,13 +1870,12 @@ impl ScheduleClient {
             return ScheduleOutcome::NotSent;
         }
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(SCHEDULE_LUA)
-            .arg(w.witness.keys.len() + w.witness.queue_keys.len());
-        for k in w.witness.keys.iter().chain(&w.witness.queue_keys) {
+        cmd.arg(SCHEDULE_LUA).arg(keys.len() + queue_keys.len());
+        for k in keys.iter().chain(queue_keys) {
             cmd.arg(k);
         }
-        cmd.arg(&w.bytes)
-            .arg(&w.digest)
+        cmd.arg(bytes)
+            .arg(digest)
             .arg(&envelope.token)
             .arg(envelope.deadline_ms);
         // Move the sole connection into the send scope. Cancellation drops it
@@ -2247,5 +2292,62 @@ mod batch_event_id_tests {
             events: Vec::new(),
         });
         assert_eq!(batch.to_bytes(), Err(ScheduleError::InvalidSource));
+    }
+}
+
+#[cfg(test)]
+mod versioned_schedule_witness_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_generated_public_v1_has_identical_legacy_and_versioned_witnesses() {
+        let source_bytes = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "identity": {
+                "runId": "01HF7YAT000000000000000001",
+                "functionId": "00000000-0000-0000-0000-000000000001",
+                "accountId": "00000000-0000-4000-a000-000000000000",
+                "envId": "00000000-0000-4000-b000-000000000000",
+                "appId": "00000000-0000-4000-c000-000000000000"
+            },
+            "internal_event_id": "01HF7YAT000000000000000002",
+            "function": {
+                "version": 1,
+                "name": "fixed generated witness",
+                "slug": "fixed-generated-witness",
+                "step_id": "step",
+                "step_name": "step",
+                "step_uri": "http://127.0.0.1:9999/step",
+                "retries": 3
+            },
+            "event": {
+                "id": "external-fixed",
+                "name": "test/fixed-generated",
+                "data": {"value": 1},
+                "ts": 1700000000000_i64,
+                "user": {}
+            },
+            "received_at_ms": 1700000000000_i64,
+            "scheduled_at_ms": 1700000000000_i64
+        }))
+        .unwrap();
+        let public = ScheduleSourceV1::from_bytes(&source_bytes).unwrap();
+        let source_bytes = public.to_bytes().unwrap();
+        let legacy = ScheduleSource::from_bytes(&source_bytes).unwrap();
+        let versioned = VersionedScheduleSource::from_bytes(&source_bytes).unwrap();
+        let generated = Generated {
+            group: "00000000-0000-4000-d000-000000000001".into(),
+            run_span: "1000000000000001".into(),
+            discovery_span: "1000000000000002".into(),
+            trace: "10000000000000000000000000000001".into(),
+            prepared_at_ms: 1_700_000_000_100,
+        };
+
+        let legacy = build(&legacy, generated.clone(), true).unwrap();
+        let versioned = build(&versioned, generated, true).unwrap();
+
+        assert_eq!(legacy.as_bytes(), versioned.as_bytes());
+        assert_eq!(legacy.digest(), versioned.digest());
+        assert_eq!(legacy.digest(), sha(legacy.as_bytes()));
     }
 }

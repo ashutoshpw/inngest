@@ -1398,3 +1398,12 @@ members and nested provenance. Added a max-size append case where a malformed
 existing member fails decode after the incoming row is inserted, then verifies
 rollback restores the original batch byte count and item rows. Production
 batch behavior is unchanged.
+
+## 2026-12-29: inactive version-aware schedule apply seam
+
+Added a versioned prepared-witness identity accessor and an apply entry point
+that sends the exact witness bytes, digest, and key lists through the existing
+schedule Lua operation. Tests cover legacy/versioned public witness identity,
+versioned source loading, and idempotent Valkey apply. The service has no active
+routing to this seam. The V4 schedule Lua `PREFLIGHT` behavior remains; this
+change does not make V4 apply active.

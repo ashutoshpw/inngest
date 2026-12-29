@@ -45,6 +45,14 @@ impl ScheduleClient {
     ) -> ScheduleOutcome {
         self.runtime.block_on(self.inner.apply(w, e, p))
     }
+    fn apply_versioned(
+        &mut self,
+        w: &VersionedPreparedScheduleV1,
+        e: &ClaimEnvelope,
+        p: &mut impl BlockingPolicy,
+    ) -> ScheduleOutcome {
+        self.runtime.block_on(self.inner.apply_versioned(w, e, p))
+    }
 }
 
 struct Store {
@@ -150,6 +158,12 @@ fn source() -> ScheduleSourceV1 {
 }
 fn witness() -> PreparedScheduleV1 {
     prepare(&source(), 1_700_000_000_100).unwrap()
+}
+
+fn versioned_single_source() -> (Vec<u8>, VersionedScheduleSource) {
+    let bytes = include_bytes!("fixtures/terminal-v1/internal-source-v2.json").to_vec();
+    let source = VersionedScheduleSource::from_bytes(&bytes).unwrap();
+    (bytes, source)
 }
 
 fn redis_cluster_slot(key: &str) -> u16 {
@@ -388,6 +402,62 @@ fn go_literal_state_and_queue_bytes_are_the_persisted_witness() {
         fs::write(PathBuf::from(&dir).join("witness.json"), w.as_bytes()).unwrap();
         fs::write(PathBuf::from(dir).join("readback.json"),serde_json::to_vec_pretty(&json!({"witness_sha256":w.digest(),"source_sha256":w.source_digest(),"metadata":meta,"events":events,"item":item,"oracle_metadata":oracle_meta})).unwrap()).unwrap();
     }
+}
+
+#[test]
+fn versioned_schedule_apply_retries_public_and_v2_witnesses_on_valkey() {
+    let store = Store::new();
+    let mut c = store.connection();
+    let mut client = store.client();
+    let mut policy = store.policy();
+
+    let public_bytes = source().to_bytes().unwrap();
+    let public_source = VersionedScheduleSource::from_bytes(&public_bytes).unwrap();
+    let public = prepare_source_versioned(&public_source, 1_700_000_000_100).unwrap();
+    let public_claim = envelope(&mut client);
+    assert_eq!(
+        client.apply_versioned(&public, &public_claim, &mut policy),
+        ScheduleOutcome::Applied
+    );
+    assert_eq!(
+        client.apply_versioned(&public, &public_claim, &mut policy),
+        ScheduleOutcome::Already {
+            phase: "scheduled".into()
+        }
+    );
+
+    let (source_bytes, source) = versioned_single_source();
+    let prepared = prepare_source_versioned(&source, 1_700_000_002_000).unwrap();
+    let loaded =
+        PreparedScheduleV1::from_bytes_versioned(prepared.as_bytes(), prepared.digest()).unwrap();
+    let source_value: Value = serde_json::from_slice(&source_bytes).unwrap();
+    let witness_value: Value = serde_json::from_slice(loaded.as_bytes()).unwrap();
+
+    assert_eq!(loaded.as_bytes(), prepared.as_bytes());
+    assert_eq!(loaded.digest(), prepared.digest());
+    assert_eq!(loaded.source_digest(), source.source_digest().unwrap());
+    assert_eq!(
+        serde_json::to_value(loaded.identity()).unwrap(),
+        serde_json::to_value(source.identity()).unwrap()
+    );
+    assert_eq!(witness_value["source"], source_value);
+    assert_eq!(witness_value["source_sha256"], loaded.source_digest());
+
+    let claim = envelope(&mut client);
+    assert_eq!(
+        client.apply_versioned(&loaded, &claim, &mut policy),
+        ScheduleOutcome::Applied
+    );
+    let events: String = c.get(&loaded.keys()[1]).unwrap();
+    let item: String = c.hget(&loaded.queue_keys()[0], loaded.item_id()).unwrap();
+    assert_eq!(events, loaded.events());
+    assert_eq!(item, loaded.queue_item());
+    assert_eq!(
+        client.apply_versioned(&loaded, &claim, &mut policy),
+        ScheduleOutcome::Already {
+            phase: "scheduled".into()
+        }
+    );
 }
 
 #[test]

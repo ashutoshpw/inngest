@@ -2154,6 +2154,17 @@ fn versioned_schedule_adapter_loads_compact_single_and_regenerates_witness() {
 
     let prepared =
         native_step_state::schedule::prepare_source_versioned(&decoded, 1_700_000_002_000).unwrap();
+    let witness: Value = serde_json::from_slice(prepared.as_bytes()).unwrap();
+    assert_eq!(witness["v"], 2);
+    assert_eq!(
+        witness["source"],
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    );
+    assert_eq!(witness["source_sha256"], digest);
+    assert_eq!(
+        serde_json::to_value(prepared.identity()).unwrap(),
+        serde_json::to_value(&source.identity).unwrap()
+    );
     let loaded = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
         prepared.as_bytes(),
         prepared.digest(),
@@ -2163,6 +2174,11 @@ fn versioned_schedule_adapter_loads_compact_single_and_regenerates_witness() {
     assert_eq!(loaded.digest(), prepared.digest());
     assert_eq!(loaded.source_digest(), digest);
     assert_eq!(loaded.run_id(), source.identity.run_id);
+    assert_eq!(
+        serde_json::to_value(loaded.identity()).unwrap(),
+        serde_json::to_value(&source.identity).unwrap()
+    );
+    assert_eq!(loaded.as_bytes(), prepared.as_bytes());
 
     let mut tampered: Value = serde_json::from_slice(prepared.as_bytes()).unwrap();
     tampered["item_id"] = json!("tampered-item");
@@ -2199,6 +2215,17 @@ fn versioned_schedule_adapter_accepts_mixed_v4_and_enforces_outer_limit() {
 
     let prepared =
         native_step_state::schedule::prepare_source_versioned(&decoded, 1_700_000_002_000).unwrap();
+    let witness: Value = serde_json::from_slice(prepared.as_bytes()).unwrap();
+    assert_eq!(witness["v"], 4);
+    assert_eq!(
+        witness["source"],
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    );
+    assert_eq!(witness["source_sha256"], digest);
+    assert_eq!(
+        serde_json::to_value(prepared.identity()).unwrap(),
+        serde_json::to_value(&mixed.schedule.identity).unwrap()
+    );
     let loaded = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
         prepared.as_bytes(),
         prepared.digest(),
@@ -2207,6 +2234,11 @@ fn versioned_schedule_adapter_accepts_mixed_v4_and_enforces_outer_limit() {
     assert_eq!(loaded.as_bytes(), prepared.as_bytes());
     assert_eq!(loaded.source_digest(), digest);
     assert_eq!(loaded.run_id(), mixed.schedule.identity.run_id);
+    assert_eq!(
+        serde_json::to_value(loaded.identity()).unwrap(),
+        serde_json::to_value(&mixed.schedule.identity).unwrap()
+    );
+    assert_eq!(loaded.digest(), prepared.digest());
 
     let mut invalid: Value = serde_json::from_slice(&bytes).unwrap();
     invalid["members"][0]["provenance"]["generated_index"] = json!(2020);
