@@ -3694,13 +3694,103 @@ async fn cancellation_discards_the_result_of_an_in_flight_step() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     harness.send("svc/cancel", json!({"id":"u1"})).await;
+    harness.wait_run_status(&run, "cancelled").await;
     gate.add_permits(1);
     harness.wait_status("cancelled").await;
     harness.assert_cancelled_once(&run).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the run continued");
     assert_eq!(harness.run_items(&run).await, vec![]);
-    assert_eq!(harness.run_pauses(&run).await, 0);
+    assert_eq!(harness.direct_cancel_pauses(&run).await, 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancellation_racing_a_released_sdk_response_has_one_terminal_result() {
+    use axum::response::IntoResponse;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (seen, release) = (calls.clone(), gate.clone());
+    let stub = Router::new().route(
+        "/serve",
+        post(move || {
+            let (seen, release) = (seen.clone(), release.clone());
+            async move {
+                let (status, body) = if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _permit = release.acquire().await.unwrap();
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        r#"[{"op":"StepRun","id":"a","name":"a","data":{"x":1}}]"#,
+                    )
+                } else {
+                    (axum::http::StatusCode::OK, r#"{"done":true}"#)
+                };
+                let mut response = (status, body).into_response();
+                for (name, value) in sdk_headers() {
+                    response.headers_mut().insert(name, value.parse().unwrap());
+                }
+                response
+            }
+        }),
+    );
+    let harness = Harness::start_cancel(stub).await;
+    let run = harness.run_id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while calls.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "SDK never called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Let cancellation dispatch and the SDK result race before either terminal
+    // projection wins. Both paths must still converge on one durable finish.
+    harness.send("svc/cancel", json!({"id":"u1"})).await;
+    let cancellation_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let consumed: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM native_pauses
+                WHERE run_id = ? AND cancel = 1 AND state = 'consumed'
+            )",
+        )
+        .bind(&run)
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+        if consumed == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cancellation_deadline,
+            "cancel event did not consume the direct cancellation pause"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    gate.add_permits(1);
+    let terminal_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let terminal_status = loop {
+        let (http_status, body) = http_get(harness.addr, &format!("/native/v1/runs/{run}")).await;
+        if http_status.contains("200")
+            && matches!(body["status"].as_str(), Some("completed" | "cancelled"))
+        {
+            break body["status"].as_str().unwrap().to_owned();
+        }
+        assert!(
+            tokio::time::Instant::now() < terminal_deadline,
+            "run did not reach one terminal state: {http_status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(matches!(
+        terminal_status.as_str(),
+        "completed" | "cancelled"
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the run continued");
+    let finishes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM function_finishes")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(finishes, 1, "the race must persist exactly one finish");
+    assert_eq!(harness.run_items(&run).await, vec![]);
     harness.shutdown().await;
 }
 

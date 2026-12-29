@@ -240,6 +240,29 @@ where
 
         if cancelled {
             self.require_consumed_cancel(&retained.source).await?;
+            let identity = retained.source.identity();
+            let target = crate::direct_fence::DirectFenceTarget {
+                run_id: identity.run_id.clone(),
+                function_id: identity.function_id.clone(),
+                account_id: identity.account_id.clone(),
+                workspace_id: identity.env_id.clone(),
+                app_id: identity.app_id.clone(),
+            };
+            let fenced = crate::direct_fence::ensure_consumed_cancel_fenced(
+                &self.pool,
+                &self.connection,
+                &self.state_keys,
+                &self.pause_keys,
+                &self.queue_keys,
+                &target,
+            )
+            .await
+            .map_err(DirectTerminalError::Fence)?;
+            if !fenced {
+                return Err(DirectTerminalError::Invalid(
+                    "consumed cancellation disappeared before its fences were installed",
+                ));
+            }
             self.require_cancel_fences(&item.identifier).await?;
         }
         self.project_trace_receipts_best_effort(&item.identifier.run_id)
