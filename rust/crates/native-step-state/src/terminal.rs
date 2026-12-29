@@ -19,7 +19,9 @@ pub use error_data::{
     TerminalErrorDataV1, TerminalErrorEncodingV1, UserErrorFieldsV1,
     history_result_output_from_driver_data, standard_error_from_driver_data,
 };
-pub use payload_view::{TerminalGeneratedEventView, TerminalPayloadView};
+pub use payload_view::{
+    TerminalGeneratedEventCursor, TerminalGeneratedEventView, TerminalPayloadView,
+};
 pub use projection::{
     GeneratedEventV1, PinnedEventIdentityV1, ProjectionEventV1, ProjectionInputV1,
     ProjectionMetaV1, TerminalProjection, project, project_with_error_data,

@@ -20,8 +20,8 @@ use native_step_state::{
     },
     terminal::{
         InternalBatchMemberVersioned, InternalScheduleBatchVersionedV4, InternalSourceVersionedV2,
-        TerminalGeneratedEventView, TerminalPayloadView, TerminalProvenanceV2,
-        TerminalProvenanceWire,
+        TerminalGeneratedEventCursor, TerminalGeneratedEventView, TerminalPayloadView,
+        TerminalProvenanceV2, TerminalProvenanceWire,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -304,35 +304,35 @@ impl CompactMatchEvidenceV2 {
         {
             return Err(CompactEvidenceError::Invalid);
         }
-        let mut generated_events = Vec::with_capacity(count);
+        let mut builder =
+            CompactMatchEvidenceV2Builder::new(terminal, parent_run, parent_event, finish)?;
+        let mut matches = matches.into_iter().peekable();
         for index in 0..count {
+            let row = rows.next().ok_or(CompactEvidenceError::Invalid)?;
             let generated_index =
                 u16::try_from(index).map_err(|_| CompactEvidenceError::Invalid)?;
-            let event = terminal
-                .generated_at(generated_index)
-                .map_err(|_| CompactEvidenceError::Invalid)?
-                .ok_or(CompactEvidenceError::Invalid)?;
-            let row = rows.next().ok_or(CompactEvidenceError::Invalid)?;
-            generated_events.push(GeneratedEventCommitmentV2::from_payload_event(
-                generated_index,
-                &event,
-                &row,
-            )?);
+            let mut event_matches = Vec::new();
+            while matches
+                .peek()
+                .is_some_and(|decision| decision.generated_index == generated_index)
+            {
+                event_matches.push(matches.next().ok_or(CompactEvidenceError::Invalid)?);
+            }
+            if matches
+                .peek()
+                .is_some_and(|decision| decision.generated_index < generated_index)
+            {
+                return Err(CompactEvidenceError::Invalid);
+            }
+            builder
+                .next_pending_event()?
+                .ok_or(CompactEvidenceError::Invalid)?
+                .commit(&row, event_matches)?;
         }
-        if rows.next().is_some() {
+        if rows.next().is_some() || matches.next().is_some() {
             return Err(CompactEvidenceError::Invalid);
         }
-        let evidence = Self {
-            v: 2,
-            terminal_sha256: terminal.digest().to_owned(),
-            parent_run: CompactRunRefV2::from_snapshot(parent_run),
-            parent_event: CompactEventRefV2::from_row(parent_event),
-            finish: CompactFinishRefV2::from_snapshot(finish),
-            generated_events,
-            matches,
-        };
-        evidence.validate()?;
-        Ok(evidence)
+        builder.finish()
     }
 
     #[cfg(test)]
@@ -536,6 +536,193 @@ impl CompactMatchEvidenceV2 {
             decision.validate(&self.generated_events)?;
         }
         Ok(())
+    }
+}
+
+/// Incremental V2 evidence construction for an event-major terminal writer.
+/// Generated event JSON is transient: only its bounded row commitment is kept.
+pub(crate) struct CompactMatchEvidenceV2Builder<'a> {
+    generated: TerminalGeneratedEventCursor<'a>,
+    pending_generated: Option<TerminalGeneratedEventView>,
+    terminal_sha256: String,
+    expected_generated_count: usize,
+    expected_finish: TerminalFinishBindingV2,
+    finish_output_sha256: String,
+    parent_run: CompactRunRefV2,
+    parent_event: CompactEventRefV2,
+    finish: CompactFinishRefV2,
+    generated_events: Vec<GeneratedEventCommitmentV2>,
+    matches: Vec<CompactMatchDecisionV2>,
+}
+
+/// A pending step borrows the builder's retained generated event. Its commit
+/// operation binds the physical row and match decisions to that same event.
+pub(crate) struct CompactMatchPendingEvent<'builder, 'payload> {
+    builder: &'builder mut CompactMatchEvidenceV2Builder<'payload>,
+}
+
+impl CompactMatchPendingEvent<'_, '_> {
+    pub(crate) fn event(&self) -> &TerminalGeneratedEventView {
+        self.builder
+            .pending_generated
+            .as_ref()
+            .expect("pending event is retained until commit")
+    }
+
+    pub(crate) fn terminal_sha256(&self) -> &str {
+        &self.builder.terminal_sha256
+    }
+
+    pub(crate) fn commit(
+        self,
+        row: &EventRowFactsV2,
+        decisions: Vec<CompactMatchDecisionV2>,
+    ) -> Result<(), CompactEvidenceError> {
+        let event = self
+            .builder
+            .pending_generated
+            .as_ref()
+            .ok_or(CompactEvidenceError::Invalid)?;
+        if self.builder.generated_events.len() >= self.builder.expected_generated_count
+            || self.builder.generated_events.len() >= MAX_COMPACT_GENERATED_EVENTS
+            || decisions.len() > MAX_COMPACT_DECISIONS - self.builder.matches.len()
+            || decisions
+                .iter()
+                .any(|decision| decision.generated_index != event.generated_index)
+        {
+            return Err(CompactEvidenceError::Invalid);
+        }
+        let expected_index = u16::try_from(self.builder.generated_events.len())
+            .map_err(|_| CompactEvidenceError::Invalid)?;
+        if event.generated_index != expected_index {
+            return Err(CompactEvidenceError::Invalid);
+        }
+        let commitment =
+            GeneratedEventCommitmentV2::from_payload_event(expected_index, event, row)?;
+        self.builder.generated_events.push(commitment);
+        self.builder.matches.extend(decisions);
+        self.builder.pending_generated = None;
+        Ok(())
+    }
+}
+
+struct TerminalFinishBindingV2 {
+    run_id: [u8; 16],
+    status: String,
+    completed_step_count: u32,
+    created_at: String,
+    output_sha256: String,
+}
+
+impl<'a> CompactMatchEvidenceV2Builder<'a> {
+    pub(crate) fn new(
+        terminal: &'a TerminalPayloadView,
+        parent_run: &RunSnapshot,
+        parent_event: &EventRowFactsV2,
+        finish: &FinishSnapshot,
+    ) -> Result<Self, CompactEvidenceError> {
+        let generated = terminal
+            .generated_cursor()
+            .map_err(|_| CompactEvidenceError::Invalid)?;
+        Ok(Self::with_expected_generated_count(
+            terminal,
+            parent_run,
+            parent_event,
+            finish,
+            terminal.generated_count(),
+            generated,
+        ))
+    }
+
+    fn with_expected_generated_count(
+        terminal: &'a TerminalPayloadView,
+        parent_run: &RunSnapshot,
+        parent_event: &EventRowFactsV2,
+        finish: &FinishSnapshot,
+        expected_generated_count: usize,
+        generated: TerminalGeneratedEventCursor<'a>,
+    ) -> Self {
+        Self {
+            generated,
+            terminal_sha256: terminal.digest().to_owned(),
+            expected_generated_count,
+            expected_finish: TerminalFinishBindingV2 {
+                run_id: terminal.source().run_id,
+                status: terminal.status().as_str().to_owned(),
+                completed_step_count: terminal.completed_step_count(),
+                created_at: terminal.finished_at().to_owned(),
+                output_sha256: sha256(terminal.finish_output().as_bytes()),
+            },
+            finish_output_sha256: sha256(finish.output.as_bytes()),
+            pending_generated: None,
+            parent_run: CompactRunRefV2::from_snapshot(parent_run),
+            parent_event: CompactEventRefV2::from_row(parent_event),
+            finish: CompactFinishRefV2::from_snapshot(finish),
+            generated_events: Vec::with_capacity(expected_generated_count),
+            matches: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push_generated(
+        &mut self,
+        row: &EventRowFactsV2,
+    ) -> Result<(), CompactEvidenceError> {
+        self.next_pending_event()?
+            .ok_or(CompactEvidenceError::Invalid)?
+            .commit(row, Vec::new())
+    }
+
+    pub(crate) fn next_pending_event(
+        &mut self,
+    ) -> Result<Option<CompactMatchPendingEvent<'_, 'a>>, CompactEvidenceError> {
+        if self.pending_generated.is_some() {
+            return Err(CompactEvidenceError::Invalid);
+        }
+        if self.generated_events.len() >= self.expected_generated_count {
+            return Ok(None);
+        }
+        let event = self
+            .generated
+            .next()
+            .ok_or(CompactEvidenceError::Invalid)?
+            .map_err(|_| CompactEvidenceError::Invalid)?;
+        let expected_index = u16::try_from(self.generated_events.len())
+            .map_err(|_| CompactEvidenceError::Invalid)?;
+        if event.generated_index != expected_index {
+            return Err(CompactEvidenceError::Invalid);
+        }
+        self.pending_generated = Some(event);
+        Ok(Some(CompactMatchPendingEvent { builder: self }))
+    }
+
+    pub(crate) fn finish(mut self) -> Result<CompactMatchEvidenceV2, CompactEvidenceError> {
+        if self.generated_events.len() != self.expected_generated_count
+            || self.pending_generated.is_some()
+            || self.generated.next().is_some()
+            || self.parent_run.run_id != self.expected_finish.run_id
+            || self.finish.run_id != self.expected_finish.run_id
+            || self.finish.status != self.expected_finish.status
+            || self.finish.completed_step_count != self.expected_finish.completed_step_count
+            || self.finish.created_at != self.expected_finish.created_at
+            || self.finish_output_sha256 != self.expected_finish.output_sha256
+        {
+            return Err(CompactEvidenceError::Invalid);
+        }
+        let evidence = CompactMatchEvidenceV2 {
+            v: 2,
+            terminal_sha256: self.terminal_sha256,
+            parent_run: self.parent_run,
+            parent_event: self.parent_event,
+            finish: self.finish,
+            generated_events: self.generated_events,
+            matches: self.matches,
+        };
+        evidence.validate()?;
+        Ok(evidence)
+    }
+
+    pub(crate) fn finish_bounded(self) -> Result<Vec<u8>, CompactEvidenceError> {
+        self.finish()?.bounded_bytes()
     }
 }
 
@@ -2107,7 +2294,27 @@ impl CompactFinishRefV2 {
 
 impl CompactMatchDecisionV2 {
     fn from_v1(decision: &MatchDecision) -> Result<Self, CompactEvidenceError> {
-        let disposition = match &decision.disposition {
+        Self::from_disposition(
+            u16::from(decision.generated_index),
+            &decision.function_id,
+            decision.app_id.as_deref(),
+            decision.function_version,
+            &decision.configuration_sha256,
+            &decision.matching_trigger_indices,
+            &decision.disposition,
+        )
+    }
+
+    pub(crate) fn from_disposition(
+        generated_index: u16,
+        function_id: &str,
+        app_id: Option<&str>,
+        function_version: Option<u32>,
+        configuration_sha256: &str,
+        matching_trigger_indices: &[u32],
+        disposition: &MatchDisposition,
+    ) -> Result<Self, CompactEvidenceError> {
+        let disposition = match disposition {
             MatchDisposition::Skipped { reason } => CompactMatchDispositionV2::Skipped {
                 reason: reason.clone(),
             },
@@ -2154,12 +2361,12 @@ impl CompactMatchDecisionV2 {
             },
         };
         Ok(Self {
-            generated_index: u16::from(decision.generated_index),
-            function_id: decision.function_id.clone(),
-            app_id: decision.app_id.clone(),
-            function_version: decision.function_version,
-            configuration_sha256: decision.configuration_sha256.clone(),
-            matching_trigger_indices: decision.matching_trigger_indices.clone(),
+            generated_index,
+            function_id: function_id.to_owned(),
+            app_id: app_id.map(str::to_owned),
+            function_version,
+            configuration_sha256: configuration_sha256.to_owned(),
+            matching_trigger_indices: matching_trigger_indices.to_vec(),
             disposition,
         })
     }
@@ -2613,6 +2820,19 @@ mod tests {
     }
 
     fn terminal(output: &str) -> (TerminalPayload, TerminalPayloadView) {
+        terminal_with_pinned_ids(
+            output,
+            vec![PinnedEventIdentityV1 {
+                external_id: "01HF7YATZ8000000000000001A".into(),
+                internal_id: "01HF7YATZ8000000000000001B".into(),
+            }],
+        )
+    }
+
+    fn terminal_with_pinned_ids(
+        output: &str,
+        pinned_ids: Vec<PinnedEventIdentityV1>,
+    ) -> (TerminalPayload, TerminalPayloadView) {
         let fixture: Value = serde_json::from_str(include_str!(
             "../../native-step-state/tests/fixtures/terminal-v1/binding.json"
         ))
@@ -2630,10 +2850,55 @@ mod tests {
                 finished_at: "2023-11-14T22:13:21.000Z".into(),
                 output: TerminalOutputV1::Text(output.to_owned()),
                 error_json: None,
-                pinned_ids: vec![PinnedEventIdentityV1 {
-                    external_id: "01HF7YATZ8000000000000001A".into(),
-                    internal_id: "01HF7YATZ8000000000000001B".into(),
-                }],
+                pinned_ids,
+                attempt: 0,
+                group_id: None,
+                history_result: None,
+            },
+        )
+        .unwrap();
+        let view = TerminalPayloadView::from_bytes(payload.as_bytes(), payload.digest(), &binding)
+            .unwrap();
+        (payload, view)
+    }
+
+    fn terminal_without_generated_events() -> (TerminalPayload, TerminalPayloadView) {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../native-step-state/tests/fixtures/terminal-v1/binding.json"
+        ))
+        .unwrap();
+        let facts: SourceFacts = serde_json::from_value(fixture["source"].clone()).unwrap();
+        let native_step_state::schedule::ScheduleSource::PublicV1(mut schedule) =
+            native_step_state::schedule::ScheduleSource::from_bytes(
+                facts.source_payload.as_bytes(),
+            )
+            .unwrap()
+        else {
+            panic!("fixture parent uses a public schedule source");
+        };
+        schedule.event.name = "inngest/function.finished".into();
+        let source_payload = String::from_utf8(schedule.to_bytes().unwrap()).unwrap();
+        let prepared = native_step_state::schedule::prepare(&schedule, 1_800_000_000_000).unwrap();
+        let binding = TerminalBinding::from_data(
+            SourceFacts {
+                authority: facts.authority,
+                run_id: facts.run_id,
+                source_sha256: sha256(source_payload.as_bytes()),
+                source_payload,
+                schedule_sha256: prepared.digest().to_owned(),
+            },
+            prepared.metadata()["id"].clone(),
+        )
+        .unwrap();
+        let payload = TerminalPayload::new(
+            &binding,
+            TerminalInputV1 {
+                status: TerminalStatus::Completed,
+                finished_at_ms: 1_800_000_000_000,
+                finished_at: "2027-01-15T08:00:00.000Z".into(),
+                output: TerminalOutputV1::Text("done".into()),
+                error_json: None,
+                pinned_ids: vec![],
                 attempt: 0,
                 group_id: None,
                 history_result: None,
@@ -2719,6 +2984,17 @@ mod tests {
             completed_step_count: 0,
             created_at: "2023-11-14T22:13:21.000Z".into(),
             output: r#""done""#.into(),
+        }
+    }
+
+    fn finish_snapshot_for_terminal(terminal: &TerminalPayloadView) -> FinishSnapshot {
+        FinishSnapshot {
+            rowid: 3,
+            run_id: terminal.source().run_id,
+            status: terminal.status().as_str().to_owned(),
+            completed_step_count: terminal.completed_step_count(),
+            created_at: terminal.finished_at().to_owned(),
+            output: terminal.finish_output().to_owned(),
         }
     }
 
@@ -4525,6 +4801,200 @@ mod tests {
     }
 
     #[test]
+    fn compact_v2_builder_rejects_terminal_finish_mismatches_on_both_finish_paths() {
+        let (_payload, view) = terminal("done");
+        let event = view.generated_at(0).unwrap().unwrap();
+        let row = event_row(&event, 4);
+        let parent_event = parent_event_row();
+
+        for field in [
+            "parent_run_id",
+            "finish_run_id",
+            "status",
+            "created_at",
+            "completed_step_count",
+            "output",
+        ] {
+            let mut parent_run = run_snapshot();
+            let mut finish = finish_snapshot_for_terminal(&view);
+            match field {
+                "parent_run_id" => parent_run.run_id = [9; 16],
+                "finish_run_id" => finish.run_id = [9; 16],
+                "status" => finish.status = "Failed".into(),
+                "created_at" => finish.created_at.push('x'),
+                "completed_step_count" => finish.completed_step_count += 1,
+                "output" => finish.output.push(' '),
+                _ => unreachable!(),
+            }
+
+            let mut builder = CompactMatchEvidenceV2Builder::new(
+                &view,
+                &parent_run,
+                &EventRowFactsV2::from_snapshot(&snapshot(&parent_event, None)),
+                &finish,
+            )
+            .unwrap();
+            builder.push_generated(&row).unwrap();
+            assert_eq!(
+                builder.finish(),
+                Err(CompactEvidenceError::Invalid),
+                "finish rejects mismatched {field}"
+            );
+
+            let mut builder = CompactMatchEvidenceV2Builder::new(
+                &view,
+                &parent_run,
+                &EventRowFactsV2::from_snapshot(&snapshot(&parent_event, None)),
+                &finish,
+            )
+            .unwrap();
+            builder.push_generated(&row).unwrap();
+            assert_eq!(
+                builder.finish_bounded(),
+                Err(CompactEvidenceError::Invalid),
+                "finish_bounded rejects mismatched {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_terminal_builder_rejects_same_index_row_from_another_terminal() {
+        let (_payload, bound_view) = terminal("bound output");
+        let (_other_payload, other_view) = terminal("other output");
+        assert_eq!(bound_view.generated_count(), other_view.generated_count());
+
+        let bound_event = bound_view.generated_at(0).unwrap().unwrap();
+        let other_event = other_view.generated_at(0).unwrap().unwrap();
+        assert_eq!(bound_event.generated_index, other_event.generated_index);
+        assert_ne!(
+            bound_event.delivery_event_json,
+            other_event.delivery_event_json
+        );
+        let other_row = event_row(&other_event, 4);
+        let parent_run = run_snapshot();
+        let parent_event = EventRowFactsV2::from_snapshot(&snapshot(&parent_event_row(), None));
+        let finish = finish_snapshot_for_terminal(&bound_view);
+
+        let mut builder =
+            CompactMatchEvidenceV2Builder::new(&bound_view, &parent_run, &parent_event, &finish)
+                .unwrap();
+        assert_eq!(
+            builder.push_generated(&other_row),
+            Err(CompactEvidenceError::Invalid),
+            "the builder pairs the row with its own bound terminal event"
+        );
+        assert_eq!(
+            builder.finish(),
+            Err(CompactEvidenceError::Invalid),
+            "finish cannot accept a foreign same-index row"
+        );
+
+        let mut builder =
+            CompactMatchEvidenceV2Builder::new(&bound_view, &parent_run, &parent_event, &finish)
+                .unwrap();
+        assert_eq!(
+            builder.push_generated(&other_row),
+            Err(CompactEvidenceError::Invalid),
+            "the builder does not accept a caller-supplied foreign event view"
+        );
+        assert_eq!(
+            builder.finish_bounded(),
+            Err(CompactEvidenceError::Invalid),
+            "finish_bounded cannot accept a foreign same-index row"
+        );
+    }
+
+    #[test]
+    fn compact_v2_builder_requires_exact_generated_coverage() {
+        let (_, source, metadata_identifier, _, projection) =
+            v31_source_fixture(V31FixtureMutation::None, 1);
+        let view = compact_terminal_view_for_test(
+            source,
+            &metadata_identifier,
+            projection,
+            1_700_000_001_000,
+        );
+        assert!(view.generated_count() > 1);
+
+        let parent_run = run_snapshot();
+        let parent_event = EventRowFactsV2::from_snapshot(&snapshot(&parent_event_row(), None));
+        let finish = finish_snapshot_for_terminal(&view);
+
+        let builder =
+            CompactMatchEvidenceV2Builder::new(&view, &parent_run, &parent_event, &finish).unwrap();
+        assert_eq!(
+            builder.finish(),
+            Err(CompactEvidenceError::Invalid),
+            "an empty builder cannot finish a nonempty terminal"
+        );
+
+        let first = view.generated_at(0).unwrap().unwrap();
+        let mut prefix =
+            CompactMatchEvidenceV2Builder::new(&view, &parent_run, &parent_event, &finish).unwrap();
+        prefix.push_generated(&event_row(&first, 4)).unwrap();
+        assert_eq!(
+            prefix.finish_bounded(),
+            Err(CompactEvidenceError::Invalid),
+            "a prefix builder cannot finish a nonempty terminal"
+        );
+
+        let fill = || {
+            let mut builder =
+                CompactMatchEvidenceV2Builder::new(&view, &parent_run, &parent_event, &finish)
+                    .unwrap();
+            for index in 0..view.generated_count() {
+                let generated_index = u16::try_from(index).unwrap();
+                let event = view.generated_at(generated_index).unwrap().unwrap();
+                let rowid = i64::try_from(index).unwrap() + 4;
+                builder.push_generated(&event_row(&event, rowid)).unwrap();
+            }
+            builder
+        };
+
+        let complete = fill().finish().unwrap();
+        assert_eq!(complete.generated_events.len(), view.generated_count());
+        let complete_bytes = fill().finish_bounded().unwrap();
+        let decoded = CompactMatchEvidenceV2::from_bounded_bytes(&complete_bytes).unwrap();
+        assert_eq!(decoded.generated_events.len(), view.generated_count());
+
+        let last_index = u16::try_from(view.generated_count() - 1).unwrap();
+        let last_event = view.generated_at(last_index).unwrap().unwrap();
+        let mut complete = fill();
+        assert_eq!(
+            complete.push_generated(&event_row(
+                &last_event,
+                i64::try_from(view.generated_count()).unwrap() + 4,
+            )),
+            Err(CompactEvidenceError::Invalid),
+            "a complete builder cannot accept an event past the exact count"
+        );
+    }
+
+    #[test]
+    fn compact_v2_builder_accepts_zero_generated_coverage() {
+        let (_payload, view) = terminal_without_generated_events();
+        assert_eq!(view.generated_count(), 0);
+
+        let mut parent_run = run_snapshot();
+        parent_run.run_id = view.source().run_id;
+        let parent_event = EventRowFactsV2::from_snapshot(&snapshot(&parent_event_row(), None));
+        let finish = finish_snapshot_for_terminal(&view);
+        let evidence =
+            CompactMatchEvidenceV2Builder::new(&view, &parent_run, &parent_event, &finish)
+                .unwrap()
+                .finish()
+                .unwrap();
+        assert!(evidence.generated_events.is_empty());
+
+        let bytes = CompactMatchEvidenceV2Builder::new(&view, &parent_run, &parent_event, &finish)
+            .unwrap()
+            .finish_bounded()
+            .unwrap();
+        let decoded = CompactMatchEvidenceV2::from_bounded_bytes(&bytes).unwrap();
+        assert!(decoded.generated_events.is_empty());
+    }
+
+    #[test]
     fn compact_batch_started_and_held_requires_distinct_batch_ids() {
         let (payload, view) = terminal("done");
         let event = view.generated_at(0).unwrap().unwrap();
@@ -4626,6 +5096,121 @@ mod tests {
         let decoded =
             CompactMatchEvidenceV2::from_bounded_bytes(&evidence.bounded_bytes().unwrap()).unwrap();
         assert_eq!(decoded.generated_events[299].generated_index, 299);
+    }
+
+    #[test]
+    fn v2_decision_builder_preserves_all_dispositions_at_index_256() {
+        let run = || RunSnapshot {
+            rowid: 5,
+            run_id: [5; 16],
+            run_started_at: "2023-11-14T22:13:22.000Z".into(),
+            function_id: "function".into(),
+            function_version: 1,
+            trigger_type: "event".into(),
+            event_id: [6; 16],
+            batch_id: None,
+            original_run_id: None,
+            cron: None,
+            workspace_id: "workspace".into(),
+            original_row_json: "{}".into(),
+        };
+        let reservation = || Reservation {
+            account_id: "account".into(),
+            workspace_id: "workspace".into(),
+            function_id: "function".into(),
+            event_id: "event".into(),
+            run_id: [5; 16],
+            created_at_ms: 100,
+            expires_at_ms: 200,
+        };
+        let outbox = || Outbox {
+            id: 8,
+            account_id: "account".into(),
+            workspace_id: "workspace".into(),
+            dedupe_key: "schedule:child".into(),
+            kind: "schedule_run".into(),
+            payload: "{}".into(),
+        };
+        let batch_receipt = || BatchScheduleReceipt {
+            batch_id: "01HF7YATZ8000000000000001C".into(),
+            run_association: Box::new(run()),
+            internal_event_id: [6; 16],
+            outbox: outbox(),
+            source_payload: "{}".into(),
+            source_sha256: sha256(b"{}"),
+        };
+        let common = |disposition: &MatchDisposition| {
+            CompactMatchDecisionV2::from_disposition(
+                256,
+                "function",
+                Some("app"),
+                Some(1),
+                &sha256(b"configuration"),
+                &[0],
+                disposition,
+            )
+            .unwrap()
+        };
+
+        let skipped = common(&MatchDisposition::Skipped {
+            reason: "unsupported_connect".into(),
+        });
+        assert_eq!(skipped.generated_index, 256);
+        assert!(matches!(
+            skipped.disposition,
+            CompactMatchDispositionV2::Skipped { .. }
+        ));
+
+        let deduplicated = common(&MatchDisposition::Deduplicated {
+            reservation: reservation(),
+        });
+        assert_eq!(deduplicated.generated_index, 256);
+        assert!(matches!(
+            deduplicated.disposition,
+            CompactMatchDispositionV2::Deduplicated { .. }
+        ));
+
+        let scheduled = common(&MatchDisposition::Scheduled {
+            reservation: reservation(),
+            run_association: Box::new(run()),
+            internal_event_id: [6; 16],
+            outbox: outbox(),
+            source_payload: "{}".into(),
+            source_sha256: sha256(b"{}"),
+        });
+        assert_eq!(scheduled.generated_index, 256);
+        assert!(matches!(
+            scheduled.disposition,
+            CompactMatchDispositionV2::Scheduled { .. }
+        ));
+
+        let held = common(&MatchDisposition::BatchHeld {
+            batch_id: "01HF7YATZ8000000000000001C".into(),
+        });
+        assert_eq!(held.generated_index, 256);
+        assert!(matches!(
+            held.disposition,
+            CompactMatchDispositionV2::BatchHeld { .. }
+        ));
+
+        let batch_scheduled = common(&MatchDisposition::BatchScheduled {
+            scheduled: Box::new(batch_receipt()),
+        });
+        assert_eq!(batch_scheduled.generated_index, 256);
+        assert!(matches!(
+            batch_scheduled.disposition,
+            CompactMatchDispositionV2::BatchScheduled { .. }
+        ));
+
+        let started_and_held = common(&MatchDisposition::BatchStartedAndHeld {
+            held_batch_id: "01HF7YATZ8000000000000001D".into(),
+            scheduled: Some(Box::new(batch_receipt())),
+        });
+        assert_eq!(started_and_held.generated_index, 256);
+        assert!(matches!(
+            started_and_held.disposition,
+            CompactMatchDispositionV2::BatchStartedAndHeld { .. }
+        ));
     }
 
     #[test]
@@ -4899,6 +5484,40 @@ mod tests {
         assert_eq!(
             evidence.bounded_bytes(),
             Err(CompactEvidenceError::Oversize)
+        );
+
+        let mut builder = CompactMatchEvidenceV2Builder::new(
+            &view,
+            &run_snapshot(),
+            &parent_event,
+            &FinishSnapshot {
+                output: payload.payload().finish_output.clone(),
+                ..finish_snapshot()
+            },
+        )
+        .unwrap();
+        let decision = CompactMatchDecisionV2::from_disposition(
+            0,
+            &"x".repeat(MAX_COMPACT_MATCH_EVIDENCE_BYTES + 1),
+            None,
+            None,
+            &"a".repeat(64),
+            &[],
+            &MatchDisposition::Skipped {
+                reason: "no_matching_trigger".into(),
+            },
+        )
+        .unwrap();
+        builder
+            .next_pending_event()
+            .unwrap()
+            .unwrap()
+            .commit(&row, vec![decision])
+            .unwrap();
+        assert_eq!(
+            builder.finish_bounded(),
+            Err(CompactEvidenceError::Oversize),
+            "V2 event-major construction uses the same bounded encoder"
         );
     }
 

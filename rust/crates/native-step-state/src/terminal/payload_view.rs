@@ -54,10 +54,10 @@ enum TerminalGeneratedEventCursorInner<'a> {
     V2(CompactGeneratedCursor<'a>),
 }
 
-/// A fallible pull iterator over generated receipt events. It holds no
-/// expanded event batch, so callers can persist one event before requesting
-/// the next one.
-struct TerminalGeneratedEventCursor<'a> {
+/// A fallible pull iterator over generated events from one validated terminal
+/// payload view. It holds no expanded event batch and keeps that payload bound
+/// for its entire lifetime, so callers can persist one event at a time.
+pub struct TerminalGeneratedEventCursor<'a> {
     inner: TerminalGeneratedEventCursorInner<'a>,
 }
 
@@ -309,12 +309,7 @@ impl TerminalPayloadView {
     /// Create a fallible pull iterator over generated events. V1 entries are
     /// returned through the original decoded event records; V2 prepares its
     /// shared reflection array once and expands each event on demand.
-    pub fn generated_cursor(
-        &self,
-    ) -> Result<
-        impl Iterator<Item = Result<TerminalGeneratedEventView, TerminalError>> + '_,
-        TerminalError,
-    > {
+    pub fn generated_cursor(&self) -> Result<TerminalGeneratedEventCursor<'_>, TerminalError> {
         let inner = match &self.inner {
             PayloadViewInner::V1(payload) => TerminalGeneratedEventCursorInner::V1 {
                 payload,

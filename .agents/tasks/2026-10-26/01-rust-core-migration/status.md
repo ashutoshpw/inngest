@@ -1457,3 +1457,14 @@ direct_schedule -- --test-threads=1` passes 4/4, and
 -- --test-threads=1` passes 11/11. Both commands use
 `NATIVE_SCHEDULE_VALKEY=/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server`
 and `flock /tmp/inngest-rust-core-01-cargo.lock`.
+
+## 2026-12-29: inactive single-pass compact terminal matcher
+
+Added an event-major V2 matcher seam that pulls one validated terminal event,
+persists its row and links, then records its ordered function decisions before
+pulling the next event. The matching registry inventory and generated-event ×
+registration matrix are bounded up front. The V2 path remains inactive and
+does not replace the V1 matcher. It records skip and existing-reservation
+dedup decisions; a selected outcome requiring an unsupported child or batch
+schedule returns an error and rolls the entire savepoint back. V2 evidence
+sealing and persistence remain pending.
