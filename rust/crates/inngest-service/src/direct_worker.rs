@@ -1785,7 +1785,7 @@ where
                            CASE json_extract(candidate.payload, '$.v')
                                WHEN 1 THEN json_extract(candidate.payload, '$.identity.runId')
                                WHEN 2 THEN json_extract(candidate.payload, '$.identity.runId')
-                               WHEN 3 THEN json_extract(candidate.payload, '$.schedule.identity.runId')
+                               WHEN 3 THEN json_extract(candidate.payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(candidate.payload, '$.schedule.identity.runId')
                            END
                            END = ?) AS source_count
              FROM native_run_owners ro
@@ -1866,8 +1866,8 @@ where
             .ok_or_else(|| invariant("schedule witness has no execution trace carrier"))?
             .to_owned();
         let trace_carrier = execution_trace_carrier_for_item(item, &trace_carrier)?;
-        if let Some(internal) = source.internal() {
-            self.verify_internal_source(internal, &payload, outbox_id)
+        if source.is_internal() {
+            self.verify_internal_source(&source, &payload, outbox_id)
                 .await?;
         }
         Ok(LoadedScheduleSource {
@@ -1878,7 +1878,7 @@ where
 
     async fn verify_internal_source(
         &self,
-        source: &native_step_state::terminal::InternalSourceV2,
+        source: &native_step_state::schedule::ScheduleSource,
         payload: &str,
         outbox_id: i64,
     ) -> Result<(), RunError> {
@@ -1892,7 +1892,7 @@ where
             .await
             .map_err(|_| retry_always("could not begin internal schedule source check"))?;
         let result =
-            crate::internal_source::load(&mut transaction, source, payload, outbox_id).await;
+            crate::internal_source::load_source(&mut transaction, source, payload, outbox_id).await;
         transaction
             .rollback()
             .await

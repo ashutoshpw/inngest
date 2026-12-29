@@ -241,6 +241,11 @@ pub(crate) fn fact_from_source_item(
     let mut fact = fact_from_identifier(identifier, attempt, group_id, kind)?;
     let source_batch = match source {
         ScheduleSource::PublicV1(public) => public.batch.as_ref().map(|batch| batch.id.as_str()),
+        ScheduleSource::InternalBatchV4(internal) => internal
+            .schedule
+            .batch
+            .as_ref()
+            .map(|batch| batch.id.as_str()),
         ScheduleSource::InternalV2(_) | ScheduleSource::RerunV3(_) => None,
     }
     .map(|value| Ulid::from_string(value).map_err(|error| format!("invalid batch ID: {error}")))

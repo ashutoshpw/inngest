@@ -235,9 +235,7 @@ where
                 .halt_invariant(&claim, "schedule_owner_source_binding_mismatch")
                 .await;
         }
-        if let Some(internal) = source.internal()
-            && !self.verify_internal_source(internal, &claim).await?
-        {
+        if source.is_internal() && !self.verify_internal_source(&source, &claim).await? {
             return self
                 .halt_invariant(&claim, "invalid_internal_schedule_source")
                 .await;
@@ -604,7 +602,7 @@ where
 
     async fn verify_internal_source(
         &self,
-        internal: &native_step_state::terminal::InternalSourceV2,
+        source: &native_step_state::schedule::ScheduleSource,
         claim: &Claim,
     ) -> Result<bool, DirectScheduleError> {
         let operation = async {
@@ -614,9 +612,9 @@ where
             let mut transaction = connection.begin().await.map_err(|error| {
                 DirectScheduleError::Sql(schedule_store::StoreError::Sqlite(error))
             })?;
-            let loaded = crate::internal_source::load(
+            let loaded = crate::internal_source::load_source(
                 &mut transaction,
-                internal,
+                source,
                 &claim.source_payload,
                 claim.id,
             )

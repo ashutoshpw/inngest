@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 29] = [
+const NATIVE_MIGRATIONS: [Migration; 30] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -146,6 +146,12 @@ const NATIVE_MIGRATIONS: [Migration; 29] = [
     Migration {
         version: 29,
         source: include_str!("../native_migrations/000029_terminal_batch_dispositions.sql"),
+    },
+    Migration {
+        version: 30,
+        source: include_str!(
+            "../native_migrations/000030_internal_batch_schedule_lookup_index.sql"
+        ),
     },
 ];
 
@@ -718,7 +724,7 @@ mod tests {
             native_before,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29,
+                24, 25, 26, 27, 28, 29, 30,
             ]
         );
         assert_eq!(
@@ -812,6 +818,23 @@ mod tests {
                     "rerun": {}
                 }),
             ),
+            (
+                "schedule-index-v4",
+                serde_json::json!({
+                    "v": 4,
+                    "schedule": {"identity": {"runId": "01J7Y9W6GQ0000000000000006"}},
+                    "members": []
+                }),
+            ),
+            (
+                "schedule-index-v4-conflict",
+                serde_json::json!({
+                    "v": 4,
+                    "identity": {"runId": "01J7Y9W6GQ0000000000000008"},
+                    "schedule": {"identity": {"runId": "01J7Y9W6GQ0000000000000007"}},
+                    "members": []
+                }),
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO native_outbox (account_id, workspace_id, dedupe_key, kind, payload)
@@ -829,6 +852,9 @@ mod tests {
             ("01J7Y9W6GQ0000000000000003", 1),
             ("01J7Y9W6GQ0000000000000004", 0),
             ("01J7Y9W6GQ0000000000000005", 1),
+            ("01J7Y9W6GQ0000000000000006", 1),
+            ("01J7Y9W6GQ0000000000000007", 1),
+            ("01J7Y9W6GQ0000000000000008", 0),
         ] {
             let indexed_count: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM native_outbox
@@ -836,7 +862,7 @@ mod tests {
                    AND CASE WHEN json_valid(payload) THEN CASE json_extract(payload, '$.v')
                        WHEN 1 THEN json_extract(payload, '$.identity.runId')
                        WHEN 2 THEN json_extract(payload, '$.identity.runId')
-                       WHEN 3 THEN json_extract(payload, '$.schedule.identity.runId')
+                       WHEN 3 THEN json_extract(payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(payload, '$.schedule.identity.runId')
                        END END = ?",
             )
             .bind(run_id)
@@ -852,7 +878,7 @@ mod tests {
              SELECT o.id, o.payload,
                     (SELECT count(*) FROM native_outbox candidate
                      WHERE candidate.kind = 'schedule_run'
-                       AND CASE WHEN json_valid(candidate.payload) THEN CASE json_extract(candidate.payload, '$.v') WHEN 1 THEN json_extract(candidate.payload, '$.identity.runId') WHEN 2 THEN json_extract(candidate.payload, '$.identity.runId') WHEN 3 THEN json_extract(candidate.payload, '$.schedule.identity.runId') END END = ?) AS source_count
+                       AND CASE WHEN json_valid(candidate.payload) THEN CASE json_extract(candidate.payload, '$.v') WHEN 1 THEN json_extract(candidate.payload, '$.identity.runId') WHEN 2 THEN json_extract(candidate.payload, '$.identity.runId') WHEN 3 THEN json_extract(candidate.payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(candidate.payload, '$.schedule.identity.runId') END END = ?) AS source_count
              FROM native_run_owners ro
              JOIN native_outbox o ON o.id = ro.outbox_id
              WHERE ro.run_id = ? AND ro.owner = 'direct' AND o.kind = 'schedule_run'",
@@ -902,7 +928,7 @@ mod tests {
                AND CASE WHEN json_valid(payload) THEN CASE json_extract(payload, '$.v')
                    WHEN 1 THEN json_extract(payload, '$.identity.runId')
                    WHEN 2 THEN json_extract(payload, '$.identity.runId')
-                   WHEN 3 THEN json_extract(payload, '$.schedule.identity.runId') END END = ?",
+                   WHEN 3 THEN json_extract(payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(payload, '$.schedule.identity.runId') END END = ?",
         )
         .bind("outbox:1")
         .fetch_one(&pool)
@@ -1148,7 +1174,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29,
+                24, 25, 26, 27, 28, 29, 30,
             ]
         );
         let existing: (String, String, String) = sqlx::query_as(
@@ -1239,7 +1265,7 @@ mod tests {
         migrate(&pool).await.unwrap();
         let indexed_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM native_outbox
-             WHERE kind = 'schedule_run' AND CASE WHEN json_valid(payload) THEN CASE json_extract(payload, '$.v') WHEN 1 THEN json_extract(payload, '$.identity.runId') WHEN 2 THEN json_extract(payload, '$.identity.runId') WHEN 3 THEN json_extract(payload, '$.schedule.identity.runId') END END = ?",
+             WHERE kind = 'schedule_run' AND CASE WHEN json_valid(payload) THEN CASE json_extract(payload, '$.v') WHEN 1 THEN json_extract(payload, '$.identity.runId') WHEN 2 THEN json_extract(payload, '$.identity.runId') WHEN 3 THEN json_extract(payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(payload, '$.schedule.identity.runId') END END = ?",
         )
         .bind(rerun_id)
         .fetch_one(&pool)
@@ -1250,7 +1276,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 29);
+        assert_eq!(version, 30);
         pool.close().await;
     }
 
@@ -1336,7 +1362,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 29);
+        assert_eq!(version, 30);
         for table in [
             "native_direct_event_deliveries",
             "native_direct_signal_receipts",
@@ -1643,7 +1669,7 @@ mod tests {
                 "native_operation_intents",
             ),
             (
-                "INSERT INTO native_schema_version (version) VALUES (30)",
+                "INSERT INTO native_schema_version (version) VALUES (31)",
                 "newer than this binary",
             ),
             ("ALTER TABLE events ADD COLUMN experimental TEXT", "events"),
@@ -1875,7 +1901,7 @@ mod tests {
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29,
+                24, 25, 26, 27, 28, 29, 30,
             ]
         );
         assert_eq!(
@@ -2173,7 +2199,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29,
+                24, 25, 26, 27, 28, 29, 30,
             ]
         );
         let owner: (String, i64, String) = sqlx::query_as(

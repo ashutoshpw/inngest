@@ -61,8 +61,43 @@ impl EventSnapshot {
         internal_id: &str,
         event: &ScheduleEvent,
     ) -> Result<bool, StoreError> {
+        self.matches_event_with_generated_primary_map_user(connection, internal_id, event, false)
+            .await
+    }
+
+    /// Validates a V4 generated primary after the parent run has already been
+    /// bound to its retained batch source and terminal evidence. Go Event.Map
+    /// exposes a nil EventUser as `{}`, while CQRS persists that same nil map as
+    /// JSON `null`. No other field or JSON encoding gets this compatibility
+    /// exception.
+    pub(crate) async fn matches_generated_primary_event(
+        &self,
+        connection: &mut SqliteConnection,
+        internal_id: &str,
+        event: &ScheduleEvent,
+    ) -> Result<bool, StoreError> {
+        self.matches_event_with_generated_primary_map_user(connection, internal_id, event, true)
+            .await
+    }
+
+    async fn matches_event_with_generated_primary_map_user(
+        &self,
+        connection: &mut SqliteConnection,
+        internal_id: &str,
+        event: &ScheduleEvent,
+        generated_primary: bool,
+    ) -> Result<bool, StoreError> {
         let data_matches = stored_event_json_matches(&self.event_data, &event.data)?;
-        let user_matches = stored_event_json_matches(&self.event_user, &event.user)?;
+        let user_matches = if generated_primary
+            && event
+                .user
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            self.event_user == "null"
+        } else {
+            stored_event_json_matches(&self.event_user, &event.user)?
+        };
         if Some(self.internal_id) != crate::run_status::ulid_bytes(internal_id)
             || self.event_id != event.id
             || self.event_name != event.name
@@ -104,8 +139,16 @@ pub(crate) fn stored_event_json_matches(
 
 #[cfg(test)]
 mod tests {
-    use super::EventSnapshot;
-    use native_step_state::schedule::ScheduleEvent;
+    use super::{
+        BatchScheduleReceipt, EventSnapshot, RunSnapshot, ValidatedInternalBatch,
+        valid_batch_started_and_held,
+    };
+    use native_step_state::{
+        schedule::{ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleSource},
+        terminal::{
+            InternalBatchMemberV1, InternalScheduleBatchV4, TerminalProvenanceV1, TerminalStatus,
+        },
+    };
     use serde_json::json;
     use sqlx::sqlite::SqlitePoolOptions;
 
@@ -129,6 +172,264 @@ mod tests {
             publication_json: None,
             delivery_event_json: None,
         }
+    }
+
+    fn batch_receipt(
+        child_id: &str,
+        batch_id: &str,
+    ) -> (InternalScheduleBatchV4, BatchScheduleReceipt) {
+        let binding: serde_json::Value = serde_json::from_str(include_str!(
+            "../../native-step-state/tests/fixtures/terminal-v1/binding.json"
+        ))
+        .unwrap();
+        let base: native_step_state::schedule::ScheduleSourceV1 =
+            serde_json::from_str(binding["source"]["source_payload"].as_str().unwrap()).unwrap();
+        let parent_run_id = base.identity.run_id.clone();
+        let mut schedule = base;
+        schedule.identity.run_id = child_id.to_owned();
+        schedule.received_at_ms = 1_700_000_000_000;
+        schedule.scheduled_at_ms = 1_700_000_000_000;
+
+        let external_id = "01HF7YAT000000000000000008";
+        let internal_id = "01HF7YAT000000000000000009";
+        let trace_id = "11111111111111111111111111111111";
+        let defer_span_id = "2222222222222222";
+        let root_span_id = "3333333333333333";
+        let data = json!({
+            "_inngest": {
+                "fn_slug": schedule.function.slug.clone(),
+                "parent_app_id": schedule.identity.app_id.clone(),
+                "parent_defer_span": {
+                    "tp": format!("00-{trace_id}-{defer_span_id}-00"),
+                    "dstp": format!("00-{trace_id}-{root_span_id}-00"),
+                    "dsid": defer_span_id
+                },
+                "parent_fn_id": schedule.identity.function_id.clone(),
+                "parent_fn_slug": schedule.function.slug.clone(),
+                "parent_run_id": parent_run_id.clone()
+            }
+        });
+        let event_json = format!(
+            "{{\"id\":{},\"name\":\"inngest/deferred.schedule\",\"data\":{},\"ts\":1700000000000}}",
+            serde_json::to_string(external_id).unwrap(),
+            serde_json::to_string(&data).unwrap(),
+        );
+        let deferred_event = ScheduleEvent {
+            id: external_id.to_owned(),
+            name: "inngest/deferred.schedule".into(),
+            data,
+            ts: 1_700_000_000_000,
+            v: None,
+            user: json!({}),
+            meta: None,
+        };
+        let provenance = TerminalProvenanceV1 {
+            v: 1,
+            parent_run_id,
+            parent_outbox_id: 1,
+            parent_source_sha256: "a".repeat(64),
+            parent_schedule_sha256: "b".repeat(64),
+            terminal_sha256: "c".repeat(64),
+            status: TerminalStatus::Completed,
+            generated_index: 0,
+            event_rowid: 1,
+            external_event_id: external_id.into(),
+            internal_event_id: internal_id.into(),
+        };
+        schedule.batch = Some(ScheduleBatch {
+            id: batch_id.into(),
+            events: vec![ScheduleBatchEvent {
+                internal_event_id: internal_id.into(),
+                event: deferred_event,
+            }],
+        });
+        let source = InternalScheduleBatchV4 {
+            v: 4,
+            schedule,
+            members: vec![
+                InternalBatchMemberV1::default(),
+                InternalBatchMemberV1 {
+                    event_json: Some(event_json),
+                    provenance: Some(provenance),
+                },
+            ],
+        };
+        let payload = ScheduleSource::InternalBatchV4(source.clone())
+            .to_bytes()
+            .unwrap();
+        (
+            source,
+            receipt_for_source(String::from_utf8(payload).unwrap()),
+        )
+    }
+
+    fn public_batch_receipt(child_id: &str, batch_id: &str) -> BatchScheduleReceipt {
+        let binding: serde_json::Value = serde_json::from_str(include_str!(
+            "../../native-step-state/tests/fixtures/terminal-v1/binding.json"
+        ))
+        .unwrap();
+        let mut source: native_step_state::schedule::ScheduleSourceV1 =
+            serde_json::from_str(binding["source"]["source_payload"].as_str().unwrap()).unwrap();
+        source.identity.run_id = child_id.to_owned();
+        source.batch = Some(ScheduleBatch {
+            id: batch_id.into(),
+            events: vec![ScheduleBatchEvent {
+                internal_event_id: "01HF7YAT00000000000000000A".into(),
+                event: ScheduleEvent {
+                    id: "public-extra-event".into(),
+                    name: "svc/batch".into(),
+                    data: json!({"extra": true}),
+                    ts: 1_700_000_000_000,
+                    v: None,
+                    user: json!({}),
+                    meta: None,
+                },
+            }],
+        });
+        receipt_for_source(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+    }
+
+    fn receipt_for_source(source_payload: String) -> BatchScheduleReceipt {
+        let source = ScheduleSource::from_bytes(source_payload.as_bytes()).unwrap();
+        let child = crate::run_status::ulid_bytes(&source.identity().run_id).unwrap();
+        let primary_event = crate::run_status::ulid_bytes(source.internal_event_id()).unwrap();
+        let batch_id = source.batch_id().unwrap();
+        let outbox = super::Outbox {
+            id: 21,
+            account_id: source.identity().account_id.clone(),
+            workspace_id: source.identity().env_id.clone(),
+            dedupe_key: format!("schedule:{}", source.identity().run_id),
+            kind: "schedule_run".into(),
+            payload: source_payload.clone(),
+        };
+        BatchScheduleReceipt {
+            batch_id: batch_id.to_owned(),
+            run_association: Box::new(RunSnapshot {
+                rowid: 31,
+                run_id: child,
+                run_started_at: "2023-11-14T22:13:20.000Z".into(),
+                function_id: source.identity().function_id.clone(),
+                function_version: i64::from(source.function().version),
+                trigger_type: "event".into(),
+                event_id: primary_event,
+                batch_id: Some(crate::run_status::ulid_bytes(batch_id).unwrap()),
+                original_run_id: None,
+                cron: None,
+                workspace_id: source.identity().env_id.clone(),
+                original_row_json: "{}".into(),
+            }),
+            internal_event_id: primary_event,
+            outbox,
+            source_sha256: super::sha(source_payload.as_bytes()),
+            source_payload,
+        }
+    }
+
+    fn rewrite_receipt_source_run(receipt: &mut BatchScheduleReceipt, run_id: &str) {
+        let mut source = ScheduleSource::from_bytes(receipt.source_payload.as_bytes()).unwrap();
+        match &mut source {
+            ScheduleSource::PublicV1(source) => source.identity.run_id = run_id.to_owned(),
+            ScheduleSource::InternalBatchV4(source) => {
+                source.schedule.identity.run_id = run_id.to_owned()
+            }
+            _ => panic!("test receipt must use V1 or V4 source"),
+        }
+        receipt.source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+        receipt.outbox.payload = receipt.source_payload.clone();
+        receipt.outbox.dedupe_key = format!("schedule:{run_id}");
+        receipt.source_sha256 = super::sha(receipt.source_payload.as_bytes());
+    }
+
+    #[test]
+    fn validated_internal_batch_requires_the_exact_canonical_payload() {
+        let (source, receipt) =
+            batch_receipt("01HF7YAT000000000000000003", "01HF7YAT000000000000000004");
+        assert!(ValidatedInternalBatch::new(&source, &receipt.source_payload).is_ok());
+
+        let mut mismatched_source = source.clone();
+        mismatched_source.schedule.identity.run_id = "01HF7YAT00000000000000000B".into();
+        assert!(ValidatedInternalBatch::new(&mismatched_source, &receipt.source_payload).is_err());
+    }
+
+    #[test]
+    fn started_and_held_binds_current_batch_and_validates_prior_receipt_independently() {
+        let (current, _) =
+            batch_receipt("01HF7YAT000000000000000003", "01HF7YAT000000000000000004");
+        let prior_receipt =
+            public_batch_receipt("01HF7YAT000000000000000005", "01HF7YAT000000000000000006");
+        let child = crate::run_status::ulid_bytes(&current.schedule.identity.run_id).unwrap();
+        let held_batch = current.schedule.batch.as_ref().unwrap().id.as_str();
+
+        assert!(valid_batch_started_and_held(
+            held_batch,
+            None,
+            child,
+            &current.schedule.identity,
+            Some(&current),
+        ));
+        assert!(valid_batch_started_and_held(
+            held_batch,
+            Some(&prior_receipt),
+            child,
+            &current.schedule.identity,
+            Some(&current),
+        ));
+        assert_ne!(prior_receipt.batch_id, held_batch);
+
+        assert!(!valid_batch_started_and_held(
+            prior_receipt.batch_id.as_str(),
+            Some(&prior_receipt),
+            child,
+            &current.schedule.identity,
+            Some(&current),
+        ));
+        let (_, current_receipt) = batch_receipt(&current.schedule.identity.run_id, held_batch);
+        assert!(
+            !valid_batch_started_and_held(
+                held_batch,
+                Some(&current_receipt),
+                child,
+                &current.schedule.identity,
+                Some(&current),
+            ),
+            "the older scheduled receipt cannot masquerade as the held child"
+        );
+        let mut v1_source_run_mismatch = prior_receipt;
+        rewrite_receipt_source_run(&mut v1_source_run_mismatch, "01HF7YAT00000000000000000B");
+        assert!(
+            !valid_batch_started_and_held(
+                held_batch,
+                Some(&v1_source_run_mismatch),
+                child,
+                &current.schedule.identity,
+                Some(&current),
+            ),
+            "V1 source identity.runID must match its run association"
+        );
+        let (_, prior_v4_receipt) =
+            batch_receipt("01HF7YAT00000000000000000C", "01HF7YAT00000000000000000D");
+        let mut v4_source_run_mismatch = prior_v4_receipt;
+        rewrite_receipt_source_run(&mut v4_source_run_mismatch, "01HF7YAT00000000000000000E");
+        assert!(
+            !valid_batch_started_and_held(
+                held_batch,
+                Some(&v4_source_run_mismatch),
+                child,
+                &current.schedule.identity,
+                Some(&current),
+            ),
+            "V4 source identity.runID must match its run association"
+        );
+        let mut tampered_prior =
+            public_batch_receipt("01HF7YAT000000000000000005", "01HF7YAT000000000000000006");
+        tampered_prior.outbox.payload.push(' ');
+        assert!(!valid_batch_started_and_held(
+            held_batch,
+            Some(&tampered_prior),
+            child,
+            &current.schedule.identity,
+            Some(&current),
+        ));
     }
 
     #[tokio::test]
@@ -187,6 +488,46 @@ mod tests {
                 .unwrap(),
             "current Go-compatible encoding must remain valid"
         );
+
+        let generated_primary = ScheduleEvent {
+            id: "generated-primary".into(),
+            name: "inngest/deferred.schedule".into(),
+            data: json!({"value": 1}),
+            ts: NOW_MS,
+            v: None,
+            user: json!({}),
+            meta: None,
+        };
+        let mut generated_row = snapshot(internal_id, &generated_primary, r#"{"value":1}"#);
+        generated_row.event_id = generated_primary.id.clone();
+        generated_row.event_name = generated_primary.name.clone();
+        generated_row.event_user = "null".into();
+        assert!(
+            !generated_row
+                .matches_event(&mut connection, &run_id, &generated_primary)
+                .await
+                .unwrap(),
+            "ordinary source binding keeps empty object distinct from stored null"
+        );
+        assert!(
+            generated_row
+                .matches_generated_primary_event(&mut connection, &run_id, &generated_primary)
+                .await
+                .unwrap(),
+            "only the V4 generated primary may use Go Event.Map's nil-to-empty-map view"
+        );
+
+        let public_user_event = ScheduleEvent {
+            user: json!({"id": "public-user"}),
+            ..generated_primary
+        };
+        assert!(
+            !generated_row
+                .matches_generated_primary_event(&mut connection, &run_id, &public_user_event)
+                .await
+                .unwrap(),
+            "generated provenance cannot hide nonempty public user data"
+        );
         drop(connection);
         pool.close().await;
     }
@@ -240,6 +581,27 @@ pub(crate) enum MatchDisposition {
         source_payload: String,
         source_sha256: String,
     },
+    BatchHeld {
+        batch_id: String,
+    },
+    BatchScheduled {
+        scheduled: Box<BatchScheduleReceipt>,
+    },
+    BatchStartedAndHeld {
+        held_batch_id: String,
+        scheduled: Option<Box<BatchScheduleReceipt>>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BatchScheduleReceipt {
+    pub batch_id: String,
+    pub run_association: Box<RunSnapshot>,
+    pub internal_event_id: [u8; 16],
+    pub outbox: Outbox,
+    pub source_payload: String,
+    pub source_sha256: String,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -325,12 +687,22 @@ fn expected_terminal_links(
         );
     }
     for decision in &evidence.matches {
-        let MatchDisposition::Scheduled {
-            run_association,
-            outbox,
-            ..
-        } = &decision.disposition
-        else {
+        let scheduled = match &decision.disposition {
+            MatchDisposition::Scheduled {
+                run_association,
+                outbox,
+                ..
+            } => Some((run_association.as_ref(), outbox)),
+            MatchDisposition::BatchScheduled { scheduled } => {
+                Some((scheduled.run_association.as_ref(), &scheduled.outbox))
+            }
+            MatchDisposition::BatchStartedAndHeld {
+                scheduled: Some(scheduled),
+                ..
+            } => Some((scheduled.run_association.as_ref(), &scheduled.outbox)),
+            _ => None,
+        };
+        let Some((run_association, outbox)) = scheduled else {
             continue;
         };
         let role = format!(
@@ -597,10 +969,20 @@ async fn validate_terminal_snapshots(
 
     let mut expected_runs = vec![("parent".to_owned(), &evidence.parent_run)];
     for decision in &evidence.matches {
-        if let MatchDisposition::Scheduled {
-            run_association, ..
-        } = &decision.disposition
-        {
+        let run_association = match &decision.disposition {
+            MatchDisposition::Scheduled {
+                run_association, ..
+            } => Some(run_association.as_ref()),
+            MatchDisposition::BatchScheduled { scheduled } => {
+                Some(scheduled.run_association.as_ref())
+            }
+            MatchDisposition::BatchStartedAndHeld {
+                scheduled: Some(scheduled),
+                ..
+            } => Some(scheduled.run_association.as_ref()),
+            _ => None,
+        };
+        if let Some(run_association) = run_association {
             expected_runs.push((
                 format!(
                     "child:{}:{}",
@@ -765,10 +1147,13 @@ impl std::io::Write for EvidenceWriter {
     }
 }
 
-pub(crate) struct InternalSourceSnapshot {
-    original: Option<OperationSnapshot>,
+struct OriginalTerminalProof {
+    original: OperationSnapshot,
     terminal_sha256: String,
     finished_at_ms: i64,
+}
+pub(crate) struct InternalSourceSnapshot {
+    originals: Vec<OriginalTerminalProof>,
 }
 // Private, non-deserializable native+SQL attestation. Retained solely inside the
 // service trusted-facts owner; it is never an HTTP send or terminal writer permit.
@@ -778,31 +1163,34 @@ impl InternalSourceSnapshot {
         &self,
         inspector: &mut OperationInspector,
     ) -> Result<TrustedInternalSource, StoreError> {
-        let Some(original) = self.original.as_ref() else {
-            return Err(StoreError::InvalidProof);
-        };
-        let Ok(OperationInspection::Proven(proof)) =
-            inspector.inspect_operation(original.operation()).await
-        else {
-            return Err(StoreError::InvalidProof);
-        };
-        self.verify_proof(proof)
+        for expected in &self.originals {
+            let Ok(OperationInspection::Proven(proof)) = inspector
+                .inspect_operation(expected.original.operation())
+                .await
+            else {
+                return Err(StoreError::InvalidProof);
+            };
+            self.verify_proof(proof, expected)?;
+        }
+        Ok(TrustedInternalSource(()))
     }
-    fn verify_proof(&self, proof: OperationProof) -> Result<TrustedInternalSource, StoreError> {
-        let Some(original) = self.original.as_ref() else {
-            return Err(StoreError::InvalidProof);
-        };
+    fn verify_proof(
+        &self,
+        proof: OperationProof,
+        expected: &OriginalTerminalProof,
+    ) -> Result<(), StoreError> {
+        let original = &expected.original;
         if original.state() != operation_store::OperationState::Proven
             || original.revision() != 1
             || proof.operation() != original.operation()
             || proof.operation().envelope().kind != OperationKind::TerminalIntent
             || proof.result().terminal.as_ref().is_none_or(|t| {
-                t.sha256 != self.terminal_sha256 || t.finished_at_ms != self.finished_at_ms
+                t.sha256 != expected.terminal_sha256 || t.finished_at_ms != expected.finished_at_ms
             })
         {
             return Err(StoreError::InvalidProof);
         }
-        Ok(TrustedInternalSource(()))
+        Ok(())
     }
 }
 
@@ -811,6 +1199,398 @@ pub(crate) async fn load(
     s: &InternalSourceV2,
     payload: &str,
     outbox_id: i64,
+) -> Result<InternalSourceSnapshot, StoreError> {
+    load_member(c, s, payload, outbox_id, None).await
+}
+
+pub(crate) async fn load_source(
+    c: &mut SqliteConnection,
+    source: &ScheduleSource,
+    payload: &str,
+    outbox_id: i64,
+) -> Result<InternalSourceSnapshot, StoreError> {
+    match source {
+        ScheduleSource::InternalV2(single) => load(c, single, payload, outbox_id).await,
+        ScheduleSource::InternalBatchV4(batch) => load_batch(c, batch, payload, outbox_id).await,
+        _ => Err(StoreError::InvalidSource),
+    }
+}
+
+pub(crate) async fn load_batch(
+    c: &mut SqliteConnection,
+    source: &native_step_state::terminal::InternalScheduleBatchV4,
+    payload: &str,
+    outbox_id: i64,
+) -> Result<InternalSourceSnapshot, StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let validated_batch = ValidatedInternalBatch::new(source, payload)?;
+    let batch = source.schedule.batch.as_ref().ok_or_else(bad)?;
+    let child_id =
+        crate::run_status::ulid_bytes(&source.schedule.identity.run_id).ok_or_else(bad)?;
+    let child_outbox = sqlx::query(
+        "SELECT account_id,workspace_id,dedupe_key,kind,payload
+         FROM native_outbox WHERE id=?",
+    )
+    .bind(outbox_id)
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or_else(bad)?;
+    if child_outbox.try_get::<String, _>("account_id")? != source.schedule.identity.account_id
+        || child_outbox.try_get::<String, _>("workspace_id")? != source.schedule.identity.env_id
+        || child_outbox.try_get::<String, _>("dedupe_key")?
+            != format!("schedule:{}", source.schedule.identity.run_id)
+        || child_outbox.try_get::<String, _>("kind")? != "schedule_run"
+        || child_outbox.try_get::<String, _>("payload")? != payload
+    {
+        return Err(bad());
+    }
+    let child_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM function_runs WHERE run_id=? AND event_id=? AND batch_id=?",
+    )
+    .bind(child_id.as_slice())
+    .bind(
+        crate::run_status::ulid_bytes(&source.schedule.internal_event_id)
+            .ok_or_else(bad)?
+            .to_vec(),
+    )
+    .bind(
+        crate::run_status::ulid_bytes(&batch.id)
+            .ok_or_else(bad)?
+            .to_vec(),
+    )
+    .fetch_one(&mut *c)
+    .await?;
+    if child_rows != 1 {
+        return Err(bad());
+    }
+    let mut ids = Vec::with_capacity(source.members.len());
+    ids.push(source.schedule.internal_event_id.as_str());
+    ids.extend(
+        batch
+            .events
+            .iter()
+            .map(|event| event.internal_event_id.as_str()),
+    );
+    if ids.len() != source.members.len()
+        || source
+            .members
+            .iter()
+            .all(|member| member.provenance.is_none())
+    {
+        return Err(bad());
+    }
+    let mut originals = Vec::new();
+    for (internal_event_id, member) in ids.into_iter().zip(&source.members) {
+        let (Some(event_json), Some(provenance)) = (&member.event_json, &member.provenance) else {
+            if member.event_json.is_some() || member.provenance.is_some() {
+                return Err(bad());
+            }
+            continue;
+        };
+        let single = InternalSourceV2 {
+            v: 2,
+            identity: source.schedule.identity.clone(),
+            internal_event_id: internal_event_id.to_owned(),
+            function: source.schedule.function.clone(),
+            event_json: event_json.clone(),
+            received_at_ms: source.schedule.received_at_ms,
+            scheduled_at_ms: source.schedule.scheduled_at_ms,
+            provenance: provenance.clone(),
+        };
+        let loaded = load_member(
+            c,
+            &single,
+            payload,
+            outbox_id,
+            Some((&validated_batch, member)),
+        )
+        .await?;
+        originals.extend(loaded.originals);
+    }
+    Ok(InternalSourceSnapshot { originals })
+}
+
+/// A batch reference that has been bound to the exact canonical payload. Keep
+/// this token private so per-member validation can reuse the parsed batch
+/// without reopening and rescanning the same payload for every member.
+struct ValidatedInternalBatch<'a> {
+    source: &'a native_step_state::terminal::InternalScheduleBatchV4,
+}
+
+impl<'a> ValidatedInternalBatch<'a> {
+    fn new(
+        source: &'a native_step_state::terminal::InternalScheduleBatchV4,
+        payload: &str,
+    ) -> Result<Self, StoreError> {
+        let canonical = ScheduleSource::InternalBatchV4(source.clone())
+            .to_bytes()
+            .map_err(|_| StoreError::InvalidSource)?;
+        if source.v != 4 || canonical.as_slice() != payload.as_bytes() {
+            return Err(StoreError::InvalidSource);
+        }
+        Ok(Self { source })
+    }
+}
+
+fn valid_batch_schedule_receipt(
+    receipt: &BatchScheduleReceipt,
+    child: [u8; 16],
+    identity: &native_step_state::RunIdentity,
+    payload: &str,
+    outbox_id: i64,
+    batch: Option<&native_step_state::terminal::InternalScheduleBatchV4>,
+) -> bool {
+    let Some(scheduled) = validated_batch_schedule_receipt_source(receipt) else {
+        return false;
+    };
+    let Some(batch) = batch else {
+        return false;
+    };
+    let Some(events) = batch.schedule.batch.as_ref() else {
+        return false;
+    };
+    let Some(primary_event) = crate::run_status::ulid_bytes(&batch.schedule.internal_event_id)
+    else {
+        return false;
+    };
+    scheduled.identity().run_id == identity.run_id
+        && scheduled.identity().function_id == identity.function_id
+        && scheduled.identity().account_id == identity.account_id
+        && scheduled.identity().env_id == identity.env_id
+        && scheduled.identity().app_id == identity.app_id
+        && scheduled.batch_id() == Some(events.id.as_str())
+        && receipt.batch_id == events.id
+        && receipt.run_association.run_id == child
+        && receipt.run_association.event_id == primary_event
+        && receipt.run_association.function_id == identity.function_id
+        && receipt.run_association.function_version == i64::from(batch.schedule.function.version)
+        && receipt.run_association.workspace_id == identity.env_id
+        && receipt.run_association.trigger_type == "event"
+        && receipt.internal_event_id == primary_event
+        && receipt.source_payload == payload
+        && receipt.source_sha256 == sha(payload.as_bytes())
+        && receipt.outbox.id == outbox_id
+        && receipt.outbox.payload == payload
+        && receipt.outbox.account_id == identity.account_id
+        && receipt.outbox.workspace_id == identity.env_id
+        && receipt.outbox.kind == "schedule_run"
+        && receipt.outbox.dedupe_key == format!("schedule:{}", identity.run_id)
+}
+
+/// A `BatchStartedAndHeld` receipt refers to the older batch that overflowed,
+/// while `held_batch_id` identifies the new batch that contains this child.
+/// Validate the receipt against its own source and keep it disjoint from the
+/// current child; it must never be treated as this child's schedule receipt.
+fn valid_prior_batch_schedule_receipt(
+    receipt: &BatchScheduleReceipt,
+    current_child: [u8; 16],
+    current_identity: &native_step_state::RunIdentity,
+    held_batch_id: &str,
+) -> bool {
+    let Some(scheduled) = validated_batch_schedule_receipt_source(receipt) else {
+        return false;
+    };
+    let Some(scheduled_batch_id) = scheduled.batch_id() else {
+        return false;
+    };
+    receipt.batch_id != held_batch_id
+        && scheduled_batch_id != held_batch_id
+        && receipt.run_association.run_id != current_child
+        && scheduled.identity().run_id != current_identity.run_id
+        && scheduled.identity().function_id == current_identity.function_id
+        && scheduled.identity().account_id == current_identity.account_id
+        && scheduled.identity().env_id == current_identity.env_id
+        && scheduled.identity().app_id == current_identity.app_id
+}
+
+fn valid_batch_started_and_held(
+    held_batch_id: &str,
+    scheduled: Option<&BatchScheduleReceipt>,
+    current_child: [u8; 16],
+    current_identity: &native_step_state::RunIdentity,
+    current_batch: Option<&native_step_state::terminal::InternalScheduleBatchV4>,
+) -> bool {
+    let Some(current_batch_id) = current_batch
+        .and_then(|source| source.schedule.batch.as_ref())
+        .map(|batch| batch.id.as_str())
+    else {
+        return false;
+    };
+    current_batch_id == held_batch_id
+        && scheduled.is_none_or(|receipt| {
+            valid_prior_batch_schedule_receipt(
+                receipt,
+                current_child,
+                current_identity,
+                held_batch_id,
+            )
+        })
+}
+
+/// Returns a parsed receipt source only when every source, run association,
+/// event, and outbox field in the retained receipt agrees with that source.
+fn validated_batch_schedule_receipt_source(
+    receipt: &BatchScheduleReceipt,
+) -> Option<ScheduleSource> {
+    let source = ScheduleSource::from_bytes(receipt.source_payload.as_bytes()).ok()?;
+    if source.to_bytes().ok()?.as_slice() != receipt.source_payload.as_bytes() {
+        return None;
+    }
+    let identity = source.identity();
+    let batch_id = source.batch_id()?;
+    let child = crate::run_status::ulid_bytes(&identity.run_id)?;
+    let primary_event = crate::run_status::ulid_bytes(source.internal_event_id())?;
+
+    (receipt.batch_id == batch_id
+        && receipt.run_association.rowid > 0
+        && receipt.run_association.run_id == child
+        && receipt.run_association.event_id == primary_event
+        && receipt.run_association.batch_id == Some(crate::run_status::ulid_bytes(batch_id)?)
+        && receipt.run_association.function_id == identity.function_id
+        && receipt.run_association.function_version == i64::from(source.function().version)
+        && receipt.run_association.workspace_id == identity.env_id
+        && receipt.run_association.trigger_type == "event"
+        && receipt.run_association.original_run_id.is_none()
+        && receipt.run_association.cron.is_none()
+        && receipt.internal_event_id == primary_event
+        && receipt.source_sha256 == sha(receipt.source_payload.as_bytes())
+        && receipt.outbox.id > 0
+        && receipt.outbox.payload == receipt.source_payload
+        && receipt.outbox.account_id == identity.account_id
+        && receipt.outbox.workspace_id == identity.env_id
+        && receipt.outbox.kind == "schedule_run"
+        && receipt.outbox.dedupe_key == format!("schedule:{}", identity.run_id))
+    .then_some(source)
+}
+
+/// Revalidates either public-v1 or internal-v4 batch receipts against their
+/// durable outbox, run association, and run-status rows. Public batches have
+/// no internal provenance members, so they need the same retained identity
+/// checks without going through `load_batch`.
+pub(crate) async fn validate_batch_schedule_receipt_in(
+    c: &mut SqliteConnection,
+    receipt: &BatchScheduleReceipt,
+) -> Result<(), StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let source = validated_batch_schedule_receipt_source(receipt).ok_or_else(bad)?;
+    let identity = source.identity();
+    let run_id = crate::run_status::ulid_bytes(&identity.run_id).ok_or_else(bad)?;
+    let event_id = crate::run_status::ulid_bytes(source.internal_event_id()).ok_or_else(bad)?;
+    let batch_id =
+        crate::run_status::ulid_bytes(source.batch_id().ok_or_else(bad)?).ok_or_else(bad)?;
+
+    let outbox = sqlx::query(
+        "SELECT account_id,workspace_id,dedupe_key,kind,payload
+         FROM native_outbox WHERE id=?",
+    )
+    .bind(receipt.outbox.id)
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or_else(bad)?;
+    if outbox.try_get::<String, _>("account_id")? != receipt.outbox.account_id
+        || outbox.try_get::<String, _>("workspace_id")? != receipt.outbox.workspace_id
+        || outbox.try_get::<String, _>("dedupe_key")? != receipt.outbox.dedupe_key
+        || outbox.try_get::<String, _>("kind")? != receipt.outbox.kind
+        || outbox.try_get::<String, _>("payload")? != receipt.outbox.payload
+    {
+        return Err(bad());
+    }
+
+    let rows = sqlx::query(
+        "SELECT rowid,run_id,run_started_at,function_id,function_version,trigger_type,
+                event_id,batch_id,original_run_id,cron,workspace_id
+         FROM function_runs WHERE run_id=? LIMIT 2",
+    )
+    .bind(run_id.as_slice())
+    .fetch_all(&mut *c)
+    .await?;
+    if rows.len() != 1 {
+        return Err(bad());
+    }
+    let row = &rows[0];
+    let actual_run: Vec<u8> = row.try_get("run_id")?;
+    let actual_event: Vec<u8> = row.try_get("event_id")?;
+    let actual_batch: Option<Vec<u8>> = row.try_get("batch_id")?;
+    let actual_original: Option<Vec<u8>> = row.try_get("original_run_id")?;
+    let actual = RunSnapshot {
+        rowid: row.try_get("rowid")?,
+        run_id: actual_run.try_into().map_err(|_| bad())?,
+        run_started_at: row.try_get("run_started_at")?,
+        function_id: row.try_get("function_id")?,
+        function_version: row.try_get("function_version")?,
+        trigger_type: row.try_get("trigger_type")?,
+        event_id: actual_event.try_into().map_err(|_| bad())?,
+        batch_id: actual_batch
+            .map(|value| value.try_into().map_err(|_| bad()))
+            .transpose()?,
+        original_run_id: actual_original
+            .map(|value| value.try_into().map_err(|_| bad()))
+            .transpose()?,
+        cron: row.try_get("cron")?,
+        workspace_id: row.try_get("workspace_id")?,
+        original_row_json: String::new(),
+    };
+    let actual = RunSnapshot {
+        original_row_json: serde_json::json!([
+            actual.run_id,
+            actual.run_started_at,
+            actual.function_id,
+            actual.function_version,
+            actual.trigger_type,
+            actual.event_id,
+            actual.batch_id,
+            actual.original_run_id,
+            actual.cron,
+            actual.workspace_id
+        ])
+        .to_string(),
+        ..actual
+    };
+    if serde_json::to_vec(&actual).map_err(|_| bad())?
+        != serde_json::to_vec(&*receipt.run_association).map_err(|_| bad())?
+        || actual.run_id != run_id
+        || actual.event_id != event_id
+        || actual.batch_id != Some(batch_id)
+        || actual.function_id != identity.function_id
+        || actual.function_version != i64::from(source.function().version)
+        || actual.trigger_type != "event"
+        || actual.workspace_id != identity.env_id
+    {
+        return Err(bad());
+    }
+
+    let status_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_run_status
+         WHERE run_id=? AND function_id=? AND event_internal_id=?",
+    )
+    .bind(run_id.as_slice())
+    .bind(&identity.function_id)
+    .bind(event_id.as_slice())
+    .fetch_one(&mut *c)
+    .await?;
+    if status_count != 1 {
+        return Err(bad());
+    }
+
+    match source {
+        ScheduleSource::InternalBatchV4(batch) => {
+            load_batch(c, &batch, &receipt.source_payload, receipt.outbox.id).await?;
+        }
+        ScheduleSource::PublicV1(_) => {}
+        _ => return Err(bad()),
+    }
+    Ok(())
+}
+
+async fn load_member(
+    c: &mut SqliteConnection,
+    s: &InternalSourceV2,
+    payload: &str,
+    outbox_id: i64,
+    batch: Option<(
+        &ValidatedInternalBatch<'_>,
+        &native_step_state::terminal::InternalBatchMemberV1,
+    )>,
 ) -> Result<InternalSourceSnapshot, StoreError> {
     let bad = || StoreError::InvalidSource;
     let p = &s.provenance;
@@ -874,7 +1654,7 @@ pub(crate) async fn load(
     .map_err(|_| bad())?;
     // Recursion suppression means a lifecycle source cannot be the parent of
     // another generated lifecycle child. The codec independently enforces it.
-    let parent_witness_limit = if parent_source.internal().is_some() {
+    let parent_witness_limit = if parent_source.is_internal() {
         native_step_state::terminal::MAX_INTERNAL_WITNESS_BYTES
     } else {
         native_step_state::schedule::MAX_WITNESS_BYTES
@@ -929,7 +1709,25 @@ pub(crate) async fn load(
         .all_generated_events()
         .nth(usize::from(p.generated_index))
         .ok_or_else(bad)?;
-    if sha(payload.as_bytes()) != sha(&s.to_bytes().map_err(|_| bad())?)
+    let child_payload_matches = if let Some((batch, member)) = batch {
+        let outer = batch.source;
+        let member_matches = member.event_json.as_deref() == Some(s.event_json.as_str())
+            && member.provenance.as_ref().is_some_and(|p| {
+                p.parent_run_id == s.provenance.parent_run_id
+                    && p.generated_index == s.provenance.generated_index
+                    && p.internal_event_id == s.provenance.internal_event_id
+            });
+        outer.schedule.identity.run_id == s.identity.run_id
+            && outer.schedule.identity.function_id == s.identity.function_id
+            && outer.schedule.identity.account_id == s.identity.account_id
+            && outer.schedule.identity.env_id == s.identity.env_id
+            && outer.schedule.function.version == s.function.version
+            && outer.schedule.batch.is_some()
+            && member_matches
+    } else {
+        sha(payload.as_bytes()) == sha(&s.to_bytes().map_err(|_| bad())?)
+    };
+    if !child_payload_matches
         || t.source.run_id != parent
         || t.source.source_sha256 != p.parent_source_sha256
         || t.source.schedule_sha256 != p.parent_schedule_sha256
@@ -996,17 +1794,6 @@ pub(crate) async fn load(
         .iter()
         .find(|m| m.generated_index == p.generated_index && m.function_id == s.identity.function_id)
         .ok_or_else(bad)?;
-    let MatchDisposition::Scheduled {
-        reservation,
-        run_association,
-        internal_event_id,
-        outbox,
-        source_payload,
-        source_sha256,
-    } = &matching.disposition
-    else {
-        return Err(bad());
-    };
     if matching.app_id.as_deref() != Some(s.identity.app_id.as_str())
         || matching.function_version != Some(s.function.version)
         || matching.configuration_sha256.len() != 64
@@ -1019,30 +1806,74 @@ pub(crate) async fn load(
             .matching_trigger_indices
             .windows(2)
             .all(|w| w[0] < w[1])
-        || run_association.run_id != child
-        || run_association.event_id != event
-        || run_association.function_id != s.identity.function_id
-        || run_association.function_version != i64::from(s.function.version)
-        || run_association.workspace_id != s.identity.env_id
-        || run_association.trigger_type != "event"
-        || *internal_event_id != event
-        || source_payload != payload
-        || source_sha256 != &sha(payload.as_bytes())
-        || outbox.id != outbox_id
-        || outbox.payload != payload
-        || outbox.account_id != s.identity.account_id
-        || outbox.workspace_id != s.identity.env_id
-        || outbox.kind != "schedule_run"
-        || outbox.dedupe_key != format!("schedule:{}", s.identity.run_id)
-        || reservation.account_id != s.identity.account_id
-        || reservation.workspace_id != s.identity.env_id
-        || reservation.function_id != s.identity.function_id
-        || reservation.event_id != g.event_id
-        || reservation.run_id != child
-        || reservation.created_at_ms < 1
-        || reservation.expires_at_ms <= reservation.created_at_ms
     {
         return Err(bad());
+    }
+    let batch_source = batch.map(|(validated, _)| validated.source);
+    let batch_id = batch_source
+        .and_then(|source| source.schedule.batch.as_ref())
+        .map(|batch| batch.id.as_str());
+    match &matching.disposition {
+        MatchDisposition::Scheduled {
+            reservation,
+            run_association,
+            internal_event_id,
+            outbox,
+            source_payload,
+            source_sha256,
+        } if batch.is_none() => {
+            if run_association.run_id != child
+                || run_association.event_id != event
+                || run_association.function_id != s.identity.function_id
+                || run_association.function_version != i64::from(s.function.version)
+                || run_association.workspace_id != s.identity.env_id
+                || run_association.trigger_type != "event"
+                || *internal_event_id != event
+                || source_payload != payload
+                || source_sha256 != &sha(payload.as_bytes())
+                || outbox.id != outbox_id
+                || outbox.payload != payload
+                || outbox.account_id != s.identity.account_id
+                || outbox.workspace_id != s.identity.env_id
+                || outbox.kind != "schedule_run"
+                || outbox.dedupe_key != format!("schedule:{}", s.identity.run_id)
+                || reservation.account_id != s.identity.account_id
+                || reservation.workspace_id != s.identity.env_id
+                || reservation.function_id != s.identity.function_id
+                || reservation.event_id != g.event_id
+                || reservation.run_id != child
+                || reservation.created_at_ms < 1
+                || reservation.expires_at_ms <= reservation.created_at_ms
+            {
+                return Err(bad());
+            }
+        }
+        MatchDisposition::BatchHeld { batch_id: held }
+            if batch.is_some() && Some(held.as_str()) == batch_id => {}
+        MatchDisposition::BatchScheduled { scheduled }
+            if batch.is_some()
+                && Some(scheduled.batch_id.as_str()) == batch_id
+                && valid_batch_schedule_receipt(
+                    scheduled,
+                    child,
+                    &s.identity,
+                    payload,
+                    outbox_id,
+                    batch_source,
+                ) => {}
+        MatchDisposition::BatchStartedAndHeld {
+            held_batch_id,
+            scheduled,
+        } if batch.is_some()
+            && Some(held_batch_id.as_str()) == batch_id
+            && valid_batch_started_and_held(
+                held_batch_id,
+                scheduled.as_deref(),
+                child,
+                &s.identity,
+                batch_source,
+            ) => {}
+        _ => return Err(bad()),
     }
     // Registry bytes are intentionally not reread: first T2's immutable match
     // evidence and exact selected source pin configuration/version/HTTP facts.
@@ -1116,9 +1947,14 @@ pub(crate) async fn load(
         _ => return Err(bad()),
     };
     Ok(InternalSourceSnapshot {
-        original,
-        terminal_sha256: terminal.digest().into(),
-        finished_at_ms: t.finished_at_ms,
+        originals: original
+            .into_iter()
+            .map(|original| OriginalTerminalProof {
+                original,
+                terminal_sha256: terminal.digest().into(),
+                finished_at_ms: t.finished_at_ms,
+            })
+            .collect(),
     })
 }
 

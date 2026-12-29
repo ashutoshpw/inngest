@@ -5,7 +5,7 @@ use inngest_service::{
     Config, ServiceSession, ShutdownContext, ValkeyConfig,
     executor::invoke_direct::{InvokeCompletionBridge, SqliteInvokeCompletionBridge},
 };
-use native_step_state::schedule::ScheduleSourceV1;
+use native_step_state::schedule::{ScheduleSource, ScheduleSourceV1};
 use sdk_transport::sdk_http::AddressPolicy;
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -820,6 +820,470 @@ async fn defer_add_survives_replay_and_schedules_one_child_with_parent_link() {
             && request["event"]["data"]["value"] == 73
     }));
     drop(requests);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_deferred_parents_batch_into_one_child_and_read_back_both_links() {
+    let requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+    let observed = requests.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let observed = observed.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let event_name = request["event"]["name"].as_str().unwrap_or_default();
+                observed.lock().unwrap().push(request.clone());
+                let is_parent_replay = request["defers"]
+                    .as_object()
+                    .is_some_and(|defers| defers.contains_key("defer-hash"));
+                if event_name == "svc/event" && !is_parent_replay {
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        SDK_HEADERS,
+                        r#"[{"id":"defer-hash","op":"DeferAdd","userland":{"id":"scheduleLater"},"opts":{"fn_slug":"defer-handler","input":{"value":73},"meta":{"sessions":{"tenant":"session-1"}}}},{"id":"parent-step","op":"StepRun","name":"parent-step","data":{"checkpoint":"saved"}}]"#,
+                    )
+                        .into_response()
+                } else if event_name == "svc/event" {
+                    (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"parent":"done"}"#)
+                        .into_response()
+                } else {
+                    (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"child":true}"#)
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let harness = Harness::start_app(stub, Some(0), 1, 5, |sdk| {
+        vec![json!({
+            "id": "defer-handler",
+            "name": "Defer Handler",
+            "slug": "defer-handler",
+            "triggers": [{"event": "inngest/deferred.schedule"}],
+            "batchEvents": {"maxSize": 2, "timeout": "30s"},
+            "steps": {"step": {"id": "step", "name": "step", "runtime": {"url": format!("http://{sdk}/serve")}}}
+        })]
+    })
+    .await;
+    let first_parent_id = harness.run_id.clone();
+    harness.wait_run_status(&first_parent_id, "completed").await;
+
+    // Let the first generated event wait in the registered child function's
+    // batch, then publish another event that runs the same parent function.
+    harness.send("svc/event", json!({"parent": "second"})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let (second_parent_id, child_source) = loop {
+        let payloads: Vec<String> = sqlx::query_scalar(
+            "SELECT payload FROM native_outbox WHERE kind = 'schedule_run' ORDER BY rowid",
+        )
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap();
+        let sources = payloads
+            .iter()
+            .map(|payload| ScheduleSource::from_bytes(payload.as_bytes()).unwrap())
+            .collect::<Vec<_>>();
+        let second_parent_id = sources
+            .iter()
+            .find(|source| {
+                source.function().slug == "svc-function"
+                    && source.identity().run_id != first_parent_id
+            })
+            .map(|source| source.identity().run_id.clone());
+        let child_source = sources
+            .into_iter()
+            .find(|source| source.function().slug == "defer-handler");
+        if let (Some(second_parent_id), Some(child_source)) = (second_parent_id, child_source) {
+            break (second_parent_id, child_source);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "second parent and batched defer child were not scheduled"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    harness
+        .wait_run_status(&second_parent_id, "completed")
+        .await;
+    let child_run_id = child_source.identity().run_id.clone();
+    harness.wait_run_status(&child_run_id, "completed").await;
+
+    let batch = child_source
+        .internal_batch()
+        .expect("deferred child source should preserve its internal batch provenance");
+    let scheduled_batch = batch
+        .schedule
+        .batch
+        .as_ref()
+        .expect("the child schedule should retain both batch events");
+    assert_eq!(scheduled_batch.events.len() + 1, 2);
+    let member_parents = batch
+        .members
+        .iter()
+        .map(|member| {
+            member
+                .provenance
+                .as_ref()
+                .expect("deferred batch member must have source provenance")
+                .parent_run_id
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        member_parents,
+        [first_parent_id.as_str(), second_parent_id.as_str()]
+    );
+
+    let (root_attributes, is_deferred): (String, i64) = sqlx::query_as(
+        "SELECT attributes, is_deferred FROM spans
+         WHERE run_id = ? AND name = 'executor.run' AND parent_span_id IS NULL",
+    )
+    .bind(&child_run_id)
+    .fetch_one(&harness.pool)
+    .await
+    .expect("deferred child run root should be projected");
+    let root_attributes: serde_json::Value = serde_json::from_str(&root_attributes).unwrap();
+    assert_eq!(is_deferred, 1);
+    assert_eq!(
+        root_attributes["defer.parent_run_ids"],
+        json!([first_parent_id, second_parent_id])
+    );
+    assert_eq!(root_attributes["defer.parent_fn_slug"], "svc-function");
+
+    let readback = graphql_data(
+        harness.addr,
+        format!(
+            "{{ run(runID: \"{child_run_id}\") {{ deferredFrom {{ runID function {{ slug }} }} }} }}"
+        ),
+    )
+    .await;
+    let deferred_from = readback["run"]["deferredFrom"].as_array().unwrap();
+    assert_eq!(deferred_from.len(), 2);
+    assert_eq!(deferred_from[0]["runID"], first_parent_id);
+    assert_eq!(deferred_from[1]["runID"], second_parent_id);
+    assert!(
+        deferred_from
+            .iter()
+            .all(|parent| parent["function"]["slug"] == "svc-function")
+    );
+
+    let parent_spans: Vec<(String, String)> = sqlx::query_as(
+        "SELECT run_id, attributes FROM spans WHERE name = 'executor.defer' ORDER BY start_time, span_id",
+    )
+    .fetch_all(&harness.pool)
+    .await
+    .unwrap();
+    assert_eq!(parent_spans.len(), 2);
+    for (run_id, attributes) in parent_spans {
+        let attributes: serde_json::Value = serde_json::from_str(&attributes).unwrap();
+        assert_eq!(attributes["defer.status"], "after_run");
+        assert_eq!(attributes["defer.child_run_id"], child_run_id);
+        assert!([first_parent_id.as_str(), second_parent_id.as_str()].contains(&run_id.as_str()));
+    }
+
+    let child_requests = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request["event"]["name"] == "inngest/deferred.schedule")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(child_requests.len(), 1);
+    let child_events = child_requests[0]["events"].as_array().unwrap();
+    assert_eq!(child_events.len(), 2);
+    assert_eq!(child_requests[0]["event"]["id"], child_events[0]["id"]);
+    assert_ne!(child_events[0]["id"], child_events[1]["id"]);
+
+    let deferred_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE event_name = 'inngest/deferred.schedule'",
+    )
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    assert_eq!(deferred_events, 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn public_batch_overflow_schedules_receipt_before_deferred_member_is_held() {
+    let requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+    let observed = requests.clone();
+    let deferred_input = "d".repeat(38_000);
+    let stub = Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let observed = observed.clone();
+            let deferred_input = deferred_input.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let event_name = request["event"]["name"].as_str().unwrap_or_default();
+                observed.lock().unwrap().push(request.clone());
+                let is_parent_replay = request["defers"]
+                    .as_object()
+                    .is_some_and(|defers| defers.contains_key("defer-hash"));
+                if event_name == "svc/event" && !is_parent_replay {
+                    let response = json!([{
+                        "id": "defer-hash",
+                        "op": "DeferAdd",
+                        "userland": {"id": "scheduleLater"},
+                        "opts": {"fn_slug": "defer-handler", "input": {"value": deferred_input}}
+                    }])
+                    .to_string();
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        SDK_HEADERS,
+                        response,
+                    )
+                        .into_response()
+                } else {
+                    (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"done":true}"#).into_response()
+                }
+            }
+        }),
+    );
+    let harness = Harness::start_custom_kind_with_retry_interval_mode(
+        stub,
+        Some(0),
+        1,
+        5,
+        json!({}),
+        serde_json::Value::Null,
+        inngest_service::ServerKind::Cloud,
+        None,
+        false,
+        |sdk| {
+            vec![json!({
+                "id": "defer-handler",
+                "name": "Defer Handler",
+                "slug": "defer-handler",
+                "triggers": [
+                    {"event": "svc/public"},
+                    {"event": "inngest/deferred.schedule"}
+                ],
+                "batchEvents": {"maxSize": 2, "timeout": "30s"},
+                "steps": {"step": {"id": "step", "name": "step", "runtime": {"url": format!("http://{sdk}/serve")}}}
+            })]
+        },
+    )
+    .await;
+
+    // Both events fit the public V1 source limit, but their combined batch
+    // exceeds the 96 KiB batch limit. Appending the generated event must start
+    // the prior public batch through the V1 scheduler and hold the incoming
+    // generated member in a new batch.
+    let public_data = "p".repeat(61_000);
+    let public_data_len = public_data.len();
+    harness
+        .send("svc/public", json!({"payload": public_data}))
+        .await;
+    let batch_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM native_batches b JOIN functions f ON f.id=b.function_id WHERE f.slug='defer-handler'",
+        )
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+        if open == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < batch_deadline,
+            "public event did not open a batch"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    harness.send("svc/event", json!({"parent": "first"})).await;
+    let first_parent_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let first_parent_id = loop {
+        let payloads: Vec<String> = sqlx::query_scalar(
+            "SELECT payload FROM native_outbox WHERE kind='schedule_run' ORDER BY rowid",
+        )
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap();
+        if let Some(source) = payloads
+            .iter()
+            .map(|payload| ScheduleSource::from_bytes(payload.as_bytes()).unwrap())
+            .find(|source| source.function().slug == "svc-function")
+        {
+            break source.identity().run_id.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < first_parent_deadline,
+            "first parent was not scheduled"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    harness.wait_run_status(&first_parent_id, "completed").await;
+
+    let first_parent_bytes = ulid::Ulid::from_string(&first_parent_id)
+        .unwrap()
+        .to_bytes();
+    let evidence: String =
+        sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id = ?")
+            .bind(first_parent_bytes.as_slice())
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+    let evidence: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+    let defer_function_id: String =
+        sqlx::query_scalar("SELECT id FROM functions WHERE slug = 'defer-handler'")
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+    let held = evidence["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|decision| {
+            decision["function_id"].as_str() == Some(defer_function_id.as_str())
+                && decision["disposition"]["kind"] == "batch_started_and_held"
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "the defer handler must record its held-batch disposition: {}",
+                evidence["matches"]
+            )
+        });
+    assert_eq!(
+        held["disposition"]["kind"], "batch_started_and_held",
+        "unexpected deferred batch disposition: {held}"
+    );
+    let prior_receipt = held["disposition"]["scheduled"]
+        .as_object()
+        .expect("overflow must persist a real prior-batch schedule receipt");
+    let prior_source =
+        ScheduleSource::from_bytes(prior_receipt["source_payload"].as_str().unwrap().as_bytes())
+            .unwrap();
+    let ScheduleSource::PublicV1(prior_public_batch) = &prior_source else {
+        panic!("the overflowed public batch must use the existing V1 scheduler")
+    };
+    let public_batch_facts = prior_public_batch
+        .batch
+        .as_ref()
+        .expect("the scheduled overflow receipt must retain its public batch ID");
+    assert!(public_batch_facts.events.is_empty());
+    assert_eq!(prior_public_batch.event.name, "svc/public");
+    assert_eq!(prior_receipt["batch_id"], public_batch_facts.id);
+    let held_batch_id = held["disposition"]["held_batch_id"].as_str().unwrap();
+    assert_ne!(held_batch_id, public_batch_facts.id);
+
+    let prior_source_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first_child_source = loop {
+        let payloads: Vec<String> = sqlx::query_scalar(
+            "SELECT payload FROM native_outbox WHERE kind='schedule_run' ORDER BY rowid",
+        )
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap();
+        if let Some(source) = payloads
+            .iter()
+            .map(|payload| ScheduleSource::from_bytes(payload.as_bytes()).unwrap())
+            .find(|source| {
+                source.function().slug == "defer-handler"
+                    && source.identity().run_id == prior_source.identity().run_id
+            })
+        {
+            break source;
+        }
+        assert!(
+            tokio::time::Instant::now() < prior_source_deadline,
+            "public overflow did not schedule its prior batch"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let ScheduleSource::PublicV1(public_batch) = &first_child_source else {
+        panic!("the overflowed public batch must use the existing V1 scheduler")
+    };
+    let public_batch_facts = public_batch
+        .batch
+        .as_ref()
+        .expect("the scheduled overflow receipt must retain its public batch ID");
+    assert!(public_batch_facts.events.is_empty());
+    assert_eq!(public_batch.event.name, "svc/public");
+    assert_eq!(
+        public_batch.event.data["payload"].as_str().unwrap().len(),
+        public_data_len
+    );
+    assert_eq!(
+        first_child_source.identity().run_id,
+        prior_source.identity().run_id
+    );
+
+    harness.send("svc/event", json!({"parent": "second"})).await;
+    let child_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let (second_parent_id, deferred_child_source) = loop {
+        let payloads: Vec<String> = sqlx::query_scalar(
+            "SELECT payload FROM native_outbox WHERE kind='schedule_run' ORDER BY rowid",
+        )
+        .fetch_all(&harness.pool)
+        .await
+        .unwrap();
+        let sources = payloads
+            .iter()
+            .map(|payload| ScheduleSource::from_bytes(payload.as_bytes()).unwrap())
+            .collect::<Vec<_>>();
+        let second_parent_id = sources
+            .iter()
+            .find(|source| {
+                source.function().slug == "svc-function"
+                    && source.identity().run_id != first_parent_id
+            })
+            .map(|source| source.identity().run_id.clone());
+        let deferred_child = sources
+            .into_iter()
+            .find(|source| source.function().slug == "defer-handler" && source.is_internal());
+        if let (Some(parent), Some(child)) = (second_parent_id, deferred_child) {
+            break (parent, child);
+        }
+        assert!(
+            tokio::time::Instant::now() < child_deadline,
+            "second parent and deferred child batch were not scheduled"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    harness
+        .wait_run_status(&second_parent_id, "completed")
+        .await;
+    harness
+        .wait_run_status(&deferred_child_source.identity().run_id, "completed")
+        .await;
+    let deferred_batch = deferred_child_source
+        .internal_batch()
+        .expect("deferred next member must be admitted through the V4 source");
+    let internal_batch_id = deferred_child_source.batch_id().unwrap();
+    assert_ne!(internal_batch_id, public_batch_facts.id);
+    let member_parents = deferred_batch
+        .members
+        .iter()
+        .map(|member| {
+            member
+                .provenance
+                .as_ref()
+                .expect("deferred member must carry parent provenance")
+                .parent_run_id
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        member_parents,
+        [first_parent_id.as_str(), second_parent_id.as_str()]
+    );
+
+    let child_requests = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request["event"]["name"] == "inngest/deferred.schedule")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(child_requests.len(), 1);
+    assert_eq!(child_requests[0]["events"].as_array().unwrap().len(), 2);
     harness.shutdown().await;
 }
 

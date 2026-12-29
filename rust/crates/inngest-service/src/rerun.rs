@@ -458,7 +458,7 @@ async fn load_parent(
                   CASE json_extract(candidate.payload, '$.v')
                       WHEN 1 THEN json_extract(candidate.payload, '$.identity.runId')
                       WHEN 2 THEN json_extract(candidate.payload, '$.identity.runId')
-                      WHEN 3 THEN json_extract(candidate.payload, '$.schedule.identity.runId')
+                      WHEN 3 THEN json_extract(candidate.payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(candidate.payload, '$.schedule.identity.runId')
                   END
                   END = ?) AS source_count
          FROM function_runs fr

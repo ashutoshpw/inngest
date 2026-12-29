@@ -413,6 +413,16 @@ pub(crate) fn validate_scheduled_run(run: &ScheduledRunRow) -> Result<(), EventR
                         .map(|event| event.internal_event_id.as_str())
                 }))
                 .collect::<Vec<_>>(),
+            ScheduleSource::InternalBatchV4(source) => {
+                std::iter::once(source.schedule.internal_event_id.as_str())
+                    .chain(source.schedule.batch.iter().flat_map(|batch| {
+                        batch
+                            .events
+                            .iter()
+                            .map(|event| event.internal_event_id.as_str())
+                    }))
+                    .collect::<Vec<_>>()
+            }
             ScheduleSource::InternalV2(_) | ScheduleSource::RerunV3(_) => Vec::new(),
         }
         .join(",");

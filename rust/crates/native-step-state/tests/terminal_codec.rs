@@ -1,7 +1,7 @@
 //! Primary owner of pure terminal byte/data contracts; no native/SQL effects.
 use native_step_state::{
     operation::{OperationKind, SourceFacts, StorageEnvelopeV1},
-    schedule::{ScheduleBatch, ScheduleBatchEvent, ScheduleSourceV1, prepare},
+    schedule::{ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleSourceV1, prepare},
     terminal::*,
 };
 use serde_json::{Value, json};
@@ -567,6 +567,156 @@ fn internal_source() -> InternalSourceV2 {
         },
     }
 }
+
+fn deferred_batch_source() -> InternalScheduleBatchV4 {
+    let b: Value = serde_json::from_str(include_str!("fixtures/terminal-v1/binding.json")).unwrap();
+    let facts: SourceFacts = serde_json::from_value(b["source"].clone()).unwrap();
+    let parent = ScheduleSourceV1::from_bytes(facts.source_payload.as_bytes()).unwrap();
+    let child_run_id = "01HF7YATZ8000000000000001Z";
+    let batch_id = "01HF7YATZ8000000000000001Y";
+    let received_at_ms = 1_700_000_001_000;
+    let mut schedule = parent.clone();
+    schedule.identity.run_id = child_run_id.into();
+    schedule.received_at_ms = received_at_ms;
+    schedule.scheduled_at_ms = received_at_ms;
+
+    let mut members = Vec::new();
+    let mut events = Vec::new();
+    for (index, (parent_run_id, external_id, internal_id, span_id)) in [
+        (
+            parent.identity.run_id.as_str(),
+            "01HF7YATZ8000000000000001A",
+            "01HF7YATZ8000000000000001B",
+            "1000000000000001",
+        ),
+        (
+            "01HF7YATZ8000000000000001C",
+            "01HF7YATZ8000000000000001D",
+            "01HF7YATZ8000000000000001E",
+            "1000000000000002",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run_trace_id = format!("{:032x}", index + 1);
+        let root_span_id = format!("{:016x}", index + 10);
+        let data = json!({
+            "_inngest": {
+                "fn_slug": parent.function.slug,
+                "parent_app_id": parent.identity.app_id,
+                "parent_defer_span": {
+                    "tp": format!("00-{run_trace_id}-{span_id}-00"),
+                    "dsid": span_id,
+                    "dstp": format!("00-{run_trace_id}-{root_span_id}-00")
+                },
+                "parent_fn_id": parent.identity.function_id,
+                "parent_fn_slug": parent.function.slug,
+                "parent_run_id": parent_run_id
+            }
+        });
+        let raw_event = format!(
+            "{{\"id\":{},\"name\":\"inngest/deferred.schedule\",\"data\":{},\"ts\":{received_at_ms}}}",
+            serde_json::to_string(external_id).unwrap(),
+            serde_json::to_string(&data).unwrap(),
+        );
+        let receiver = ProjectionEventV1::from_json(&raw_event).unwrap();
+        events.push(ScheduleBatchEvent {
+            internal_event_id: internal_id.into(),
+            event: ScheduleEvent {
+                id: receiver.id.clone(),
+                name: receiver.name.clone(),
+                data: receiver.data.clone().unwrap(),
+                ts: receiver.ts,
+                v: None,
+                user: json!({}),
+                meta: None,
+            },
+        });
+        let provenance = TerminalProvenanceV1 {
+            v: 1,
+            parent_run_id: parent_run_id.into(),
+            parent_outbox_id: index as i64 + 1,
+            parent_source_sha256: "a".repeat(64),
+            parent_schedule_sha256: "b".repeat(64),
+            terminal_sha256: "c".repeat(64),
+            status: TerminalStatus::Completed,
+            generated_index: 2,
+            event_rowid: index as i64 + 1,
+            external_event_id: external_id.into(),
+            internal_event_id: internal_id.into(),
+        };
+        members.push(InternalBatchMemberV1 {
+            event_json: Some(raw_event),
+            provenance: Some(provenance),
+        });
+    }
+    schedule.internal_event_id = events[0].internal_event_id.clone();
+    schedule.event = events[0].event.clone();
+    schedule.batch = Some(ScheduleBatch {
+        id: batch_id.into(),
+        events: events.into_iter().skip(1).collect(),
+    });
+    InternalScheduleBatchV4 {
+        v: 4,
+        schedule,
+        members,
+    }
+}
+
+#[test]
+fn internal_v4_batch_preserves_per_event_defer_provenance_and_rejects_mismatch() {
+    let source = deferred_batch_source();
+    let bytes = source.to_bytes().unwrap();
+    let decoded = InternalScheduleBatchV4::from_bytes(&bytes, &sha(&bytes)).unwrap();
+    assert_eq!(decoded.to_bytes().unwrap(), bytes);
+
+    let schedule_source = native_step_state::schedule::ScheduleSource::from_bytes(&bytes).unwrap();
+    assert!(schedule_source.is_internal());
+    assert_eq!(
+        schedule_source.batch_id(),
+        Some("01HF7YATZ8000000000000001Y")
+    );
+    let witness =
+        native_step_state::schedule::prepare_source(&schedule_source, 1_700_000_001_000).unwrap();
+    let queue_item: Value = serde_json::from_str(witness.queue_item()).unwrap();
+    assert_eq!(
+        queue_item["data"]["identifier"]["eventIDs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let mut mismatched = source.clone();
+    mismatched.members[1]
+        .event_json
+        .as_mut()
+        .unwrap()
+        .replace_range(6..7, "X");
+    assert!(mismatched.to_bytes().is_err());
+
+    let mut mismatched_version = source.clone();
+    mismatched_version.schedule.event.v = Some("tampered-version".into());
+    assert!(mismatched_version.to_bytes().is_err());
+
+    let mut mismatched_user = source.clone();
+    mismatched_user.schedule.event.user = json!({"id": "tampered-user"});
+    assert!(mismatched_user.to_bytes().is_err());
+
+    let mut mismatched_meta = source.clone();
+    mismatched_meta.schedule.event.meta = Some(json!({
+        "sessions": {"session": "tampered-session"}
+    }));
+    assert!(mismatched_meta.to_bytes().is_err());
+
+    let public = source.schedule.clone();
+    assert!(
+        public.to_bytes().is_err(),
+        "V1 must not admit defer metadata"
+    );
+}
+
 #[test]
 fn standalone_internal_v2_data_roundtrip_compact_provenance_and_no_current_reader_admission() {
     let s = internal_source();

@@ -140,6 +140,9 @@ pub(crate) struct Item {
     pub(crate) internal_id: [u8; 16],
     /// Go `Event.Map()`.
     pub(crate) event: Value,
+    /// Present only for generated deferred events; bound into Internal V4 at
+    /// batch start and checked against the originating terminal receipt.
+    pub(crate) internal_member: Option<native_step_state::terminal::InternalBatchMemberV1>,
 }
 
 /// A batch that started.
@@ -157,6 +160,20 @@ pub(crate) enum Appended {
     Started(Started),
 }
 
+pub(crate) enum AppendedWithMember {
+    Unbatched,
+    Held {
+        batch_id: String,
+    },
+    Started {
+        started: Started,
+        /// False only when this append overflowed and started a previous batch
+        /// while keeping the incoming item in a new open batch.
+        incoming_item_started: bool,
+        held_batch_id: Option<String>,
+    },
+}
+
 /// Go `AppendAndScheduleBatch` for one event of `function_id`, in the caller's
 /// transaction.
 pub(crate) async fn append(
@@ -167,12 +184,40 @@ pub(crate) async fn append(
     internal_id: &[u8; 16],
     now_ms: i64,
 ) -> Result<Appended, sqlx::Error> {
+    Ok(
+        match append_with_member(
+            connection,
+            function_id,
+            batch,
+            event,
+            internal_id,
+            now_ms,
+            None,
+        )
+        .await?
+        {
+            AppendedWithMember::Unbatched => Appended::Unbatched,
+            AppendedWithMember::Held { .. } => Appended::Held,
+            AppendedWithMember::Started { started, .. } => Appended::Started(started),
+        },
+    )
+}
+
+pub(crate) async fn append_with_member(
+    connection: &mut SqliteConnection,
+    function_id: &str,
+    batch: &Batch,
+    event: &Value,
+    internal_id: &[u8; 16],
+    now_ms: i64,
+    internal_member: Option<&native_step_state::terminal::InternalBatchMemberV1>,
+) -> Result<AppendedWithMember, sqlx::Error> {
     if !batch.eligible(event) {
-        return Ok(Appended::Unbatched);
+        return Ok(AppendedWithMember::Unbatched);
     }
     let Ok(key) = batch.key(event) else {
         eprintln!("inngest-service: function {function_id}: error evaluating batch key expression");
-        return Ok(Appended::Unbatched);
+        return Ok(AppendedWithMember::Unbatched);
     };
     let event_text = event.to_string();
     let event_id = event.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -192,16 +237,26 @@ pub(crate) async fn append(
     let mut started = None;
     let mut target = None;
     if let Some((batch_id, bytes)) = open {
-        let exists: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM native_batch_items WHERE batch_id = ? AND event_id = ?",
+        let exists = sqlx::query(
+            "SELECT source_provenance FROM native_batch_items WHERE batch_id = ? AND event_id = ?",
         )
         .bind(&batch_id)
         .bind(event_id)
         .fetch_optional(&mut *connection)
         .await?;
         // Go BatchItemExists.
-        if exists.is_some() {
-            return Ok(Appended::Held);
+        if let Some(row) = exists {
+            let stored: Option<String> = row.try_get("source_provenance")?;
+            let expected = internal_member
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+            if stored != expected {
+                return Err(sqlx::Error::Protocol(
+                    "batch duplicate has different source provenance".into(),
+                ));
+            }
+            return Ok(AppendedWithMember::Held { batch_id });
         }
         if bytes.saturating_add(size) > MAX_BATCH_EVENT_BYTES {
             started = Some(take(connection, &batch_id).await?);
@@ -230,15 +285,20 @@ pub(crate) async fn append(
             batch_id
         }
     };
+    let provenance = internal_member
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
     sqlx::query(
-        "INSERT INTO native_batch_items (batch_id, seq, event_id, event_internal_id, event)
-         VALUES (?, (SELECT COUNT(*) FROM native_batch_items WHERE batch_id = ?), ?, ?, ?)",
+        "INSERT INTO native_batch_items (batch_id, seq, event_id, event_internal_id, event, source_provenance)
+         VALUES (?, (SELECT COUNT(*) FROM native_batch_items WHERE batch_id = ?), ?, ?, ?, ?)",
     )
     .bind(&batch_id)
     .bind(&batch_id)
     .bind(event_id)
     .bind(internal_id.as_slice())
     .bind(&event_text)
+    .bind(provenance)
     .execute(&mut *connection)
     .await?;
     sqlx::query("UPDATE native_batches SET event_bytes = event_bytes + ? WHERE batch_id = ?")
@@ -257,14 +317,27 @@ pub(crate) async fn append(
             started = Some(take(connection, &batch_id).await?);
         }
     }
-    Ok(started.map_or(Appended::Held, Appended::Started))
+    Ok(match started {
+        Some(started) => {
+            let incoming_item_started = started
+                .items
+                .iter()
+                .any(|item| item.internal_id.as_slice() == internal_id);
+            AppendedWithMember::Started {
+                held_batch_id: (!incoming_item_started).then_some(batch_id),
+                started,
+                incoming_item_started,
+            }
+        }
+        None => AppendedWithMember::Held { batch_id },
+    })
 }
 
 /// Go `StartExecution` + `RetrieveItems` + `DeleteKeys`: removes the batch and
 /// returns its events in append order.
 async fn take(connection: &mut SqliteConnection, batch_id: &str) -> Result<Started, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT event_internal_id, event FROM native_batch_items WHERE batch_id = ? ORDER BY seq",
+        "SELECT event_internal_id, event, source_provenance FROM native_batch_items WHERE batch_id = ? ORDER BY seq",
     )
     .bind(batch_id)
     .fetch_all(&mut *connection)
@@ -273,12 +346,19 @@ async fn take(connection: &mut SqliteConnection, batch_id: &str) -> Result<Start
     for row in rows {
         let internal_id: Vec<u8> = row.try_get("event_internal_id")?;
         let event: String = row.try_get("event")?;
+        let source_provenance: Option<String> = row.try_get("source_provenance")?;
+        let internal_member = source_provenance
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
         items.push(Item {
             internal_id: internal_id
                 .try_into()
                 .map_err(|_| sqlx::Error::Protocol("invalid batch event ID".into()))?,
             event: serde_json::from_str(&event)
                 .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+            internal_member,
         });
     }
     sqlx::query("DELETE FROM native_batch_items WHERE batch_id = ?")
@@ -392,6 +472,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(include_str!(
+            "../native_migrations/000028_internal_batch_provenance.sql"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
         pool
     }
 
@@ -466,6 +552,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fire_at, 15_000);
+    }
+
+    #[tokio::test]
+    async fn started_batch_retains_ordered_internal_source_provenance() {
+        let pool = pool().await;
+        let config = Batch::from_config(&json!({"maxSize":2,"timeout":"5s"})).unwrap();
+        let first = native_step_state::terminal::InternalBatchMemberV1 {
+            event_json: Some("first-source".into()),
+            provenance: None,
+        };
+        let mut connection = pool.acquire().await.unwrap();
+        let first_outcome = append_with_member(
+            &mut connection,
+            "fn",
+            &config,
+            &event("first", "u"),
+            &[1_u8; 16],
+            1_800_000_000_000,
+            Some(&first),
+        )
+        .await
+        .unwrap();
+        let AppendedWithMember::Held { batch_id } = first_outcome else {
+            panic!("first item should be held");
+        };
+        let second_outcome = append_with_member(
+            &mut connection,
+            "fn",
+            &config,
+            &event("second", "u"),
+            &[2_u8; 16],
+            1_800_000_000_001,
+            None,
+        )
+        .await
+        .unwrap();
+        let AppendedWithMember::Started {
+            started,
+            incoming_item_started,
+            held_batch_id,
+        } = second_outcome
+        else {
+            panic!("second item should start the full batch");
+        };
+        assert!(incoming_item_started);
+        assert_eq!(held_batch_id, None);
+        assert_eq!(started.id, batch_id);
+        assert_eq!(started.items.len(), 2);
+        assert_eq!(started.items[0].event["id"], "first");
+        assert_eq!(
+            started.items[0]
+                .internal_member
+                .as_ref()
+                .unwrap()
+                .event_json
+                .as_deref(),
+            Some("first-source")
+        );
+        assert_eq!(started.items[1].event["id"], "second");
+        assert!(started.items[1].internal_member.is_none());
+        drop(connection);
+        pool.close().await;
     }
 
     #[tokio::test]

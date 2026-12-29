@@ -615,6 +615,9 @@ enum RunOrigin<'a> {
     /// A batch that started (Go RetrieveAndScheduleBatch: PreventRateLimit and
     /// a `<function>-<batch ID>` idempotency key instead of the event ID's).
     Batch(&'a BatchRun),
+    /// An EventBatch containing at least one terminal-generated deferred
+    /// event. Its exact per-member provenance is retained in Internal V4.
+    InternalBatch(&'a InternalBatchRun),
     /// An explicit rerun of an existing function run.
     Rerun(&'a RerunRun),
 }
@@ -635,25 +638,41 @@ struct ScheduleRunTiming<'a> {
     origin: RunOrigin<'a>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 struct ScheduleOutcome {
     rate_limited: bool,
+    scheduled: Vec<ScheduledRun>,
+}
+
+pub(crate) struct ScheduledRun {
+    pub(crate) run_id: String,
+    pub(crate) event_internal_id: [u8; 16],
+    pub(crate) source_payload: String,
 }
 
 impl RunOrigin<'_> {
     /// Go PreventRateLimit: the user explicitly asked to rerun this event.
     fn skips_rate_limit(&self) -> bool {
-        matches!(self, Self::Debounced | Self::Batch(_) | Self::Rerun(_))
+        matches!(
+            self,
+            Self::Debounced | Self::Batch(_) | Self::InternalBatch(_) | Self::Rerun(_)
+        )
     }
 
     /// Go PreventDebounce: only a previously-fired debounce and a started
     /// batch bypass the current debounce configuration.
     fn skips_debounce(&self) -> bool {
-        matches!(self, Self::Debounced | Self::Batch(_))
+        matches!(
+            self,
+            Self::Debounced | Self::Batch(_) | Self::InternalBatch(_)
+        )
     }
 
     fn skips_event_dedupe(&self) -> bool {
-        matches!(self, Self::Batch(_) | Self::Rerun(_))
+        matches!(
+            self,
+            Self::Batch(_) | Self::InternalBatch(_) | Self::Rerun(_)
+        )
     }
 }
 
@@ -662,6 +681,11 @@ impl RunOrigin<'_> {
 pub(crate) struct BatchRun {
     pub(crate) id: String,
     pub(crate) rest: Vec<native_step_state::schedule::ScheduleBatchEvent>,
+}
+
+struct InternalBatchRun {
+    batch: BatchRun,
+    members: Vec<native_step_state::terminal::InternalBatchMemberV1>,
 }
 
 /// The function facts of `schedule`'s runs.
@@ -742,12 +766,23 @@ fn schedule_payload(
                 .map(|extra| extra.event.ts)
                 .fold(event.timestamp_ms, i64::max)
                 .max(schedule_now_ms),
+            RunOrigin::InternalBatch(run) => run
+                .batch
+                .rest
+                .iter()
+                .map(|extra| extra.event.ts)
+                .fold(event.timestamp_ms, i64::max)
+                .max(schedule_now_ms),
             _ => event.timestamp_ms.max(schedule_now_ms),
         },
         batch: match origin {
             RunOrigin::Batch(run) => Some(native_step_state::schedule::ScheduleBatch {
                 id: run.id.clone(),
                 events: run.rest.clone(),
+            }),
+            RunOrigin::InternalBatch(run) => Some(native_step_state::schedule::ScheduleBatch {
+                id: run.batch.id.clone(),
+                events: run.batch.rest.clone(),
             }),
             _ => None,
         },
@@ -761,6 +796,13 @@ fn schedule_payload(
             debug_session_id: rerun.debug_session_id.clone(),
             debug_run_id: rerun.debug_run_id.clone(),
         }),
+        RunOrigin::InternalBatch(run) => {
+            ScheduleSource::InternalBatchV4(native_step_state::terminal::InternalScheduleBatchV4 {
+                v: 4,
+                schedule: source,
+                members: run.members.clone(),
+            })
+        }
         _ => ScheduleSource::PublicV1(source),
     };
     String::from_utf8(source.to_bytes().map_err(|_| {
@@ -792,6 +834,7 @@ async fn schedule_runs(
     // future scheduling separately, so state can exist before its queue is due.
     let function_event_id = event.external_id.as_str();
     let mut rate_limited = false;
+    let mut scheduled = Vec::new();
     for schedule in schedules {
         // Go createCancellationPauses fails the schedule on a `cancel` timeout
         // it cannot parse, so that function's run never starts.
@@ -944,6 +987,11 @@ async fn schedule_runs(
                     .expect("batch IDs are generated as ULIDs")
                     .to_bytes(),
             ),
+            RunOrigin::InternalBatch(batch) => Some(
+                ulid::Ulid::from_string(&batch.batch.id)
+                    .expect("batch IDs are generated as ULIDs")
+                    .to_bytes(),
+            ),
             _ => None,
         };
         let original_run_id = match origin {
@@ -979,8 +1027,34 @@ async fn schedule_runs(
                     event_ids: event_ids.into_bytes(),
                 })
             }
+            RunOrigin::InternalBatch(batch) => {
+                let batch_ulid = ulid::Ulid::from_string(&batch.batch.id)
+                    .expect("batch IDs are generated as ULIDs");
+                let event_ids = std::iter::once(ulid_string(internal_id))
+                    .chain(
+                        batch
+                            .batch
+                            .rest
+                            .iter()
+                            .map(|extra| extra.internal_event_id.clone()),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Some(EventBatchRow {
+                    id: batch_ulid.to_string(),
+                    account_id: ACCOUNT_ID.to_owned(),
+                    workspace_id: WORKSPACE_ID.to_owned(),
+                    app_id: schedule.app_id.clone(),
+                    function_id: schedule.function_id.clone(),
+                    run_id: run_id_text.clone(),
+                    started_at_ms: batch_ulid.timestamp_ms() as i64,
+                    executed_at_ms: ulid::Ulid::from_bytes(run_id).timestamp_ms() as i64,
+                    event_ids: event_ids.into_bytes(),
+                })
+            }
             _ => None,
         };
+        let retained_payload = payload.clone();
         SqliteEventRunRepository
             .persist_scheduled_run(
                 transaction,
@@ -1005,6 +1079,11 @@ async fn schedule_runs(
             )
             .await
             .map_err(|_| error(500, "could not persist scheduled run and source"))?;
+        scheduled.push(ScheduledRun {
+            run_id: run_id_text.clone(),
+            event_internal_id: *internal_id,
+            source_payload: retained_payload,
+        });
         // Go Schedule -> createCancellationPauses, before the run starts.
         crate::pause::create_cancellations(
             &mut *transaction,
@@ -1032,7 +1111,10 @@ async fn schedule_runs(
         .map_err(|_| error(500, "could not persist function timeouts"))?;
     }
 
-    Ok(ScheduleOutcome { rate_limited })
+    Ok(ScheduleOutcome {
+        rate_limited,
+        scheduled,
+    })
 }
 
 /// Releases the function-scoped event ID key of an event that started no run,
@@ -1273,10 +1355,10 @@ async fn schedule_batch(
     started: crate::batch::Started,
     now_ms: i64,
     schedule_now_ms: i64,
-) -> Result<(), IntakeError> {
+) -> Result<Option<ScheduledRun>, IntakeError> {
     let mut items = started.items.into_iter();
     let Some(first) = items.next() else {
-        return Ok(());
+        return Ok(None);
     };
     let rest = items
         .map(|item| {
@@ -1300,7 +1382,7 @@ async fn schedule_batch(
         rest,
     };
     let event = event_from_map(&first.event, now_ms);
-    schedule_runs(
+    let outcome = schedule_runs(
         transaction,
         vec![schedule],
         &first.internal_id,
@@ -1312,8 +1394,80 @@ async fn schedule_batch(
             origin: RunOrigin::Batch(&run),
         },
     )
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(outcome.scheduled.into_iter().next())
+}
+
+/// Schedules a started batch that contains terminal-generated deferred
+/// events. The ordered member envelope preserves provenance for every event,
+/// including public events sharing the same registered EventBatch.
+pub(crate) async fn schedule_internal_batch(
+    transaction: &mut SqliteConnection,
+    schedule: FunctionSchedule,
+    started: crate::batch::Started,
+    now_ms: i64,
+) -> Result<Option<ScheduledRun>, IntakeError> {
+    let mut items = started.items.into_iter();
+    let Some(first) = items.next() else {
+        return Ok(None);
+    };
+    let mut members = vec![first.internal_member.clone().unwrap_or(
+        native_step_state::terminal::InternalBatchMemberV1 {
+            event_json: None,
+            provenance: None,
+        },
+    )];
+    let mut rest = Vec::new();
+    for item in items {
+        let event = event_from_map(&item.event, now_ms);
+        rest.push(native_step_state::schedule::ScheduleBatchEvent {
+            internal_event_id: ulid_string(&item.internal_id),
+            event: ScheduleEvent {
+                id: event.external_id,
+                name: event.name,
+                data: event.data,
+                ts: event.timestamp_ms,
+                v: event.version,
+                user: event.user,
+                meta: session_meta(&event.sessions),
+            },
+        });
+        members.push(item.internal_member.unwrap_or(
+            native_step_state::terminal::InternalBatchMemberV1 {
+                event_json: None,
+                provenance: None,
+            },
+        ));
+    }
+    if members.len() != rest.len() + 1 || members.iter().all(|member| member.provenance.is_none()) {
+        return Err(error(
+            501,
+            "deferred batch is outside the direct schedule profile",
+        ));
+    }
+    let event = event_from_map(&first.event, now_ms);
+    let batch = BatchRun {
+        id: started.id,
+        rest,
+    };
+    let internal_batch = InternalBatchRun { batch, members };
+    let outcome = schedule_runs(
+        transaction,
+        vec![schedule],
+        &first.internal_id,
+        &event,
+        ScheduleRunTiming {
+            now_ms,
+            schedule_now_ms: now_ms,
+            idempotency_now_ms: now_ms,
+            origin: RunOrigin::InternalBatch(&internal_batch),
+        },
+    )
+    .await?;
+    if outcome.scheduled.len() > 1 {
+        return Err(error(500, "deferred batch scheduled more than one child"));
+    }
+    Ok(outcome.scheduled.into_iter().next())
 }
 
 /// A batch whose timeout passed (`batch::fire_due`): runs the function as it
@@ -1324,25 +1478,49 @@ pub(crate) async fn schedule_started_batch(
     started: crate::batch::Started,
     now_ms: i64,
 ) -> Result<bool, String> {
+    schedule_started_batch_with_receipt(transaction, function_id, started, now_ms)
+        .await
+        .map(|scheduled| scheduled.is_some())
+}
+
+/// Schedules a batch that was taken while appending a generated event and
+/// returns the exact accepted run/source when scheduling succeeds. Public-only
+/// batches use the normal `RunOrigin::Batch` path; batches containing deferred
+/// members use the V4 source path.
+pub(crate) async fn schedule_started_batch_with_receipt(
+    transaction: &mut SqliteConnection,
+    function_id: &str,
+    started: crate::batch::Started,
+    now_ms: i64,
+) -> Result<Option<ScheduledRun>, String> {
     let label = format!("batch {} of {function_id}", started.id);
     let sql = |error: sqlx::Error| format!("{label}: {error}");
     let schedule = match current_schedule(&mut *transaction, function_id)
         .await
         .map_err(sql)?
     {
-        None => return Ok(false),
+        None => return Ok(None),
         Some(Ok(schedule)) => schedule,
         Some(Err(failed)) => {
             eprintln!("inngest-service: {label} skipped: {}", failed.message);
-            return Ok(false);
+            return Ok(None);
         }
     };
+    if started.items.iter().any(|item| {
+        item.internal_member
+            .as_ref()
+            .is_some_and(|member| member.provenance.is_some())
+    }) {
+        return schedule_internal_batch(transaction, schedule, started, now_ms)
+            .await
+            .map_err(|failed| format!("{label}: {}", failed.message));
+    }
     sqlx::query("SAVEPOINT batch_fire")
         .execute(&mut *transaction)
         .await
         .map_err(sql)?;
     match schedule_batch(&mut *transaction, schedule, started, now_ms, now_ms).await {
-        Ok(()) => Ok(true),
+        Ok(scheduled) => Ok(scheduled),
         // Outside the M2 schedule profile: nothing to run.
         Err(failed) if failed.status == 501 => {
             eprintln!("inngest-service: {label} skipped: {}", failed.message);
@@ -1350,7 +1528,7 @@ pub(crate) async fn schedule_started_batch(
                 .execute(&mut *transaction)
                 .await
                 .map_err(sql)?;
-            Ok(false)
+            Ok(None)
         }
         Err(failed) => Err(format!("{label}: {}", failed.message)),
     }

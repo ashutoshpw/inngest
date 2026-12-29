@@ -35,6 +35,81 @@ pub(crate) fn one(rows: u64) -> Result<(), StoreError> {
         Err(StoreError::InvariantConflict)
     }
 }
+
+/// A first-write source proof. The mutable connection borrow keeps this token
+/// inside the transaction that validated the source and parent event. Replay
+/// paths never construct it and continue to reload those facts from SQLite.
+struct ProjectedFirstWrite<'tx, 'db> {
+    tx: &'tx mut sqlx::Transaction<'db, sqlx::Sqlite>,
+    run_id: [u8; 16],
+    terminal_sha256: String,
+    retained: crate::operation_store::RetainedSource,
+    parent_event: (i64, [u8; 16]),
+}
+
+impl ProjectedFirstWrite<'_, '_> {
+    fn validate_binding(&self, terminal: &TerminalPayload) -> Result<(), StoreError> {
+        if self.run_id != terminal.payload().source.run_id
+            || self.retained.facts != terminal.payload().source
+            || self.terminal_sha256 != terminal.digest()
+        {
+            return Err(StoreError::InvalidSource);
+        }
+        Ok(())
+    }
+
+    async fn prove(
+        &mut self,
+        original: &OperationSnapshot,
+        proof: &NativeProof,
+    ) -> Result<(), StoreError> {
+        prove_in(&mut **self.tx, original, proof).await
+    }
+
+    async fn validate_storage(&mut self) -> Result<(), StoreError> {
+        crate::terminal_retention::validate_storage(&mut *self.tx)
+            .await
+            .map_err(|_| StoreError::InvalidSnapshot)
+    }
+
+    async fn receipt(&mut self, terminal: &TerminalPayload) -> Result<ConfirmedT2, StoreError> {
+        self.validate_binding(terminal)?;
+        receipt_in_with_retained(
+            &mut **self.tx,
+            terminal,
+            &self.retained,
+            Some(self.parent_event),
+        )
+        .await
+    }
+}
+
+async fn source_event_matches(
+    c: &mut SqliteConnection,
+    snapshot: &EventSnapshot,
+    source: &native_step_state::schedule::ScheduleSource,
+) -> Result<bool, StoreError> {
+    let event = source.event().map_err(|_| StoreError::InvalidSource)?;
+    let generated_batch_primary = source.internal_batch().is_some_and(|batch| {
+        batch
+            .members
+            .first()
+            .is_some_and(|member| member.provenance.is_some())
+    }) && event
+        .user
+        .as_object()
+        .is_some_and(serde_json::Map::is_empty);
+    if generated_batch_primary {
+        snapshot
+            .matches_generated_primary_event(c, source.internal_event_id(), &event)
+            .await
+    } else {
+        snapshot
+            .matches_event(c, source.internal_event_id(), &event)
+            .await
+    }
+}
+
 pub(crate) fn terminal_from_operation(op: &StoredOperation) -> Result<TerminalPayload, StoreError> {
     if op.envelope().kind != OperationKind::TerminalIntent {
         return Err(StoreError::InvalidProof);
@@ -166,6 +241,16 @@ async fn receipt_in(
     c: &mut SqliteConnection,
     terminal: &TerminalPayload,
 ) -> Result<ConfirmedT2, StoreError> {
+    let retained = retained_source_in(c, terminal.payload().source.run_id).await?;
+    receipt_in_with_retained(c, terminal, &retained, None).await
+}
+
+async fn receipt_in_with_retained(
+    c: &mut SqliteConnection,
+    terminal: &TerminalPayload,
+    retained: &crate::operation_store::RetainedSource,
+    projected_parent_event: Option<(i64, [u8; 16])>,
+) -> Result<ConfirmedT2, StoreError> {
     let t = terminal.payload();
     let generated_events = t.all_generated_events().collect::<Vec<_>>();
     let run = t.source.run_id;
@@ -186,7 +271,6 @@ async fn receipt_in(
         return Err(StoreError::InvalidSnapshot);
     }
     let e = MatchEvidenceV1::from_bounded_bytes(evidence.as_bytes())?;
-    let retained = retained_source_in(c, run).await?;
     if retained.facts != t.source
         || e.v != 1
         || e.terminal_sha256 != terminal.digest()
@@ -207,18 +291,14 @@ async fn receipt_in(
     {
         return Err(StoreError::InvalidSource);
     }
-    if !e
-        .parent_event
-        .matches_event(
-            c,
-            retained.source.internal_event_id(),
-            &retained
-                .source
-                .event()
-                .map_err(|_| StoreError::InvalidSource)?,
-        )
-        .await?
-    {
+    if let Some((rowid, internal_id)) = projected_parent_event {
+        // The first-write token is returned only after this row matched the
+        // retained source. Match evidence is then built directly from that
+        // snapshot while the same write transaction remains borrowed.
+        if e.parent_event.rowid != rowid || e.parent_event.internal_id != internal_id {
+            return Err(StoreError::InvalidSource);
+        }
+    } else if !source_event_matches(c, &e.parent_event, &retained.source).await? {
         return Err(StoreError::InvalidSource);
     }
     for (snapshot, g) in e.generated_events.iter().zip(&generated_events) {
@@ -237,18 +317,27 @@ async fn receipt_in(
         if usize::from(m.generated_index) >= generated_events.len() {
             return Err(StoreError::InvalidSource);
         }
-        if let crate::internal_source::MatchDisposition::Scheduled {
-            outbox,
-            source_payload,
-            ..
-        } = &m.disposition
-        {
-            let source = native_step_state::terminal::InternalSourceV2::from_bytes(
-                source_payload.as_bytes(),
-                &digest(source_payload.as_bytes()),
-            )
-            .map_err(|_| StoreError::InvalidSource)?;
-            crate::internal_source::load(c, &source, source_payload, outbox.id).await?;
+        match &m.disposition {
+            crate::internal_source::MatchDisposition::Scheduled {
+                outbox,
+                source_payload,
+                ..
+            } => {
+                let source = native_step_state::terminal::InternalSourceV2::from_bytes(
+                    source_payload.as_bytes(),
+                    &digest(source_payload.as_bytes()),
+                )
+                .map_err(|_| StoreError::InvalidSource)?;
+                crate::internal_source::load(c, &source, source_payload, outbox.id).await?;
+            }
+            crate::internal_source::MatchDisposition::BatchScheduled { scheduled }
+            | crate::internal_source::MatchDisposition::BatchStartedAndHeld {
+                scheduled: Some(scheduled),
+                ..
+            } => {
+                crate::internal_source::validate_batch_schedule_receipt_in(c, scheduled).await?;
+            }
+            _ => {}
         }
     }
     let SourceAuthority::Schedule { outbox_id } = t.source.authority else {
@@ -332,12 +421,17 @@ pub(crate) async fn commit_t2(
     {
         return Err(StoreError::InvalidSnapshot);
     }
-    project_terminal_in(&mut tx, &terminal, transaction_now_ms, false).await?;
-    prove_in(&mut tx, original, proof).await?;
-    crate::terminal_retention::validate_storage(&mut tx)
-        .await
-        .map_err(|_| StoreError::InvalidSnapshot)?;
-    let result = receipt_in(&mut tx, &terminal).await?;
+    let mut projection = Box::pin(project_terminal_in(
+        &mut tx,
+        &terminal,
+        transaction_now_ms,
+        false,
+    ))
+    .await?;
+    projection.prove(original, proof).await?;
+    projection.validate_storage().await?;
+    let result = projection.receipt(&terminal).await?;
+    drop(projection);
     tx.commit().await?;
     Ok(result)
 }
@@ -399,37 +493,40 @@ pub(crate) async fn project_direct(
         if existing.as_bytes() != terminal.as_bytes() {
             return Err(StoreError::InvariantConflict);
         }
-        receipt_in(&mut tx, terminal).await?
+        let confirmed = receipt_in(&mut tx, terminal).await?;
+        if terminal.payload().status == TerminalStatus::Cancelled {
+            let retained = retained_source_in(&mut tx, run).await?;
+            let identity = retained.source.identity();
+            crate::run_trace::ensure_cancelled_run_trace_in(
+                &mut tx,
+                &crate::run_trace::RunIdentity {
+                    run_id: identity.run_id.clone(),
+                    account_id: identity.account_id.clone(),
+                    workspace_id: identity.env_id.clone(),
+                    app_id: identity.app_id.clone(),
+                    function_id: identity.function_id.clone(),
+                },
+                retained.source.scheduled_at_ms(),
+                terminal.payload().finished_at_ms,
+                Some(terminal.payload().finish_output.as_bytes()),
+            )
+            .await?;
+        }
+        confirmed
     } else {
         let transaction_now_ms =
             crate::intake::now_millis().ok_or(StoreError::InvariantConflict)?;
-        project_terminal_in(
+        let mut first_write = Box::pin(project_terminal_in(
             &mut tx,
             terminal,
             transaction_now_ms,
             terminal.payload().status == TerminalStatus::Cancelled,
-        )
+        ))
         .await?;
-        receipt_in(&mut tx, terminal).await?
+        let confirmed = first_write.receipt(terminal).await?;
+        drop(first_write);
+        confirmed
     };
-    if terminal.payload().status == TerminalStatus::Cancelled {
-        let retained = retained_source_in(&mut tx, run).await?;
-        let identity = retained.source.identity();
-        crate::run_trace::ensure_cancelled_run_trace_in(
-            &mut tx,
-            &crate::run_trace::RunIdentity {
-                run_id: identity.run_id.clone(),
-                account_id: identity.account_id.clone(),
-                workspace_id: identity.env_id.clone(),
-                app_id: identity.app_id.clone(),
-                function_id: identity.function_id.clone(),
-            },
-            retained.source.scheduled_at_ms(),
-            terminal.payload().finished_at_ms,
-            Some(terminal.payload().finish_output.as_bytes()),
-        )
-        .await?;
-    }
     crate::terminal_retention::validate_receipt_storage(&mut tx, &run)
         .await
         .map_err(|_| StoreError::InvalidSnapshot)?;
@@ -440,15 +537,15 @@ pub(crate) async fn project_direct(
 /// Shared first-write projection used by journaled T2 and the isolated direct
 /// receipt path. The SQL transaction owns every legacy row, match decision,
 /// child outbox row, trace update, and retention seal as one unit.
-async fn project_terminal_in(
-    tx: &mut SqliteConnection,
+async fn project_terminal_in<'tx, 'db>(
+    tx: &'tx mut sqlx::Transaction<'db, sqlx::Sqlite>,
     terminal: &TerminalPayload,
     transaction_now_ms: i64,
     allow_blocked_cancel: bool,
-) -> Result<(), StoreError> {
+) -> Result<ProjectedFirstWrite<'tx, 'db>, StoreError> {
     let t = terminal.payload();
     let run = t.source.run_id;
-    let retained = retained_source_in(tx, run).await?;
+    let retained = retained_source_in(&mut **tx, run).await?;
     if retained.facts != t.source {
         return Err(StoreError::InvalidSource);
     }
@@ -459,31 +556,21 @@ async fn project_terminal_in(
     )
     .bind(run.as_slice())
     .bind(allow_blocked_cancel)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     if active != 1 {
         return Err(StoreError::InvalidSource);
     }
-    let parent_run = run_snapshot(tx, &run).await?;
-    let parent_event = event_snapshot(tx, &parent_run.event_id).await?;
-    if !parent_event
-        .matches_event(
-            tx,
-            retained.source.internal_event_id(),
-            &retained
-                .source
-                .event()
-                .map_err(|_| StoreError::InvalidSource)?,
-        )
-        .await?
-    {
+    let parent_run = run_snapshot(&mut **tx, &run).await?;
+    let parent_event = event_snapshot(&mut **tx, &parent_run.event_id).await?;
+    if !source_event_matches(&mut **tx, &parent_event, &retained.source).await? {
         return Err(StoreError::InvalidSource);
     }
     one(
         sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
             .bind(run.as_slice())
             .bind(std::str::from_utf8(terminal.as_bytes()).map_err(|_| StoreError::InvalidSource)?)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected(),
     )?;
@@ -589,7 +676,7 @@ async fn project_terminal_in(
         history: fact,
     };
     let finish_reference = crate::history_store::SqliteHistoryTerminalRepository
-        .write_terminal(tx, &terminal_write)
+        .write_terminal(&mut **tx, &terminal_write)
         .await?;
     one(sqlx::query(
         "UPDATE native_run_status
@@ -601,7 +688,7 @@ async fn project_terminal_in(
     .bind(allow_blocked_cancel)
     .bind(run.as_slice())
     .bind(allow_blocked_cancel)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected())?;
     let identity = retained.source.identity();
@@ -615,7 +702,7 @@ async fn project_terminal_in(
     match t.status {
         native_step_state::terminal::TerminalStatus::Completed => {
             crate::run_trace::finish_run_with_error_in(
-                tx,
+                &mut **tx,
                 &trace_identity.run_id,
                 crate::run_trace::RUN_COMPLETED,
                 t.finished_at_ms,
@@ -626,7 +713,7 @@ async fn project_terminal_in(
         }
         native_step_state::terminal::TerminalStatus::Failed => {
             crate::run_trace::finish_run_with_error_in(
-                tx,
+                &mut **tx,
                 &trace_identity.run_id,
                 crate::run_trace::RUN_FAILED,
                 t.finished_at_ms,
@@ -637,7 +724,7 @@ async fn project_terminal_in(
         }
         native_step_state::terminal::TerminalStatus::Cancelled => {
             crate::run_trace::finish_run_with_error_in(
-                tx,
+                &mut **tx,
                 &trace_identity.run_id,
                 crate::run_trace::RUN_CANCELLED,
                 t.finished_at_ms,
@@ -646,7 +733,7 @@ async fn project_terminal_in(
             )
             .await?;
             crate::run_trace::ensure_cancelled_run_trace_in(
-                tx,
+                &mut **tx,
                 &trace_identity,
                 retained.source.scheduled_at_ms(),
                 t.finished_at_ms,
@@ -660,7 +747,7 @@ async fn project_terminal_in(
     // executor.Cancel consumes. A cancellation that matched while this run
     // finished is discarded here, so the run finalizes once.
     crate::pause::remove_run(
-        tx,
+        &mut **tx,
         &crate::intake::ulid_string(&run),
         t.status.as_str() == "Cancelled",
     )
@@ -690,10 +777,11 @@ async fn project_terminal_in(
         ),
         ("finish", "finish", Some(finish.rowid), Some(run)),
     ] {
-        link(tx, &run, kind, role, row, target.as_ref()).await?;
+        link(&mut **tx, &run, kind, role, row, target.as_ref()).await?;
     }
     let (generated_events, matches) =
-        matcher::match_generated(tx, terminal, transaction_now_ms).await?;
+        matcher::match_generated(&mut **tx, terminal, transaction_now_ms).await?;
+    let projected_parent_event = (parent_event.rowid, parent_event.internal_id);
     let evidence = MatchEvidenceV1 {
         v: 1,
         terminal_sha256: terminal.digest().into(),
@@ -705,8 +793,14 @@ async fn project_terminal_in(
     };
     let bytes = evidence.bounded_bytes()?;
     let text = std::str::from_utf8(&bytes).map_err(|_| StoreError::InvalidSource)?;
-    one(sqlx::query("UPDATE native_finalizations SET match_evidence=? WHERE run_id=? AND match_evidence IS NULL AND reconciled_at IS NULL").bind(text).bind(run.as_slice()).execute(&mut *tx).await?.rows_affected())?;
-    Ok(())
+    one(sqlx::query("UPDATE native_finalizations SET match_evidence=? WHERE run_id=? AND match_evidence IS NULL AND reconciled_at IS NULL").bind(text).bind(run.as_slice()).execute(&mut **tx).await?.rows_affected())?;
+    Ok(ProjectedFirstWrite {
+        tx,
+        run_id: run,
+        terminal_sha256: terminal.digest().into(),
+        retained,
+        parent_event: projected_parent_event,
+    })
 }
 
 pub(crate) async fn arm_finalizing(

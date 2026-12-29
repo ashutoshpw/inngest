@@ -356,12 +356,11 @@ async fn validate_source_facts(
     let hash: Option<String> = row.try_get("prepared_sha256")?;
     let outcome: Option<String> = row.try_get("outcome")?;
     let completed: Option<String> = row.try_get("completed_at")?;
-    let accepted_outcome = matches!(
-        (outcome.as_deref(), completed.is_some()),
-        (Some("applied"), true) | (None, false)
-    ) || (source.internal().is_some()
-        && outcome.as_deref() == Some("skipped")
-        && completed.is_some());
+    let accepted_outcome =
+        matches!(
+            (outcome.as_deref(), completed.is_some()),
+            (Some("applied"), true) | (None, false)
+        ) || (source.is_internal() && outcome.as_deref() == Some("skipped") && completed.is_some());
     if row.try_get::<String, _>("account_id")? != source.identity().account_id
         || row.try_get::<String, _>("workspace_id")? != source.identity().env_id
         || row.try_get::<String, _>("kind")? != "schedule_run"
@@ -389,10 +388,10 @@ async fn validate_source_facts(
         .bind(facts.run_id.as_slice())
         .fetch_one(&mut *connection)
         .await?;
-    if count == 0 && source.internal().is_some() && outcome.as_deref() == Some("skipped") {
-        let internal = crate::internal_source::load(
+    if count == 0 && source.is_internal() && outcome.as_deref() == Some("skipped") {
+        let internal = crate::internal_source::load_source(
             connection,
-            source.internal().ok_or(StoreError::InvalidSource)?,
+            &source,
             &facts.source_payload,
             sql_schedule_id(&facts.authority)?,
         )
@@ -444,11 +443,11 @@ async fn validate_source_facts(
     {
         return Err(StoreError::InvalidSource);
     }
-    let internal = if let Some(s) = source.internal() {
+    let internal = if source.is_internal() {
         Some(
-            crate::internal_source::load(
+            crate::internal_source::load_source(
                 connection,
-                s,
+                &source,
                 &facts.source_payload,
                 sql_schedule_id(&facts.authority)?,
             )
@@ -559,12 +558,19 @@ pub(crate) async fn retained_source_in(
     .bind(&expected_time)
     .fetch(&mut *connection);
     let mut matched = false;
+    let generated_batch_primary = retained.source.internal_batch().is_some_and(|batch| {
+        batch
+            .members
+            .first()
+            .is_some_and(|member| member.provenance.is_some())
+    });
     while let Some(candidate) = candidates.try_next().await? {
         let data: String = candidate.try_get("event_data")?;
         let user: String = candidate.try_get("event_user")?;
-        if crate::internal_source::stored_event_json_matches(&data, &pinned.data)?
-            && crate::internal_source::stored_event_json_matches(&user, &pinned.user)?
-        {
+        let data_matches = crate::internal_source::stored_event_json_matches(&data, &pinned.data)?;
+        let user_matches =
+            retained_event_user_matches(&user, &pinned.user, generated_batch_primary)?;
+        if data_matches && user_matches {
             matched = true;
         }
     }
@@ -572,6 +578,22 @@ pub(crate) async fn retained_source_in(
         return Err(StoreError::InvalidSource);
     }
     Ok(retained)
+}
+
+fn retained_event_user_matches(
+    stored: &str,
+    expected: &serde_json::Value,
+    generated_batch_primary: bool,
+) -> Result<bool, StoreError> {
+    // Go Event.Map turns a nil EventUser into an empty map. A V4 batch can
+    // therefore pin `{}` for a generated primary event whose terminal SQL row
+    // intentionally stores the original nil user as JSON `null`. `load_batch`
+    // already proves that raw SQL value against the parent terminal receipt;
+    // keep the exception exact and leave every other source on JSON-byte proof.
+    if generated_batch_primary && expected.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Ok(stored == "null");
+    }
+    crate::internal_source::stored_event_json_matches(stored, expected)
 }
 
 // Include illegal terminal combinations so corruption cannot conceal an
@@ -1221,6 +1243,18 @@ mod tests {
     fn digest(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
     }
+
+    #[test]
+    fn generated_v4_primary_user_map_matches_only_sql_null() {
+        assert!(retained_event_user_matches("null", &json!({}), true).unwrap());
+        assert!(!retained_event_user_matches("{}", &json!({}), true).unwrap());
+        assert!(!retained_event_user_matches("null ", &json!({}), true).unwrap());
+        assert!(!retained_event_user_matches("null", &json!({}), false).unwrap());
+        assert!(retained_event_user_matches("{}", &json!({}), false).unwrap());
+        assert!(retained_event_user_matches("{\"id\":\"u\"}", &json!({"id":"u"}), true).unwrap());
+        assert!(!retained_event_user_matches("null", &json!({"id":"u"}), true).unwrap());
+    }
+
     use sqlx::sqlite::{
         SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
     };

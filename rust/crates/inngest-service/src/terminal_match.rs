@@ -197,6 +197,192 @@ async fn link_deferred_child_span(
     one(changed)?;
     Ok(())
 }
+
+async fn batch_schedule_receipt(
+    c: &mut SqliteConnection,
+    batch_id: &str,
+    scheduled: Option<intake::ScheduledRun>,
+) -> Result<Option<crate::internal_source::BatchScheduleReceipt>, StoreError> {
+    let Some(scheduled) = scheduled else {
+        return Ok(None);
+    };
+    let source = ScheduleSource::from_bytes(scheduled.source_payload.as_bytes())
+        .map_err(|_| StoreError::InvalidSource)?;
+    if source
+        .to_bytes()
+        .map_err(|_| StoreError::InvalidSource)?
+        .as_slice()
+        != scheduled.source_payload.as_bytes()
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    if source.identity().run_id != scheduled.run_id
+        || source.internal_event_id() != &intake::ulid_string(&scheduled.event_internal_id)
+        || source.batch_id() != Some(batch_id)
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    let row = sqlx::query(
+        "SELECT id,account_id,workspace_id,dedupe_key,kind,payload
+         FROM native_outbox WHERE dedupe_key=? AND kind='schedule_run'",
+    )
+    .bind(format!("schedule:{}", scheduled.run_id))
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or(StoreError::InvalidSource)?;
+    let outbox = Outbox {
+        id: row.try_get("id")?,
+        account_id: row.try_get("account_id")?,
+        workspace_id: row.try_get("workspace_id")?,
+        dedupe_key: row.try_get("dedupe_key")?,
+        kind: row.try_get("kind")?,
+        payload: row.try_get("payload")?,
+    };
+    if outbox.payload != scheduled.source_payload
+        || outbox.account_id != source.identity().account_id
+        || outbox.workspace_id != source.identity().env_id
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    let child =
+        crate::run_status::ulid_bytes(&scheduled.run_id).ok_or(StoreError::InvalidSource)?;
+    let run_association = run_snapshot(c, &child).await?;
+    Ok(Some(crate::internal_source::BatchScheduleReceipt {
+        batch_id: batch_id.to_owned(),
+        run_association: Box::new(run_association),
+        internal_event_id: scheduled.event_internal_id,
+        outbox,
+        source_sha256: digest(scheduled.source_payload.as_bytes()),
+        source_payload: scheduled.source_payload,
+    }))
+}
+
+async fn parent_source_for_defer_member(
+    c: &mut SqliteConnection,
+    provenance: &TerminalProvenanceV1,
+    current: &ScheduleSource,
+) -> Result<ScheduleSource, StoreError> {
+    if current.identity().run_id == provenance.parent_run_id {
+        return Ok(current.clone());
+    }
+    let parent_id = crate::run_status::ulid_bytes(&provenance.parent_run_id)
+        .ok_or(StoreError::InvalidSource)?;
+    let row = sqlx::query(
+        "SELECT f.payload FROM native_finalizations f
+         JOIN native_terminal_anchors a ON a.run_id IS f.run_id AND a.receipt_rowid=f.rowid
+         WHERE f.run_id=? AND a.sealed=1 AND a.legacy_unknown=0",
+    )
+    .bind(parent_id.as_slice())
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or(StoreError::InvalidSource)?;
+    let payload: String = row.try_get("payload")?;
+    let payload: Value = serde_json::from_str(&payload).map_err(|_| StoreError::InvalidSource)?;
+    let source_payload = payload
+        .pointer("/source/source_payload")
+        .and_then(Value::as_str)
+        .ok_or(StoreError::InvalidSource)?;
+    let source = ScheduleSource::from_bytes(source_payload.as_bytes())
+        .map_err(|_| StoreError::InvalidSource)?;
+    let retained_source_sha = payload
+        .pointer("/source/source_sha256")
+        .and_then(Value::as_str)
+        .ok_or(StoreError::InvalidSource)?;
+    let retained_schedule_sha = payload
+        .pointer("/source/schedule_sha256")
+        .and_then(Value::as_str)
+        .ok_or(StoreError::InvalidSource)?;
+    if source.identity().run_id != provenance.parent_run_id
+        || retained_source_sha != provenance.parent_source_sha256
+        || retained_schedule_sha != provenance.parent_schedule_sha256
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    Ok(source)
+}
+
+async fn link_deferred_batch_spans(
+    c: &mut SqliteConnection,
+    source_payload: &str,
+    current_parent: &ScheduleSource,
+    child_run_id: &str,
+) -> Result<(), StoreError> {
+    let source = ScheduleSource::from_bytes(source_payload.as_bytes())
+        .map_err(|_| StoreError::InvalidSource)?;
+    let internal_batch = source.internal_batch().ok_or(StoreError::InvalidSource)?;
+    let batch = internal_batch
+        .schedule
+        .batch
+        .as_ref()
+        .ok_or(StoreError::InvalidSource)?;
+    if batch.events.len() + 1 != internal_batch.members.len() {
+        return Err(StoreError::InvalidSource);
+    }
+    for member in &internal_batch.members {
+        let (Some(event_json), Some(provenance)) = (&member.event_json, &member.provenance) else {
+            if member.event_json.is_some() || member.provenance.is_some() {
+                return Err(StoreError::InvalidSource);
+            }
+            continue;
+        };
+        let parent = parent_source_for_defer_member(c, provenance, current_parent).await?;
+        let event = crate::internal_source::terminal_event(event_json)?;
+        if event.id != provenance.external_event_id {
+            return Err(StoreError::InvalidSource);
+        }
+        let Some(link) = deferred_parent_link(&event, &parent)? else {
+            return Err(StoreError::InvalidSource);
+        };
+        link_deferred_child_span(c, &parent, &link, &event.id, child_run_id).await?;
+    }
+    Ok(())
+}
+
+async fn link_deferred_batch_spans_if_present(
+    c: &mut SqliteConnection,
+    source_payload: &str,
+    current_parent: &ScheduleSource,
+    child_run_id: &str,
+) -> Result<(), StoreError> {
+    let source = ScheduleSource::from_bytes(source_payload.as_bytes())
+        .map_err(|_| StoreError::InvalidSource)?;
+    if source.internal_batch().is_some() {
+        link_deferred_batch_spans(c, source_payload, current_parent, child_run_id).await?;
+    }
+    Ok(())
+}
+
+async fn link_batch_schedule_receipt(
+    c: &mut SqliteConnection,
+    parent_run: &[u8; 16],
+    generated_index: u8,
+    function_id: &str,
+    receipt: &crate::internal_source::BatchScheduleReceipt,
+) -> Result<(), StoreError> {
+    let role = format!("child:{generated_index}:{function_id}");
+    let run_id = receipt.run_association.run_id;
+    link(
+        c,
+        parent_run,
+        "run",
+        &role,
+        Some(receipt.run_association.rowid),
+        Some(&run_id),
+    )
+    .await?;
+    link(
+        c,
+        parent_run,
+        "source",
+        &role,
+        Some(receipt.outbox.id),
+        None,
+    )
+    .await?;
+    link(c, parent_run, "status", &role, None, Some(&run_id)).await?;
+    Ok(())
+}
+
 fn selected(
     r: &Registration,
     event: &str,
@@ -403,6 +589,144 @@ pub(super) async fn match_generated(
                 .ok_or(StoreError::InvalidSource)?;
         for reg in &regs {
             let (version, indices, selection) = selected(reg, &event.name, &event_value);
+            let selection = match selection {
+                Ok(schedule) => {
+                    if let Some(batch) = &schedule.batch {
+                        let member = native_step_state::terminal::InternalBatchMemberV1 {
+                            event_json: Some(g.delivery_event_json.clone()),
+                            provenance: Some(TerminalProvenanceV1 {
+                                v: 1,
+                                parent_run_id: ident.run_id.clone(),
+                                parent_outbox_id,
+                                parent_source_sha256: parent.source_sha256.clone(),
+                                parent_schedule_sha256: parent.schedule_sha256.clone(),
+                                terminal_sha256: terminal.digest().into(),
+                                status: t.status,
+                                generated_index: g.generated_index,
+                                event_rowid: snapshot.rowid,
+                                external_event_id: g.external_id.clone(),
+                                internal_event_id: g.internal_id.clone(),
+                            }),
+                        };
+                        match crate::batch::append_with_member(
+                            c,
+                            &schedule.function_id,
+                            batch,
+                            &event_value,
+                            &internal,
+                            now,
+                            Some(&member),
+                        )
+                        .await?
+                        {
+                            crate::batch::AppendedWithMember::Unbatched => Ok(schedule),
+                            crate::batch::AppendedWithMember::Held { batch_id } => {
+                                matches.push(MatchDecision {
+                                    generated_index: g.generated_index,
+                                    function_id: reg.id.clone(),
+                                    app_id: reg.app.clone(),
+                                    function_version: version,
+                                    configuration_sha256: digest(&reg.raw),
+                                    matching_trigger_indices: indices,
+                                    disposition: MatchDisposition::BatchHeld { batch_id },
+                                });
+                                continue;
+                            }
+                            crate::batch::AppendedWithMember::Started {
+                                started,
+                                incoming_item_started,
+                                held_batch_id,
+                            } => {
+                                let started_batch_id = started.id.clone();
+                                let has_deferred_member = started.items.iter().any(|item| {
+                                    item.internal_member
+                                        .as_ref()
+                                        .is_some_and(|member| member.provenance.is_some())
+                                });
+                                let scheduled = if has_deferred_member {
+                                    intake::schedule_internal_batch(c, schedule, started, now)
+                                        .await
+                                        .map_err(|_| StoreError::InvariantConflict)?
+                                } else {
+                                    intake::schedule_started_batch_with_receipt(
+                                        c, &reg.id, started, now,
+                                    )
+                                    .await
+                                    .map_err(|_| StoreError::InvariantConflict)?
+                                };
+                                let receipt =
+                                    batch_schedule_receipt(c, &started_batch_id, scheduled).await?;
+                                let disposition = if incoming_item_started {
+                                    match receipt {
+                                        Some(scheduled) => {
+                                            link_batch_schedule_receipt(
+                                                c,
+                                                &parent.run_id,
+                                                g.generated_index,
+                                                &reg.id,
+                                                &scheduled,
+                                            )
+                                            .await?;
+                                            link_deferred_batch_spans_if_present(
+                                                c,
+                                                &scheduled.source_payload,
+                                                &generic,
+                                                &intake::ulid_string(
+                                                    &scheduled.run_association.run_id,
+                                                ),
+                                            )
+                                            .await?;
+                                            MatchDisposition::BatchScheduled {
+                                                scheduled: Box::new(scheduled),
+                                            }
+                                        }
+                                        None => MatchDisposition::Skipped {
+                                            reason: "batch_schedule_skipped".into(),
+                                        },
+                                    }
+                                } else {
+                                    let held_batch_id =
+                                        held_batch_id.ok_or(StoreError::InvalidSource)?;
+                                    if let Some(scheduled) = &receipt {
+                                        link_batch_schedule_receipt(
+                                            c,
+                                            &parent.run_id,
+                                            g.generated_index,
+                                            &reg.id,
+                                            scheduled,
+                                        )
+                                        .await?;
+                                        link_deferred_batch_spans_if_present(
+                                            c,
+                                            &scheduled.source_payload,
+                                            &generic,
+                                            &intake::ulid_string(&scheduled.run_association.run_id),
+                                        )
+                                        .await?;
+                                    }
+                                    MatchDisposition::BatchStartedAndHeld {
+                                        held_batch_id,
+                                        scheduled: receipt.map(Box::new),
+                                    }
+                                };
+                                matches.push(MatchDecision {
+                                    generated_index: g.generated_index,
+                                    function_id: reg.id.clone(),
+                                    app_id: reg.app.clone(),
+                                    function_version: version,
+                                    configuration_sha256: digest(&reg.raw),
+                                    matching_trigger_indices: indices,
+                                    disposition,
+                                });
+                                continue;
+                            }
+                        }
+                    } else {
+                        Ok(schedule)
+                    }
+                }
+                Err(reason) => Err(reason),
+            };
             let disposition = match selection {
                 Err(reason) => MatchDisposition::Skipped {
                     reason: reason.into(),
@@ -466,7 +790,12 @@ pub(super) async fn match_generated(
                                 internal_event_id: g.internal_id.clone(),
                             },
                         };
-                        match prepare_internal_child(&source, now) {
+                        match prepare_internal_child(
+                            &native_step_state::schedule::ScheduleSource::InternalV2(
+                                source.clone(),
+                            ),
+                            now,
+                        ) {
                             Err(reason) => MatchDisposition::Skipped {
                                 reason: reason.as_str().into(),
                             },
@@ -783,6 +1112,13 @@ mod tests {
                     MatchDisposition::Skipped { reason } => format!("skipped: {reason}"),
                     MatchDisposition::Deduplicated { .. } => "deduplicated".into(),
                     MatchDisposition::Scheduled { .. } => unreachable!(),
+                    MatchDisposition::BatchHeld { batch_id } => {
+                        format!("batch held: {batch_id}")
+                    }
+                    MatchDisposition::BatchScheduled { .. } => "batch scheduled".into(),
+                    MatchDisposition::BatchStartedAndHeld { .. } => {
+                        "batch started and current event held".into()
+                    }
                 };
                 panic!("pair must schedule, got {why}");
             };

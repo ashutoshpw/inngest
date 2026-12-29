@@ -116,8 +116,8 @@ async fn snapshot(
     };
     let payload: String = row.try_get("payload")?;
     let source = ScheduleSource::from_bytes(payload.as_bytes()).map_err(|_| inconsistent())?;
-    if let Some(internal) = source.internal() {
-        crate::internal_source::load(&mut tx, internal, &payload, row.try_get("outbox_id")?)
+    if source.is_internal() {
+        crate::internal_source::load_source(&mut tx, &source, &payload, row.try_get("outbox_id")?)
             .await
             .map_err(|_| inconsistent())?;
     }

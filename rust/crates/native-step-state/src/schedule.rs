@@ -251,6 +251,7 @@ pub enum ScheduleSource {
     PublicV1(ScheduleSourceV1),
     InternalV2(crate::terminal::InternalSourceV2),
     RerunV3(ScheduleSourceRerunV3),
+    InternalBatchV4(crate::terminal::InternalScheduleBatchV4),
 }
 impl ScheduleSource {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScheduleError> {
@@ -264,6 +265,9 @@ impl ScheduleSource {
                 .map(Self::InternalV2)
                 .map_err(invalid),
             Some(3) => ScheduleSourceRerunV3::from_bytes(bytes).map(Self::RerunV3),
+            Some(4) => crate::terminal::InternalScheduleBatchV4::from_bytes(bytes, &sha(bytes))
+                .map(Self::InternalBatchV4)
+                .map_err(invalid),
             _ => Err(ScheduleError::InvalidSource),
         }
     }
@@ -277,6 +281,7 @@ impl ScheduleSource {
                 s.to_bytes().map_err(invalid)
             }
             Self::RerunV3(s) => s.to_bytes(),
+            Self::InternalBatchV4(s) => s.to_bytes().map_err(invalid),
         }
     }
     pub fn identity(&self) -> &RunIdentity {
@@ -284,6 +289,7 @@ impl ScheduleSource {
             Self::PublicV1(s) => &s.identity,
             Self::InternalV2(s) => &s.identity,
             Self::RerunV3(s) => &s.schedule.identity,
+            Self::InternalBatchV4(s) => &s.schedule.identity,
         }
     }
     pub fn function(&self) -> &ScheduleFunction {
@@ -291,6 +297,7 @@ impl ScheduleSource {
             Self::PublicV1(s) => &s.function,
             Self::InternalV2(s) => &s.function,
             Self::RerunV3(s) => &s.schedule.function,
+            Self::InternalBatchV4(s) => &s.schedule.function,
         }
     }
     pub fn constraints(&self) -> Option<&ScheduleConstraintsV1> {
@@ -298,6 +305,7 @@ impl ScheduleSource {
             Self::PublicV1(s) => s.constraints.as_ref(),
             Self::InternalV2(_) => None,
             Self::RerunV3(s) => s.schedule.constraints.as_ref(),
+            Self::InternalBatchV4(s) => s.schedule.constraints.as_ref(),
         }
     }
     pub fn internal_event_id(&self) -> &String {
@@ -305,6 +313,7 @@ impl ScheduleSource {
             Self::PublicV1(s) => &s.internal_event_id,
             Self::InternalV2(s) => &s.internal_event_id,
             Self::RerunV3(s) => &s.schedule.internal_event_id,
+            Self::InternalBatchV4(s) => &s.schedule.internal_event_id,
         }
     }
     pub fn received_at_ms(&self) -> i64 {
@@ -312,6 +321,7 @@ impl ScheduleSource {
             Self::PublicV1(s) => s.received_at_ms,
             Self::InternalV2(s) => s.received_at_ms,
             Self::RerunV3(s) => s.schedule.received_at_ms,
+            Self::InternalBatchV4(s) => s.schedule.received_at_ms,
         }
     }
     pub fn scheduled_at_ms(&self) -> i64 {
@@ -319,6 +329,7 @@ impl ScheduleSource {
             Self::PublicV1(s) => s.scheduled_at_ms,
             Self::InternalV2(s) => s.scheduled_at_ms,
             Self::RerunV3(s) => s.schedule.scheduled_at_ms,
+            Self::InternalBatchV4(s) => s.schedule.scheduled_at_ms,
         }
     }
     pub fn internal(&self) -> Option<&crate::terminal::InternalSourceV2> {
@@ -326,6 +337,15 @@ impl ScheduleSource {
             Self::InternalV2(s) => Some(s),
             _ => None,
         }
+    }
+    pub fn internal_batch(&self) -> Option<&crate::terminal::InternalScheduleBatchV4> {
+        match self {
+            Self::InternalBatchV4(source) => Some(source),
+            _ => None,
+        }
+    }
+    pub fn is_internal(&self) -> bool {
+        self.internal().is_some() || self.internal_batch().is_some()
     }
     pub fn rerun(&self) -> Option<&ScheduleSourceRerunV3> {
         match self {
@@ -354,6 +374,12 @@ impl ScheduleSource {
                 .map_or_else(|| source.event.id.clone(), |batch| batch.id.clone())),
             Self::InternalV2(_) => Ok(self.event()?.id),
             Self::RerunV3(source) => Ok(source.schedule.identity.run_id.clone()),
+            Self::InternalBatchV4(source) => source
+                .schedule
+                .batch
+                .as_ref()
+                .map(|batch| batch.id.clone())
+                .ok_or(ScheduleError::InvalidSource),
         }
     }
     pub fn original_run_id(&self) -> Option<&str> {
@@ -364,6 +390,11 @@ impl ScheduleSource {
         match self {
             Self::PublicV1(source) => source.batch.as_ref().map(|batch| batch.id.as_str()),
             Self::InternalV2(_) | Self::RerunV3(_) => None,
+            Self::InternalBatchV4(source) => source
+                .schedule
+                .batch
+                .as_ref()
+                .map(|batch| batch.id.as_str()),
         }
     }
     pub fn event(&self) -> Result<ScheduleEvent, ScheduleError> {
@@ -389,6 +420,7 @@ impl ScheduleSource {
                 })
             }
             Self::RerunV3(s) => Ok(s.schedule.event.clone()),
+            Self::InternalBatchV4(s) => Ok(s.schedule.event.clone()),
         }
     }
     fn view(&self) -> Result<SourceView<'_>, ScheduleError> {
@@ -402,6 +434,7 @@ impl ScheduleSource {
                 Self::PublicV1(s) => s.batch.as_ref(),
                 Self::InternalV2(_) => None,
                 Self::RerunV3(_) => None,
+                Self::InternalBatchV4(s) => s.schedule.batch.as_ref(),
             },
             received_at_ms: self.received_at_ms(),
             scheduled_at_ms: self.scheduled_at_ms(),
@@ -411,7 +444,9 @@ impl ScheduleSource {
         })
     }
     fn witness_version(&self) -> u32 {
-        if self.rerun().is_some() {
+        if self.internal_batch().is_some() {
+            4
+        } else if self.rerun().is_some() {
             3
         } else if self.internal().is_some() {
             2
@@ -420,7 +455,7 @@ impl ScheduleSource {
         }
     }
     fn witness_limit(&self) -> usize {
-        if self.internal().is_some() || self.rerun().is_some() {
+        if self.is_internal() || self.rerun().is_some() {
             crate::terminal::MAX_INTERNAL_WITNESS_BYTES
         } else {
             MAX_WITNESS_BYTES
@@ -628,6 +663,12 @@ impl ScheduleSourceV1 {
         serde_json::to_vec(self).map_err(invalid)
     }
     fn validate(&self) -> Result<(), ScheduleError> {
+        self.validate_mode(false)
+    }
+    pub(crate) fn validate_internal_batch(&self) -> Result<(), ScheduleError> {
+        self.validate_mode(true)
+    }
+    fn validate_mode(&self, allow_deferred_events: bool) -> Result<(), ScheduleError> {
         if !bounded_value(&self.event.data, 0, &mut 32768)
             || !bounded_value(&self.event.user, 0, &mut 32768)
         {
@@ -651,13 +692,12 @@ impl ScheduleSourceV1 {
                     .max(enqueue::ulid_time(&self.identity.run_id).unwrap_or(0))
             || self.event.id.is_empty()
             || self.event.name.is_empty()
-            || (self.event.name.to_ascii_lowercase().starts_with("inngest/")
-                && self.event.name != INVOKE_EVENT_NAME
-                && self.event.name != CRON_EVENT_NAME
-                && self.event.name != FUNCTION_FINISHED_EVENT_NAME)
+            || !valid_schedule_event_name(&self.event.name, allow_deferred_events)
             || !self.event.data.is_object()
             || !self.event.user.is_object()
-            || (self.event.data.get("_inngest").is_some() && self.event.name != INVOKE_EVENT_NAME)
+            || (self.event.data.get("_inngest").is_some()
+                && self.event.name != INVOKE_EVENT_NAME
+                && !(allow_deferred_events && self.event.name == "inngest/deferred.schedule"))
             || event_size > 65536
         {
             return Err(ScheduleError::InvalidSource);
@@ -677,13 +717,12 @@ impl ScheduleSourceV1 {
                     || self.scheduled_at_ms < e.ts
                     || e.id.is_empty()
                     || e.name.is_empty()
-                    || (e.name.to_ascii_lowercase().starts_with("inngest/")
-                        && e.name != INVOKE_EVENT_NAME
-                        && e.name != CRON_EVENT_NAME
-                        && e.name != FUNCTION_FINISHED_EVENT_NAME)
+                    || !valid_schedule_event_name(&e.name, allow_deferred_events)
                     || !e.data.is_object()
                     || !e.user.is_object()
-                    || (e.data.get("_inngest").is_some() && e.name != INVOKE_EVENT_NAME)
+                    || (e.data.get("_inngest").is_some()
+                        && e.name != INVOKE_EVENT_NAME
+                        && !(allow_deferred_events && e.name == "inngest/deferred.schedule"))
                     || serde_json::to_vec(e).map_err(invalid)?.len() > 65536
                 {
                     return Err(ScheduleError::InvalidSource);
@@ -742,10 +781,20 @@ impl ScheduleSourceV1 {
             + serde_json::to_vec(&events).map_err(invalid)?.len()
             + serde_json::to_vec(&ctx).map_err(invalid)?.len()
             + 16 * 1024;
+        let source_limit = if allow_deferred_events {
+            crate::terminal::MAX_INTERNAL_SOURCE_BYTES
+        } else {
+            128 * 1024
+        };
+        let witness_limit = if allow_deferred_events {
+            crate::terminal::MAX_INTERNAL_WITNESS_BYTES
+        } else {
+            MAX_WITNESS_BYTES
+        };
         if events.len() > 262144
             || ctx.len() > 65536
-            || source_size > 128 * 1024
-            || witness_bound > MAX_WITNESS_BYTES
+            || source_size > source_limit
+            || witness_bound > witness_limit
         {
             return Err(ScheduleError::InvalidSource);
         }
@@ -778,6 +827,14 @@ impl ScheduleSourceV1 {
         }
         .events()
     }
+}
+
+fn valid_schedule_event_name(name: &str, allow_deferred_events: bool) -> bool {
+    !name.to_ascii_lowercase().starts_with("inngest/")
+        || name == INVOKE_EVENT_NAME
+        || name == CRON_EVENT_NAME
+        || name == FUNCTION_FINISHED_EVENT_NAME
+        || (allow_deferred_events && name == "inngest/deferred.schedule")
 }
 impl SourceView<'_> {
     fn internal_event_ids(&self) -> Vec<String> {

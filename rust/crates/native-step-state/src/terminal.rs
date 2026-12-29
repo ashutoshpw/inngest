@@ -296,6 +296,35 @@ impl TerminalBinding {
                     effective_event_id,
                 )
             }
+            Some(4) => {
+                let source = InternalScheduleBatchV4::from_bytes(
+                    facts.source_payload.as_bytes(),
+                    &facts.source_sha256,
+                )?;
+                let schedule = source.schedule;
+                let batch = schedule
+                    .batch
+                    .as_ref()
+                    .ok_or(TerminalError::InvalidSource)?;
+                let event = ProjectionEventV1::from_json(
+                    &serde_json::to_string(&schedule.event)
+                        .map_err(|_| TerminalError::InvalidSource)?,
+                )?;
+                let effective_event_id = batch.id.clone();
+                (
+                    schedule.identity,
+                    schedule.internal_event_id.clone(),
+                    schedule.function,
+                    event,
+                    schedule.scheduled_at_ms,
+                    crate::schedule::source_internal_event_ids(
+                        &schedule.internal_event_id,
+                        schedule.batch.as_ref(),
+                    ),
+                    None,
+                    effective_event_id,
+                )
+            }
             _ => return Err(TerminalError::InvalidSource),
         };
         if operation::run_bytes(&identity.run_id) != Some(facts.run_id) {
@@ -668,6 +697,138 @@ pub struct InternalSourceV2 {
     pub received_at_ms: i64,
     pub scheduled_at_ms: i64,
     pub provenance: TerminalProvenanceV1,
+}
+
+/// Per-event terminal provenance carried by a generated-event batch. The
+/// member order matches `schedule.batch.events` with the source's primary
+/// event at index zero. Publicly received batch members have neither field;
+/// internally generated deferred events have both.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalBatchMemberV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<TerminalProvenanceV1>,
+}
+
+/// Source envelope for an ordered event batch containing generated deferred
+/// events. V1 public source and V2 single-event internal source retain their
+/// wire formats; only this distinct internal batch representation admits the
+/// reserved deferred event metadata.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalScheduleBatchV4 {
+    pub v: u32,
+    pub schedule: ScheduleSourceV1,
+    pub members: Vec<InternalBatchMemberV1>,
+}
+
+impl InternalScheduleBatchV4 {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, TerminalError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|_| TerminalError::InvalidSource)?;
+        if bytes.len() > MAX_INTERNAL_SOURCE_BYTES {
+            return Err(TerminalError::PayloadOversize);
+        }
+        Ok(bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8], sha256: &str) -> Result<Self, TerminalError> {
+        if bytes.len() > MAX_INTERNAL_SOURCE_BYTES {
+            return Err(TerminalError::PayloadOversize);
+        }
+        if operation::digest(bytes) != sha256 {
+            return Err(TerminalError::DigestMismatch);
+        }
+        let source: Self =
+            serde_json::from_slice(bytes).map_err(|_| TerminalError::InvalidSource)?;
+        source.validate()?;
+        if source.to_bytes()?.as_slice() != bytes {
+            return Err(TerminalError::NonCanonical);
+        }
+        Ok(source)
+    }
+
+    fn validate(&self) -> Result<(), TerminalError> {
+        self.schedule
+            .validate_internal_batch()
+            .map_err(|_| TerminalError::InvalidSource)?;
+        let Some(batch) = self.schedule.batch.as_ref() else {
+            return Err(TerminalError::InvalidSource);
+        };
+        let member_count = batch.events.len() + 1;
+        if self.v != 4
+            || self.members.len() != member_count
+            || member_count > crate::schedule::MAX_BATCH_EVENTS
+            || self
+                .members
+                .iter()
+                .all(|member| member.provenance.is_none())
+        {
+            return Err(TerminalError::InvalidSource);
+        }
+
+        let mut event_ids = std::collections::BTreeSet::new();
+        let mut internal_ids = std::collections::BTreeSet::new();
+        let mut events = Vec::with_capacity(member_count);
+        events.push((&self.schedule.internal_event_id, &self.schedule.event));
+        events.extend(
+            batch
+                .events
+                .iter()
+                .map(|item| (&item.internal_event_id, &item.event)),
+        );
+        for ((internal_event_id, event), member) in events.into_iter().zip(&self.members) {
+            if !internal_ids.insert(internal_event_id.as_str())
+                || !event_ids.insert(event.id.as_str())
+                || member.event_json.is_some() != member.provenance.is_some()
+            {
+                return Err(TerminalError::InvalidSource);
+            }
+            match (&member.event_json, &member.provenance) {
+                (Some(event_json), Some(provenance)) => {
+                    let internal = InternalSourceV2 {
+                        v: 2,
+                        identity: self.schedule.identity.clone(),
+                        internal_event_id: internal_event_id.clone(),
+                        function: self.schedule.function.clone(),
+                        event_json: event_json.clone(),
+                        received_at_ms: self.schedule.received_at_ms,
+                        scheduled_at_ms: self.schedule.scheduled_at_ms,
+                        provenance: provenance.clone(),
+                    };
+                    internal.validate()?;
+                    let delivered = ProjectionEventV1::from_json(&internal.event_json)?;
+                    // The retained delivery event is Go Event.Map's view.
+                    // Compare the entire mapped ScheduleEvent so version,
+                    // user, and session metadata stay bound along with the
+                    // fields below. Event.Map intentionally maps a nil Go
+                    // user to `{}`, which is the exact representation already
+                    // used in ScheduleSourceV1.
+                    let mapped_json = delivered.map_json()?;
+                    let mapped: ScheduleEvent = serde_json::from_str(&mapped_json)
+                        .map_err(|_| TerminalError::InvalidSource)?;
+                    if delivered.name != "inngest/deferred.schedule" || mapped != *event {
+                        return Err(TerminalError::InvalidSource);
+                    }
+                }
+                (None, None) => {
+                    // Private metadata may only enter through a separately
+                    // proven generated event. The public V1 validator already
+                    // rejects this field; enforce the same rule for unproven
+                    // members in the V4 mixed-batch envelope.
+                    if event.name == "inngest/deferred.schedule"
+                        || event.data.get("_inngest").is_some()
+                    {
+                        return Err(TerminalError::InvalidSource);
+                    }
+                }
+                _ => return Err(TerminalError::InvalidSource),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]

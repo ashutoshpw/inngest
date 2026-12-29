@@ -584,7 +584,7 @@ impl State {
     async fn send_once(&mut self, permit: SendPermit) -> Result<DispatchResult, DispatchError> {
         let source = ScheduleSource::from_bytes(permit.claim.source_payload.as_bytes())
             .map_err(|_| DispatchError::Invariant)?;
-        if source.internal().is_some() {
+        if source.is_internal() {
             let facts = self.trusted(permit.witness.run_id()).await?;
             if facts.retained.witness.digest() != permit.witness.digest() {
                 return Err(self.stop(&permit.witness).await);

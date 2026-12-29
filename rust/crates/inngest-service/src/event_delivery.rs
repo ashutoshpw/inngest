@@ -507,15 +507,15 @@ impl DirectEventDeliveryStore {
                       AND n.event_internal_id = fr.event_id
                       AND json_valid(o.payload)
                       AND CASE WHEN json_valid(o.payload)
-                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.runId') WHEN 2 THEN json_extract(o.payload, '$.identity.runId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.runId') END END = ro.run_id
+                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.runId') WHEN 2 THEN json_extract(o.payload, '$.identity.runId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.runId') END END = ro.run_id
                       AND CASE WHEN json_valid(o.payload)
-                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.functionId') WHEN 2 THEN json_extract(o.payload, '$.identity.functionId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.functionId') END END = n.function_id
+                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.functionId') WHEN 2 THEN json_extract(o.payload, '$.identity.functionId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.functionId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.functionId') END END = n.function_id
                       AND CASE WHEN json_valid(o.payload)
-                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.accountId') WHEN 2 THEN json_extract(o.payload, '$.identity.accountId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.accountId') END END = o.account_id
+                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.accountId') WHEN 2 THEN json_extract(o.payload, '$.identity.accountId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.accountId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.accountId') END END = o.account_id
                       AND CASE WHEN json_valid(o.payload)
-                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.envId') WHEN 2 THEN json_extract(o.payload, '$.identity.envId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.envId') END END = o.workspace_id
+                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.envId') WHEN 2 THEN json_extract(o.payload, '$.identity.envId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.envId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.envId') END END = o.workspace_id
                       AND CASE WHEN json_valid(o.payload)
-                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.appId') WHEN 2 THEN json_extract(o.payload, '$.identity.appId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.appId') END END = f.app_id
+                               THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.appId') WHEN 2 THEN json_extract(o.payload, '$.identity.appId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.appId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.appId') END END = f.app_id
                       AND NOT EXISTS (
                           SELECT 1 FROM native_finalizations t WHERE t.run_id = n.run_id
                       )

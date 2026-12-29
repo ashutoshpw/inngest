@@ -87,14 +87,14 @@ pub(crate) async fn claim_direct_cancelled_batch(
                  AND o.claim_until_ms IS NULL AND o.prepared_payload IS NULL
                  AND o.prepared_sha256 IS NULL))
            AND o.dedupe_key = 'schedule:' || ro.run_id
-           AND ro.run_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.runId') WHEN 2 THEN json_extract(o.payload, '$.identity.runId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.runId') END END
+           AND ro.run_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.runId') WHEN 2 THEN json_extract(o.payload, '$.identity.runId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.runId') END END
            AND EXISTS (
                SELECT 1 FROM native_pauses p
                WHERE p.run_id = ro.run_id AND p.state = 'consumed' AND p.cancel = 1
                  AND p.account_id = o.account_id
-                 AND p.function_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.functionId') WHEN 2 THEN json_extract(o.payload, '$.identity.functionId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.functionId') END END
-                 AND p.account_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.accountId') WHEN 2 THEN json_extract(o.payload, '$.identity.accountId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.accountId') END END
-                 AND o.workspace_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.envId') WHEN 2 THEN json_extract(o.payload, '$.identity.envId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.envId') END END
+                 AND p.function_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.functionId') WHEN 2 THEN json_extract(o.payload, '$.identity.functionId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.functionId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.functionId') END END
+                 AND p.account_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.accountId') WHEN 2 THEN json_extract(o.payload, '$.identity.accountId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.accountId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.accountId') END END
+                 AND o.workspace_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.envId') WHEN 2 THEN json_extract(o.payload, '$.identity.envId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.envId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.envId') END END
            )
          ORDER BY CASE WHEN ro.owner = 'direct' THEN 0 ELSE 1 END,
                   o.available_at, o.id
@@ -146,14 +146,14 @@ pub(crate) async fn claim_direct_cancelled_batch(
                    WHERE ro.outbox_id = native_outbox.id AND ro.run_id = ? AND ro.owner = 'direct'
                )
                AND dedupe_key = 'schedule:' || ?
-               AND ? = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.runId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.runId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.runId') END END
+               AND ? = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.runId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.runId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(native_outbox.payload, '$.schedule.identity.runId') END END
                AND EXISTS (
                    SELECT 1 FROM native_pauses p
                    WHERE p.run_id = ? AND p.state = 'consumed' AND p.cancel = 1
                      AND p.account_id = native_outbox.account_id
-                     AND p.function_id = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.functionId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.functionId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.functionId') END END
-                     AND p.account_id = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.accountId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.accountId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.accountId') END END
-                     AND native_outbox.workspace_id = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.envId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.envId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.envId') END END
+                     AND p.function_id = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.functionId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.functionId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.functionId') WHEN 4 THEN json_extract(native_outbox.payload, '$.schedule.identity.functionId') END END
+                     AND p.account_id = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.accountId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.accountId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.accountId') WHEN 4 THEN json_extract(native_outbox.payload, '$.schedule.identity.accountId') END END
+                     AND native_outbox.workspace_id = CASE WHEN json_valid(native_outbox.payload) THEN CASE json_extract(native_outbox.payload, '$.v') WHEN 1 THEN json_extract(native_outbox.payload, '$.identity.envId') WHEN 2 THEN json_extract(native_outbox.payload, '$.identity.envId') WHEN 3 THEN json_extract(native_outbox.payload, '$.schedule.identity.envId') WHEN 4 THEN json_extract(native_outbox.payload, '$.schedule.identity.envId') END END
                )
              RETURNING id, account_id, workspace_id, payload, attempts,
                        prepared_payload, prepared_sha256",

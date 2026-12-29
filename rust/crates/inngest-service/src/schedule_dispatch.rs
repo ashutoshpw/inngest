@@ -142,7 +142,7 @@ async fn prepare_next_kind(
             };
         }
     };
-    if let Some(internal) = source.internal() {
+    if source.is_internal() {
         tokio::time::timeout(SQL_DEADLINE, async {
             let mut connection = pool.acquire().await.map_err(|_| PrepareError::Invariant)?;
             use sqlx::Connection;
@@ -150,7 +150,7 @@ async fn prepare_next_kind(
                 .begin()
                 .await
                 .map_err(|_| PrepareError::Invariant)?;
-            crate::internal_source::load(&mut tx, internal, &claim.source_payload, claim.id)
+            crate::internal_source::load_source(&mut tx, &source, &claim.source_payload, claim.id)
                 .await
                 .map_err(|_| PrepareError::Invariant)?;
             tx.rollback().await.map_err(|_| PrepareError::Invariant)

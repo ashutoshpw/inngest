@@ -304,14 +304,65 @@ struct DeferredTraceParent {
 fn deferred_parent_from_source(
     source: &native_step_state::schedule::ScheduleSource,
 ) -> Result<Option<DeferredTraceParent>, sqlx::Error> {
-    // InternalSourceV2 is the only currently validated carrier for a generated
-    // defer event. Public V1 rejects `_inngest` metadata, and this single-event
-    // source has no batch field; batched deferred parents need a future source
-    // version with explicit per-event provenance.
-    let Some(internal) = source.internal() else {
+    let mut run_ids = Vec::new();
+    let mut function_slug = None;
+    if let Some(internal) = source.internal() {
+        let event = source.event().map_err(|_| deferred_trace_source_error())?;
+        if let Some((run_id, slug)) = deferred_parent_member(source, &event, &internal.provenance)?
+        {
+            run_ids.push(run_id);
+            function_slug = Some(slug);
+        }
+    } else if let Some(batch) = source.internal_batch() {
+        let schedule_batch = batch
+            .schedule
+            .batch
+            .as_ref()
+            .ok_or_else(deferred_trace_source_error)?;
+        let mut events = vec![batch.schedule.event.clone()];
+        events.extend(
+            schedule_batch
+                .events
+                .iter()
+                .map(|event| event.event.clone()),
+        );
+        if events.len() != batch.members.len() {
+            return Err(deferred_trace_source_error());
+        }
+        for (event, member) in events.iter().zip(&batch.members) {
+            match (&member.event_json, &member.provenance) {
+                (Some(event_json), Some(provenance)) => {
+                    let exact = crate::internal_source::terminal_event(event_json)
+                        .map_err(|_| deferred_trace_source_error())?;
+                    if exact.id != event.id || exact.name != event.name {
+                        return Err(deferred_trace_source_error());
+                    }
+                    if let Some((run_id, slug)) =
+                        deferred_parent_member(source, &exact, provenance)?
+                    {
+                        run_ids.push(run_id);
+                        function_slug = Some(slug);
+                    }
+                }
+                (None, None) => {}
+                _ => return Err(deferred_trace_source_error()),
+            }
+        }
+    }
+    let Some(function_slug) = function_slug else {
         return Ok(None);
     };
-    let event = source.event().map_err(|_| deferred_trace_source_error())?;
+    Ok(Some(DeferredTraceParent {
+        run_ids,
+        function_slug,
+    }))
+}
+
+fn deferred_parent_member(
+    source: &native_step_state::schedule::ScheduleSource,
+    event: &native_step_state::schedule::ScheduleEvent,
+    provenance: &native_step_state::terminal::TerminalProvenanceV1,
+) -> Result<Option<(String, String)>, sqlx::Error> {
     if event.name != "inngest/deferred.schedule" {
         return Ok(None);
     }
@@ -328,12 +379,12 @@ fn deferred_parent_from_source(
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty() && value.len() <= 26)
         .ok_or_else(deferred_trace_source_error)?;
-    let parent_run_id = Ulid::from_string(&internal.provenance.parent_run_id)
+    let parent_run_id = Ulid::from_string(&provenance.parent_run_id)
         .map_err(|_| deferred_trace_source_error())?
         .to_string();
     if parent_run_id == source.identity().run_id
         || metadata_parent_run_id != parent_run_id
-        || internal.provenance.parent_run_id != parent_run_id
+        || provenance.parent_run_id != parent_run_id
     {
         return Err(deferred_trace_source_error());
     }
@@ -343,10 +394,7 @@ fn deferred_parent_from_source(
         .filter(|value| !value.is_empty() && value.len() <= 1024)
         .ok_or_else(deferred_trace_source_error)?
         .to_owned();
-    Ok(Some(DeferredTraceParent {
-        run_ids: vec![parent_run_id],
-        function_slug,
-    }))
+    Ok(Some((parent_run_id, function_slug)))
 }
 
 fn deferred_trace_source_error() -> sqlx::Error {
@@ -2843,7 +2891,7 @@ async fn finish_finalization_span_in(
 
     // The source queue's random GroupID is not retained in SQLite, so use a
     // stable run-scoped seed for this terminal projection identity.
-    let span_id = deterministic_span_config(format!("finalization:{run_id}").as_bytes()).1;
+    let span_id = finalization_span_id(run_id);
     let output_id = span_output_id(run_id, &trace_id, &span_id);
     let attributes = serde_json::json!({
         "dynamic.status": status_name,
@@ -2887,7 +2935,16 @@ async fn finish_finalization_span_in(
     Ok(())
 }
 
-fn finalization_output(
+/// Return the deterministic span ID used for a run's terminal output child.
+/// Keep this shared with other terminal backends so SQLite and PostgreSQL
+/// project the same Finalization identity for the same run.
+pub(crate) fn finalization_span_id(run_id: &str) -> String {
+    deterministic_span_config(format!("finalization:{run_id}").as_bytes()).1
+}
+
+/// Wrap raw terminal output with the Go-compatible function-output envelope.
+/// An existing StandardError envelope is preserved without nesting.
+pub(crate) fn finalization_output(
     status: i64,
     output: &[u8],
     error_output: Option<&[u8]>,
