@@ -3,6 +3,7 @@ mod auth;
 mod batch;
 mod checkpoint_api;
 pub mod cli;
+mod compact_terminal_evidence;
 mod config;
 pub mod connect_api;
 pub mod connect_gateway;
