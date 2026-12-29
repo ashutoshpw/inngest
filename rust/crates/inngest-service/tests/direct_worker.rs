@@ -20,8 +20,8 @@ use inngest_service::{
 };
 use native_step_state::{
     pause_store::{Pause, PauseIdentifier, PauseKeys, PauseStore},
-    queue_consumer::{ConsumerOptions, Retry, RunError, consume},
-    queue_item::{KIND_PAUSE, PayloadPauseTimeout, QueueItem},
+    queue_consumer::{ConsumerOptions, Retry, RunError, RunInfo, consume},
+    queue_item::{Item, KIND_PAUSE, PayloadPauseTimeout, QueueItem},
     queue_store::{QueueKeys, QueueStore},
     run_state::{RunStateKeys, RunStateStore},
     schedule::{ScheduleClient, ScheduleSourceV1},
@@ -1866,6 +1866,124 @@ async fn duplicate_retained_source_is_durably_blocked_before_sdk_handling() {
     .unwrap();
 
     consume_source_integrity_failure(&db, &source, executor, queue).await;
+}
+
+#[tokio::test]
+async fn native_consume_rejects_stale_queue_lease_before_sdk_handling() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (address, server) = serve(
+        Router::new()
+            .route("/serve", post(counted_sdk))
+            .with_state(calls.clone()),
+    )
+    .await;
+    let (_store, db, source, executor, queue) = scheduled_run(address, 0).await;
+    let history_before: i64 = sqlx::query_scalar("SELECT count(*) FROM history WHERE run_id = ?")
+        .bind(ulid(&source.identity.run_id).as_slice())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let adapter = adapter(&db, executor.clone());
+    let callback_queue = queue.clone();
+    let (handled_tx, handled_rx) = oneshot::channel();
+    let handled_tx = Arc::new(Mutex::new(Some(handled_tx)));
+    let run = move |info: RunInfo, item: Item| {
+        let adapter = adapter.clone();
+        let queue = callback_queue.clone();
+        let handled_tx = handled_tx.clone();
+        async move {
+            // Remove the just-leased item before the adapter starts, so this
+            // exercises its initial current-claim check rather than a late reply.
+            let mut connection = queue.connection_clone();
+            let removed: i64 = redis::cmd("HDEL")
+                .arg(QueueKeys::default().queue_item())
+                .arg(&info.job_id)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let result = adapter.handle(info, item).await;
+            let no_request = matches!(&result, Ok(DirectRunOutcome::NoRequest));
+            if let Some(sender) = handled_tx.lock().unwrap().take() {
+                let _ = sender.send((removed, no_request));
+            }
+            match result {
+                Ok(DirectRunOutcome::NoRequest) => Ok(()),
+                Ok(_) => Err(RunError::new(
+                    Retry::Never,
+                    "stale queue lease unexpectedly reached direct handling",
+                )),
+                Err(error) => Err(error),
+            }
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let consumer = tokio::spawn(consume(queue, options(), run, async move {
+        let _ = shutdown_rx.await;
+    }));
+    let (removed, no_request) = tokio::time::timeout(Duration::from_secs(8), handled_rx)
+        .await
+        .expect("native queue item was not processed")
+        .unwrap();
+    assert_eq!(
+        removed, 1,
+        "queue item must be removed before adapter handling"
+    );
+    assert!(
+        no_request,
+        "stale queue lease must be skipped without handling"
+    );
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), consumer)
+        .await
+        .expect("native queue consumer did not stop")
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "stale lease reached the SDK"
+    );
+    assert!(
+        executor
+            .state
+            .load_steps(&source.identity.function_id, &source.identity.run_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "stale lease wrote response steps"
+    );
+    assert!(
+        executor
+            .state
+            .load_stack(&source.identity.run_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "stale lease advanced the response stack"
+    );
+    let history_count: i64 = sqlx::query_scalar("SELECT count(*) FROM history WHERE run_id = ?")
+        .bind(ulid(&source.identity.run_id).as_slice())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        history_count, history_before,
+        "stale lease wrote run history"
+    );
+    let blocked: Option<String> =
+        sqlx::query_scalar("SELECT blocked_reason FROM native_run_status WHERE run_id = ?")
+            .bind(ulid(&source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(blocked, None, "stale lease must not block the run");
+    let recovery_blocks: i64 = sqlx::query_scalar("SELECT count(*) FROM native_recovery_blocks")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(recovery_blocks, 0, "stale lease must not block the queue");
 }
 
 #[tokio::test]

@@ -7,6 +7,8 @@
 
 ## Notes
 
+- **Direct worker stale lease regression, 2026-12-29.** Added integration coverage that removes a leased queue item before adapter handling, then asserts the stale lease is skipped without an SDK call, response or history writes, or run and queue recovery blocks.
+
 - **Inactive versioned schedule gap and expiry regressions, 2026-12-29.** Added three service regressions covering V2 generated index 256 and mixed V1/V2/V4 sibling replay across a state-to-queue gap, plus outbox proof expiry that loses its claim and retries with the persisted witness. These tests exercise the inactive versioned path without enabling dispatch.
 
 - **Direct semaphore expiry pruning, 2026-12-29.** Admission now validates key types, bucket counters and every bounded expired-lease page before writing, then prunes at most 256 expired leases per bucket and advances an existing waiter generation. A further-prune result registers a retry; Rust scans waiters for expired-capacity notifications while retaining fallback retry behavior if the scan fails. Tests cover no partial prune when a later bucket is malformed and waking a retry across the 256-member prune bound. **Separate open issue:** the direct-admission priority race remains unresolved; this expiry slice does not change release-wake ordering.
