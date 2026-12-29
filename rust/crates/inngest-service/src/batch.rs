@@ -136,19 +136,19 @@ impl Batch {
 }
 
 /// An event of a batch.
-pub(crate) struct Item {
+pub(crate) struct Item<M = native_step_state::terminal::InternalBatchMemberV1> {
     pub(crate) internal_id: [u8; 16],
     /// Go `Event.Map()`.
     pub(crate) event: Value,
     /// Present only for generated deferred events; bound into Internal V4 at
     /// batch start and checked against the originating terminal receipt.
-    pub(crate) internal_member: Option<native_step_state::terminal::InternalBatchMemberV1>,
+    pub(crate) internal_member: Option<M>,
 }
 
 /// A batch that started.
-pub(crate) struct Started {
+pub(crate) struct Started<M = native_step_state::terminal::InternalBatchMemberV1> {
     pub(crate) id: String,
-    pub(crate) items: Vec<Item>,
+    pub(crate) items: Vec<Item<M>>,
 }
 
 pub(crate) enum Appended {
@@ -160,13 +160,13 @@ pub(crate) enum Appended {
     Started(Started),
 }
 
-pub(crate) enum AppendedWithMember {
+pub(crate) enum AppendedWithMember<M = native_step_state::terminal::InternalBatchMemberV1> {
     Unbatched,
     Held {
         batch_id: String,
     },
     Started {
-        started: Started,
+        started: Started<M>,
         /// False only when this append overflowed and started a previous batch
         /// while keeping the incoming item in a new open batch.
         incoming_item_started: bool,
@@ -212,6 +212,57 @@ pub(crate) async fn append_with_member(
     now_ms: i64,
     internal_member: Option<&native_step_state::terminal::InternalBatchMemberV1>,
 ) -> Result<AppendedWithMember, sqlx::Error> {
+    append_with_member_inner::<native_step_state::terminal::InternalBatchMemberV1>(
+        connection,
+        function_id,
+        batch,
+        event,
+        internal_id,
+        now_ms,
+        internal_member,
+    )
+    .await
+}
+
+/// Private, explicit selection point for storing version-aware batch member
+/// provenance. Its typed result cannot be passed to the legacy batch scheduler.
+#[allow(dead_code)]
+async fn append_with_member_versioned(
+    connection: &mut SqliteConnection,
+    function_id: &str,
+    batch: &Batch,
+    event: &Value,
+    internal_id: &[u8; 16],
+    now_ms: i64,
+    internal_member: Option<&native_step_state::terminal::InternalBatchMemberVersioned>,
+) -> Result<
+    AppendedWithMember<native_step_state::terminal::InternalBatchMemberVersioned>,
+    sqlx::Error,
+> {
+    append_with_member_inner::<native_step_state::terminal::InternalBatchMemberVersioned>(
+        connection,
+        function_id,
+        batch,
+        event,
+        internal_id,
+        now_ms,
+        internal_member,
+    )
+    .await
+}
+
+async fn append_with_member_inner<M>(
+    connection: &mut SqliteConnection,
+    function_id: &str,
+    batch: &Batch,
+    event: &Value,
+    internal_id: &[u8; 16],
+    now_ms: i64,
+    internal_member: Option<&M>,
+) -> Result<AppendedWithMember<M>, sqlx::Error>
+where
+    M: serde::Serialize + serde::de::DeserializeOwned,
+{
     if !batch.eligible(event) {
         return Ok(AppendedWithMember::Unbatched);
     }
@@ -259,7 +310,7 @@ pub(crate) async fn append_with_member(
             return Ok(AppendedWithMember::Held { batch_id });
         }
         if bytes.saturating_add(size) > MAX_BATCH_EVENT_BYTES {
-            started = Some(take(connection, &batch_id).await?);
+            started = Some(take::<M>(connection, &batch_id).await?);
         } else {
             target = Some(batch_id);
         }
@@ -314,7 +365,7 @@ pub(crate) async fn append_with_member(
                 .await?;
         // Go BatchFull.
         if count >= batch.max_size {
-            started = Some(take(connection, &batch_id).await?);
+            started = Some(take::<M>(connection, &batch_id).await?);
         }
     }
     Ok(match started {
@@ -335,7 +386,13 @@ pub(crate) async fn append_with_member(
 
 /// Go `StartExecution` + `RetrieveItems` + `DeleteKeys`: removes the batch and
 /// returns its events in append order.
-async fn take(connection: &mut SqliteConnection, batch_id: &str) -> Result<Started, sqlx::Error> {
+async fn take<M>(
+    connection: &mut SqliteConnection,
+    batch_id: &str,
+) -> Result<Started<M>, sqlx::Error>
+where
+    M: serde::de::DeserializeOwned,
+{
     let rows = sqlx::query(
         "SELECT event_internal_id, event, source_provenance FROM native_batch_items WHERE batch_id = ? ORDER BY seq",
     )
@@ -349,7 +406,7 @@ async fn take(connection: &mut SqliteConnection, batch_id: &str) -> Result<Start
         let source_provenance: Option<String> = row.try_get("source_provenance")?;
         let internal_member = source_provenance
             .as_deref()
-            .map(serde_json::from_str)
+            .map(serde_json::from_str::<M>)
             .transpose()
             .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
         items.push(Item {
@@ -415,7 +472,10 @@ async fn fire_one(db: &SqlitePool, batch_id: &str, now_ms: i64) -> Result<bool, 
         transaction.rollback().await.map_err(sql)?;
         return Ok(false);
     };
-    let started = take(&mut transaction, batch_id).await.map_err(sql)?;
+    let started =
+        take::<native_step_state::terminal::InternalBatchMemberV1>(&mut transaction, batch_id)
+            .await
+            .map_err(sql)?;
     let fired =
         crate::intake::schedule_started_batch(&mut transaction, &function_id, started, now_ms)
             .await?;
@@ -485,6 +545,72 @@ mod tests {
         json!({"name": "a/b", "data": {"user": user}, "user": {}, "id": id, "ts": 1})
     }
 
+    fn versioned_member(
+        version: u32,
+        generated_index: u16,
+    ) -> native_step_state::terminal::InternalBatchMemberVersioned {
+        use native_step_state::terminal::{
+            InternalBatchMemberVersioned, TerminalProvenanceV1, TerminalProvenanceV2,
+            TerminalProvenanceWire, TerminalStatus,
+        };
+
+        let provenance = match version {
+            1 => TerminalProvenanceWire::V1(TerminalProvenanceV1 {
+                v: 1,
+                parent_run_id: "parent-run".into(),
+                parent_outbox_id: 7,
+                parent_source_sha256: "source-sha".into(),
+                parent_schedule_sha256: "schedule-sha".into(),
+                terminal_sha256: "terminal-sha".into(),
+                status: TerminalStatus::Completed,
+                generated_index: u8::try_from(generated_index).unwrap(),
+                event_rowid: 11,
+                external_event_id: "generated-event".into(),
+                internal_event_id: "generated-internal".into(),
+            }),
+            2 => TerminalProvenanceWire::V2(TerminalProvenanceV2 {
+                v: 2,
+                parent_run_id: "parent-run".into(),
+                parent_outbox_id: 7,
+                parent_source_sha256: "source-sha".into(),
+                parent_schedule_sha256: "schedule-sha".into(),
+                terminal_sha256: "terminal-sha".into(),
+                status: TerminalStatus::Completed,
+                generated_index,
+                event_rowid: 11,
+                external_event_id: "generated-event".into(),
+                internal_event_id: "generated-internal".into(),
+            }),
+            _ => panic!("unsupported test provenance version {version}"),
+        };
+        InternalBatchMemberVersioned {
+            event_json: Some(format!("source-{version}-{generated_index}")),
+            provenance: Some(provenance),
+        }
+    }
+
+    async fn append_versioned_event(
+        pool: &SqlitePool,
+        config: &Batch,
+        now: i64,
+        id: &str,
+        user: &str,
+        member: Option<&native_step_state::terminal::InternalBatchMemberVersioned>,
+    ) -> AppendedWithMember<native_step_state::terminal::InternalBatchMemberVersioned> {
+        let mut connection = pool.acquire().await.unwrap();
+        append_with_member_versioned(
+            &mut connection,
+            "fn",
+            config,
+            &event(id, user),
+            &[id.len() as u8; 16],
+            now,
+            member,
+        )
+        .await
+        .unwrap()
+    }
+
     async fn append_event(
         pool: &SqlitePool,
         config: &Batch,
@@ -521,6 +647,13 @@ mod tests {
             append_event(&pool, &config, 1_000, "e1", "u").await,
             Appended::Held
         ));
+        let public_provenance: Option<String> = sqlx::query_scalar(
+            "SELECT source_provenance FROM native_batch_items WHERE event_id = 'e1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(public_provenance, None);
         assert!(matches!(
             append_event(&pool, &config, 1_100, "e2", "u").await,
             Appended::Held
@@ -577,6 +710,13 @@ mod tests {
         let AppendedWithMember::Held { batch_id } = first_outcome else {
             panic!("first item should be held");
         };
+        let stored_first: String = sqlx::query_scalar(
+            "SELECT source_provenance FROM native_batch_items WHERE event_id = 'first'",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(stored_first, serde_json::to_string(&first).unwrap());
         let second_outcome = append_with_member(
             &mut connection,
             "fn",
@@ -614,6 +754,213 @@ mod tests {
         assert!(started.items[1].internal_member.is_none());
         drop(connection);
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn versioned_members_keep_order_with_public_items_in_either_position() {
+        for version in [1, 2] {
+            for generated_first in [true, false] {
+                let pool = pool().await;
+                let config = Batch::from_config(&json!({"maxSize":3,"timeout":"5s"})).unwrap();
+                let generated_index = if version == 2 { 256 } else { 17 };
+                let member = versioned_member(version, generated_index);
+                let expected_provenance = serde_json::to_string(&member).unwrap();
+                let (generated_id, public_id) = if generated_first {
+                    ("generated-first", "public-second")
+                } else {
+                    ("generated-second", "public-first")
+                };
+
+                let first = if generated_first {
+                    append_versioned_event(&pool, &config, 1_000, generated_id, "u", Some(&member))
+                        .await
+                } else {
+                    append_versioned_event(&pool, &config, 1_000, public_id, "u", None).await
+                };
+                assert!(matches!(first, AppendedWithMember::Held { .. }));
+                let second = if generated_first {
+                    append_versioned_event(&pool, &config, 1_001, public_id, "u", None).await
+                } else {
+                    append_versioned_event(&pool, &config, 1_001, generated_id, "u", Some(&member))
+                        .await
+                };
+                assert!(matches!(second, AppendedWithMember::Held { .. }));
+
+                let stored_generated: Option<String> = sqlx::query_scalar(
+                    "SELECT source_provenance FROM native_batch_items WHERE event_id = ?",
+                )
+                .bind(generated_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let stored_public: Option<String> = sqlx::query_scalar(
+                    "SELECT source_provenance FROM native_batch_items WHERE event_id = ?",
+                )
+                .bind(public_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    stored_generated.as_deref(),
+                    Some(expected_provenance.as_str())
+                );
+                assert_eq!(stored_public, None);
+
+                let AppendedWithMember::Started {
+                    started,
+                    incoming_item_started,
+                    held_batch_id,
+                } = append_versioned_event(&pool, &config, 1_002, "last-public", "u", None).await
+                else {
+                    panic!("third item should take the full batch");
+                };
+                assert!(incoming_item_started);
+                assert_eq!(held_batch_id, None);
+                let ids: Vec<&str> = started
+                    .items
+                    .iter()
+                    .map(|item| item.event["id"].as_str().unwrap())
+                    .collect();
+                let expected_ids = if generated_first {
+                    [generated_id, public_id, "last-public"]
+                } else {
+                    [public_id, generated_id, "last-public"]
+                };
+                assert_eq!(ids, expected_ids);
+                assert_eq!(
+                    started.items[usize::from(!generated_first)]
+                        .internal_member
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .unwrap()
+                        .as_deref(),
+                    Some(expected_provenance.as_str())
+                );
+                assert!(
+                    started.items[usize::from(generated_first)]
+                        .internal_member
+                        .is_none()
+                );
+                assert!(started.items[2].internal_member.is_none());
+                if version == 2 {
+                    let provenance = started.items[usize::from(!generated_first)]
+                        .internal_member
+                        .as_ref()
+                        .unwrap()
+                        .provenance
+                        .as_ref()
+                        .unwrap();
+                    let native_step_state::terminal::TerminalProvenanceWire::V2(provenance) =
+                        provenance
+                    else {
+                        panic!("V2 member should retain V2 provenance");
+                    };
+                    assert_eq!(provenance.generated_index, 256);
+                }
+                pool.close().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_versioned_provenance_rolls_back_overflow_append() {
+        let pool = pool().await;
+        let config = Batch::from_config(&json!({"maxSize":50,"timeout":"10s"})).unwrap();
+        let big = "x".repeat(60 * 1024);
+        let member = versioned_member(2, 256);
+        assert!(matches!(
+            append_versioned_event(&pool, &config, 1, "old", &big, Some(&member)).await,
+            AppendedWithMember::Held { .. }
+        ));
+        let original: String = sqlx::query_scalar(
+            "SELECT source_provenance FROM native_batch_items WHERE event_id = 'old'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE native_batch_items SET source_provenance = ? WHERE event_id = 'old'")
+            .bind(r#"{"event_json":"bad","provenance":{"v":3}}"#)
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let result = append_with_member_versioned(
+            &mut transaction,
+            "fn",
+            &config,
+            &event("incoming", &big),
+            &[9_u8; 16],
+            2,
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(sqlx::Error::Decode(_))));
+        transaction.rollback().await.unwrap();
+        drop(connection);
+
+        let restored: String = sqlx::query_scalar(
+            "SELECT source_provenance FROM native_batch_items WHERE event_id = 'old'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM native_batch_items WHERE event_id = 'incoming'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let batch_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM native_batches WHERE function_id = 'fn'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(restored, original);
+        assert_eq!(count, 0);
+        assert_eq!(batch_count, 1);
+    }
+
+    #[tokio::test]
+    async fn overflow_starts_the_old_batch_and_holds_the_incoming_identity() {
+        let pool = pool().await;
+        let config = Batch::from_config(&json!({"maxSize":50,"timeout":"10s"})).unwrap();
+        let big = "x".repeat(60 * 1024);
+        let first = append_versioned_event(&pool, &config, 1, "old", &big, None).await;
+        let AppendedWithMember::Held {
+            batch_id: old_batch_id,
+        } = first
+        else {
+            panic!("first item should be held");
+        };
+        let AppendedWithMember::Started {
+            started,
+            incoming_item_started,
+            held_batch_id,
+        } = append_versioned_event(&pool, &config, 2, "incoming", &big, None).await
+        else {
+            panic!("overflow should start the old batch");
+        };
+        assert_eq!(started.id, old_batch_id);
+        assert_eq!(
+            started
+                .items
+                .iter()
+                .map(|item| item.event["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["old"]
+        );
+        assert!(!incoming_item_started);
+        let held_batch_id = held_batch_id.expect("incoming event should have a new open batch");
+        assert_ne!(started.id, held_batch_id);
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT batch_id, event_id FROM native_batch_items ORDER BY event_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(held_batch_id, "incoming".into())]);
     }
 
     #[tokio::test]
