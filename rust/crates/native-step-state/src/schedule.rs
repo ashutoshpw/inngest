@@ -271,6 +271,17 @@ impl ScheduleSource {
             _ => Err(ScheduleError::InvalidSource),
         }
     }
+
+    /// Decode an internal source with the opt-in inner provenance codec.
+    ///
+    /// This adapter is for inactive inspection and compatibility checks. It is
+    /// intentionally separate from `from_bytes`, whose legacy result is what
+    /// production dispatch currently accepts. Compact projection input
+    /// admission remains independent from the source envelope's byte limit.
+    pub fn from_bytes_versioned(bytes: &[u8]) -> Result<VersionedScheduleSource, ScheduleError> {
+        VersionedScheduleSource::from_bytes(bytes)
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError> {
         match self {
             Self::PublicV1(s) => s.to_bytes(),
@@ -460,6 +471,211 @@ impl ScheduleSource {
         } else {
             MAX_WITNESS_BYTES
         }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum VersionedScheduleSourceWire {
+    PublicV1(ScheduleSourceV1),
+    InternalV2(crate::terminal::InternalSourceVersionedV2),
+    RerunV3(ScheduleSourceRerunV3),
+    InternalBatchV4(crate::terminal::InternalScheduleBatchVersionedV4),
+}
+
+/// Read-only source adapter that understands V1/V2 inner provenance in the
+/// existing outer V2 and V4 source envelopes. It is not accepted by
+/// `ScheduleClient::apply`; service dispatch must still pass through its
+/// existing source and provenance admission path.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VersionedScheduleSource {
+    source: VersionedScheduleSourceWire,
+}
+
+impl VersionedScheduleSource {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScheduleError> {
+        // The individual source codecs enforce their own public or internal
+        // byte limits; compact projection input budgeting applies elsewhere.
+        if bytes.len() > crate::terminal::MAX_INTERNAL_SOURCE_BYTES {
+            return Err(ScheduleError::InvalidSource);
+        }
+        let value: Value = serde_json::from_slice(bytes).map_err(invalid)?;
+        let source = match value.get("v").and_then(Value::as_u64) {
+            Some(1) => VersionedScheduleSourceWire::PublicV1(ScheduleSourceV1::from_bytes(bytes)?),
+            Some(2) => VersionedScheduleSourceWire::InternalV2(
+                crate::terminal::InternalSourceVersionedV2::from_bytes(bytes, &sha(bytes))
+                    .map_err(invalid)?,
+            ),
+            Some(3) => {
+                VersionedScheduleSourceWire::RerunV3(ScheduleSourceRerunV3::from_bytes(bytes)?)
+            }
+            Some(4) => VersionedScheduleSourceWire::InternalBatchV4(
+                crate::terminal::InternalScheduleBatchVersionedV4::from_bytes(bytes, &sha(bytes))
+                    .map_err(invalid)?,
+            ),
+            _ => return Err(ScheduleError::InvalidSource),
+        };
+        let source = Self { source };
+        if source.to_bytes()?.as_slice() != bytes {
+            return Err(ScheduleError::InvalidSource);
+        }
+        Ok(source)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError> {
+        let bytes = match &self.source {
+            VersionedScheduleSourceWire::PublicV1(source) => source.to_bytes()?,
+            VersionedScheduleSourceWire::InternalV2(source) => {
+                source.to_bytes().map_err(invalid)?
+            }
+            VersionedScheduleSourceWire::RerunV3(source) => source.to_bytes()?,
+            VersionedScheduleSourceWire::InternalBatchV4(source) => {
+                source.to_bytes().map_err(invalid)?
+            }
+        };
+        Ok(bytes)
+    }
+
+    pub fn source_digest(&self) -> Result<String, ScheduleError> {
+        Ok(sha(&self.to_bytes()?))
+    }
+
+    pub fn identity(&self) -> &RunIdentity {
+        match &self.source {
+            VersionedScheduleSourceWire::PublicV1(source) => &source.identity,
+            VersionedScheduleSourceWire::InternalV2(source) => &source.identity,
+            VersionedScheduleSourceWire::RerunV3(source) => &source.schedule.identity,
+            VersionedScheduleSourceWire::InternalBatchV4(source) => &source.schedule.identity,
+        }
+    }
+
+    pub fn function(&self) -> &ScheduleFunction {
+        match &self.source {
+            VersionedScheduleSourceWire::PublicV1(source) => &source.function,
+            VersionedScheduleSourceWire::InternalV2(source) => &source.function,
+            VersionedScheduleSourceWire::RerunV3(source) => &source.schedule.function,
+            VersionedScheduleSourceWire::InternalBatchV4(source) => &source.schedule.function,
+        }
+    }
+
+    pub fn internal_event_id(&self) -> &str {
+        match &self.source {
+            VersionedScheduleSourceWire::PublicV1(source) => &source.internal_event_id,
+            VersionedScheduleSourceWire::InternalV2(source) => &source.internal_event_id,
+            VersionedScheduleSourceWire::RerunV3(source) => &source.schedule.internal_event_id,
+            VersionedScheduleSourceWire::InternalBatchV4(source) => {
+                &source.schedule.internal_event_id
+            }
+        }
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.identity().run_id
+    }
+
+    pub fn event(&self) -> Result<ScheduleEvent, ScheduleError> {
+        match &self.source {
+            VersionedScheduleSourceWire::PublicV1(source) => Ok(source.event.clone()),
+            VersionedScheduleSourceWire::InternalV2(source) => {
+                self.to_bytes()?;
+                let value: Value = serde_json::from_str(&source.event_json).map_err(invalid)?;
+                Ok(ScheduleEvent {
+                    id: value["id"]
+                        .as_str()
+                        .ok_or(ScheduleError::InvalidSource)?
+                        .into(),
+                    name: value["name"]
+                        .as_str()
+                        .ok_or(ScheduleError::InvalidSource)?
+                        .into(),
+                    data: value["data"].clone(),
+                    ts: value["ts"].as_i64().ok_or(ScheduleError::InvalidSource)?,
+                    v: None,
+                    user: Value::Null,
+                    meta: None,
+                })
+            }
+            VersionedScheduleSourceWire::RerunV3(source) => Ok(source.schedule.event.clone()),
+            VersionedScheduleSourceWire::InternalBatchV4(source) => {
+                Ok(source.schedule.event.clone())
+            }
+        }
+    }
+
+    fn batch(&self) -> Option<&ScheduleBatch> {
+        match &self.source {
+            VersionedScheduleSourceWire::PublicV1(source) => source.batch.as_ref(),
+            VersionedScheduleSourceWire::InternalV2(_)
+            | VersionedScheduleSourceWire::RerunV3(_) => None,
+            VersionedScheduleSourceWire::InternalBatchV4(source) => source.schedule.batch.as_ref(),
+        }
+    }
+
+    fn received_at_ms(&self) -> i64 {
+        match &self.source {
+            VersionedScheduleSourceWire::PublicV1(source) => source.received_at_ms,
+            VersionedScheduleSourceWire::InternalV2(source) => source.received_at_ms,
+            VersionedScheduleSourceWire::RerunV3(source) => source.schedule.received_at_ms,
+            VersionedScheduleSourceWire::InternalBatchV4(source) => source.schedule.received_at_ms,
+        }
+    }
+
+    fn scheduled_at_ms(&self) -> i64 {
+        match &self.source {
+            VersionedScheduleSourceWire::PublicV1(source) => source.scheduled_at_ms,
+            VersionedScheduleSourceWire::InternalV2(source) => source.scheduled_at_ms,
+            VersionedScheduleSourceWire::RerunV3(source) => source.schedule.scheduled_at_ms,
+            VersionedScheduleSourceWire::InternalBatchV4(source) => source.schedule.scheduled_at_ms,
+        }
+    }
+
+    fn original_run_id(&self) -> Option<&str> {
+        match &self.source {
+            VersionedScheduleSourceWire::RerunV3(source) => Some(&source.rerun.original_run_id),
+            _ => None,
+        }
+    }
+
+    fn rerun_from_step(&self) -> Option<&RerunFromStepV1> {
+        match &self.source {
+            VersionedScheduleSourceWire::RerunV3(source) => source.from_step.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn witness_version(&self) -> u32 {
+        match &self.source {
+            VersionedScheduleSourceWire::InternalBatchV4(_) => 4,
+            VersionedScheduleSourceWire::RerunV3(_) => 3,
+            VersionedScheduleSourceWire::InternalV2(_) => 2,
+            VersionedScheduleSourceWire::PublicV1(_) => 1,
+        }
+    }
+
+    fn witness_limit(&self) -> usize {
+        if self.witness_version() != 1 {
+            crate::terminal::MAX_INTERNAL_WITNESS_BYTES
+        } else {
+            MAX_WITNESS_BYTES
+        }
+    }
+
+    fn view(&self) -> Result<SourceView<'_>, ScheduleError> {
+        self.to_bytes()?;
+        let rerun_id = self
+            .original_run_id()
+            .map(|_| self.identity().run_id.as_str());
+        Ok(SourceView {
+            identity: self.identity(),
+            internal_event_id: self.internal_event_id(),
+            function: self.function(),
+            event: self.event()?,
+            batch: self.batch(),
+            received_at_ms: self.received_at_ms(),
+            scheduled_at_ms: self.scheduled_at_ms(),
+            idempotency_event_id: rerun_id,
+        })
     }
 }
 
@@ -955,10 +1171,10 @@ struct Generated {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Witness {
+struct Witness<S = ScheduleSource> {
     v: u32,
     effect_format: u32,
-    source: ScheduleSource,
+    source: S,
     source_sha256: String,
     generated: Generated,
     idempotency_key: String,
@@ -985,7 +1201,17 @@ struct Witness {
 pub struct PreparedScheduleV1 {
     bytes: Vec<u8>,
     digest: String,
-    witness: Witness,
+    witness: Witness<ScheduleSource>,
+}
+
+/// Prepared witness loaded through the opt-in versioned source adapter.
+///
+/// This type exposes the regenerated read-only witness facts, but deliberately
+/// does not implement the input type accepted by `ScheduleClient::apply`.
+pub struct VersionedPreparedScheduleV1 {
+    bytes: Vec<u8>,
+    digest: String,
+    witness: Witness<VersionedScheduleSource>,
 }
 impl PreparedScheduleV1 {
     pub fn as_bytes(&self) -> &[u8] {
@@ -1024,7 +1250,7 @@ impl PreparedScheduleV1 {
         {
             return Err(ScheduleError::InvalidWitness);
         }
-        let w: Witness =
+        let w: Witness<ScheduleSource> =
             serde_json::from_slice(bytes).map_err(|_| ScheduleError::InvalidWitness)?;
         let regenerated = build(&w.source, w.generated.clone(), w.queue_event_ids.is_some())
             .map_err(|_| ScheduleError::InvalidWitness)?;
@@ -1037,6 +1263,69 @@ impl PreparedScheduleV1 {
             digest: expected_sha256.to_owned(),
             witness: w,
         })
+    }
+
+    /// Validate a witness with opt-in versioned inner provenance and retain
+    /// its exact stored bytes. The returned adapter is read-only and cannot be
+    /// passed to the production schedule client.
+    pub fn from_bytes_versioned(
+        bytes: &[u8],
+        expected_sha256: &str,
+    ) -> Result<VersionedPreparedScheduleV1, ScheduleError> {
+        if bytes.len() > crate::terminal::MAX_INTERNAL_WITNESS_BYTES
+            || sha(bytes) != expected_sha256
+        {
+            return Err(ScheduleError::InvalidWitness);
+        }
+        let witness: Witness<VersionedScheduleSource> =
+            serde_json::from_slice(bytes).map_err(|_| ScheduleError::InvalidWitness)?;
+        let regenerated = build(
+            &witness.source,
+            witness.generated.clone(),
+            witness.queue_event_ids.is_some(),
+        )
+        .map_err(|_| ScheduleError::InvalidWitness)?;
+        if regenerated.bytes != bytes {
+            return Err(ScheduleError::InvalidWitness);
+        }
+        Ok(VersionedPreparedScheduleV1 {
+            bytes: bytes.to_vec(),
+            digest: expected_sha256.to_owned(),
+            witness,
+        })
+    }
+}
+
+impl VersionedPreparedScheduleV1 {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    pub fn source_digest(&self) -> &str {
+        &self.witness.source_sha256
+    }
+    pub fn run_id(&self) -> &str {
+        self.witness.source.run_id()
+    }
+    pub fn item_id(&self) -> &str {
+        &self.witness.item_id
+    }
+    pub fn keys(&self) -> &[String] {
+        &self.witness.keys
+    }
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.witness.metadata
+    }
+    pub fn events(&self) -> &str {
+        &self.witness.events
+    }
+    pub fn queue_item(&self) -> &str {
+        &self.witness.queue_args[0]
+    }
+    pub fn queue_keys(&self) -> &[String] {
+        &self.witness.queue_keys
     }
 }
 pub fn prepare(
@@ -1056,7 +1345,7 @@ pub fn prepare_source(
 ) -> Result<PreparedScheduleV1, ScheduleError> {
     let trace = crate::trace::run_trace_id(&source.identity().run_id)
         .ok_or(ScheduleError::InvalidSource)?;
-    build(
+    let prepared = build(
         source,
         Generated {
             group: Uuid::new_v4().to_string(),
@@ -1066,13 +1355,114 @@ pub fn prepare_source(
             prepared_at_ms,
         },
         true,
-    )
+    )?;
+    Ok(PreparedScheduleV1 {
+        bytes: prepared.bytes,
+        digest: prepared.digest,
+        witness: prepared.witness,
+    })
 }
-fn build(
-    original: &ScheduleSource,
+
+/// Prepare a version-aware source for inactive witness inspection. The result
+/// retains the exact source digest/run identity but has no production dispatch
+/// method.
+pub fn prepare_source_versioned(
+    source: &VersionedScheduleSource,
+    prepared_at_ms: i64,
+) -> Result<VersionedPreparedScheduleV1, ScheduleError> {
+    let trace = crate::trace::run_trace_id(source.run_id()).ok_or(ScheduleError::InvalidSource)?;
+    let prepared = build(
+        source,
+        Generated {
+            group: Uuid::new_v4().to_string(),
+            run_span: Uuid::new_v4().simple().to_string()[..16].to_owned(),
+            discovery_span: Uuid::new_v4().simple().to_string()[..16].to_owned(),
+            trace,
+            prepared_at_ms,
+        },
+        true,
+    )?;
+    Ok(VersionedPreparedScheduleV1 {
+        bytes: prepared.bytes,
+        digest: prepared.digest,
+        witness: prepared.witness,
+    })
+}
+
+trait BuildScheduleSource: Clone + Serialize {
+    fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError>;
+    fn view(&self) -> Result<SourceView<'_>, ScheduleError>;
+    fn original_run_id(&self) -> Option<&str>;
+    fn rerun_from_step(&self) -> Option<&RerunFromStepV1>;
+    fn witness_version(&self) -> u32;
+    fn witness_limit(&self) -> usize;
+}
+
+impl BuildScheduleSource for ScheduleSource {
+    fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError> {
+        ScheduleSource::to_bytes(self)
+    }
+    fn view(&self) -> Result<SourceView<'_>, ScheduleError> {
+        ScheduleSource::view(self)
+    }
+    fn original_run_id(&self) -> Option<&str> {
+        ScheduleSource::original_run_id(self)
+    }
+    fn rerun_from_step(&self) -> Option<&RerunFromStepV1> {
+        ScheduleSource::rerun_from_step(self)
+    }
+    fn witness_version(&self) -> u32 {
+        ScheduleSource::witness_version(self)
+    }
+    fn witness_limit(&self) -> usize {
+        ScheduleSource::witness_limit(self)
+    }
+}
+
+impl BuildScheduleSource for VersionedScheduleSource {
+    fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError> {
+        VersionedScheduleSource::to_bytes(self)
+    }
+    fn view(&self) -> Result<SourceView<'_>, ScheduleError> {
+        VersionedScheduleSource::view(self)
+    }
+    fn original_run_id(&self) -> Option<&str> {
+        VersionedScheduleSource::original_run_id(self)
+    }
+    fn rerun_from_step(&self) -> Option<&RerunFromStepV1> {
+        VersionedScheduleSource::rerun_from_step(self)
+    }
+    fn witness_version(&self) -> u32 {
+        VersionedScheduleSource::witness_version(self)
+    }
+    fn witness_limit(&self) -> usize {
+        VersionedScheduleSource::witness_limit(self)
+    }
+}
+
+struct PreparedScheduleResult<S> {
+    bytes: Vec<u8>,
+    digest: String,
+    witness: Witness<S>,
+}
+#[cfg(test)]
+impl<S> PreparedScheduleResult<S> {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn digest(&self) -> &str {
+        &self.digest
+    }
+    fn queue_item(&self) -> &str {
+        &self.witness.queue_args[0]
+    }
+}
+
+fn build<S: BuildScheduleSource>(
+    original: &S,
     g: Generated,
     include_batch_event_ids: bool,
-) -> Result<PreparedScheduleV1, ScheduleError> {
+) -> Result<PreparedScheduleResult<S>, ScheduleError> {
     let view = original.view()?;
     let source = &view;
     if !timestamp(g.prepared_at_ms)
@@ -1249,7 +1639,7 @@ fn build(
     if bytes.len() > original.witness_limit() {
         return Err(ScheduleError::InvalidSource);
     }
-    Ok(PreparedScheduleV1 {
+    Ok(PreparedScheduleResult {
         digest: sha(&bytes),
         bytes,
         witness: w,

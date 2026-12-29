@@ -1,7 +1,10 @@
 //! Primary owner of pure terminal byte/data contracts; no native/SQL effects.
 use native_step_state::{
     operation::{OperationKind, SourceFacts, StorageEnvelopeV1},
-    schedule::{ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleSourceV1, prepare},
+    schedule::{
+        RerunFromStepV1, RerunMemoizedStepV1, RerunProvenanceV1, ScheduleBatch, ScheduleBatchEvent,
+        ScheduleEvent, ScheduleSourceRerunV3, ScheduleSourceV1, prepare,
+    },
     terminal::*,
 };
 use serde_json::{Value, json};
@@ -664,6 +667,115 @@ fn deferred_batch_source() -> InternalScheduleBatchV4 {
     }
 }
 
+fn compact_projection_with_failed_batch(input_count: usize) -> CompactProjectionV2 {
+    let finished_at_ms = 1_700_000_001_000;
+    let parent_run_id = "01HF7YAT000000000000000001".to_owned();
+    let input_events = (0..input_count)
+        .map(|index| {
+            let id = ulid::Ulid::from_parts(finished_at_ms as u64, 10_000 + index as u128);
+            let mut data = json!({});
+            if index > 0 {
+                data["_inngest"] = json!({"correlation_id": format!("invoke-{index}")});
+            }
+            ProjectionEventV1::from_json(&format!(
+                "{{\"id\":{},\"name\":\"test/input\",\"data\":{},\"ts\":{}}}",
+                serde_json::to_string(&id.to_string()).unwrap(),
+                serde_json::to_string(&data).unwrap(),
+                finished_at_ms - 1_000
+            ))
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut lifecycle = Vec::with_capacity(input_count * 2);
+    for index in 0..input_count {
+        lifecycle.push(CompactGeneratedRefV2 {
+            input_index: u16::try_from(index).unwrap(),
+            kind: CompactLifecycleKindV2::Finished,
+            external_id: ulid::Ulid::from_parts(finished_at_ms as u64, 20_000 + index as u128)
+                .to_string(),
+            internal_id: ulid::Ulid::from_parts(finished_at_ms as u64, 30_000 + index as u128 * 2)
+                .to_string(),
+        });
+        lifecycle.push(CompactGeneratedRefV2 {
+            input_index: u16::try_from(index).unwrap(),
+            kind: CompactLifecycleKindV2::Failed,
+            external_id: parent_run_id.clone(),
+            internal_id: ulid::Ulid::from_parts(finished_at_ms as u64, 30_001 + index as u128 * 2)
+                .to_string(),
+        });
+    }
+    CompactProjectionV2::new(
+        TerminalStatus::Failed,
+        finished_at_ms,
+        "test/function".into(),
+        parent_run_id,
+        input_events,
+        TerminalOutputV1::Absent,
+        None,
+        lifecycle,
+        vec![],
+    )
+    .unwrap()
+}
+
+fn compact_parent_source_at(
+    projection: &CompactProjectionV2,
+    generated_index: u16,
+) -> InternalSourceVersionedV2 {
+    let generated = projection
+        .generated_at(usize::from(generated_index))
+        .unwrap()
+        .unwrap();
+    let mut source = internal_source();
+    source.event_json = generated.delivery_event_json;
+    source.internal_event_id = generated.internal_id.clone();
+    source.provenance.parent_run_id = projection.parent_run_id.clone();
+    source.provenance.status = projection.status;
+    source.provenance.terminal_sha256 = projection.digest().unwrap();
+    source.provenance.external_event_id = generated.external_id;
+    source.provenance.internal_event_id = generated.internal_id;
+    let provenance = TerminalProvenanceV2::from_v1_for_compact_parent(&source.provenance);
+    let mut provenance = provenance;
+    provenance.generated_index = generated_index;
+    let mut versioned = InternalSourceVersionedV2::from_legacy(source);
+    versioned.provenance = TerminalProvenanceWire::V2(provenance);
+    versioned
+}
+
+fn replace_terminal_input_events(source: &mut InternalSourceVersionedV2, events: Vec<Value>) {
+    let mut terminal: Value = serde_json::from_str(&source.event_json).unwrap();
+    terminal["data"]["events"] = Value::Array(events);
+    source.event_json = format!(
+        "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}}}",
+        serde_json::to_string(terminal["id"].as_str().unwrap()).unwrap(),
+        serde_json::to_string(terminal["name"].as_str().unwrap()).unwrap(),
+        serde_json::to_string(&terminal["data"]).unwrap(),
+        terminal["ts"].as_i64().unwrap(),
+    );
+}
+
+fn internal_source_for_batch_member(
+    batch: &InternalScheduleBatchV4,
+    member_index: usize,
+) -> InternalSourceV2 {
+    let member = &batch.members[member_index];
+    InternalSourceV2 {
+        v: 2,
+        identity: batch.schedule.identity.clone(),
+        internal_event_id: member
+            .provenance
+            .as_ref()
+            .unwrap()
+            .internal_event_id
+            .clone(),
+        function: batch.schedule.function.clone(),
+        event_json: member.event_json.as_ref().unwrap().clone(),
+        received_at_ms: batch.schedule.received_at_ms,
+        scheduled_at_ms: batch.schedule.scheduled_at_ms,
+        provenance: member.provenance.clone().unwrap(),
+    }
+}
+
 #[test]
 fn internal_v4_batch_preserves_per_event_defer_provenance_and_rejects_mismatch() {
     let source = deferred_batch_source();
@@ -715,6 +827,202 @@ fn internal_v4_batch_preserves_per_event_defer_provenance_and_rejects_mismatch()
         public.to_bytes().is_err(),
         "V1 must not admit defer metadata"
     );
+}
+
+#[test]
+fn versioned_single_codec_preserves_v1_bytes_and_hash_and_rejects_version_confusion() {
+    let bytes = include_bytes!("fixtures/terminal-v1/internal-source-v2.json");
+    let expected_hash = "437a94f7037a958b6198b76085de31cc2f0fe6cf2380f25e1c836d8793d6daa6";
+    let decoded = InternalSourceVersionedV2::from_bytes(bytes, expected_hash).unwrap();
+    assert_eq!(decoded.provenance.version(), 1);
+    assert_eq!(decoded.to_bytes().unwrap(), bytes);
+    assert_eq!(sha(&decoded.to_bytes().unwrap()), expected_hash);
+    assert_eq!(
+        InternalSourceV2::from_bytes(bytes, expected_hash)
+            .unwrap()
+            .to_bytes()
+            .unwrap(),
+        bytes
+    );
+
+    let projection = compact_projection_with_failed_batch(151);
+    for generated_index in [32, 300] {
+        let projected = projection
+            .generated_at(usize::from(generated_index))
+            .unwrap()
+            .unwrap();
+        let versioned = compact_parent_source_at(&projection, generated_index);
+        let wire = versioned.to_bytes().unwrap();
+        let digest = sha(&wire);
+        let expected_digest = match generated_index {
+            32 => "f8774dccd79b1fcde0719db270dc9ae3df3d824d8e55a9b2ab430b772305f5a3",
+            300 => "6fe444dca0ed2c4538ac20e67a5cb1d60e8aceac65e6ed77873d7934dc462548",
+            _ => unreachable!(),
+        };
+        assert_eq!(digest, expected_digest);
+        assert_eq!(versioned.digest().unwrap(), expected_digest);
+        let replay = InternalSourceVersionedV2::from_bytes(&wire, &digest).unwrap();
+        assert_eq!(replay.to_bytes().unwrap(), wire);
+        assert_eq!(replay.provenance.version(), 2);
+        let TerminalProvenanceWire::V2(provenance) = replay.provenance else {
+            panic!("compact parent must use V2 provenance")
+        };
+        assert_eq!(provenance.generated_index, generated_index);
+        let actual: Value = serde_json::from_str(&replay.event_json).unwrap();
+        assert_eq!(actual["id"], projected.external_id);
+        assert_eq!(actual["name"], "inngest/function.finished");
+
+        assert!(InternalSourceV2::from_bytes(&wire, &digest).is_err());
+        assert!(versioned.clone().into_legacy().is_err());
+    }
+
+    let mut mismatched_lifecycle = compact_parent_source_at(&projection, 32);
+    mismatched_lifecycle.event_json = mismatched_lifecycle
+        .event_json
+        .replace("inngest/function.finished", "inngest/function.failed");
+    assert!(mismatched_lifecycle.to_bytes().is_err());
+
+    let mut unsupported: Value = serde_json::from_slice(
+        &compact_parent_source_at(&projection, 32)
+            .to_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    unsupported["provenance"]["v"] = json!(3);
+    let unsupported = serde_json::to_vec(&unsupported).unwrap();
+    assert!(InternalSourceVersionedV2::from_bytes(&unsupported, &sha(&unsupported)).is_err());
+
+    let mut variant_mismatch = compact_parent_source_at(&projection, 32);
+    let TerminalProvenanceWire::V2(provenance) = variant_mismatch.provenance else {
+        unreachable!()
+    };
+    variant_mismatch.provenance = TerminalProvenanceWire::V1(TerminalProvenanceV1 {
+        v: 2,
+        parent_run_id: provenance.parent_run_id,
+        parent_outbox_id: provenance.parent_outbox_id,
+        parent_source_sha256: provenance.parent_source_sha256,
+        parent_schedule_sha256: provenance.parent_schedule_sha256,
+        terminal_sha256: provenance.terminal_sha256,
+        status: provenance.status,
+        generated_index: u8::try_from(provenance.generated_index).unwrap(),
+        event_rowid: provenance.event_rowid,
+        external_event_id: provenance.external_event_id,
+        internal_event_id: provenance.internal_event_id,
+    });
+    assert!(variant_mismatch.to_bytes().is_err());
+}
+
+#[test]
+fn compact_v2_requires_canonical_reflection_at_selected_input_position() {
+    let projection = compact_projection_with_failed_batch(2);
+
+    let mut mismatched = compact_parent_source_at(&projection, 2);
+    let terminal: Value = serde_json::from_str(&mismatched.event_json).unwrap();
+    let mut events = terminal["data"]["events"].as_array().unwrap().clone();
+    let canonical_selected = events[1].clone();
+    let mut noncanonical_selected = canonical_selected.clone();
+    noncanonical_selected["meta"] = json!({"sessions": {}});
+    events[0] = canonical_selected;
+    events[1] = noncanonical_selected;
+    replace_terminal_input_events(&mut mismatched, events);
+    assert!(
+        mismatched.to_bytes().is_err(),
+        "V2 must reject a selected input whose reflection only matches another position"
+    );
+
+    let mut valid = compact_parent_source_at(&projection, 2);
+    let terminal: Value = serde_json::from_str(&valid.event_json).unwrap();
+    let mut events = terminal["data"]["events"].as_array().unwrap().clone();
+    let mut noncanonical_other = events[0].clone();
+    noncanonical_other["meta"] = json!({"sessions": {}});
+    events[0] = noncanonical_other;
+    replace_terminal_input_events(&mut valid, events);
+    let bytes = valid.to_bytes().unwrap();
+    let digest = sha(&bytes);
+    assert_eq!(
+        InternalSourceVersionedV2::from_bytes(&bytes, &digest)
+            .unwrap()
+            .to_bytes()
+            .unwrap(),
+        bytes,
+        "V2 accepts the canonical reflection at the selected position"
+    );
+}
+
+#[test]
+fn versioned_provenance_keeps_v1_limit_and_accepts_compact_u16_range() {
+    let batch = deferred_batch_source();
+    let mut legacy_member = internal_source_for_batch_member(&batch, 0);
+    legacy_member.provenance.generated_index = 22;
+    assert!(
+        legacy_member.to_bytes().is_err(),
+        "V1 keeps the existing <22 bound"
+    );
+
+    let deferred = internal_source_for_batch_member(&batch, 0);
+    let mut compact = InternalSourceVersionedV2::from_legacy(deferred);
+    let TerminalProvenanceWire::V1(old) = &compact.provenance else {
+        unreachable!()
+    };
+    let mut provenance = TerminalProvenanceV2::from_v1_for_compact_parent(old);
+    provenance.generated_index = 2019;
+    compact.provenance = TerminalProvenanceWire::V2(provenance);
+    let bytes = compact.to_bytes().unwrap();
+    let digest = sha(&bytes);
+    let replay = InternalSourceVersionedV2::from_bytes(&bytes, &digest).unwrap();
+    assert_eq!(replay.to_bytes().unwrap(), bytes);
+    assert_eq!(sha(&bytes), digest);
+    assert!(InternalSourceV2::from_bytes(&bytes, &digest).is_err());
+
+    let mut rejected = replay;
+    let TerminalProvenanceWire::V2(too_large) = &mut rejected.provenance else {
+        unreachable!()
+    };
+    too_large.generated_index = 2020;
+    assert!(rejected.to_bytes().is_err());
+}
+
+#[test]
+fn versioned_v4_batch_codec_round_trips_mixed_member_versions_without_dispatch() {
+    let legacy = deferred_batch_source();
+    let legacy_bytes = legacy.to_bytes().unwrap();
+    let legacy_digest = sha(&legacy_bytes);
+    let legacy_versioned =
+        InternalScheduleBatchVersionedV4::from_bytes(&legacy_bytes, &legacy_digest).unwrap();
+    assert_eq!(legacy_versioned.to_bytes().unwrap(), legacy_bytes);
+    assert_eq!(legacy_versioned.digest().unwrap(), legacy_digest);
+    assert_eq!(
+        legacy_versioned
+            .clone()
+            .into_legacy()
+            .unwrap()
+            .to_bytes()
+            .unwrap(),
+        legacy_bytes
+    );
+
+    let mut mixed = InternalScheduleBatchVersionedV4::from_legacy(legacy.clone());
+    let old = legacy.members[0].provenance.as_ref().unwrap();
+    let mut compact = TerminalProvenanceV2::from_v1_for_compact_parent(old);
+    compact.generated_index = 2019;
+    mixed.members[0].provenance = Some(TerminalProvenanceWire::V2(compact));
+    let bytes = mixed.to_bytes().unwrap();
+    let digest = sha(&bytes);
+    assert_eq!(mixed.digest().unwrap(), digest);
+    let replay = InternalScheduleBatchVersionedV4::from_bytes(&bytes, &digest).unwrap();
+    assert_eq!(replay.to_bytes().unwrap(), bytes);
+    assert_eq!(replay.members[0].provenance.as_ref().unwrap().version(), 2);
+    assert_eq!(replay.members[1].provenance.as_ref().unwrap().version(), 1);
+    assert!(replay.clone().into_legacy().is_err());
+    assert!(InternalScheduleBatchV4::from_bytes(&bytes, &digest).is_err());
+
+    let mut too_large = replay;
+    let Some(TerminalProvenanceWire::V2(provenance)) = too_large.members[0].provenance.as_mut()
+    else {
+        unreachable!()
+    };
+    provenance.generated_index = 2020;
+    assert!(too_large.to_bytes().is_err());
 }
 
 #[test]
@@ -1708,4 +2016,272 @@ fn finished_events_keep_the_trigger_events_sessions() {
             .unwrap()
             .contains(r#""meta":{"sessions":{"c":"1"}}"#)
     );
+}
+
+fn public_schedule_source_for_wire_size(target: usize) -> ScheduleSourceV1 {
+    let binding: Value =
+        serde_json::from_str(include_str!("fixtures/terminal-v1/binding.json")).unwrap();
+    let facts: SourceFacts = serde_json::from_value(binding["source"].clone()).unwrap();
+    let mut source = ScheduleSourceV1::from_bytes(facts.source_payload.as_bytes()).unwrap();
+    source.event.data["padding"] = json!("");
+
+    let finished_at_ms = source.event.ts;
+    let extra_events = (0..3)
+        .map(|index| ScheduleBatchEvent {
+            internal_event_id: ulid::Ulid::from_parts(
+                finished_at_ms as u64,
+                40_000 + index as u128,
+            )
+            .to_string(),
+            event: ScheduleEvent {
+                id: format!("batch-event-{index}"),
+                name: "test/schedule".into(),
+                data: json!({"padding": ""}),
+                ts: finished_at_ms,
+                v: None,
+                user: json!({}),
+                meta: None,
+            },
+        })
+        .collect();
+    source.batch = Some(ScheduleBatch {
+        id: ulid::Ulid::from_parts(finished_at_ms as u64, 39_999).to_string(),
+        events: extra_events,
+    });
+
+    let empty_len = serde_json::to_vec(&source).unwrap().len();
+    let padding_bytes = target
+        .checked_sub(empty_len)
+        .expect("wire target must fit the unpadded public source");
+    let event_count = source.batch.as_ref().unwrap().events.len() + 1;
+    let padding_per_event = padding_bytes / event_count;
+    let padding_remainder = padding_bytes % event_count;
+    let first_padding = padding_per_event + if padding_remainder > 0 { 1 } else { 0 };
+    source.event.data["padding"] = json!("x".repeat(first_padding));
+    for (index, extra) in source.batch.as_mut().unwrap().events.iter_mut().enumerate() {
+        let extra_padding = padding_per_event + if index + 1 < padding_remainder { 1 } else { 0 };
+        extra.event.data["padding"] = json!("x".repeat(extra_padding));
+    }
+    assert_eq!(serde_json::to_vec(&source).unwrap().len(), target);
+    source
+}
+
+fn rerun_source_for_wire_size(target: usize) -> ScheduleSourceRerunV3 {
+    let binding: Value =
+        serde_json::from_str(include_str!("fixtures/terminal-v1/binding.json")).unwrap();
+    let facts: SourceFacts = serde_json::from_value(binding["source"].clone()).unwrap();
+    let schedule = ScheduleSourceV1::from_bytes(facts.source_payload.as_bytes()).unwrap();
+    let finished_at_ms = schedule.event.ts;
+    let mut source = ScheduleSourceRerunV3 {
+        v: 3,
+        schedule,
+        rerun: RerunProvenanceV1 {
+            source_run_id: ulid::Ulid::from_parts(finished_at_ms as u64, 40_001).to_string(),
+            original_run_id: ulid::Ulid::from_parts(finished_at_ms as u64, 40_002).to_string(),
+            parent_outbox_id: 1,
+            parent_source_sha256: "a".repeat(64),
+            parent_schedule_sha256: None,
+        },
+        from_step: Some(RerunFromStepV1 {
+            step_id: "current-step".into(),
+            step_op: None,
+            steps: vec![RerunMemoizedStepV1 {
+                id: "cached-step".into(),
+                data: Value::Array((0..16).map(|_| json!("")).collect()),
+            }],
+            input: None,
+        }),
+        debug_session_id: None,
+        debug_run_id: None,
+    };
+
+    let empty_len = serde_json::to_vec(&source).unwrap().len();
+    let padding_bytes = target
+        .checked_sub(empty_len)
+        .expect("wire target must fit the unpadded rerun source");
+    let values = source.from_step.as_mut().unwrap().steps[0]
+        .data
+        .as_array_mut()
+        .unwrap();
+    let padding_per_value = padding_bytes / values.len();
+    let padding_remainder = padding_bytes % values.len();
+    for (index, value) in values.iter_mut().enumerate() {
+        let padding = padding_per_value + if index < padding_remainder { 1 } else { 0 };
+        assert!(padding <= 65_536, "rerun strings retain their field bound");
+        *value = json!("x".repeat(padding));
+    }
+    assert_eq!(serde_json::to_vec(&source).unwrap().len(), target);
+    source
+}
+
+#[test]
+fn versioned_schedule_adapter_loads_compact_single_and_regenerates_witness() {
+    let projection = compact_projection_with_failed_batch(151);
+    let source = compact_parent_source_at(&projection, 256);
+    let bytes = source.to_bytes().unwrap();
+    let digest = sha(&bytes);
+
+    assert!(
+        native_step_state::schedule::ScheduleSource::from_bytes(&bytes).is_err(),
+        "legacy dispatch parsing remains strict for V2 inner provenance"
+    );
+    let decoded =
+        native_step_state::schedule::ScheduleSource::from_bytes_versioned(&bytes).unwrap();
+    assert_eq!(decoded.to_bytes().unwrap(), bytes);
+    assert_eq!(decoded.source_digest().unwrap(), digest);
+    assert_eq!(decoded.run_id(), source.identity.run_id);
+    let projected_external_id = projection.generated_at(256).unwrap().unwrap().external_id;
+    assert_eq!(decoded.event().unwrap().id, projected_external_id);
+
+    let prepared =
+        native_step_state::schedule::prepare_source_versioned(&decoded, 1_700_000_002_000).unwrap();
+    let loaded = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+        prepared.as_bytes(),
+        prepared.digest(),
+    )
+    .unwrap();
+    assert_eq!(loaded.as_bytes(), prepared.as_bytes());
+    assert_eq!(loaded.digest(), prepared.digest());
+    assert_eq!(loaded.source_digest(), digest);
+    assert_eq!(loaded.run_id(), source.identity.run_id);
+
+    let mut tampered: Value = serde_json::from_slice(prepared.as_bytes()).unwrap();
+    tampered["item_id"] = json!("tampered-item");
+    let tampered = serde_json::to_vec(&tampered).unwrap();
+    assert!(
+        native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+            &tampered,
+            &sha(&tampered),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn versioned_schedule_adapter_accepts_mixed_v4_and_enforces_outer_limit() {
+    let legacy = deferred_batch_source();
+    let mut mixed = InternalScheduleBatchVersionedV4::from_legacy(legacy.clone());
+    let legacy_member = legacy.members[0].provenance.as_ref().unwrap();
+    let mut compact = TerminalProvenanceV2::from_v1_for_compact_parent(legacy_member);
+    compact.generated_index = 2019;
+    mixed.members[0].provenance = Some(TerminalProvenanceWire::V2(compact));
+    let bytes = mixed.to_bytes().unwrap();
+    let digest = sha(&bytes);
+
+    assert!(
+        native_step_state::schedule::ScheduleSource::from_bytes(&bytes).is_err(),
+        "legacy dispatch parsing remains strict for mixed V4 provenance"
+    );
+    let decoded =
+        native_step_state::schedule::ScheduleSource::from_bytes_versioned(&bytes).unwrap();
+    assert_eq!(decoded.to_bytes().unwrap(), bytes);
+    assert_eq!(decoded.source_digest().unwrap(), digest);
+    assert_eq!(decoded.run_id(), mixed.schedule.identity.run_id);
+
+    let prepared =
+        native_step_state::schedule::prepare_source_versioned(&decoded, 1_700_000_002_000).unwrap();
+    let loaded = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+        prepared.as_bytes(),
+        prepared.digest(),
+    )
+    .unwrap();
+    assert_eq!(loaded.as_bytes(), prepared.as_bytes());
+    assert_eq!(loaded.source_digest(), digest);
+    assert_eq!(loaded.run_id(), mixed.schedule.identity.run_id);
+
+    let mut invalid: Value = serde_json::from_slice(&bytes).unwrap();
+    invalid["members"][0]["provenance"]["generated_index"] = json!(2020);
+    let invalid = serde_json::to_vec(&invalid).unwrap();
+    assert!(native_step_state::schedule::ScheduleSource::from_bytes_versioned(&invalid).is_err());
+    assert!(
+        native_step_state::schedule::VersionedScheduleSource::from_bytes(&vec![
+            b' ';
+            native_step_state::terminal::MAX_INTERNAL_SOURCE_BYTES
+                + 1
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn versioned_schedule_source_preserves_public_and_internal_exact_byte_limits() {
+    let public_limit = 128 * 1024;
+    let public = public_schedule_source_for_wire_size(public_limit);
+    let public_bytes = serde_json::to_vec(&public).unwrap();
+    assert_eq!(public_bytes.len(), public_limit);
+    assert_eq!(public.to_bytes().unwrap(), public_bytes);
+    let decoded =
+        native_step_state::schedule::VersionedScheduleSource::from_bytes(&public_bytes).unwrap();
+    assert_eq!(decoded.to_bytes().unwrap(), public_bytes);
+    let prepared =
+        native_step_state::schedule::prepare_source_versioned(&decoded, 1_700_000_002_000).unwrap();
+    assert!(prepared.as_bytes().len() > native_step_state::terminal::MAX_COMPACT_INPUT_BYTES);
+    let loaded = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+        prepared.as_bytes(),
+        prepared.digest(),
+    )
+    .unwrap();
+    assert_eq!(loaded.as_bytes(), prepared.as_bytes());
+    assert_eq!(loaded.digest(), prepared.digest());
+    assert_eq!(loaded.source_digest(), sha(&public_bytes));
+
+    let public_oversize = public_schedule_source_for_wire_size(public_limit + 1);
+    let public_oversize_bytes = serde_json::to_vec(&public_oversize).unwrap();
+    assert_eq!(public_oversize_bytes.len(), public_limit + 1);
+    assert!(ScheduleSourceV1::from_bytes(&public_oversize_bytes).is_err());
+    assert!(
+        native_step_state::schedule::VersionedScheduleSource::from_bytes(&public_oversize_bytes)
+            .is_err()
+    );
+    let decoded: native_step_state::schedule::VersionedScheduleSource =
+        serde_json::from_slice(&public_oversize_bytes).unwrap();
+    assert!(decoded.to_bytes().is_err());
+
+    let internal_limit = native_step_state::terminal::MAX_INTERNAL_SOURCE_BYTES;
+    let rerun = rerun_source_for_wire_size(internal_limit);
+    let rerun_bytes = rerun.to_bytes().unwrap();
+    assert_eq!(rerun_bytes.len(), internal_limit);
+    let decoded =
+        native_step_state::schedule::VersionedScheduleSource::from_bytes(&rerun_bytes).unwrap();
+    assert_eq!(decoded.to_bytes().unwrap(), rerun_bytes);
+
+    let rerun_oversize = rerun_source_for_wire_size(internal_limit + 1);
+    let rerun_oversize_bytes = serde_json::to_vec(&rerun_oversize).unwrap();
+    assert_eq!(rerun_oversize_bytes.len(), internal_limit + 1);
+    assert!(rerun_oversize.to_bytes().is_err());
+    assert!(
+        native_step_state::schedule::VersionedScheduleSource::from_bytes(&rerun_oversize_bytes)
+            .is_err()
+    );
+    let decoded: native_step_state::schedule::VersionedScheduleSource =
+        serde_json::from_slice(&rerun_oversize_bytes).unwrap();
+    assert!(decoded.to_bytes().is_err());
+}
+
+#[test]
+fn versioned_prepared_adapter_keeps_v1_source_and_witness_compatibility() {
+    let source_bytes = include_bytes!("fixtures/terminal-v1/internal-source-v2.json");
+    let legacy = native_step_state::schedule::ScheduleSource::from_bytes(source_bytes).unwrap();
+    let decoded =
+        native_step_state::schedule::ScheduleSource::from_bytes_versioned(source_bytes).unwrap();
+    assert_eq!(decoded.to_bytes().unwrap(), source_bytes);
+
+    let prepared = native_step_state::schedule::prepare_source(&legacy, 1_700_000_002_000).unwrap();
+    let legacy_loaded = native_step_state::schedule::PreparedScheduleV1::from_bytes(
+        prepared.as_bytes(),
+        prepared.digest(),
+    )
+    .unwrap();
+    let versioned_loaded = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+        prepared.as_bytes(),
+        prepared.digest(),
+    )
+    .unwrap();
+    assert_eq!(legacy_loaded.as_bytes(), versioned_loaded.as_bytes());
+    assert_eq!(legacy_loaded.digest(), versioned_loaded.digest());
+    assert_eq!(
+        legacy_loaded.source_digest(),
+        versioned_loaded.source_digest()
+    );
+    assert_eq!(legacy_loaded.run_id(), versioned_loaded.run_id());
 }

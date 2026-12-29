@@ -4,6 +4,7 @@ mod compact_projection;
 mod error_data;
 mod payload_view;
 mod projection;
+mod provenance_codec;
 use crate::{
     RunIdentity,
     operation::{self, OperationKind, SourceAuthority, SourceFacts, StorageEnvelopeV1},
@@ -22,6 +23,10 @@ pub use payload_view::{TerminalGeneratedEventView, TerminalPayloadView};
 pub use projection::{
     GeneratedEventV1, PinnedEventIdentityV1, ProjectionEventV1, ProjectionInputV1,
     ProjectionMetaV1, TerminalProjection, project, project_with_error_data,
+};
+pub use provenance_codec::{
+    InternalBatchMemberVersioned, InternalScheduleBatchVersionedV4, InternalSourceVersionedV2,
+    MAX_COMPACT_PARENT_GENERATED_EVENTS, TerminalProvenanceV2, TerminalProvenanceWire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -919,178 +924,313 @@ impl InternalSourceV2 {
     }
     fn validate(&self) -> Result<(), TerminalError> {
         let p = &self.provenance;
-        let event = projection::parse_value(&self.event_json)?;
-        let e = ProjectionEventV1::from_json(&self.event_json)?;
-        let data = e
-            .data
-            .as_ref()
-            .and_then(Value::as_object)
-            .ok_or(TerminalError::InvalidSource)?;
-        let is_deferred = e.name == "inngest/deferred.schedule";
-        let name = if is_deferred {
-            if usize::from(p.generated_index) >= MAX_TERMINAL_GENERATED_EVENTS {
-                return Err(TerminalError::InvalidSource);
-            }
-            "inngest/deferred.schedule"
-        } else {
-            match p.generated_index {
+        if p.v != 1 {
+            return Err(TerminalError::InvalidSource);
+        }
+        validate_internal_source_data(
+            InternalSourceData {
+                v: self.v,
+                identity: &self.identity,
+                internal_event_id: &self.internal_event_id,
+                function: &self.function,
+                event_json: &self.event_json,
+                received_at_ms: self.received_at_ms,
+                scheduled_at_ms: self.scheduled_at_ms,
+            },
+            InternalProvenanceData {
+                v: p.v,
+                parent_run_id: &p.parent_run_id,
+                parent_outbox_id: p.parent_outbox_id,
+                parent_source_sha256: &p.parent_source_sha256,
+                parent_schedule_sha256: &p.parent_schedule_sha256,
+                terminal_sha256: &p.terminal_sha256,
+                status: p.status,
+                generated_index: u16::from(p.generated_index),
+                event_rowid: p.event_rowid,
+                external_event_id: &p.external_event_id,
+                internal_event_id: &p.internal_event_id,
+            },
+        )
+    }
+}
+
+pub(super) struct InternalSourceData<'a> {
+    pub v: u32,
+    pub identity: &'a RunIdentity,
+    pub internal_event_id: &'a str,
+    pub function: &'a ScheduleFunction,
+    pub event_json: &'a str,
+    pub received_at_ms: i64,
+    pub scheduled_at_ms: i64,
+}
+
+pub(super) struct InternalProvenanceData<'a> {
+    pub v: u32,
+    pub parent_run_id: &'a str,
+    pub parent_outbox_id: i64,
+    pub parent_source_sha256: &'a str,
+    pub parent_schedule_sha256: &'a str,
+    pub terminal_sha256: &'a str,
+    pub status: TerminalStatus,
+    pub generated_index: u16,
+    pub event_rowid: i64,
+    pub external_event_id: &'a str,
+    pub internal_event_id: &'a str,
+}
+
+pub(super) fn validate_internal_source_data(
+    source: InternalSourceData<'_>,
+    provenance: InternalProvenanceData<'_>,
+) -> Result<(), TerminalError> {
+    let event = projection::parse_value(source.event_json)?;
+    let e = ProjectionEventV1::from_json(source.event_json)?;
+    let data = e
+        .data
+        .as_ref()
+        .and_then(Value::as_object)
+        .ok_or(TerminalError::InvalidSource)?;
+    let is_deferred = e.name == "inngest/deferred.schedule";
+    let index = usize::from(provenance.generated_index);
+    let name = if is_deferred {
+        let generated_limit = match provenance.v {
+            1 => MAX_TERMINAL_GENERATED_EVENTS,
+            2 => provenance_codec::MAX_COMPACT_PARENT_GENERATED_EVENTS,
+            _ => return Err(TerminalError::InvalidSource),
+        };
+        if index >= generated_limit {
+            return Err(TerminalError::InvalidSource);
+        }
+        "inngest/deferred.schedule"
+    } else {
+        match provenance.v {
+            1 => match index {
                 0 => "inngest/function.finished",
-                1 => p
+                1 => provenance
                     .status
                     .lifecycle_event()
                     .ok_or(TerminalError::InvalidSource)?,
                 _ => return Err(TerminalError::InvalidSource),
+            },
+            2 => {
+                let lifecycle_limit = match provenance.status {
+                    TerminalStatus::Completed => crate::schedule::MAX_BATCH_EVENTS,
+                    TerminalStatus::Failed | TerminalStatus::Cancelled => {
+                        crate::schedule::MAX_BATCH_EVENTS * 2
+                    }
+                };
+                if index >= lifecycle_limit {
+                    return Err(TerminalError::InvalidSource);
+                }
+                if provenance.status == TerminalStatus::Completed || index % 2 == 0 {
+                    "inngest/function.finished"
+                } else {
+                    provenance
+                        .status
+                        .lifecycle_event()
+                        .ok_or(TerminalError::InvalidSource)?
+                }
             }
-        };
-        if self.v != 2
-            || !crate::schedule::PRIORITY_FACTOR_RANGE.contains(&self.function.priority())
-            || p.v != 1
-            || !projection::valid_run(&p.parent_run_id)
-            || !(1..=MAX_EXACT).contains(&p.parent_outbox_id)
-            || !(1..=MAX_EXACT).contains(&p.event_rowid)
-            || [
-                &p.parent_source_sha256,
-                &p.parent_schedule_sha256,
-                &p.terminal_sha256,
-            ]
-            .iter()
-            .any(|v| !hex_sha(v))
-            || self.internal_event_id != p.internal_event_id
-            || !projection::valid_run(&p.internal_event_id)
-            || p.internal_event_id == p.parent_run_id
-            || self.identity.run_id == p.parent_run_id
-            || !projection::valid_run(&p.external_event_id)
-            || e.id != p.external_event_id
-            || e.name != name
-            || (!is_deferred && p.generated_index == 1 && e.id != p.parent_run_id)
-            || (!is_deferred
-                && p.generated_index == 0
-                && (e.id == p.parent_run_id || crate::enqueue::ulid_time(&e.id) != Some(e.ts)))
-            || !valid_ms(e.ts)
-            || self.received_at_ms < e.ts
-            || (if is_deferred {
-                event.as_object().is_none_or(|o| {
-                    (o.len() != 4 && o.len() != 5)
-                        || !["id", "name", "data", "ts"]
-                            .iter()
-                            .all(|key| o.contains_key(*key))
-                        || o.keys().any(|key| {
-                            !["id", "name", "data", "ts", "meta"].contains(&key.as_str())
-                        })
-                        || !e.v.is_empty()
-                        || e.user.is_some()
-                        || e.meta.propagated_sessions.is_some()
-                }) || !valid_deferred_metadata(data, p)
-            } else {
-                event.as_object().is_none_or(|o| {
-                    o.len() != 4
-                        || !["id", "name", "data", "ts"]
-                            .iter()
-                            .all(|key| o.contains_key(*key))
-                }) || data.get("run_id") != Some(&json!(p.parent_run_id))
-                    || data.get("_inngest") != Some(&json!({"status":p.status.as_str()}))
-                    || !data
-                        .get("function_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.is_empty() && value.len() <= 1024)
-                    || !data.get("event").is_some_and(Value::is_object)
-                    || !data
-                        .get("events")
-                        .and_then(Value::as_array)
-                        .is_some_and(|value| value.len() == 1 && value[0].is_object())
-                    || data.keys().any(|key| {
-                        ![
-                            "run_id",
-                            "function_id",
-                            "event",
-                            "events",
-                            "result",
-                            "error",
-                            "correlation_id",
-                            "_inngest",
-                        ]
-                        .contains(&key.as_str())
+            _ => return Err(TerminalError::InvalidSource),
+        }
+    };
+    if source.v != 2
+        || !crate::schedule::PRIORITY_FACTOR_RANGE.contains(&source.function.priority())
+        || !projection::valid_run(provenance.parent_run_id)
+        || !(1..=MAX_EXACT).contains(&provenance.parent_outbox_id)
+        || !(1..=MAX_EXACT).contains(&provenance.event_rowid)
+        || [
+            provenance.parent_source_sha256,
+            provenance.parent_schedule_sha256,
+            provenance.terminal_sha256,
+        ]
+        .iter()
+        .any(|v| !hex_sha(v))
+        || source.internal_event_id != provenance.internal_event_id
+        || !projection::valid_run(provenance.internal_event_id)
+        || provenance.internal_event_id == provenance.parent_run_id
+        || source.identity.run_id == provenance.parent_run_id
+        || !projection::valid_run(provenance.external_event_id)
+        || e.id != provenance.external_event_id
+        || e.name != name
+        || (!is_deferred
+            && e.name != "inngest/function.finished"
+            && e.id != provenance.parent_run_id)
+        || (!is_deferred
+            && e.name == "inngest/function.finished"
+            && (e.id == provenance.parent_run_id || crate::enqueue::ulid_time(&e.id) != Some(e.ts)))
+        || !valid_ms(e.ts)
+        || source.received_at_ms < e.ts
+        || (if is_deferred {
+            event.as_object().is_none_or(|o| {
+                (o.len() != 4 && o.len() != 5)
+                    || !["id", "name", "data", "ts"]
+                        .iter()
+                        .all(|key| o.contains_key(*key))
+                    || o.keys()
+                        .any(|key| !["id", "name", "data", "ts", "meta"].contains(&key.as_str()))
+                    || !e.v.is_empty()
+                    || e.user.is_some()
+                    || e.meta.propagated_sessions.is_some()
+            }) || !valid_deferred_metadata(data, provenance.parent_run_id)
+        } else {
+            event.as_object().is_none_or(|o| {
+                o.len() != 4
+                    || !["id", "name", "data", "ts"]
+                        .iter()
+                        .all(|key| o.contains_key(*key))
+            }) || data.get("run_id") != Some(&json!(provenance.parent_run_id))
+                || data.get("_inngest") != Some(&json!({"status":provenance.status.as_str()}))
+                || !data
+                    .get("function_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty() && value.len() <= 1024)
+                || !data.get("event").is_some_and(Value::is_object)
+                || !data
+                    .get("events")
+                    .and_then(Value::as_array)
+                    .is_some_and(|value| match provenance.v {
+                        1 => value.len() == 1 && value[0].is_object(),
+                        2 => {
+                            !value.is_empty()
+                                && value.len() <= crate::schedule::MAX_BATCH_EVENTS
+                                && value.iter().all(Value::is_object)
+                        }
+                        _ => false,
                     })
-            })
+                || data.keys().any(|key| {
+                    ![
+                        "run_id",
+                        "function_id",
+                        "event",
+                        "events",
+                        "result",
+                        "error",
+                        "correlation_id",
+                        "_inngest",
+                    ]
+                    .contains(&key.as_str())
+                })
+        })
+    {
+        return Err(TerminalError::InvalidSource);
+    }
+    if is_deferred {
+        let mut expected = format!(
+            "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}",
+            projection::encode(&json!(e.id))?,
+            projection::encode(&json!(e.name))?,
+            projection::encode(&json!(data))?,
+            e.ts
+        );
+        if let Some(sessions) = e.meta.sessions.as_ref() {
+            expected.push_str(",\"meta\":");
+            expected.push_str(&projection::encode(&json!({"sessions": sessions}))?);
+        }
+        expected.push('}');
+        if expected != source.event_json {
+            return Err(TerminalError::NonCanonical);
+        }
+    } else {
+        // Receiver-normalized reflection retains nil/empty source facts that
+        // Event.Map fills or omits differently. Reconstruct once, then validate
+        // each projection independently rather than copying either subtree.
+        let events = data["events"]
+            .as_array()
+            .ok_or(TerminalError::InvalidSource)?;
+        let mapped_event = projection::encode(&data["event"])?;
+        let (input_index, triggering) = if provenance.v == 1 {
+            (
+                0,
+                ProjectionEventV1::from_json(&projection::encode(&events[0])?)
+                    .map_err(|_| TerminalError::InvalidSource)?,
+            )
+        } else {
+            let mut selected = None;
+            let mut lifecycle_names = vec!["inngest/function.finished"];
+            if let Some(name) = provenance.status.lifecycle_event() {
+                lifecycle_names.push(name);
+            }
+            let mut generated_index = 0_usize;
+            for (input_index, event) in events.iter().enumerate() {
+                let candidate = ProjectionEventV1::from_json(&projection::encode(event)?)
+                    .map_err(|_| TerminalError::InvalidSource)?;
+                if matches!(
+                    candidate.name.as_str(),
+                    "inngest/function.finished" | "inngest/function.failed"
+                ) || (input_index > 0 && projection::invoke_correlation_id(&candidate).is_none())
+                {
+                    continue;
+                }
+                for lifecycle_name in &lifecycle_names {
+                    if generated_index == index {
+                        if candidate.map_json()? != mapped_event || e.name != *lifecycle_name {
+                            return Err(TerminalError::InvalidSource);
+                        }
+                        selected = Some((input_index, candidate));
+                        break;
+                    }
+                    generated_index += 1;
+                }
+                if selected.is_some() {
+                    break;
+                }
+            }
+            selected.ok_or(TerminalError::InvalidSource)?
+        };
+        let reflected_event = triggering.reflection_json()?;
+        let reflection_matches = events.get(input_index).is_some_and(|event| {
+            projection::encode(event).is_ok_and(|value| value == reflected_event)
+        });
+        if matches!(
+            triggering.name.as_str(),
+            "inngest/function.finished" | "inngest/function.failed"
+        ) || data.get("correlation_id").and_then(Value::as_str)
+            != projection::invoke_correlation_id(&triggering)
+            || mapped_event != triggering.map_json()?
+            || !reflection_matches
         {
             return Err(TerminalError::InvalidSource);
         }
-        if is_deferred {
-            let mut expected = format!(
-                "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}",
-                projection::encode(&json!(e.id))?,
-                projection::encode(&json!(e.name))?,
-                projection::encode(&json!(data))?,
-                e.ts
-            );
-            if let Some(sessions) = e.meta.sessions.as_ref() {
-                expected.push_str(",\"meta\":");
-                expected.push_str(&projection::encode(&json!({"sessions": sessions}))?);
-            }
-            expected.push('}');
-            if expected != self.event_json {
-                return Err(TerminalError::NonCanonical);
-            }
-        } else {
-            // Receiver-normalized reflection retains nil/empty source facts that
-            // Event.Map fills or omits differently. Reconstruct once, then validate
-            // each projection independently rather than copying either subtree.
-            let triggering = ProjectionEventV1::from_json(&projection::encode(&data["events"][0])?)
-                .map_err(|_| TerminalError::InvalidSource)?;
-            if matches!(
-                triggering.name.as_str(),
-                "inngest/function.finished" | "inngest/function.failed"
-            ) || data.get("correlation_id").and_then(Value::as_str)
-                != projection::invoke_correlation_id(&triggering)
-                || projection::encode(&data["event"])? != triggering.map_json()?
-                || projection::encode(&data["events"][0])? != triggering.reflection_json()?
-            {
-                return Err(TerminalError::InvalidSource);
-            }
-            // Compare the actual Go Event declaration order; Value map order differs.
-            let expected = format!(
-                "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}}}",
-                projection::encode(&json!(e.id))?,
-                projection::encode(&json!(e.name))?,
-                projection::encode(&json!(data))?,
-                e.ts
-            );
-            if expected != self.event_json {
-                return Err(TerminalError::NonCanonical);
-            }
+        // Compare the actual Go Event declaration order; Value map order differs.
+        let expected = format!(
+            "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}}}",
+            projection::encode(&json!(e.id))?,
+            projection::encode(&json!(e.name))?,
+            projection::encode(&json!(data))?,
+            e.ts
+        );
+        if expected != source.event_json {
+            return Err(TerminalError::NonCanonical);
         }
-        // Reuse existing common identity/function/time validation with a small
-        // public surrogate; original trusted event is validated separately above.
-        // This does not admit or rewrite an internal event through public intake.
-        ScheduleSourceV1 {
-            v: 1,
-            identity: self.identity.clone(),
-            internal_event_id: self.internal_event_id.clone(),
-            function: self.function.clone(),
-            event: ScheduleEvent {
-                id: e.id,
-                name: "terminal/data-validation".into(),
-                data: json!({}),
-                ts: e.ts,
-                v: None,
-                user: json!({}),
-                meta: None,
-            },
-            constraints: None,
-            received_at_ms: self.received_at_ms,
-            scheduled_at_ms: self.scheduled_at_ms,
-            batch: None,
-        }
-        .to_bytes()
-        .map_err(|_| TerminalError::InvalidSource)?;
-        Ok(())
     }
+    // Reuse existing common identity/function/time validation with a small
+    // public surrogate; original trusted event is validated separately above.
+    // This does not admit or rewrite an internal event through public intake.
+    ScheduleSourceV1 {
+        v: 1,
+        identity: source.identity.clone(),
+        internal_event_id: source.internal_event_id.to_owned(),
+        function: source.function.clone(),
+        event: ScheduleEvent {
+            id: e.id,
+            name: "terminal/data-validation".into(),
+            data: json!({}),
+            ts: e.ts,
+            v: None,
+            user: json!({}),
+            meta: None,
+        },
+        constraints: None,
+        received_at_ms: source.received_at_ms,
+        scheduled_at_ms: source.scheduled_at_ms,
+        batch: None,
+    }
+    .to_bytes()
+    .map_err(|_| TerminalError::InvalidSource)?;
+    Ok(())
 }
 
-fn valid_deferred_metadata(
-    data: &serde_json::Map<String, Value>,
-    provenance: &TerminalProvenanceV1,
-) -> bool {
+fn valid_deferred_metadata(data: &serde_json::Map<String, Value>, parent_run_id: &str) -> bool {
     let Some(raw) = data.get("_inngest").cloned() else {
         return false;
     };
@@ -1106,7 +1246,7 @@ fn valid_deferred_metadata(
         && uuid(&metadata.parent_fn_id)
         && !metadata.parent_fn_slug.is_empty()
         && metadata.parent_fn_slug.len() <= 1024
-        && metadata.parent_run_id == provenance.parent_run_id
+        && metadata.parent_run_id == parent_run_id
         && deferred_span_parent(&metadata.parent_defer_span)
 }
 fn hex_sha(s: &str) -> bool {
