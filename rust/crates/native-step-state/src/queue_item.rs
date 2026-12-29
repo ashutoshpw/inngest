@@ -335,17 +335,27 @@ mod tests {
     #[test]
     fn capacity_wake_score_preserves_sorted_priority_for_future_retries() {
         let now = 20_000;
-        let low = capacity_retry(10_000, -1, now);
+        let tied_low = capacity_retry(10_000, -1, now);
         let normal = capacity_retry(11_000, 0, now);
+        let low = capacity_retry(10_500, -1, now);
         let high = capacity_retry(12_000, 600, now);
 
-        assert!(
-            high.capacity_wake_score(now) < normal.capacity_wake_score(now),
-            "high-priority run must remain ahead of normal work"
+        assert_eq!(tied_low.capacity_wake_score(now), 11_000);
+        assert_eq!(normal.capacity_wake_score(now), 11_000);
+        assert_eq!(
+            tied_low.capacity_wake_score(now),
+            normal.capacity_wake_score(now)
         );
+
+        let high_score = high.capacity_wake_score(now);
+        let normal_score = normal.capacity_wake_score(now);
+        let low_score = low.capacity_wake_score(now);
+        assert_eq!(high_score, -588_000);
+        assert_eq!(normal_score, 11_000);
+        assert_eq!(low_score, 11_500);
         assert!(
-            normal.capacity_wake_score(now) < low.capacity_wake_score(now),
-            "low-priority retry must not jump ahead of later normal work"
+            high_score < normal_score && normal_score < low_score,
+            "priority scores must order high, normal, then low work"
         );
     }
 }

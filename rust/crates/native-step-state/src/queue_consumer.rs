@@ -52,7 +52,10 @@ fn table_backoff(attempt: i64, divisor: u32, jitter_ms: u64) -> Duration {
     let step = usize::try_from(attempt)
         .unwrap_or(0)
         .min(BACKOFF_S.len() - 1);
-    (Duration::from_secs(BACKOFF_S[step]) + Duration::from_millis(jitter_ms)) / divisor.max(1)
+    let table_ms = BACKOFF_S[step].saturating_mul(1_000);
+    let delay_ms = table_ms.saturating_add(jitter_ms);
+    let divisor = u64::from(divisor.max(1));
+    Duration::from_millis(delay_ms / divisor)
 }
 
 /// Reject queue configurations that can never pass Go's `minWorkersFree`
@@ -129,6 +132,10 @@ mod lease_tests {
         assert_eq!(table_backoff(0, 3, 29_999), Duration::from_millis(14_999));
         assert_eq!(table_backoff(99, 1, 0), Duration::from_secs(7_200));
         assert_eq!(table_backoff(0, 0, 500), Duration::from_millis(15_500));
+        assert_eq!(
+            table_backoff(0, 1, u64::MAX),
+            Duration::from_millis(u64::MAX)
+        );
     }
 
     #[test]
