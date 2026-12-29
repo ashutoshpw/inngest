@@ -803,6 +803,11 @@ async fn future_retry_replays_after_consumer_restart_with_a_stable_transcript() 
         0,
         "callback ran before due time"
     );
+    wait_until(
+        || virtual_clock.sleeping() > 0,
+        "future item did not enter its schedule wait",
+    )
+    .await;
 
     virtual_clock.advance_to(due_ms);
     wait_until(

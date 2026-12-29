@@ -875,6 +875,7 @@ fn atomic_visibility_and_command_scoping_use_the_real_store() {
         .arg("-@all")
         .arg("+auth")
         .arg("+info")
+        .arg("+ping")
         .arg("+role")
         .arg("+time")
         .arg("+eval")
