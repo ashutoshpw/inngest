@@ -36,6 +36,8 @@ event_run_drift_uri="postgres://postgres:postgres@127.0.0.1:${port}/event_run_dr
 schedule_fresh_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_fresh?sslmode=disable"
 schedule_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_go_seeded?sslmode=disable"
 schedule_contract_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_contract?sslmode=disable"
+terminal_fresh_uri="postgres://postgres:postgres@127.0.0.1:${port}/terminal_fresh?sslmode=disable"
+terminal_go_uri="postgres://postgres:postgres@127.0.0.1:${port}/terminal_go_seeded?sslmode=disable"
 "$docker_bin" exec "$container_name" createdb -U postgres history_fresh
 "$docker_bin" exec "$container_name" createdb -U postgres history_go_seeded
 "$docker_bin" exec "$container_name" createdb -U postgres history_empty
@@ -45,6 +47,8 @@ schedule_contract_uri="postgres://postgres:postgres@127.0.0.1:${port}/schedule_c
 "$docker_bin" exec "$container_name" createdb -U postgres schedule_fresh
 "$docker_bin" exec "$container_name" createdb -U postgres schedule_go_seeded
 "$docker_bin" exec "$container_name" createdb -U postgres schedule_contract
+"$docker_bin" exec "$container_name" createdb -U postgres terminal_fresh
+"$docker_bin" exec "$container_name" createdb -U postgres terminal_go_seeded
 
 cd "$repo_root"
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$fresh_uri" empty
@@ -55,6 +59,8 @@ cd "$repo_root"
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$schedule_fresh_uri" empty
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$schedule_go_uri" seed-go-event-run
 "$go_bin" run ./rust/scripts/postgres_history_fixture "$schedule_contract_uri" empty
+"$go_bin" run ./rust/scripts/postgres_history_fixture "$terminal_fresh_uri" empty
+"$go_bin" run ./rust/scripts/postgres_history_fixture "$terminal_go_uri" seed-go-event-run
 
 RUST_HISTORY_TEST_FRESH_URI="$fresh_uri" \
 RUST_HISTORY_TEST_GO_URI="$go_uri" \
@@ -67,5 +73,7 @@ RUST_EVENT_RUN_TEST_DRIFT_URI="$event_run_drift_uri" \
 RUST_SCHEDULE_TEST_FRESH_URI="$schedule_fresh_uri" \
 RUST_SCHEDULE_TEST_GO_URI="$schedule_go_uri" \
 RUST_SCHEDULE_CONTRACT_TEST_URI="$schedule_contract_uri" \
+RUST_TERMINAL_TEST_FRESH_URI="$terminal_fresh_uri" \
+RUST_TERMINAL_TEST_GO_URI="$terminal_go_uri" \
 	"$cargo_bin" +1.94.0 test --locked --offline --manifest-path rust/Cargo.toml \
 		-p inngest-service --features postgres-history --lib postgres_ -- --nocapture

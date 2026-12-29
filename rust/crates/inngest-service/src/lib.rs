@@ -49,6 +49,9 @@ mod postgres_history;
 #[cfg(feature = "postgres-history")]
 #[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
 mod postgres_schedule_store;
+#[cfg(feature = "postgres-history")]
+#[allow(dead_code)] // PostgreSQL terminal projection remains outside service startup.
+mod postgres_terminal_store;
 mod realtime_api;
 mod redis_uri;
 mod registration;
