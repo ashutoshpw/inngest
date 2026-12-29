@@ -1,0 +1,1313 @@
+{
+  "version": 2,
+  "finished_at_ms": 1700000001000,
+  "function_slug": "test/function",
+  "parent_run_id": "01HF7YAT000000000000000001",
+  "input_events": [
+    "{\"id\":\"input-first\",\"name\":\"test/first\",\"data\":{\"ordinal\":0},\"ts\":1700000000000}",
+    "{\"id\":\"input-unrelated\",\"name\":\"test/unrelated\",\"data\":{\"ordinal\":1},\"ts\":1700000000000}",
+    "{\"id\":\"input-invoke\",\"name\":\"test/invoke\",\"data\":{\"_inngest\":{\"correlation_id\":\"corr-2\"},\"ordinal\":2},\"ts\":1700000000000}",
+    "{\"id\":\"input-failed\",\"name\":\"inngest/function.failed\",\"data\":{\"_inngest\":{\"correlation_id\":\"skip-failed\"},\"ordinal\":3},\"ts\":1700000000000}",
+    "{\"id\":\"input-finished\",\"name\":\"inngest/function.finished\",\"data\":{\"_inngest\":{\"correlation_id\":\"skip-finished\"},\"ordinal\":4},\"ts\":1700000000000}"
+  ],
+  "deferred_events": [
+    "{\"id\":\"01HF7YATZ80000000000000000\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":0},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000001\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":1},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000002\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":2},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000003\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":3},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000004\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":4},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000005\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":5},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000006\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":6},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000007\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":7},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000008\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":8},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000009\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":9},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ8000000000000000A\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":10},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ8000000000000000B\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":11},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ8000000000000000C\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":12},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ8000000000000000D\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":13},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ8000000000000000E\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":14},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ8000000000000000F\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":15},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000010\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":16},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000011\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":17},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000012\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":18},\"ts\":1700000001000}",
+    "{\"id\":\"01HF7YATZ80000000000000013\",\"name\":\"inngest/deferred.schedule\",\"data\":{\"ordinal\":19},\"ts\":1700000001000}"
+  ],
+  "cases": [
+    {
+      "name": "completed",
+      "status": "Completed",
+      "cancel": false,
+      "output_json": "{\"answer\":\"ok\"}",
+      "error_text": "",
+      "error_json": "",
+      "expected_events": [
+        {
+          "data": {
+            "_inngest": {
+              "status": "Completed"
+            },
+            "event": {
+              "data": {
+                "ordinal": 0
+              },
+              "id": "input-first",
+              "name": "test/first",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "result": {
+              "answer": "ok"
+            },
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "$finished-0",
+          "name": "inngest/function.finished",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "_inngest": {
+              "status": "Completed"
+            },
+            "correlation_id": "corr-2",
+            "event": {
+              "data": {
+                "_inngest": {
+                  "correlation_id": "corr-2"
+                },
+                "ordinal": 2
+              },
+              "id": "input-invoke",
+              "name": "test/invoke",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "result": {
+              "answer": "ok"
+            },
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "$finished-1",
+          "name": "inngest/function.finished",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 0
+          },
+          "id": "01HF7YATZ80000000000000000",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 1
+          },
+          "id": "01HF7YATZ80000000000000001",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 2
+          },
+          "id": "01HF7YATZ80000000000000002",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 3
+          },
+          "id": "01HF7YATZ80000000000000003",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 4
+          },
+          "id": "01HF7YATZ80000000000000004",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 5
+          },
+          "id": "01HF7YATZ80000000000000005",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 6
+          },
+          "id": "01HF7YATZ80000000000000006",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 7
+          },
+          "id": "01HF7YATZ80000000000000007",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 8
+          },
+          "id": "01HF7YATZ80000000000000008",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 9
+          },
+          "id": "01HF7YATZ80000000000000009",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 10
+          },
+          "id": "01HF7YATZ8000000000000000A",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 11
+          },
+          "id": "01HF7YATZ8000000000000000B",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 12
+          },
+          "id": "01HF7YATZ8000000000000000C",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 13
+          },
+          "id": "01HF7YATZ8000000000000000D",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 14
+          },
+          "id": "01HF7YATZ8000000000000000E",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 15
+          },
+          "id": "01HF7YATZ8000000000000000F",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 16
+          },
+          "id": "01HF7YATZ80000000000000010",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 17
+          },
+          "id": "01HF7YATZ80000000000000011",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 18
+          },
+          "id": "01HF7YATZ80000000000000012",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 19
+          },
+          "id": "01HF7YATZ80000000000000013",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        }
+      ]
+    },
+    {
+      "name": "failed",
+      "status": "Failed",
+      "cancel": false,
+      "output_json": "",
+      "error_text": "function failed",
+      "error_json": "{\"error\":\"function failed\",\"message\":\"function failed\",\"name\":\"Error\"}",
+      "expected_events": [
+        {
+          "data": {
+            "_inngest": {
+              "status": "Failed"
+            },
+            "error": {
+              "error": "function failed",
+              "message": "function failed",
+              "name": "Error"
+            },
+            "event": {
+              "data": {
+                "ordinal": 0
+              },
+              "id": "input-first",
+              "name": "test/first",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "$finished-0",
+          "name": "inngest/function.finished",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "_inngest": {
+              "status": "Failed"
+            },
+            "error": {
+              "error": "function failed",
+              "message": "function failed",
+              "name": "Error"
+            },
+            "event": {
+              "data": {
+                "ordinal": 0
+              },
+              "id": "input-first",
+              "name": "test/first",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "01HF7YAT000000000000000001",
+          "name": "inngest/function.failed",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "_inngest": {
+              "status": "Failed"
+            },
+            "correlation_id": "corr-2",
+            "error": {
+              "error": "function failed",
+              "message": "function failed",
+              "name": "Error"
+            },
+            "event": {
+              "data": {
+                "_inngest": {
+                  "correlation_id": "corr-2"
+                },
+                "ordinal": 2
+              },
+              "id": "input-invoke",
+              "name": "test/invoke",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "$finished-1",
+          "name": "inngest/function.finished",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "_inngest": {
+              "status": "Failed"
+            },
+            "correlation_id": "corr-2",
+            "error": {
+              "error": "function failed",
+              "message": "function failed",
+              "name": "Error"
+            },
+            "event": {
+              "data": {
+                "_inngest": {
+                  "correlation_id": "corr-2"
+                },
+                "ordinal": 2
+              },
+              "id": "input-invoke",
+              "name": "test/invoke",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "01HF7YAT000000000000000001",
+          "name": "inngest/function.failed",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 0
+          },
+          "id": "01HF7YATZ80000000000000000",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 1
+          },
+          "id": "01HF7YATZ80000000000000001",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 2
+          },
+          "id": "01HF7YATZ80000000000000002",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 3
+          },
+          "id": "01HF7YATZ80000000000000003",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 4
+          },
+          "id": "01HF7YATZ80000000000000004",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 5
+          },
+          "id": "01HF7YATZ80000000000000005",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 6
+          },
+          "id": "01HF7YATZ80000000000000006",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 7
+          },
+          "id": "01HF7YATZ80000000000000007",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 8
+          },
+          "id": "01HF7YATZ80000000000000008",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 9
+          },
+          "id": "01HF7YATZ80000000000000009",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 10
+          },
+          "id": "01HF7YATZ8000000000000000A",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 11
+          },
+          "id": "01HF7YATZ8000000000000000B",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 12
+          },
+          "id": "01HF7YATZ8000000000000000C",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 13
+          },
+          "id": "01HF7YATZ8000000000000000D",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 14
+          },
+          "id": "01HF7YATZ8000000000000000E",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 15
+          },
+          "id": "01HF7YATZ8000000000000000F",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 16
+          },
+          "id": "01HF7YATZ80000000000000010",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 17
+          },
+          "id": "01HF7YATZ80000000000000011",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 18
+          },
+          "id": "01HF7YATZ80000000000000012",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 19
+          },
+          "id": "01HF7YATZ80000000000000013",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        }
+      ]
+    },
+    {
+      "name": "cancelled",
+      "status": "Cancelled",
+      "cancel": true,
+      "output_json": "",
+      "error_text": "",
+      "error_json": "",
+      "expected_events": [
+        {
+          "data": {
+            "_inngest": {
+              "status": "Cancelled"
+            },
+            "event": {
+              "data": {
+                "ordinal": 0
+              },
+              "id": "input-first",
+              "name": "test/first",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "$finished-0",
+          "name": "inngest/function.finished",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "_inngest": {
+              "status": "Cancelled"
+            },
+            "event": {
+              "data": {
+                "ordinal": 0
+              },
+              "id": "input-first",
+              "name": "test/first",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "01HF7YAT000000000000000001",
+          "name": "inngest/function.cancelled",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "_inngest": {
+              "status": "Cancelled"
+            },
+            "correlation_id": "corr-2",
+            "event": {
+              "data": {
+                "_inngest": {
+                  "correlation_id": "corr-2"
+                },
+                "ordinal": 2
+              },
+              "id": "input-invoke",
+              "name": "test/invoke",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "$finished-1",
+          "name": "inngest/function.finished",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "_inngest": {
+              "status": "Cancelled"
+            },
+            "correlation_id": "corr-2",
+            "event": {
+              "data": {
+                "_inngest": {
+                  "correlation_id": "corr-2"
+                },
+                "ordinal": 2
+              },
+              "id": "input-invoke",
+              "name": "test/invoke",
+              "ts": 1700000000000,
+              "user": {}
+            },
+            "events": [
+              {
+                "data": {
+                  "ordinal": 0
+                },
+                "id": "input-first",
+                "name": "test/first",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "ordinal": 1
+                },
+                "id": "input-unrelated",
+                "name": "test/unrelated",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "corr-2"
+                  },
+                  "ordinal": 2
+                },
+                "id": "input-invoke",
+                "name": "test/invoke",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-failed"
+                  },
+                  "ordinal": 3
+                },
+                "id": "input-failed",
+                "name": "inngest/function.failed",
+                "ts": 1700000000000
+              },
+              {
+                "data": {
+                  "_inngest": {
+                    "correlation_id": "skip-finished"
+                  },
+                  "ordinal": 4
+                },
+                "id": "input-finished",
+                "name": "inngest/function.finished",
+                "ts": 1700000000000
+              }
+            ],
+            "function_id": "test/function",
+            "run_id": "01HF7YAT000000000000000001"
+          },
+          "id": "01HF7YAT000000000000000001",
+          "name": "inngest/function.cancelled",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 0
+          },
+          "id": "01HF7YATZ80000000000000000",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 1
+          },
+          "id": "01HF7YATZ80000000000000001",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 2
+          },
+          "id": "01HF7YATZ80000000000000002",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 3
+          },
+          "id": "01HF7YATZ80000000000000003",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 4
+          },
+          "id": "01HF7YATZ80000000000000004",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 5
+          },
+          "id": "01HF7YATZ80000000000000005",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 6
+          },
+          "id": "01HF7YATZ80000000000000006",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 7
+          },
+          "id": "01HF7YATZ80000000000000007",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 8
+          },
+          "id": "01HF7YATZ80000000000000008",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 9
+          },
+          "id": "01HF7YATZ80000000000000009",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 10
+          },
+          "id": "01HF7YATZ8000000000000000A",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 11
+          },
+          "id": "01HF7YATZ8000000000000000B",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 12
+          },
+          "id": "01HF7YATZ8000000000000000C",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 13
+          },
+          "id": "01HF7YATZ8000000000000000D",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 14
+          },
+          "id": "01HF7YATZ8000000000000000E",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 15
+          },
+          "id": "01HF7YATZ8000000000000000F",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 16
+          },
+          "id": "01HF7YATZ80000000000000010",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 17
+          },
+          "id": "01HF7YATZ80000000000000011",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 18
+          },
+          "id": "01HF7YATZ80000000000000012",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        },
+        {
+          "data": {
+            "ordinal": 19
+          },
+          "id": "01HF7YATZ80000000000000013",
+          "name": "inngest/deferred.schedule",
+          "ts": 1700000001000
+        }
+      ]
+    }
+  ]
+}

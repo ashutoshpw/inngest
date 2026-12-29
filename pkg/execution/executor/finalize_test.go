@@ -2,19 +2,326 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
+	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/jonboulle/clockwork"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFinalizeEventsCorrelatedBatchFansOutStatusBeforeDefers(t *testing.T) {
+	const batchSize = 32
+	const eventBodyBytes = 4 * 1024
+	const batchByteCap = 96 * 1024
+
+	now := time.Now().UnixMilli()
+	batchConfig := inngest.EventBatchConfig{MaxSize: batchSize, Timeout: "1s"}
+	require.NoError(t, batchConfig.IsValid(context.Background()))
+	inputEvents := make([]json.RawMessage, batchSize)
+	var inputWireBytes int
+	correlationIDs := make([]string, batchSize)
+	for i := range inputEvents {
+		correlationID := fmt.Sprintf("correlation-%d", i)
+		correlationIDs[i] = correlationID
+		raw, err := json.Marshal(event.Event{
+			ID:        ulid.Make().String(),
+			Name:      event.InvokeFnName,
+			Timestamp: now,
+			Data: map[string]any{
+				"_inngest": map[string]any{"correlation_id": correlationID},
+				"payload":  strings.Repeat("x", eventBodyBytes),
+			},
+		})
+		require.NoError(t, err)
+		inputEvents[i] = raw
+		inputWireBytes += len(raw)
+	}
+	largeAdmissionBytes := inputWireBytes + batchSize*128
+	require.Greater(t, largeAdmissionBytes, batchByteCap)
+
+	smallConfig := inngest.EventBatchConfig{MaxSize: 16, Timeout: "1s"}
+	require.NoError(t, smallConfig.IsValid(context.Background()))
+	smallAdmissionBytes := 0
+	for i := 0; i < 16; i++ {
+		raw, err := json.Marshal(event.Event{
+			ID:        ulid.Make().String(),
+			Name:      event.InvokeFnName,
+			Timestamp: now,
+			Data: map[string]any{
+				"_inngest": map[string]any{"correlation_id": fmt.Sprintf("small-%d", i)},
+				"payload":  strings.Repeat("x", eventBodyBytes),
+			},
+		})
+		require.NoError(t, err)
+		smallAdmissionBytes += len(raw) + 128
+	}
+	require.Less(t, smallAdmissionBytes, batchByteCap)
+	require.Greater(t, 16*2+consts.MaxDefersPerRun, 22)
+
+	const deferCount = 20
+	deferEvents := make([]event.Event, deferCount)
+	for i := range deferEvents {
+		deferEvents[i] = event.Event{
+			ID:        ulid.Make().String(),
+			Name:      "inngest/deferred.schedule",
+			Timestamp: now,
+			Data:      map[string]any{"ordinal": i},
+		}
+	}
+
+	var published []event.Event
+	md := sv2.Metadata{ID: sv2.ID{
+		RunID:      ulid.Make(),
+		FunctionID: uuid.New(),
+		Tenant: sv2.Tenant{
+			AccountID: uuid.New(),
+			EnvID:     uuid.New(),
+		},
+	}}
+	failure := "function failed"
+	exec := &executor{
+		finishHandler: func(_ context.Context, _ sv2.ID, events []event.Event) error {
+			published = append([]event.Event(nil), events...)
+			return nil
+		},
+	}
+	err := exec.finalizeEvents(context.Background(), execution.FinalizeOpts{
+		Metadata: md,
+		Response: execution.FinalizeResponse{
+			Type: execution.FinalizeResponseDriver,
+			DriverResponse: state.DriverResponse{
+				Err: &failure,
+			},
+		},
+		Optional: execution.FinalizeOptional{
+			FnSlug:      "app/batched-function",
+			InputEvents: inputEvents,
+		},
+	}, deferEvents)
+	require.NoError(t, err)
+
+	statusEventCount := batchSize * 2
+	require.Len(t, published, statusEventCount+deferCount)
+	for i, correlationID := range correlationIDs {
+		finished := published[i*2]
+		failed := published[i*2+1]
+		require.Equal(t, event.FnFinishedName, finished.Name)
+		finishedCorrelation, ok := finished.Data[consts.InvokeCorrelationId].(*string)
+		require.True(t, ok)
+		require.Equal(t, correlationID, *finishedCorrelation)
+		wire, err := json.Marshal(finished)
+		require.NoError(t, err)
+		decoded, err := event.NewEvent(wire)
+		require.NoError(t, err)
+		require.Equal(t, correlationID, decoded.CorrelationID())
+		require.Equal(t, event.FnFailedName, failed.Name)
+		failedCorrelation, ok := failed.Data[consts.InvokeCorrelationId].(*string)
+		require.True(t, ok)
+		require.Equal(t, correlationID, *failedCorrelation)
+	}
+	for i, deferred := range deferEvents {
+		require.Equal(t, deferred.ID, published[statusEventCount+i].ID)
+		require.Equal(t, deferred.Name, published[statusEventCount+i].Name)
+	}
+
+	var outputWireBytes int64
+	for _, evt := range published[:statusEventCount] {
+		wire, err := json.Marshal(evt)
+		require.NoError(t, err)
+		outputWireBytes += int64(len(wire))
+	}
+	t.Logf("large batch: input wire bytes=%d admission bytes=%d cap=%d lifecycle output wire bytes=%d", inputWireBytes, largeAdmissionBytes, batchByteCap, outputWireBytes)
+	t.Logf("small valid batch: admission bytes=%d cap=%d lifecycle+defer count=%d", smallAdmissionBytes, batchByteCap, 16*2+consts.MaxDefersPerRun)
+	// Each lifecycle event repeats the complete batch in `events`, so wire
+	// storage grows with both batch bytes and correlated-event count.
+	require.GreaterOrEqual(t, outputWireBytes, int64(inputWireBytes*statusEventCount))
+}
+
+type finalizeCompactOracleCase struct {
+	Name           string            `json:"name"`
+	Status         string            `json:"status"`
+	Cancel         bool              `json:"cancel"`
+	OutputJSON     string            `json:"output_json"`
+	ErrorText      string            `json:"error_text"`
+	ErrorJSON      string            `json:"error_json"`
+	ExpectedEvents []json.RawMessage `json:"expected_events"`
+}
+
+type finalizeCompactOracle struct {
+	Version      int                         `json:"version"`
+	FinishedAtMS int64                       `json:"finished_at_ms"`
+	FunctionSlug string                      `json:"function_slug"`
+	ParentRunID  string                      `json:"parent_run_id"`
+	InputEvents  []string                    `json:"input_events"`
+	Deferred     []string                    `json:"deferred_events"`
+	Cases        []finalizeCompactOracleCase `json:"cases"`
+}
+
+func TestFinalizeCompactProjectionGoOracle(t *testing.T) {
+	fixturePath := "../../../rust/crates/native-step-state/tests/fixtures/go-finalize-projection-v2.json"
+	seed := finalizeCompactOracle{
+		Version:      2,
+		FinishedAtMS: 1700000001000,
+		FunctionSlug: "test/function",
+		ParentRunID:  "01HF7YAT000000000000000001",
+		InputEvents: []string{
+			`{"id":"input-first","name":"test/first","data":{"ordinal":0},"ts":1700000000000}`,
+			`{"id":"input-unrelated","name":"test/unrelated","data":{"ordinal":1},"ts":1700000000000}`,
+			`{"id":"input-invoke","name":"test/invoke","data":{"_inngest":{"correlation_id":"corr-2"},"ordinal":2},"ts":1700000000000}`,
+			`{"id":"input-failed","name":"inngest/function.failed","data":{"_inngest":{"correlation_id":"skip-failed"},"ordinal":3},"ts":1700000000000}`,
+			`{"id":"input-finished","name":"inngest/function.finished","data":{"_inngest":{"correlation_id":"skip-finished"},"ordinal":4},"ts":1700000000000}`,
+		},
+		Cases: []finalizeCompactOracleCase{
+			{Name: "completed", Status: "Completed", OutputJSON: `{"answer":"ok"}`},
+			{Name: "failed", Status: "Failed", ErrorText: "function failed"},
+			{Name: "cancelled", Status: "Cancelled", Cancel: true},
+		},
+	}
+	for i := 0; i < consts.MaxDefersPerRun; i++ {
+		id := fmt.Sprintf("01HF7YATZ800000000000000%02X", i)
+		seed.Deferred = append(seed.Deferred, fmt.Sprintf(
+			`{"id":%q,"name":"inngest/deferred.schedule","data":{"ordinal":%d},"ts":%d}`,
+			id, i, seed.FinishedAtMS,
+		))
+	}
+
+	bytes, err := os.ReadFile(fixturePath)
+	require.NoError(t, err)
+	var fixture finalizeCompactOracle
+	require.NoError(t, json.Unmarshal(bytes, &fixture))
+	require.Equal(t, seed.Version, fixture.Version)
+	require.Equal(t, seed.FinishedAtMS, fixture.FinishedAtMS)
+	require.Equal(t, seed.FunctionSlug, fixture.FunctionSlug)
+	require.Equal(t, seed.ParentRunID, fixture.ParentRunID)
+	require.Equal(t, seed.InputEvents, fixture.InputEvents)
+	require.Equal(t, seed.Deferred, fixture.Deferred)
+	require.Equal(t, seed.Cases, func() []finalizeCompactOracleCase {
+		cases := make([]finalizeCompactOracleCase, len(fixture.Cases))
+		for i, tc := range fixture.Cases {
+			cases[i] = finalizeCompactOracleCase{
+				Name: tc.Name, Status: tc.Status, Cancel: tc.Cancel,
+				OutputJSON: tc.OutputJSON, ErrorText: tc.ErrorText,
+			}
+		}
+		return cases
+	}())
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			got, errorJSON := finalizeCompactOracleEvents(t, fixture, tc)
+			require.Equal(t, tc.ErrorJSON, errorJSON)
+			require.Len(t, got, len(tc.ExpectedEvents))
+			for i := range got {
+				require.JSONEq(t, string(tc.ExpectedEvents[i]), string(got[i]), "event index %d", i)
+			}
+		})
+	}
+}
+
+func finalizeCompactOracleEvents(
+	t *testing.T,
+	fixture finalizeCompactOracle,
+	tc finalizeCompactOracleCase,
+) ([]json.RawMessage, string) {
+	t.Helper()
+	inputEvents := make([]json.RawMessage, len(fixture.InputEvents))
+	for i, raw := range fixture.InputEvents {
+		inputEvents[i] = json.RawMessage(raw)
+	}
+	deferred := make([]event.Event, len(fixture.Deferred))
+	for i, raw := range fixture.Deferred {
+		parsed, err := event.NewEvent([]byte(raw))
+		require.NoError(t, err)
+		deferred[i] = *parsed
+	}
+
+	runID := ulid.MustParse(fixture.ParentRunID)
+	md := sv2.Metadata{ID: sv2.ID{
+		RunID:      runID,
+		FunctionID: uuid.MustParse("00000000-0000-4000-8000-000000000001"),
+		Tenant: sv2.Tenant{
+			AccountID: uuid.MustParse("00000000-0000-4000-8000-000000000002"),
+			EnvID:     uuid.MustParse("00000000-0000-4000-8000-000000000003"),
+		},
+	}}
+	var published []event.Event
+	exec := &executor{
+		clock: clockwork.NewFakeClockAt(time.UnixMilli(fixture.FinishedAtMS)),
+		finishHandler: func(_ context.Context, _ sv2.ID, events []event.Event) error {
+			published = append([]event.Event(nil), events...)
+			return nil
+		},
+	}
+	response := execution.FinalizeResponse{Type: execution.FinalizeResponseDriver}
+	optional := execution.FinalizeOptional{
+		FnSlug:      fixture.FunctionSlug,
+		InputEvents: inputEvents,
+		Cancel:      tc.Cancel,
+	}
+	switch tc.Status {
+	case "Completed":
+		var result any
+		require.NoError(t, json.Unmarshal([]byte(tc.OutputJSON), &result))
+		response.DriverResponse.Output = result
+	case "Failed":
+		errorText := tc.ErrorText
+		response.DriverResponse.Err = &errorText
+	case "Cancelled":
+		require.True(t, tc.Cancel)
+	default:
+		t.Fatalf("unexpected fixture status %q", tc.Status)
+	}
+	require.NoError(t, exec.finalizeEvents(context.Background(), execution.FinalizeOpts{
+		Metadata: md, Response: response, Optional: optional,
+	}, deferred))
+
+	var errorJSON string
+	if len(published) > 0 {
+		if value, ok := published[0].Data["error"]; ok {
+			encoded, err := json.Marshal(value)
+			require.NoError(t, err)
+			errorJSON = string(encoded)
+		}
+	}
+	finishedIndex := 0
+	normalized := make([]json.RawMessage, len(published))
+	for i, evt := range published {
+		if evt.Name == event.FnFinishedName {
+			generatedID, err := ulid.Parse(evt.ID)
+			require.NoError(t, err)
+			require.Equal(t, fixture.FinishedAtMS, int64(generatedID.Time()))
+		} else if evt.Name == event.FnFailedName || evt.Name == event.FnCancelledName {
+			require.Equal(t, fixture.ParentRunID, evt.ID)
+		}
+		encoded, err := json.Marshal(evt)
+		require.NoError(t, err)
+		var object map[string]any
+		require.NoError(t, json.Unmarshal(encoded, &object))
+		if evt.Name == event.FnFinishedName {
+			object["id"] = fmt.Sprintf("$finished-%d", finishedIndex)
+			finishedIndex++
+		}
+		normalized[i], err = json.Marshal(object)
+		require.NoError(t, err)
+	}
+	return normalized, errorJSON
+}
 
 // racingShard simulates a queue shard where new items are injected after
 // specific sweep passes, mimicking the race between a concurrent enqueue

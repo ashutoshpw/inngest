@@ -58,7 +58,7 @@ impl ProjectionEventV1 {
         e.validate()?;
         Ok(e)
     }
-    fn validate(&self) -> Result<(), TerminalError> {
+    pub(super) fn validate(&self) -> Result<(), TerminalError> {
         if self.name.is_empty()
             || self.name.len() > 1024
             || self.name.contains('\0')
@@ -340,7 +340,7 @@ pub(crate) fn invoke_correlation_id(event: &ProjectionEventV1) -> Option<&str> {
         .get("correlation_id")?
         .as_str()
 }
-fn output(out: &TerminalOutputV1) -> Result<(String, Option<String>), TerminalError> {
+pub(super) fn output(out: &TerminalOutputV1) -> Result<(String, Option<String>), TerminalError> {
     Ok(match out {
         TerminalOutputV1::Absent => ("{}".into(), None),
         TerminalOutputV1::Empty => ("null".into(), None),
@@ -405,10 +405,10 @@ fn profile(v: &Value, depth: usize, nodes: &mut usize, max_string: usize) -> boo
 pub(super) fn encode(v: &Value) -> Result<String, TerminalError> {
     go_json(v).map_err(|_| TerminalError::UnsupportedRepresentation)
 }
-fn quote(s: &str) -> Result<String, TerminalError> {
+pub(super) fn quote(s: &str) -> Result<String, TerminalError> {
     encode(&Value::String(s.into()))
 }
-fn object(m: BTreeMap<&str, String>) -> String {
+pub(super) fn object(m: BTreeMap<&str, String>) -> String {
     format!(
         "{{{}}}",
         m.into_iter()

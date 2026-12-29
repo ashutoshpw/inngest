@@ -1,11 +1,16 @@
 //! Inactive Package C DATA codecs. No I/O, SQL, time/ID generation or send authority.
 //! A future private service adapter must consume sealed SDK/native facts.
+mod compact_projection;
 mod error_data;
 mod projection;
 use crate::{
     RunIdentity,
     operation::{self, OperationKind, SourceAuthority, SourceFacts, StorageEnvelopeV1},
     schedule::{ScheduleEvent, ScheduleFunction, ScheduleSourceV1},
+};
+pub use compact_projection::{
+    CompactDeferredEventV2, CompactGeneratedEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
+    CompactProjectionV2, MAX_COMPACT_FINALIZE_EVENTS, MAX_COMPACT_INPUT_BYTES,
 };
 pub use error_data::{
     ErrorDataError, GoDriverOutputDataV1, GoErrorFieldDataV1, StandardErrorFieldsV1,

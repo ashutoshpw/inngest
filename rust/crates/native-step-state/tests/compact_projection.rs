@@ -1,0 +1,486 @@
+//! Inactive compact-finalize codec checked against the exact Go finalizer
+//! fixture. This module has no production/service callsites yet.
+use native_step_state::{
+    go_json::go_json,
+    schedule::MAX_BATCH_EVENTS,
+    terminal::{
+        CompactDeferredEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2, CompactProjectionV2,
+        MAX_COMPACT_FINALIZE_EVENTS, MAX_COMPACT_INPUT_BYTES, ProjectionEventV1, TerminalError,
+        TerminalOutputV1, TerminalStatus,
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use ulid::Ulid;
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(Deserialize)]
+struct OracleFixture {
+    version: u32,
+    finished_at_ms: i64,
+    function_slug: String,
+    parent_run_id: String,
+    input_events: Vec<String>,
+    deferred_events: Vec<String>,
+    cases: Vec<OracleCase>,
+}
+
+#[derive(Deserialize)]
+struct OracleCase {
+    name: String,
+    status: String,
+    cancel: bool,
+    output_json: String,
+    error_json: String,
+    expected_events: Vec<Value>,
+}
+
+fn fixture() -> OracleFixture {
+    serde_json::from_str(include_str!("fixtures/go-finalize-projection-v2.json")).unwrap()
+}
+
+fn compact_case(fixture: &OracleFixture, case: &OracleCase) -> CompactProjectionV2 {
+    assert_eq!(fixture.version, 2);
+    let status = match case.status.as_str() {
+        "Completed" => TerminalStatus::Completed,
+        "Failed" => TerminalStatus::Failed,
+        "Cancelled" => {
+            assert!(case.cancel);
+            TerminalStatus::Cancelled
+        }
+        other => panic!("unknown fixture status {other}"),
+    };
+    let input_events = fixture
+        .input_events
+        .iter()
+        .map(|raw| ProjectionEventV1::from_json(raw).unwrap())
+        .collect::<Vec<_>>();
+    let output = if case.output_json.is_empty() {
+        TerminalOutputV1::Absent
+    } else {
+        TerminalOutputV1::Object(case.output_json.clone())
+    };
+
+    let deferred_count = fixture.deferred_events.len();
+    let lifecycle_count = case.expected_events.len() - deferred_count;
+    let mut lifecycle = Vec::with_capacity(lifecycle_count);
+    let mut finished_ordinal = 0_u64;
+    for (index, expected) in case.expected_events.iter().enumerate() {
+        let name = expected["name"].as_str().unwrap();
+        if index >= lifecycle_count {
+            continue;
+        }
+
+        let input_id = expected["data"]["event"]["id"].as_str().unwrap();
+        let input_index = fixture
+            .input_events
+            .iter()
+            .position(|raw| {
+                serde_json::from_str::<Value>(raw).is_ok_and(|event| event["id"] == input_id)
+            })
+            .unwrap();
+        let kind = match name {
+            "inngest/function.finished" => CompactLifecycleKindV2::Finished,
+            "inngest/function.failed" => CompactLifecycleKindV2::Failed,
+            "inngest/function.cancelled" => CompactLifecycleKindV2::Cancelled,
+            other => panic!("unexpected lifecycle event {other}"),
+        };
+        let external_id = if kind == CompactLifecycleKindV2::Finished {
+            let id = Ulid::from_parts(
+                fixture.finished_at_ms as u64,
+                100 + u128::from(finished_ordinal),
+            )
+            .to_string();
+            finished_ordinal += 1;
+            id
+        } else {
+            fixture.parent_run_id.clone()
+        };
+        let internal_id = Ulid::from_parts(
+            fixture.finished_at_ms as u64,
+            1_000 + lifecycle.len() as u128,
+        )
+        .to_string();
+        lifecycle.push(CompactGeneratedRefV2 {
+            input_index: u16::try_from(input_index).unwrap(),
+            kind,
+            external_id,
+            internal_id,
+        });
+    }
+    let error_json = (!case.error_json.is_empty()).then(|| case.error_json.clone());
+    CompactProjectionV2::new(
+        status,
+        fixture.finished_at_ms,
+        fixture.function_slug.clone(),
+        fixture.parent_run_id.clone(),
+        input_events,
+        output,
+        error_json,
+        lifecycle,
+        compact_deferred_events(fixture, case),
+    )
+    .unwrap()
+}
+
+fn compact_deferred_events(
+    fixture: &OracleFixture,
+    case: &OracleCase,
+) -> Vec<CompactDeferredEventV2> {
+    let deferred_count = fixture.deferred_events.len();
+    let lifecycle_count = case.expected_events.len() - deferred_count;
+    case.expected_events[lifecycle_count..]
+        .iter()
+        .enumerate()
+        .map(|(index, expected)| {
+            let external_id = expected["id"].as_str().unwrap().to_owned();
+            let internal_id = Ulid::from_parts(
+                fixture.finished_at_ms as u64,
+                10_000 + index as u128,
+            )
+            .to_string();
+            let event_json = delivery_event_json(expected);
+            let sql_data_json = go_json(&expected["data"]).unwrap();
+            let publication_json = format!(
+                "{{\"internal_id\":{},\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{event_json}}}",
+                serde_json::to_string(&internal_id).unwrap()
+            );
+            CompactDeferredEventV2 {
+                external_id,
+                internal_id,
+                publication_json,
+                delivery_event_json: event_json,
+                sql_data_json,
+                sql_user_json: "null".into(),
+            }
+        })
+        .collect()
+}
+
+fn delivery_event_json(event: &Value) -> String {
+    format!(
+        "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}}}",
+        serde_json::to_string(event["id"].as_str().unwrap()).unwrap(),
+        serde_json::to_string(event["name"].as_str().unwrap()).unwrap(),
+        go_json(&event["data"]).unwrap(),
+        event["ts"].as_i64().unwrap()
+    )
+}
+
+fn normalized_generated(projection: &CompactProjectionV2) -> Vec<Value> {
+    let mut events = Vec::new();
+    projection
+        .for_each_generated(|generated| {
+            let mut value: Value = serde_json::from_str(&generated.delivery_event_json).unwrap();
+            if value["name"] == "inngest/function.finished" {
+                value["id"] = json!(format!(
+                    "$finished-{}",
+                    events
+                        .iter()
+                        .filter(|e: &&Value| e["name"] == "inngest/function.finished")
+                        .count()
+                ));
+            }
+            events.push(value);
+            Ok(())
+        })
+        .unwrap();
+    events
+}
+
+#[test]
+fn compact_projection_matches_go_order_ids_and_payloads_for_all_statuses() {
+    let fixture = fixture();
+    for case in &fixture.cases {
+        let compact = compact_case(&fixture, case);
+        let actual = normalized_generated(&compact);
+        assert_eq!(actual, case.expected_events, "{}", case.name);
+        assert_eq!(
+            actual.len(),
+            compact.lifecycle.len() + fixture.deferred_events.len(),
+            "{} preserves all ordered generated rows",
+            case.name
+        );
+        assert_eq!(
+            &actual[actual.len() - fixture.deferred_events.len()..],
+            &case.expected_events[case.expected_events.len() - fixture.deferred_events.len()..],
+            "{} appends defers after lifecycle status rows",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn compact_projection_replays_canonically_and_rejects_tampering_or_truncation() {
+    let fixture = fixture();
+    let projection = compact_case(&fixture, &fixture.cases[1]);
+    let bytes = projection.as_bytes().unwrap();
+    let expected_digest = projection.digest().unwrap();
+    let replayed = CompactProjectionV2::from_bytes(&bytes, &expected_digest).unwrap();
+    assert_eq!(replayed.as_bytes().unwrap(), bytes);
+    assert_eq!(
+        normalized_generated(&replayed),
+        fixture.cases[1].expected_events
+    );
+
+    assert_eq!(
+        CompactProjectionV2::from_bytes(&bytes, &"0".repeat(64)).unwrap_err(),
+        TerminalError::DigestMismatch
+    );
+    let truncated = &bytes[..bytes.len() - 1];
+    assert!(CompactProjectionV2::from_bytes(truncated, &digest(truncated)).is_err());
+
+    let mut malformed: Value = serde_json::from_slice(&bytes).unwrap();
+    malformed["lifecycle"][0]["input_index"] = json!(1);
+    let malformed = serde_json::to_vec(&malformed).unwrap();
+    assert_eq!(
+        CompactProjectionV2::from_bytes(&malformed, &digest(&malformed)).unwrap_err(),
+        TerminalError::InvalidIdentity
+    );
+
+    let mut wrong_id: Value = serde_json::from_slice(&bytes).unwrap();
+    wrong_id["lifecycle"][0]["external_id"] = json!(fixture.parent_run_id);
+    let wrong_id = serde_json::to_vec(&wrong_id).unwrap();
+    assert_eq!(
+        CompactProjectionV2::from_bytes(&wrong_id, &digest(&wrong_id)).unwrap_err(),
+        TerminalError::InvalidIdentity
+    );
+
+    let mut duplicate_internal: Value = serde_json::from_slice(&bytes).unwrap();
+    duplicate_internal["lifecycle"][1]["internal_id"] =
+        duplicate_internal["lifecycle"][0]["internal_id"].clone();
+    let duplicate_internal = serde_json::to_vec(&duplicate_internal).unwrap();
+    assert_eq!(
+        CompactProjectionV2::from_bytes(&duplicate_internal, &digest(&duplicate_internal))
+            .unwrap_err(),
+        TerminalError::InvalidIdentity
+    );
+
+    let mut publication_scope: Value = serde_json::from_slice(&bytes).unwrap();
+    let publication = publication_scope["deferred_events"][0]["publication_json"]
+        .as_str()
+        .unwrap()
+        .replace(
+            "00000000-0000-0000-0000-000000000000",
+            "11111111-1111-1111-1111-111111111111",
+        );
+    publication_scope["deferred_events"][0]["publication_json"] = json!(publication);
+    let publication_scope = serde_json::to_vec(&publication_scope).unwrap();
+    assert_eq!(
+        CompactProjectionV2::from_bytes(&publication_scope, &digest(&publication_scope))
+            .unwrap_err(),
+        TerminalError::InvalidIdentity
+    );
+
+    let mut non_null_user: Value = serde_json::from_slice(&bytes).unwrap();
+    non_null_user["deferred_events"][0]["sql_user_json"] = json!("{}");
+    let non_null_user = serde_json::to_vec(&non_null_user).unwrap();
+    assert_eq!(
+        CompactProjectionV2::from_bytes(&non_null_user, &digest(&non_null_user)).unwrap_err(),
+        TerminalError::InvalidIdentity
+    );
+
+    let mut padded = bytes.clone();
+    padded.push(b' ');
+    assert_eq!(
+        CompactProjectionV2::from_bytes(&padded, &digest(&padded)).unwrap_err(),
+        TerminalError::NonCanonical
+    );
+}
+
+#[test]
+fn compact_projection_accepts_admitted_small_batch_with_more_than_v1_count_and_no_loss() {
+    let oracle = fixture();
+    let finished_at_ms = 1_700_000_001_000_i64;
+    let parent_run_id = Ulid::from_parts(finished_at_ms as u64 - 1, 7).to_string();
+    let mut input_events = Vec::new();
+    let mut lifecycle = Vec::new();
+    let mut estimated_batch_bytes = 0_usize;
+    for index in 0..16_u64 {
+        let correlation_id = format!("corr-{index}");
+        let raw = serde_json::to_string(&json!({
+            "id": format!("input-{index}"),
+            "name": "test/batched",
+            "data": {
+                "_inngest": {"correlation_id": correlation_id},
+                "payload": "x".repeat(4 * 1024),
+            },
+            "ts": finished_at_ms - 1,
+        }))
+        .unwrap();
+        estimated_batch_bytes += raw.len() + 128;
+        input_events.push(ProjectionEventV1::from_json(&raw).unwrap());
+        for kind in [
+            CompactLifecycleKindV2::Finished,
+            CompactLifecycleKindV2::Failed,
+        ] {
+            let index = lifecycle.len() as u64;
+            let external_id = if kind == CompactLifecycleKindV2::Finished {
+                Ulid::from_parts(finished_at_ms as u64, 100 + index as u128).to_string()
+            } else {
+                parent_run_id.clone()
+            };
+            lifecycle.push(CompactGeneratedRefV2 {
+                input_index: index as u16 / 2,
+                kind,
+                external_id,
+                internal_id: Ulid::from_parts(finished_at_ms as u64, 2_000 + index as u128)
+                    .to_string(),
+            });
+        }
+    }
+    assert!(
+        estimated_batch_bytes < 96 * 1024,
+        "fixture should fit Rust batch byte cap"
+    );
+    let deferred_events = compact_deferred_events(&oracle, &oracle.cases[1]);
+    let projection = CompactProjectionV2::new(
+        TerminalStatus::Failed,
+        finished_at_ms,
+        "test/function".into(),
+        parent_run_id,
+        input_events,
+        TerminalOutputV1::Absent,
+        None,
+        lifecycle,
+        deferred_events,
+    )
+    .unwrap();
+    let mut event_count = 0_usize;
+    let mut expanded_wire_bytes = 0_usize;
+    projection
+        .for_each_generated(|generated| {
+            event_count += 1;
+            expanded_wire_bytes += generated.delivery_event_json.len();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(event_count, 52);
+    assert!(event_count > 22);
+    assert!(MAX_COMPACT_FINALIZE_EVENTS >= MAX_BATCH_EVENTS * 2 + 20);
+    assert!(projection.as_bytes().unwrap().len() < expanded_wire_bytes);
+}
+
+#[test]
+fn compact_projection_rejects_batch_above_current_admission_byte_cap() {
+    let finished_at_ms = 1_700_000_001_000_i64;
+    let parent_run_id = Ulid::from_parts(finished_at_ms as u64 - 1, 7).to_string();
+    let mut input_events = Vec::new();
+    let mut lifecycle = Vec::new();
+    let mut admitted_bytes = 0_usize;
+    for index in 0..32_u64 {
+        let raw = serde_json::to_string(&json!({
+            "id": format!("large-input-{index}"),
+            "name": "test/batched",
+            "data": {
+                "_inngest": {"correlation_id": format!("corr-{index}")},
+                "payload": "x".repeat(4 * 1024),
+            },
+            "ts": finished_at_ms - 1,
+        }))
+        .unwrap();
+        admitted_bytes += raw.len() + 128;
+        input_events.push(ProjectionEventV1::from_json(&raw).unwrap());
+        let finished_ordinal = index as u128;
+        lifecycle.push(CompactGeneratedRefV2 {
+            input_index: index as u16,
+            kind: CompactLifecycleKindV2::Finished,
+            external_id: Ulid::from_parts(finished_at_ms as u64, finished_ordinal).to_string(),
+            internal_id: Ulid::from_parts(finished_at_ms as u64, 20_000 + finished_ordinal)
+                .to_string(),
+        });
+        lifecycle.push(CompactGeneratedRefV2 {
+            input_index: index as u16,
+            kind: CompactLifecycleKindV2::Failed,
+            external_id: parent_run_id.clone(),
+            internal_id: Ulid::from_parts(finished_at_ms as u64, 21_000 + finished_ordinal)
+                .to_string(),
+        });
+    }
+    assert!(admitted_bytes > MAX_COMPACT_INPUT_BYTES);
+    assert_eq!(
+        CompactProjectionV2::new(
+            TerminalStatus::Failed,
+            finished_at_ms,
+            "test/function".into(),
+            parent_run_id,
+            input_events,
+            TerminalOutputV1::Absent,
+            None,
+            lifecycle,
+            vec![],
+        )
+        .unwrap_err(),
+        TerminalError::PayloadOversize
+    );
+}
+
+#[test]
+fn compact_projection_preflights_near_event_limit_before_materializing_maps() {
+    let finished_at_ms = 1_700_000_001_000_i64;
+    let parent_run_id = Ulid::from_parts(finished_at_ms as u64 - 1, 7).to_string();
+    let mut data = serde_json::Map::new();
+    for index in 0..30_000 {
+        data.insert(format!("field-{index:05}"), json!("x".repeat(1024)));
+    }
+    let input = ProjectionEventV1 {
+        id: "large-input".into(),
+        name: "test/large".into(),
+        data: Some(Value::Object(data)),
+        ts: finished_at_ms - 1,
+        v: String::new(),
+        meta: Default::default(),
+        user: None,
+    };
+    let lifecycle = vec![CompactGeneratedRefV2 {
+        input_index: 0,
+        kind: CompactLifecycleKindV2::Finished,
+        external_id: Ulid::from_parts(finished_at_ms as u64, 1).to_string(),
+        internal_id: Ulid::from_parts(finished_at_ms as u64, 2).to_string(),
+    }];
+
+    assert_eq!(
+        CompactProjectionV2::new(
+            TerminalStatus::Completed,
+            finished_at_ms,
+            "test/function".into(),
+            parent_run_id,
+            vec![input],
+            TerminalOutputV1::Absent,
+            None,
+            lifecycle,
+            vec![],
+        )
+        .unwrap_err(),
+        TerminalError::PayloadOversize
+    );
+}
+
+#[test]
+fn compact_projection_validates_output_before_expansion_or_replay() {
+    let fixture = fixture();
+    let mut projection = compact_case(&fixture, &fixture.cases[0]);
+    projection.output = TerminalOutputV1::Object("not json".into());
+    assert!(projection.as_bytes().is_err());
+
+    let malformed = serde_json::to_vec(&projection).unwrap();
+    assert!(CompactProjectionV2::from_bytes(&malformed, &digest(&malformed)).is_err());
+}
+
+#[test]
+fn compact_projection_rejects_more_than_go_max_defers_without_truncating() {
+    let fixture = fixture();
+    let mut projection = compact_case(&fixture, &fixture.cases[0]);
+    let mut extra = projection.deferred_events[0].clone();
+    extra.internal_id = Ulid::from_parts(fixture.finished_at_ms as u64, 99_999).to_string();
+    projection.deferred_events.push(extra);
+    let bytes = serde_json::to_vec(&projection).unwrap();
+    assert_eq!(
+        CompactProjectionV2::from_bytes(&bytes, &digest(&bytes)).unwrap_err(),
+        TerminalError::InvalidData
+    );
+}
