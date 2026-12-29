@@ -1346,3 +1346,7 @@ Cargo used Rust 1.94.0, `--locked --offline`, the configured Valkey binary,
 and `/tmp/inngest-rust-core-01-cargo.lock`. The service build reports the
 existing unused imports `TerminalProvenanceV2` and `VersionedScheduleSource`
 in `compact_terminal_evidence.rs`.
+
+## 2026-12-29: cancellation-race regression progress
+
+The approved test-only update to `cancellation_racing_a_released_sdk_response_has_one_terminal_result` records the held run-index item ID and lease, then requires the observed terminal response to coincide with an empty run index before the existing 15-second deadline. Timeout diagnostics retain the last HTTP response and include a bounded queue timing read. The focused Rust 1.94.0 offline run passed 1/1 using the configured Valkey 8.0.11 binary and shared Cargo lock. An isolated alternate-index export then passed `cargo +1.94.0 fmt --all -- --check`, `git diff --cached --check`, and five serial runs of the focused test (1/1 each, `--test-threads=1`), all with `--locked --offline` and the configured Valkey binary. The existing unused imports and dead-code warnings in `compact_terminal_evidence.rs` and `internal_source.rs` remain. The test's 15-second terminal deadline is unchanged.

@@ -3504,24 +3504,40 @@ impl Harness {
             .unwrap()
     }
 
-    /// Includes the stored item bytes when a run times out in `wait_run_status`.
+    /// Atomically reads the run index and item hashes for stable queue diagnostics.
     async fn run_item_details(&self, run_id: &str) -> Vec<(String, f64, Option<String>)> {
         let keys = QueueKeys {
             prefix: format!("rust-direct:{}:queue", self.direct_store_id),
         };
-        let scored = self.run_items(run_id).await;
         let mut connection = self.valkey().await;
-        let mut details = Vec::with_capacity(scored.len());
-        for (item_id, score) in scored {
-            let bytes: Option<String> = redis::cmd("HGET")
-                .arg(keys.queue_item())
-                .arg(&item_id)
-                .query_async(&mut connection)
-                .await
-                .unwrap();
-            details.push((item_id, score, bytes));
-        }
-        details
+        let snapshot: String = redis::cmd("EVAL")
+            .arg(
+                r#"
+                local scored = redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')
+                if #scored == 0 then
+                    return '[]'
+                end
+                local items = {}
+                for i = 1, #scored, 2 do
+                    local item_id = scored[i]
+                    items[#items + 1] = {
+                        item_id,
+                        tonumber(scored[i + 1]),
+                        redis.call('HGET', KEYS[2], item_id) or cjson.null
+                    }
+                end
+                return cjson.encode(items)
+                "#,
+            )
+            .arg(2)
+            .arg(keys.run_index(run_id))
+            .arg(keys.queue_item())
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        serde_json::from_str(&snapshot).unwrap_or_else(|error| {
+            panic!("Valkey queue snapshot should be valid JSON: {error}: {snapshot}")
+        })
     }
 
     async fn run_item_timing_details(&self, run_id: &str) -> Vec<serde_json::Value> {
@@ -3551,6 +3567,15 @@ impl Harness {
                 })
             })
             .collect()
+    }
+
+    async fn run_item_timing_diagnostics(&self, run_id: &str) -> Vec<serde_json::Value> {
+        match tokio::time::timeout(Duration::from_secs(1), self.run_item_timing_details(run_id))
+            .await
+        {
+            Ok(details) => details,
+            Err(_) => vec![json!({"diagnostic_read": "timed out"})],
+        }
     }
 
     /// Waits until the run's next item is held at least 5s in the future
@@ -3765,20 +3790,105 @@ async fn cancellation_racing_a_released_sdk_response_has_one_terminal_result() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let held_items = harness.run_item_timing_details(&run).await;
+    assert_eq!(
+        held_items.len(),
+        1,
+        "expected the held SDK request to retain one run-index item: {held_items:?}"
+    );
+    let held_item_id = held_items[0]["item_id"]
+        .as_str()
+        .expect("held SDK queue item should have an ID")
+        .to_owned();
+    let held_lease_id = held_items[0]["lease_id"]
+        .as_str()
+        .expect("held SDK queue item should retain its lease")
+        .to_owned();
+    assert_eq!(
+        held_items[0]["run_id"].as_str(),
+        Some(run.as_str()),
+        "held queue item should belong to the test run: {held_items:?}"
+    );
+
     gate.add_permits(1);
     let terminal_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut last_http_status = "no run response yet".to_owned();
+    let mut last_body = json!(null);
     let terminal_status = loop {
-        let (http_status, body) = http_get(harness.addr, &format!("/native/v1/runs/{run}")).await;
+        if tokio::time::Instant::now() >= terminal_deadline {
+            let item_timing = harness.run_item_timing_diagnostics(&run).await;
+            panic!(
+                "run did not reach one terminal state and empty run index before deadline: {} {}; direct queue item timing: {item_timing:?}",
+                last_http_status, last_body
+            );
+        }
+        let (http_status, body) = match tokio::time::timeout_at(
+            terminal_deadline,
+            http_get(harness.addr, &format!("/native/v1/runs/{run}")),
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(_) => {
+                let item_timing = harness.run_item_timing_diagnostics(&run).await;
+                panic!(
+                    "run response read exceeded terminal deadline: last response {} {}; direct queue item timing: {item_timing:?}",
+                    last_http_status, last_body
+                );
+            }
+        };
+        last_http_status = http_status.clone();
+        last_body = body.clone();
         if http_status.contains("200")
             && matches!(body["status"].as_str(), Some("completed" | "cancelled"))
         {
-            break body["status"].as_str().unwrap().to_owned();
+            let queue_items = match tokio::time::timeout_at(
+                terminal_deadline,
+                harness.run_item_timing_details(&run),
+            )
+            .await
+            {
+                Ok(items) => items,
+                Err(_) => {
+                    let item_timing = harness.run_item_timing_diagnostics(&run).await;
+                    panic!(
+                        "terminal run queue snapshot exceeded deadline: {http_status} {body}; direct queue item timing: {item_timing:?}"
+                    );
+                }
+            };
+            if queue_items.is_empty() {
+                assert!(
+                    tokio::time::Instant::now() < terminal_deadline,
+                    "run reached one terminal state and empty run index after deadline: {http_status} {body}"
+                );
+                break body["status"].as_str().unwrap().to_owned();
+            }
+            assert_eq!(
+                queue_items.len(),
+                1,
+                "terminal run retained unexpected direct queue work: {queue_items:?}"
+            );
+            assert_eq!(
+                queue_items[0]["item_id"].as_str(),
+                Some(held_item_id.as_str()),
+                "terminal run retained a different direct queue item: {queue_items:?}"
+            );
+            assert_eq!(
+                queue_items[0]["lease_id"].as_str(),
+                Some(held_lease_id.as_str()),
+                "terminal run retained a different queue lease: {queue_items:?}"
+            );
+            assert_eq!(
+                queue_items[0]["run_id"].as_str(),
+                Some(run.as_str()),
+                "terminal run retained work for a different run: {queue_items:?}"
+            );
         }
-        assert!(
-            tokio::time::Instant::now() < terminal_deadline,
-            "run did not reach one terminal state: {http_status} {body}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = tokio::time::timeout_at(
+            terminal_deadline,
+            tokio::time::sleep(Duration::from_millis(20)),
+        )
+        .await;
     };
     assert!(matches!(
         terminal_status.as_str(),
