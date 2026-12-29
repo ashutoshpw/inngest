@@ -713,7 +713,8 @@ const MAX_MATCH_DECISIONS: usize = MAX_MATCH_EVIDENCE_BYTES / 128;
 impl MatchEvidenceV1 {
     pub(crate) fn bounded_bytes(&self) -> Result<Vec<u8>, StoreError> {
         if self.v != 1
-            || self.generated_events.len() > 2
+            || self.generated_events.len()
+                > native_step_state::terminal::MAX_TERMINAL_GENERATED_EVENTS
             || self.matches.len() > MAX_MATCH_DECISIONS
         {
             return Err(StoreError::UnsupportedSource);
@@ -835,7 +836,9 @@ pub(crate) async fn load(
     if !cardinality
         .0
         .is_some_and(|n| (1..=MAX_MATCH_DECISIONS as i64).contains(&n))
-        || !cardinality.1.is_some_and(|n| (1..=2).contains(&n))
+        || !cardinality.1.is_some_and(|n| {
+            (1..=native_step_state::terminal::MAX_TERMINAL_GENERATED_EVENTS as i64).contains(&n)
+        })
     {
         return Err(StoreError::UnsupportedSource);
     }
@@ -923,8 +926,8 @@ pub(crate) async fn load(
     validate_terminal_snapshots(c, &parent, &evidence).await?;
     let t = terminal.payload();
     let generated = t
-        .generated_events
-        .get(usize::from(p.generated_index))
+        .all_generated_events()
+        .nth(usize::from(p.generated_index))
         .ok_or_else(bad)?;
     if sha(payload.as_bytes()) != sha(&s.to_bytes().map_err(|_| bad())?)
         || t.source.run_id != parent
@@ -946,7 +949,7 @@ pub(crate) async fn load(
         || evidence.parent_run.workspace_id != parent_source.identity().env_id
         || evidence.parent_event.internal_id != evidence.parent_run.event_id
         || evidence.finish.run_id != parent
-        || evidence.generated_events.len() != t.generated_events.len()
+        || evidence.generated_events.len() != t.all_generated_events().count()
         || !evidence.matches.windows(2).all(|w| {
             (w[0].generated_index, &w[0].function_id) < (w[1].generated_index, &w[1].function_id)
         })

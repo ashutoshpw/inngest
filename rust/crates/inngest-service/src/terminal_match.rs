@@ -10,6 +10,7 @@ use native_step_state::{
     schedule::ScheduleFunction,
     terminal::{InternalSourceV2, TerminalProvenanceV1},
 };
+use serde::Deserialize;
 use serde_json::Value;
 
 struct Registration {
@@ -17,6 +18,184 @@ struct Registration {
     app: Option<String>,
     method: Option<String>,
     raw: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeferredScheduleMetadata {
+    fn_slug: String,
+    parent_app_id: String,
+    parent_defer_span: DeferredSpanReference,
+    parent_fn_id: String,
+    parent_fn_slug: String,
+    parent_run_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeferredSpanReference {
+    tp: String,
+    #[serde(default)]
+    ts: Option<String>,
+    #[serde(default)]
+    dstp: Option<String>,
+    #[serde(default)]
+    dsts: Option<String>,
+    #[serde(default)]
+    dsid: Option<String>,
+}
+
+#[derive(Debug)]
+struct DeferredParentLink {
+    fn_slug: String,
+    run_id: String,
+    span_id: String,
+}
+
+fn deferred_parent_link(
+    event: &native_step_state::schedule::ScheduleEvent,
+    parent: &native_step_state::schedule::ScheduleSource,
+) -> Result<Option<DeferredParentLink>, StoreError> {
+    if event.name != "inngest/deferred.schedule" {
+        return Ok(None);
+    }
+    let raw = event
+        .data
+        .get("_inngest")
+        .cloned()
+        .ok_or(StoreError::InvalidSource)?;
+    let metadata: DeferredScheduleMetadata =
+        serde_json::from_value(raw).map_err(|_| StoreError::InvalidSource)?;
+    let identity = parent.identity();
+    let parent_run = &identity.run_id;
+    let trace_id = crate::run_trace::trace_id(parent_run);
+    let root_span_id = crate::run_trace::root_span_id(parent_run);
+    let span_id = metadata
+        .parent_defer_span
+        .dsid
+        .as_deref()
+        .ok_or(StoreError::InvalidSource)?;
+    if metadata.fn_slug.is_empty()
+        || metadata.fn_slug.len() > 1024
+        || metadata.parent_app_id != identity.app_id
+        || metadata.parent_fn_id != identity.function_id
+        || metadata.parent_fn_slug != parent.function().slug
+        || metadata.parent_run_id != *parent_run
+        || span_id.len() != 16
+        || !span_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || metadata.parent_defer_span.tp != format!("00-{trace_id}-{span_id}-00")
+        || metadata.parent_defer_span.dstp.as_deref()
+            != Some(format!("00-{trace_id}-{root_span_id}-00").as_str())
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    // Trace-state is allowed by Go's SpanReference and is intentionally not
+    // used as authority for the deterministic parent/child relationship.
+    let _trace_state = (
+        &metadata.parent_defer_span.ts,
+        &metadata.parent_defer_span.dsts,
+    );
+    Ok(Some(DeferredParentLink {
+        fn_slug: metadata.fn_slug,
+        run_id: parent_run.clone(),
+        span_id: span_id.to_owned(),
+    }))
+}
+
+async fn link_deferred_child_span(
+    c: &mut SqliteConnection,
+    parent: &native_step_state::schedule::ScheduleSource,
+    link: &DeferredParentLink,
+    event_id: &str,
+    child_run_id: &str,
+) -> Result<(), StoreError> {
+    let identity = parent.identity();
+    let trace_id = crate::run_trace::trace_id(&link.run_id);
+    let root_span_id = crate::run_trace::root_span_id(&link.run_id);
+    let Some(row) = sqlx::query(
+        "SELECT name,parent_span_id,account_id,app_id,function_id,run_id,env_id,
+                dynamic_span_id,attributes
+         FROM spans WHERE trace_id=? AND span_id=?",
+    )
+    .bind(&trace_id)
+    .bind(&link.span_id)
+    .fetch_optional(&mut *c)
+    .await?
+    else {
+        // Go's UpdateSpan is best effort and does not create an absent defer span.
+        return Ok(());
+    };
+    if row.try_get::<String, _>("name")? != "executor.defer"
+        || row.try_get::<String, _>("parent_span_id")? != root_span_id
+        || row.try_get::<String, _>("account_id")? != identity.account_id
+        || row.try_get::<String, _>("app_id")? != identity.app_id
+        || row.try_get::<String, _>("function_id")? != identity.function_id
+        || row.try_get::<String, _>("run_id")? != identity.run_id
+        || row.try_get::<String, _>("env_id")? != identity.env_id
+        || row.try_get::<String, _>("dynamic_span_id")? != link.span_id
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    let raw_attributes: String = row.try_get("attributes")?;
+    let attributes: Value =
+        serde_json::from_str(&raw_attributes).map_err(|_| StoreError::InvalidSource)?;
+    let hashed_id = attributes
+        .get("defer.hashed_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 1024)
+        .ok_or(StoreError::InvalidSource)?;
+    let expected_span = crate::run_trace::defer_span_id(&link.run_id, hashed_id);
+    let expected_event = crate::run_trace::defer_event_id(&link.run_id, hashed_id)
+        .map_err(|_| StoreError::InvalidSource)?;
+    if expected_span != link.span_id
+        || expected_event != event_id
+        || attributes.get("dynamic.status").and_then(Value::as_str) != Some("Completed")
+        || attributes.get("account.id").and_then(Value::as_str)
+            != Some(identity.account_id.as_str())
+        || attributes.get("app.id").and_then(Value::as_str) != Some(identity.app_id.as_str())
+        || attributes.get("env.id").and_then(Value::as_str) != Some(identity.env_id.as_str())
+        || attributes.get("function.id").and_then(Value::as_str)
+            != Some(identity.function_id.as_str())
+        || attributes.get("run.id").and_then(Value::as_str) != Some(identity.run_id.as_str())
+        || attributes.get("defer.event_id").and_then(Value::as_str) != Some(event_id)
+        || attributes.get("defer.fn_slug").and_then(Value::as_str) != Some(link.fn_slug.as_str())
+        || attributes.get("defer.status").and_then(Value::as_str) != Some("after_run")
+        || attributes
+            .get("defer.child_run_id")
+            .is_some_and(|existing| existing.as_str() != Some(child_run_id))
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    let changed = sqlx::query(
+        "UPDATE spans SET attributes=json_set(
+             attributes,
+             '$.\"account.id\"',?,
+             '$.\"app.id\"',?,
+             '$.\"defer.child_run_id\"',?,
+             '$.\"env.id\"',?,
+             '$.\"function.id\"',?,
+             '$.\"run.id\"',?)
+         WHERE trace_id=? AND span_id=? AND name='executor.defer'
+           AND run_id=? AND function_id=? AND app_id=? AND account_id=? AND env_id=?",
+    )
+    .bind(&identity.account_id)
+    .bind(&identity.app_id)
+    .bind(child_run_id)
+    .bind(&identity.env_id)
+    .bind(&identity.function_id)
+    .bind(&identity.run_id)
+    .bind(&trace_id)
+    .bind(&link.span_id)
+    .bind(&identity.run_id)
+    .bind(&identity.function_id)
+    .bind(&identity.app_id)
+    .bind(&identity.account_id)
+    .bind(&identity.env_id)
+    .execute(&mut *c)
+    .await?
+    .rows_affected();
+    one(changed)?;
+    Ok(())
 }
 fn selected(
     r: &Registration,
@@ -119,7 +298,8 @@ pub(super) async fn match_generated(
     now: i64,
 ) -> Result<(Vec<EventSnapshot>, Vec<MatchDecision>), StoreError> {
     let t = terminal.payload();
-    if t.generated_events.is_empty() {
+    let generated_events = t.all_generated_events().collect::<Vec<_>>();
+    if generated_events.is_empty() {
         return Ok((vec![], vec![]));
     }
     let parent = &t.source;
@@ -160,9 +340,10 @@ pub(super) async fn match_generated(
         .map_err(|_| StoreError::InvariantConflict)?;
     let mut events = vec![];
     let mut matches = vec![];
-    for g in &t.generated_events {
+    for g in &generated_events {
         let event: native_step_state::schedule::ScheduleEvent =
             crate::internal_source::terminal_event(&g.delivery_event_json)?;
+        let deferred_parent = deferred_parent_link(&event, &generic)?;
         let internal =
             crate::run_status::ulid_bytes(&g.internal_id).ok_or(StoreError::InvalidSource)?;
         let received = intake::sqlite_timestamp(now);
@@ -361,6 +542,16 @@ pub(super) async fn match_generated(
                                     now,
                                 )
                                 .await?;
+                                if let Some(deferred_parent) = &deferred_parent {
+                                    link_deferred_child_span(
+                                        c,
+                                        &generic,
+                                        deferred_parent,
+                                        &g.external_id,
+                                        &run,
+                                    )
+                                    .await?;
+                                }
                                 MatchDisposition::Scheduled {
                                     reservation,
                                     run_association: Box::new(assoc),
@@ -418,7 +609,7 @@ mod tests {
     // Failed DATA, not D authority or a fabricated SDK completion. Existing
     // codec cases cannot exercise this real first-T2 matcher and SQL tuple.
     #[tokio::test]
-    async fn failed_data_pair_keys_and_receiver_rounding_use_actual_matcher_sql() {
+    async fn failed_terminal_and_deferred_events_share_the_atomic_matcher() {
         let (_dir, pool) = super::super::super::tests::database().await;
         let op = super::super::super::tests::fixture(&pool, 1, true).await;
         let facts = &op.envelope().source;
@@ -433,6 +624,20 @@ mod tests {
         let binding =
             TerminalBinding::from_data(facts.clone(), witness.metadata()["id"].clone()).unwrap();
         let now = 1_800_000_000_000;
+        let parent_source = native_step_state::schedule::ScheduleSource::from_bytes(
+            facts.source_payload.as_bytes(),
+        )
+        .unwrap();
+        let parent_identity = parent_source.identity();
+        let deferred_hash = "deferred-match-test";
+        let deferred_external =
+            crate::run_trace::defer_event_id(&parent_identity.run_id, deferred_hash).unwrap();
+        let deferred_internal =
+            crate::run_trace::defer_internal_event_id(&parent_identity.run_id, deferred_hash)
+                .unwrap();
+        let defer_span_id = crate::run_trace::defer_span_id(&parent_identity.run_id, deferred_hash);
+        let defer_trace_id = crate::run_trace::trace_id(&parent_identity.run_id);
+        let defer_root_span_id = crate::run_trace::root_span_id(&parent_identity.run_id);
         let pins = (0..2)
             .map(|index| native_step_state::terminal::PinnedEventIdentityV1 {
                 external_id: if index == 1 {
@@ -443,7 +648,36 @@ mod tests {
                 internal_id: intake::ulid_string(&intake::random_ulid(now).unwrap()),
             })
             .collect();
-        let terminal = TerminalPayload::new(
+        let deferred_data = json!({
+            "_inngest": {
+                "fn_slug": "handler",
+                "parent_app_id": parent_identity.app_id,
+                "parent_defer_span": {
+                    "tp": format!("00-{defer_trace_id}-{defer_span_id}-00"),
+                    "dsid": defer_span_id,
+                    "dstp": format!("00-{defer_trace_id}-{defer_root_span_id}-00")
+                },
+                "parent_fn_id": parent_identity.function_id,
+                "parent_fn_slug": parent_source.function().slug,
+                "parent_run_id": parent_identity.run_id
+            }
+        });
+        let deferred_event = native_step_state::terminal::GeneratedEventV1 {
+            generated_index: 2,
+            external_id: deferred_external.clone(),
+            internal_id: deferred_internal.clone(),
+            publication_json: format!(
+                "{{\"internal_id\":\"{deferred_internal}\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{{\"id\":\"{deferred_external}\",\"name\":\"inngest/deferred.schedule\",\"data\":{},\"ts\":{now}}}}}",
+                serde_json::to_string(&deferred_data).unwrap()
+            ),
+            delivery_event_json: format!(
+                "{{\"id\":\"{deferred_external}\",\"name\":\"inngest/deferred.schedule\",\"data\":{},\"ts\":{now}}}",
+                serde_json::to_string(&deferred_data).unwrap()
+            ),
+            sql_data_json: native_step_state::go_json::go_json(&deferred_data).unwrap(),
+            sql_user_json: "null".into(),
+        };
+        let terminal = TerminalPayload::new_with_deferred_events(
             &binding,
             native_step_state::terminal::TerminalInputV1 {
                 status: native_step_state::terminal::TerminalStatus::Failed,
@@ -458,6 +692,7 @@ mod tests {
                 group_id: None,
                 history_result: None,
             },
+            vec![deferred_event],
         )
         .unwrap();
         assert_eq!(terminal.payload().finish_output, "9007199254740993");
@@ -470,13 +705,48 @@ mod tests {
         let app = "00000000-0000-4000-c000-000000000000";
         let function = "11111111-1111-4111-a111-111111111111";
         sqlx::query("INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url) VALUES(?,'handler','js','4.3.0','ok','fixture','http://127.0.0.1:9999')").bind(app).execute(&pool).await.unwrap();
-        let raw=json!({"id":"handler","fv":1,"name":"handler","slug":"handler","triggers":[{"event":"inngest/function.finished"},{"event":"inngest/function.failed"}],"steps":[{"id":"step","name":"step","uri":"http://127.0.0.1:9999/handler","retries":0}]}).to_string();
+        let raw=json!({"id":"handler","fv":1,"name":"handler","slug":"handler","triggers":[{"event":"inngest/function.finished"},{"event":"inngest/function.failed"},{"event":"inngest/deferred.schedule"}],"steps":[{"id":"step","name":"step","uri":"http://127.0.0.1:9999/handler","retries":0}]}).to_string();
         sqlx::query(
             "INSERT INTO functions(id,app_id,name,slug,config) VALUES(?,?,'handler','handler',?)",
         )
         .bind(function)
         .bind(app)
         .bind(&raw)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let defer_attributes = json!({
+            "dynamic.status": "Completed",
+            "run.id": parent_identity.run_id,
+            "function.id": parent_identity.function_id,
+            "app.id": parent_identity.app_id,
+            "account.id": parent_identity.account_id,
+            "env.id": parent_identity.env_id,
+            "defer.hashed_id": deferred_hash,
+            "defer.fn_slug": "handler",
+            "defer.status": "after_run",
+            "defer.event_id": deferred_external
+        });
+        sqlx::query(
+            "INSERT INTO spans
+             (span_id,trace_id,parent_span_id,name,start_time,end_time,attributes,links,
+              dynamic_span_id,account_id,app_id,function_id,run_id,env_id,output,status,input,
+              event_ids,is_deferred)
+             VALUES (?, ?, ?, 'executor.defer', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL,
+                     'Completed', NULL, NULL, FALSE)",
+        )
+        .bind(&defer_span_id)
+        .bind(&defer_trace_id)
+        .bind(&defer_root_span_id)
+        .bind(intake::sqlite_timestamp(now))
+        .bind(intake::sqlite_timestamp(now))
+        .bind(defer_attributes.to_string())
+        .bind(&defer_span_id)
+        .bind(&parent_identity.account_id)
+        .bind(&parent_identity.app_id)
+        .bind(&parent_identity.function_id)
+        .bind(&parent_identity.run_id)
+        .bind(&parent_identity.env_id)
         .execute(&pool)
         .await
         .unwrap();
@@ -489,8 +759,13 @@ mod tests {
             .await
             .unwrap();
         let (events, matches) = match_generated(&mut tx, &terminal, now).await.unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(matches.len(), 2);
+        assert_eq!(events.len(), 3);
+        assert_eq!(matches.len(), 3);
+        assert_eq!(
+            terminal.payload().all_generated_events().count(),
+            3,
+            "SDK lifecycle and defer events are matched in order"
+        );
         let mut children = vec![];
         for (index, m) in matches.iter().enumerate() {
             assert_eq!(m.generated_index, index as u8);
@@ -504,12 +779,22 @@ mod tests {
                 ..
             } = &m.disposition
             else {
-                panic!("pair must schedule");
+                let why = match &m.disposition {
+                    MatchDisposition::Skipped { reason } => format!("skipped: {reason}"),
+                    MatchDisposition::Deduplicated { .. } => "deduplicated".into(),
+                    MatchDisposition::Scheduled { .. } => unreachable!(),
+                };
+                panic!("pair must schedule, got {why}");
             };
             assert_eq!(reservation.run_id, run_association.run_id);
             assert_eq!(
                 reservation.event_id,
-                terminal.payload().generated_events[index].external_id
+                terminal
+                    .payload()
+                    .all_generated_events()
+                    .nth(index)
+                    .unwrap()
+                    .external_id
             );
             assert_eq!(reservation.created_at_ms, now);
             assert_eq!(reservation.expires_at_ms, now + 86400000);
@@ -518,12 +803,44 @@ mod tests {
                 &digest(source_payload.as_bytes()),
             )
             .unwrap();
+            let generated = terminal
+                .payload()
+                .all_generated_events()
+                .nth(index)
+                .unwrap();
             assert_eq!(source.provenance.generated_index, index as u8);
+            assert_eq!(source.provenance.parent_run_id, parent_identity.run_id);
+            assert_eq!(source.provenance.terminal_sha256, terminal.digest());
+            assert_eq!(source.provenance.external_event_id, generated.external_id);
+            assert_eq!(source.provenance.internal_event_id, generated.internal_id);
+            if index == 2 {
+                let deferred_source_event: Value =
+                    serde_json::from_str(&source.event_json).unwrap();
+                assert_eq!(deferred_source_event["name"], "inngest/deferred.schedule");
+                assert_eq!(
+                    deferred_source_event["data"]["_inngest"]["parent_run_id"],
+                    parent_identity.run_id
+                );
+            }
             assert_eq!(events[index].account_id, None);
             assert_eq!(events[index].event_user, "null");
             children.push(reservation.run_id);
         }
         assert_ne!(children[0], children[1]);
+        assert_ne!(children[1], children[2]);
+        let linked_attributes: String =
+            sqlx::query_scalar("SELECT attributes FROM spans WHERE trace_id=? AND span_id=?")
+                .bind(&defer_trace_id)
+                .bind(&defer_span_id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let linked_attributes: Value = serde_json::from_str(&linked_attributes).unwrap();
+        assert_eq!(
+            linked_attributes["defer.child_run_id"],
+            intake::ulid_string(&children[2])
+        );
+        assert_eq!(linked_attributes["defer.status"], "after_run");
         tx.rollback().await.unwrap();
         let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM native_finalizations")
             .fetch_one(&pool)

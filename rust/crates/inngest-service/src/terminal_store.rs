@@ -167,6 +167,7 @@ async fn receipt_in(
     terminal: &TerminalPayload,
 ) -> Result<ConfirmedT2, StoreError> {
     let t = terminal.payload();
+    let generated_events = t.all_generated_events().collect::<Vec<_>>();
     let run = t.source.run_id;
     let shape:(String,i64,String,i64)=sqlx::query_as("SELECT typeof(payload),octet_length(payload),typeof(match_evidence),coalesce(octet_length(match_evidence),0) FROM native_finalizations WHERE run_id=?").bind(run.as_slice()).fetch_one(&mut *c).await?;
     if shape.0 != "text"
@@ -199,7 +200,7 @@ async fn receipt_in(
         || e.finish.completed_step_count != 0
         || e.finish.created_at != t.finished_at
         || e.finish.output != t.finish_output
-        || e.generated_events.len() != t.generated_events.len()
+        || e.generated_events.len() != generated_events.len()
         || !e.matches.windows(2).all(|w| {
             (w[0].generated_index, &w[0].function_id) < (w[1].generated_index, &w[1].function_id)
         })
@@ -220,7 +221,7 @@ async fn receipt_in(
     {
         return Err(StoreError::InvalidSource);
     }
-    for (snapshot, g) in e.generated_events.iter().zip(&t.generated_events) {
+    for (snapshot, g) in e.generated_events.iter().zip(&generated_events) {
         let ev = crate::internal_source::terminal_event(&g.delivery_event_json)?;
         if snapshot.generated_index != Some(g.generated_index)
             || snapshot.publication_json.as_deref() != Some(&g.publication_json)
@@ -233,7 +234,7 @@ async fn receipt_in(
         }
     }
     for m in &e.matches {
-        if usize::from(m.generated_index) >= t.generated_events.len() {
+        if usize::from(m.generated_index) >= generated_events.len() {
             return Err(StoreError::InvalidSource);
         }
         if let crate::internal_source::MatchDisposition::Scheduled {

@@ -142,6 +142,45 @@ fn terminal_history_result_round_trips_canonically_and_rejects_tampering() {
 }
 
 #[test]
+fn deferred_generated_events_round_trip_after_sdk_projection() {
+    let b = binding();
+    let payload_input = terminal_input(input(&literals()[0]));
+    let event = GeneratedEventV1 {
+        generated_index: 1,
+        external_id: "01HF7YATZ8000000000000001D".into(),
+        internal_id: "01HF7YATZ8000000000000001E".into(),
+        publication_json: r#"{"internal_id":"01HF7YATZ8000000000000001E","account_id":"00000000-0000-0000-0000-000000000000","workspace_id":"00000000-0000-0000-0000-000000000000","event":{"id":"01HF7YATZ8000000000000001D","name":"inngest/deferred.schedule","data":{},"ts":1700000001000}}"#.into(),
+        delivery_event_json: r#"{"id":"01HF7YATZ8000000000000001D","name":"inngest/deferred.schedule","data":{},"ts":1700000001000}"#.into(),
+        sql_data_json: "{}".into(),
+        sql_user_json: "null".into(),
+    };
+    let terminal =
+        TerminalPayload::new_with_deferred_events(&b, payload_input, vec![event.clone()]).unwrap();
+    assert_eq!(terminal.payload().generated_events.len(), 1);
+    assert_eq!(terminal.payload().deferred_events, [event.clone()]);
+    assert_eq!(
+        terminal.payload().all_generated_events().count(),
+        2,
+        "SDK and deferred events share one ordered match stream"
+    );
+    let replay = TerminalPayload::from_bytes(terminal.as_bytes(), terminal.digest(), &b).unwrap();
+    assert_eq!(replay.as_bytes(), terminal.as_bytes());
+    assert_eq!(
+        replay.payload().deferred_events,
+        terminal.payload().deferred_events
+    );
+
+    let invalid = terminal_input(input(&literals()[0]));
+    let mut out_of_order = event;
+    out_of_order.generated_index = 0;
+    assert_eq!(
+        TerminalPayload::new_with_deferred_events(&b, invalid.clone(), vec![out_of_order])
+            .unwrap_err(),
+        TerminalError::InvalidIdentity
+    );
+}
+
+#[test]
 fn actual_go_finalize_reflection_publication_receiver_and_sql_literals() {
     let cases = literals();
     for c in cases {

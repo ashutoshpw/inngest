@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 26] = [
+const NATIVE_MIGRATIONS: [Migration; 27] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -134,6 +134,10 @@ const NATIVE_MIGRATIONS: [Migration; 26] = [
     Migration {
         version: 26,
         source: include_str!("../native_migrations/000026_rerun_schedule_lookup_index.sql"),
+    },
+    Migration {
+        version: 27,
+        source: include_str!("../native_migrations/000027_terminal_deferred_events.sql"),
     },
 ];
 
@@ -706,7 +710,7 @@ mod tests {
             native_before,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26,
+                24, 25, 26, 27,
             ]
         );
         assert_eq!(
@@ -1136,7 +1140,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26,
+                24, 25, 26, 27,
             ]
         );
         let existing: (String, String, String) = sqlx::query_as(
@@ -1191,7 +1195,7 @@ mod tests {
         .unwrap();
 
         // Recreate the index/ledger boundary left by a v25 installation.
-        sqlx::query("DELETE FROM native_schema_version WHERE version = 26")
+        sqlx::query("DELETE FROM native_schema_version WHERE version >= 26")
             .execute(&pool)
             .await
             .unwrap();
@@ -1223,7 +1227,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 26);
+        assert_eq!(version, 27);
         pool.close().await;
     }
 
@@ -1309,7 +1313,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 26);
+        assert_eq!(version, 27);
         for table in [
             "native_direct_event_deliveries",
             "native_direct_signal_receipts",
@@ -1848,7 +1852,7 @@ mod tests {
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26,
+                24, 25, 26, 27,
             ]
         );
         assert_eq!(
@@ -2146,7 +2150,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26,
+                24, 25, 26, 27,
             ]
         );
         let owner: (String, i64, String) = sqlx::query_as(

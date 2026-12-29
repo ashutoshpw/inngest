@@ -216,7 +216,7 @@ impl PostgresTerminalStore {
         terminal: &TerminalPayload,
     ) -> Result<PostgresConfirmedCancellation, PostgresTerminalError> {
         if terminal.payload().status != TerminalStatus::Cancelled
-            || !terminal.payload().generated_events.is_empty()
+            || terminal.payload().all_generated_events().next().is_some()
             || terminal.payload().finished_at_ms > MAX_EXACT_MS
         {
             return Err(PostgresTerminalError::UnsupportedTerminal);
