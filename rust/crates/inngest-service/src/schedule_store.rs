@@ -19,6 +19,41 @@ pub const CLAIM_WINDOW_MS: i64 = 30_000;
 // of receipt settlements ahead of the ordered normal-claim progress path.
 pub(crate) const DIRECT_CANCEL_CLAIM_BATCH: usize = 1;
 
+// Keep this predicate shared by the dedicated cancellation lane and the
+// single-claim rank. A cancellation is exact only when the consumed pause and
+// immutable schedule source agree on run, function, account, and workspace.
+const EXACT_DIRECT_CANCEL_SOURCE_BOUND: &str = "
+    o.dedupe_key = 'schedule:' || ro.run_id
+    AND ro.run_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v')
+        WHEN 1 THEN json_extract(o.payload, '$.identity.runId')
+        WHEN 2 THEN json_extract(o.payload, '$.identity.runId')
+        WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.runId')
+        WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.runId')
+    END END
+    AND EXISTS (
+        SELECT 1 FROM native_pauses p
+        WHERE p.run_id = ro.run_id AND p.state = 'consumed' AND p.cancel = 1
+          AND p.account_id = o.account_id
+          AND p.function_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v')
+              WHEN 1 THEN json_extract(o.payload, '$.identity.functionId')
+              WHEN 2 THEN json_extract(o.payload, '$.identity.functionId')
+              WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.functionId')
+              WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.functionId')
+          END END
+          AND p.account_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v')
+              WHEN 1 THEN json_extract(o.payload, '$.identity.accountId')
+              WHEN 2 THEN json_extract(o.payload, '$.identity.accountId')
+              WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.accountId')
+              WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.accountId')
+          END END
+          AND o.workspace_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v')
+              WHEN 1 THEN json_extract(o.payload, '$.identity.envId')
+              WHEN 2 THEN json_extract(o.payload, '$.identity.envId')
+              WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.envId')
+              WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.envId')
+          END END
+    )";
+
 pub use crate::schedule_authority::{
     PersistedScheduleWitness as PersistedPrepared, PreparedWitness, ScheduleCasResult as CasResult,
     ScheduleClaim as Claim, ScheduleOutcomeEvidence as OutcomeEvidence,
@@ -57,8 +92,8 @@ pub(crate) async fn claim_next_direct(
 
 /// Claim only due direct-owned schedules with an exact, consumed cancellation
 /// pause bound to the outbox account and the schedule source identity. This
-/// lets terminal cancellation drain in a small parallel batch without moving
-/// ordinary schedules ahead of their existing ordered single-claim path.
+/// keeps one cancellation finalizer ahead of the single-claim lane. Remaining
+/// cancellations stay eligible there but rank after ordinary due schedules.
 pub(crate) async fn claim_direct_cancelled_batch(
     pool: &SqlitePool,
     sampled_valkey_time_ms: i64,
@@ -72,7 +107,9 @@ pub(crate) async fn claim_direct_cancelled_batch(
     let limit = i64::try_from(limit).map_err(|_| StoreError::InvalidTime)?;
     let mut connection = pool.acquire().await?;
     let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
-    let candidates: Vec<(i64, String, String)> = sqlx::query_as(
+    // The interpolated fragment is a fixed source file constant; all runtime
+    // values remain bound parameters below.
+    let query = format!(
         "SELECT o.id, ro.run_id, ro.owner
          FROM native_outbox o
          JOIN native_run_owners ro ON ro.outbox_id = o.id
@@ -86,25 +123,17 @@ pub(crate) async fn claim_direct_cancelled_batch(
                 (ro.owner = 'legacy' AND o.attempts = 0 AND o.claim_token IS NULL
                  AND o.claim_until_ms IS NULL AND o.prepared_payload IS NULL
                  AND o.prepared_sha256 IS NULL))
-           AND o.dedupe_key = 'schedule:' || ro.run_id
-           AND ro.run_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.runId') WHEN 2 THEN json_extract(o.payload, '$.identity.runId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.runId') END END
-           AND EXISTS (
-               SELECT 1 FROM native_pauses p
-               WHERE p.run_id = ro.run_id AND p.state = 'consumed' AND p.cancel = 1
-                 AND p.account_id = o.account_id
-                 AND p.function_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.functionId') WHEN 2 THEN json_extract(o.payload, '$.identity.functionId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.functionId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.functionId') END END
-                 AND p.account_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.accountId') WHEN 2 THEN json_extract(o.payload, '$.identity.accountId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.accountId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.accountId') END END
-                 AND o.workspace_id = CASE WHEN json_valid(o.payload) THEN CASE json_extract(o.payload, '$.v') WHEN 1 THEN json_extract(o.payload, '$.identity.envId') WHEN 2 THEN json_extract(o.payload, '$.identity.envId') WHEN 3 THEN json_extract(o.payload, '$.schedule.identity.envId') WHEN 4 THEN json_extract(o.payload, '$.schedule.identity.envId') END END
-           )
+           AND ({EXACT_DIRECT_CANCEL_SOURCE_BOUND})
          ORDER BY CASE WHEN ro.owner = 'direct' THEN 0 ELSE 1 END,
                   o.available_at, o.id
-         LIMIT ?",
-    )
-    .bind(sampled_valkey_time_ms)
-    .bind(sampled_valkey_time_ms)
-    .bind(limit)
-    .fetch_all(&mut *transaction)
-    .await?;
+         LIMIT ?"
+    );
+    let candidates: Vec<(i64, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(sampled_valkey_time_ms)
+        .bind(sampled_valkey_time_ms)
+        .bind(limit)
+        .fetch_all(&mut *transaction)
+        .await?;
     let mut claims = Vec::with_capacity(candidates.len());
     for (candidate_id, run_id, candidate_owner) in candidates {
         if candidate_owner == "legacy" {
@@ -236,7 +265,9 @@ async fn claim_next_kind(
             .await?
         }
         ClaimOwner::Direct => {
-            sqlx::query_as(
+            // The rank reuses the audited constant predicate and never filters
+            // candidates; owner and due-time order remain after that rank.
+            let query = format!(
                 "SELECT o.id, ro.owner, ro.run_id
                  FROM native_outbox o
                  JOIN native_run_owners ro ON ro.outbox_id = o.id
@@ -251,14 +282,17 @@ async fn claim_next_kind(
                         (ro.owner = 'legacy' AND o.attempts = 0 AND o.claim_token IS NULL
                          AND o.claim_until_ms IS NULL AND o.prepared_payload IS NULL
                          AND o.prepared_sha256 IS NULL))
-                 ORDER BY CASE WHEN ro.owner = 'direct' THEN 0 ELSE 1 END, o.available_at, o.id
-                 LIMIT 1",
-            )
-            .bind(include_prepared)
-            .bind(sampled_valkey_time_ms)
-            .bind(sampled_valkey_time_ms)
-            .fetch_optional(&mut *transaction)
-            .await?
+                 ORDER BY CASE WHEN ({EXACT_DIRECT_CANCEL_SOURCE_BOUND}) THEN 1 ELSE 0 END,
+                          CASE WHEN ro.owner = 'direct' THEN 0 ELSE 1 END,
+                          o.available_at, o.id
+                 LIMIT 1"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(query))
+                .bind(include_prepared)
+                .bind(sampled_valkey_time_ms)
+                .bind(sampled_valkey_time_ms)
+                .fetch_optional(&mut *transaction)
+                .await?
         }
     };
     let Some((candidate_id, candidate_owner, run_id)) = candidate else {
@@ -937,13 +971,36 @@ mod tests {
         direct: bool,
         cancelled: bool,
     ) -> i64 {
+        insert_bound_schedule_with_source_identity(
+            pool,
+            run_id,
+            function_id,
+            due,
+            "account",
+            "workspace",
+            direct,
+            cancelled,
+        )
+        .await
+    }
+
+    async fn insert_bound_schedule_with_source_identity(
+        pool: &SqlitePool,
+        run_id: &str,
+        function_id: &str,
+        due: i64,
+        source_account: &str,
+        source_workspace: &str,
+        direct: bool,
+        cancelled: bool,
+    ) -> i64 {
         let payload = serde_json::json!({
             "v": 1,
             "identity": {
                 "runId": run_id,
                 "functionId": function_id,
-                "accountId": "account",
-                "envId": "workspace"
+                "accountId": source_account,
+                "envId": source_workspace
             }
         })
         .to_string();
@@ -1643,6 +1700,219 @@ mod tests {
         assert_eq!(normal.id, normal_id);
         assert_eq!(normal.attempts, 1);
         assert_eq!(owner(&pool, adopted_legacy_id).await, "direct");
+        assert_eq!(owner(&pool, attempted_legacy_id).await, "legacy");
+        let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM native_outbox WHERE id = ?")
+            .bind(attempted_legacy_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn direct_single_claim_ranks_ordinary_work_before_remaining_cancellations() {
+        let (_dir, pool) = database().await;
+        let first_cancel_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW,
+            true,
+            true,
+        )
+        .await;
+        let remaining_cancel_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW,
+            true,
+            true,
+        )
+        .await;
+        let ordinary_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW + 1_000,
+            false,
+            false,
+        )
+        .await;
+
+        let batch = claim_direct_cancelled_batch(&pool, NOW + 5_000, 99)
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, first_cancel_id);
+
+        let ordinary = claim_next_direct(&pool, NOW + 5_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.id, ordinary_id);
+        assert_eq!(owner(&pool, remaining_cancel_id).await, "direct");
+        let remaining_attempts: i64 =
+            sqlx::query_scalar("SELECT attempts FROM native_outbox WHERE id = ?")
+                .bind(remaining_cancel_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining_attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn direct_single_claim_requires_every_cancel_source_identity_field_to_match() {
+        for mismatch in ["run", "function", "pause-account", "account", "workspace"] {
+            let (_dir, pool) = database().await;
+            let run_id = ulid::Ulid::new().to_string();
+            let function_id = Uuid::new_v4().to_string();
+            let mismatched_id = if mismatch == "account" || mismatch == "workspace" {
+                insert_bound_schedule_with_source_identity(
+                    &pool,
+                    &run_id,
+                    &function_id,
+                    NOW,
+                    if mismatch == "account" {
+                        "other-account"
+                    } else {
+                        "account"
+                    },
+                    if mismatch == "workspace" {
+                        "other-workspace"
+                    } else {
+                        "workspace"
+                    },
+                    true,
+                    true,
+                )
+                .await
+            } else {
+                let id = insert_bound_schedule(&pool, &run_id, &function_id, NOW, true, true).await;
+                let (update, value) = match mismatch {
+                    "run" => (
+                        "UPDATE native_pauses SET run_id = ? WHERE run_id = ?",
+                        "other-run",
+                    ),
+                    "function" => (
+                        "UPDATE native_pauses SET function_id = ? WHERE run_id = ?",
+                        "other-function",
+                    ),
+                    "pause-account" => (
+                        "UPDATE native_pauses SET account_id = ? WHERE run_id = ?",
+                        "other-account",
+                    ),
+                    _ => unreachable!(),
+                };
+                sqlx::query(update)
+                    .bind(value)
+                    .bind(&run_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                id
+            };
+            let ordinary_id = insert_bound_schedule(
+                &pool,
+                &ulid::Ulid::new().to_string(),
+                &Uuid::new_v4().to_string(),
+                NOW + 1_000,
+                true,
+                false,
+            )
+            .await;
+
+            let claim = claim_next_direct(&pool, NOW + 5_000)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.id, mismatched_id, "{mismatch} mismatch is ordinary");
+            assert_ne!(claim.id, ordinary_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_single_claim_preserves_owner_precedence_and_safe_legacy_adoption() {
+        let (_dir, pool) = database().await;
+        let direct_ordinary_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW + 1_000,
+            true,
+            false,
+        )
+        .await;
+        let legacy_ordinary_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW,
+            false,
+            false,
+        )
+        .await;
+        let direct_cancel_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW,
+            true,
+            true,
+        )
+        .await;
+        let legacy_cancel_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW,
+            false,
+            true,
+        )
+        .await;
+        let attempted_legacy_id = insert_bound_schedule(
+            &pool,
+            &ulid::Ulid::new().to_string(),
+            &Uuid::new_v4().to_string(),
+            NOW,
+            false,
+            false,
+        )
+        .await;
+        sqlx::query("UPDATE native_outbox SET attempts = 1 WHERE id = ?")
+            .bind(attempted_legacy_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let first = claim_next_direct(&pool, NOW + 5_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, direct_ordinary_id);
+        let second = claim_next_direct(&pool, NOW + 5_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.id, legacy_ordinary_id);
+        assert_eq!(owner(&pool, legacy_ordinary_id).await, "direct");
+        let third = claim_next_direct(&pool, NOW + 5_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.id, direct_cancel_id);
+        let fourth = claim_next_direct(&pool, NOW + 5_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fourth.id, legacy_cancel_id);
+        assert_eq!(owner(&pool, legacy_cancel_id).await, "direct");
+        assert!(
+            claim_next_direct(&pool, NOW + 5_000)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(owner(&pool, attempted_legacy_id).await, "legacy");
         let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM native_outbox WHERE id = ?")
             .bind(attempted_legacy_id)

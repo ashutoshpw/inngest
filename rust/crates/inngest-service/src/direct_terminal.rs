@@ -1557,6 +1557,7 @@ mod tests {
     };
     use native_step_state::{
         pause_store::PauseKeys,
+        queue_item::hash_id,
         queue_store::{QueueKeys, QueueStore},
         run_state::{RunStateKeys, RunStateStore},
         schedule::{PreparedScheduleV1, ScheduleSource, prepare_source},
@@ -1589,6 +1590,135 @@ mod tests {
             ))
             .unwrap(),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn not_cancelled_hands_an_existing_start_back_to_schedule_dispatch() {
+        let fixture = Fixture::new().await;
+        let source_payload: String =
+            sqlx::query_scalar("SELECT payload FROM native_outbox WHERE dedupe_key = ?")
+                .bind(format!("schedule:{}", fixture.run_id))
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        let source = ScheduleSource::from_bytes(source_payload.as_bytes()).unwrap();
+        let event = source.event().unwrap();
+        let event_internal_id = Ulid::from_string(source.internal_event_id())
+            .unwrap()
+            .to_bytes();
+        sqlx::query(
+            "INSERT INTO events
+             (internal_id, received_at, event_id, event_name, event_data, event_user,
+              event_v, event_ts)
+             VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0, 'unixepoch'),
+                     ?, ?, ?, ?, ?,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0, 'unixepoch'))",
+        )
+        .bind(event_internal_id.as_slice())
+        .bind(source.received_at_ms())
+        .bind(&event.id)
+        .bind(&event.name)
+        .bind(event.data.to_string())
+        .bind(event.user.to_string())
+        .bind(&event.v)
+        .bind(event.ts)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+        let prepared = prepare_source(&source, fixture.now_ms).unwrap();
+        let persisted =
+            PreparedWitness::new(String::from_utf8(prepared.as_bytes().to_vec()).unwrap());
+        let outbox_id =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM native_outbox WHERE dedupe_key = ?")
+                .bind(format!("schedule:{}", fixture.run_id))
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "UPDATE native_outbox SET prepared_payload = ?, prepared_sha256 = ? WHERE id = ?",
+        )
+        .bind(persisted.payload())
+        .bind(persisted.sha256())
+        .bind(outbox_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_pauses
+             (run_id, step_id, function_id, account_id, event_name, trigger_event,
+              created_at_ms, expires_at_ms, state, opcode, cancel)
+             VALUES (?, 'cancel:0', ?, ?, NULL, '{}', ?, ?, 'consumed', 'WaitForEvent', 1)",
+        )
+        .bind(&source.identity().run_id)
+        .bind(&source.identity().function_id)
+        .bind(&source.identity().account_id)
+        .bind(source.scheduled_at_ms())
+        .bind(source.scheduled_at_ms() + 60_000)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        let claim = claim_next_direct(&fixture.pool, fixture.now_ms + 5)
+            .await
+            .unwrap()
+            .expect("the direct schedule should be claimable");
+        let claimed_witness = claim.prepared.as_ref().unwrap();
+        let witness = PreparedScheduleV1::from_bytes(
+            claimed_witness.payload().as_bytes(),
+            claimed_witness.sha256(),
+        )
+        .unwrap();
+
+        let queue_item: native_step_state::queue_item::QueueItem =
+            serde_json::from_str(witness.queue_item()).unwrap();
+        let logical = format!(
+            "{}-{}",
+            hash_id(&source.identity().function_id),
+            hash_id(&source.effective_event_id().unwrap())
+        );
+        let mut item = queue_item.data;
+        item.job_id = Some(format!("{}:{logical}", source.identity().function_id));
+        fixture
+            .queue
+            .enqueue(item, source.scheduled_at_ms(), fixture.now_ms + 5, None)
+            .await
+            .unwrap();
+
+        // Model the consumed pause disappearing after the scheduler probe.
+        // The existing start remains, so the finalizer must hand it back.
+        sqlx::query("DELETE FROM native_pauses WHERE run_id = ? AND cancel = 1")
+            .bind(&source.identity().run_id)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        let queue_keys = fixture.queue.keys().clone();
+        let prefix = queue_keys.prefix.strip_suffix(":queue").unwrap();
+        let state_keys = RunStateKeys {
+            prefix: format!("{prefix}:estate"),
+            sharded: true,
+        };
+        let pause_keys = PauseKeys::new(format!("{prefix}:state"));
+        let finalizer = DirectTerminalFinalizer::new_with_keyspaces(
+            fixture.pool.clone(),
+            fixture.queue.connection_clone(),
+            queue_keys.clone(),
+            state_keys.clone(),
+            pause_keys.clone(),
+        );
+        assert!(matches!(
+            finalizer.finish_unstarted(&claim, &source, &witness).await,
+            Ok(DirectTerminalUnstarted::NotCancelled)
+        ));
+
+        assert_eq!(
+            fixture
+                .queue
+                .run_jobs(&source.identity().run_id, &source.identity().env_id)
+                .await
+                .unwrap()
+                .len(),
+            1
         );
     }
 

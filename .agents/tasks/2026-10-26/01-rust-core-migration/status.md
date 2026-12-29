@@ -1300,3 +1300,36 @@ included its SQL regression module only under `cfg(test)`. The focused
 `compact_terminal_evidence` filter covers 24 reader and SQL tests. V32 remains
 inactive. Activation gates remain: child V2 provenance and positive-case
 coverage, the V2 writer, and proof that replay does not rematch registrations.
+
+## 2026-12-29: direct singleton cancellation fairness
+
+The direct schedule lane finalizes one exact, source-bound consumed
+cancellation at a time. Remaining cancellations rank behind ordinary due work
+in the single-claim lane. The predicate binds the consumed pause and immutable
+schedule source to the same run, function, account, and workspace. Regression
+coverage checks the one-item fairness boundary, each identity mismatch, owner
+precedence and safe legacy adoption, plus the existing-start `NotCancelled`
+handoff in both the finalizer and direct schedule consumer. Its unique-source
+integration fixture aligns source timestamps with the generated run ULID so
+the schedule remains valid across Valkey/host clock skew.
+
+The strict Go SDK `TestSingletonCancelMode` source and its original 10-second
+sleep and 15-second deadline were unchanged (source SHA-256
+`c14d21f695db2e4824d16b60a610d2c69cc0a8598576ae00f9488517a07de6e4`). The
+default Auto worker mode passed all 10 serial `--strict --debug-api --only
+TestSingletonCancelMode` runs with no deadline override. Test-reported elapsed
+times were 10.55–10.75 seconds; each run logged 49 cancellation requests, and
+the unchanged assertions verified one successful function completion and at
+least one cancellation. The captured logs do not include the survivor's worker
+start timestamp, so they do not establish that timestamp. See
+`/tmp/inngest-singleton-fairness-validation.ohXgaf/VALIDATION.md` for the
+per-run evidence.
+
+Focused validation on the isolated index candidate passed:
+`cargo +1.94.0 fmt --all -- --check`, `schedule_store` 15/15,
+`--test direct_schedule` 11/11, and the finalizer
+`not_cancelled_hands_an_existing_start_back_to_schedule_dispatch` test 1/1.
+Cargo used Rust 1.94.0, `--locked --offline`, the configured Valkey binary,
+and `/tmp/inngest-rust-core-01-cargo.lock`. The service build reports the
+existing unused imports `TerminalProvenanceV2` and `VersionedScheduleSource`
+in `compact_terminal_evidence.rs`.

@@ -4,7 +4,7 @@
 mod support;
 
 use native_step_state::{
-    queue_item::{Edge, Item, KIND_START, PayloadEdge, hash_id},
+    queue_item::{Edge, Item, KIND_START, PayloadEdge, QueueItem, hash_id},
     queue_store::{QueueKeys, QueueStore},
     run_state::{CreateState, Created, Identifier, RunStateKeys, RunStateStore},
     schedule::{
@@ -44,6 +44,101 @@ async fn source_for(db: &Database, id: i64) -> ScheduleSourceV1 {
         .await
         .unwrap();
     ScheduleSourceV1::from_bytes(payload.as_bytes()).unwrap()
+}
+
+async fn seed_unique(db: &Database, store: &Store, event_name: &str) -> i64 {
+    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = client.server_time_ms().await.unwrap();
+    let mut source = support::source(now);
+    let run_id = ulid::Ulid::new();
+    let scheduled_at_ms = now.max(run_id.timestamp_ms() as i64);
+    source.identity.run_id = run_id.to_string();
+    source.internal_event_id = ulid::Ulid::new().to_string();
+    source.event.id = event_name.to_owned();
+    source.received_at_ms = scheduled_at_ms;
+    source.event.ts = scheduled_at_ms;
+    source.scheduled_at_ms = scheduled_at_ms;
+    let run_id = support::ulid(&source.identity.run_id);
+    let event_id = support::ulid(&source.internal_event_id);
+    sqlx::query(
+        "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id)
+         VALUES (?,?,?,?,?)",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(i64::from(source.function.version))
+    .bind(event_id.as_slice())
+    .bind(&source.identity.env_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+         VALUES (?,?,?,'queued')",
+    )
+    .bind(run_id.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(event_id.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts)
+         VALUES (?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0,'unixepoch'))",
+    )
+    .bind(event_id.as_slice())
+    .bind(&source.event.id)
+    .bind(&source.event.name)
+    .bind(source.event.data.to_string())
+    .bind(source.event.user.to_string())
+    .bind(&source.event.v)
+    .bind(source.event.ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+         VALUES (?,?,?,'schedule_run',?)",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(format!("schedule:{}", source.identity.run_id))
+    .bind(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+async fn add_consumed_cancel(db: &Database, outbox_id: i64, source: &ScheduleSourceV1) {
+    sqlx::query("UPDATE native_run_owners SET owner = 'direct' WHERE outbox_id = ?")
+        .bind(outbox_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO native_pauses
+           (run_id, step_id, function_id, account_id, event_name, trigger_event,
+            created_at_ms, expires_at_ms, state, opcode, cancel)
+         VALUES (?, 'cancel:0', ?, ?, NULL, '{}', ?, ?, 'consumed', 'WaitForEvent', 1)",
+    )
+    .bind(&source.identity.run_id)
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.account_id)
+    .bind(source.scheduled_at_ms)
+    .bind(source.scheduled_at_ms + 60_000)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO functions (id, app_id, name, slug, config)
+         VALUES (?, ?, 'dispatch', 'dispatch', '{}')",
+    )
+    .bind(&source.identity.function_id)
+    .bind(&source.identity.app_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
 }
 
 async fn store_witness(
@@ -610,39 +705,15 @@ async fn direct_schedule_preserves_preexisting_unprogressed_state_on_foreign_que
 }
 
 #[tokio::test]
-async fn consumed_cancel_batch_terminalizes_before_ordered_normal_schedule_claim() {
+async fn one_cancel_batch_leaves_older_cancellation_behind_survivor_start() {
     let store = Store::start().await;
     let db = Database::open(&store).await;
     let cancelled_id = db.seed(&store, "direct-cancel-batch").await;
     let cancelled_source = source_for(&db, cancelled_id).await;
-    sqlx::query("UPDATE native_run_owners SET owner = 'direct' WHERE outbox_id = ?")
-        .bind(cancelled_id)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO native_pauses
-           (run_id, step_id, function_id, account_id, event_name, trigger_event,
-            created_at_ms, expires_at_ms, state, opcode, cancel)
-         VALUES (?, 'cancel:0', ?, ?, NULL, '{}', ?, ?, 'consumed', 'WaitForEvent', 1)",
-    )
-    .bind(&cancelled_source.identity.run_id)
-    .bind(&cancelled_source.identity.function_id)
-    .bind(&cancelled_source.identity.account_id)
-    .bind(cancelled_source.scheduled_at_ms)
-    .bind(cancelled_source.scheduled_at_ms + 60_000)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO functions (id, app_id, name, slug, config)
-         VALUES (?, ?, 'dispatch', 'dispatch', '{}')",
-    )
-    .bind(&cancelled_source.identity.function_id)
-    .bind(&cancelled_source.identity.app_id)
-    .execute(&db.pool)
-    .await
-    .unwrap();
+    add_consumed_cancel(&db, cancelled_id, &cancelled_source).await;
+    let remaining_cancelled_id = seed_unique(&db, &store, "remaining-cancel").await;
+    let remaining_cancelled_source = source_for(&db, remaining_cancelled_id).await;
+    add_consumed_cancel(&db, remaining_cancelled_id, &remaining_cancelled_source).await;
     let normal_id = db.seed(&store, "unrelated").await;
     let normal_source = source_for(&db, normal_id).await;
 
@@ -685,6 +756,23 @@ async fn consumed_cancel_batch_terminalizes_before_ordered_normal_schedule_claim
             .unwrap()
             .is_empty()
     );
+    let remaining_finishes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM function_finishes WHERE run_id = ?")
+            .bind(support::ulid(&remaining_cancelled_source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining_finishes, 0,
+        "the one-item lane left a cancel queued"
+    );
+    let remaining_attempts: i64 =
+        sqlx::query_scalar("SELECT attempts FROM native_outbox WHERE id = ?")
+            .bind(remaining_cancelled_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining_attempts, 0);
 
     assert_eq!(
         consumer.dispatch_next().await.unwrap(),
@@ -693,6 +781,69 @@ async fn consumed_cancel_batch_terminalizes_before_ordered_normal_schedule_claim
         }
     );
     assert!(state.exists(&normal_source.identity.run_id).await.unwrap());
+}
+
+#[tokio::test]
+async fn existing_start_hands_cancelled_claim_to_live_start_consumer() {
+    let store = Store::start().await;
+    let db = Database::open(&store).await;
+    let outbox_id = db.seed(&store, "direct-existing-start-cancel").await;
+    let source = source_for(&db, outbox_id).await;
+    let witness = store_witness(&db, &store, outbox_id, &source).await;
+
+    let connection = store.connection().await;
+    let state = RunStateStore::new_direct(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new_direct(connection.clone(), QueueKeys::default());
+    assert!(matches!(
+        state
+            .create(direct_inputs(&source, &witness))
+            .await
+            .unwrap(),
+        Created::New(_)
+    ));
+    let queue_item: QueueItem = serde_json::from_str(witness.queue_item()).unwrap();
+    let logical = format!(
+        "{}-{}",
+        hash_id(&source.identity.function_id),
+        hash_id(&source.event.id)
+    );
+    let mut item = queue_item.data;
+    item.job_id = Some(format!("{}:{logical}", source.identity.function_id));
+    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = client.server_time_ms().await.unwrap();
+    queue
+        .enqueue(item, source.scheduled_at_ms, now, None)
+        .await
+        .unwrap();
+    add_consumed_cancel(&db, outbox_id, &source).await;
+
+    let consumer = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        connection,
+    );
+    assert_eq!(
+        consumer.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::NeedsClaim { outbox_id }
+    );
+    assert!(state.exists(&source.identity.run_id).await.unwrap());
+    assert_eq!(
+        queue
+            .run_jobs(&source.identity.run_id, &source.identity.env_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let finishes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM function_finishes WHERE run_id = ?")
+            .bind(support::ulid(&source.identity.run_id).as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        finishes, 0,
+        "the existing start won the cancellation handoff"
+    );
 }
 
 #[tokio::test]
