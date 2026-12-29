@@ -81,6 +81,79 @@ local function waiter_keys(kind, i)
       KEYS[4 + 5 * step_count + 3 * function_count + i]
 end
 
+local function key_has_type(key, expected)
+  local actual = redis.call('TYPE', key)
+  if type(actual) == 'table' then actual = actual.ok end
+  return actual == 'none' or actual == expected
+end
+
+local function parse_bounded_uint(value, maximum)
+  if type(value) ~= 'string' or (value ~= '0' and not string.match(value, '^[1-9]%d*$')) then
+    return nil
+  end
+  if #value > #maximum or (#value == #maximum and value > maximum) then return nil end
+  return tonumber(value)
+end
+
+local function valid_step_bucket(bucket)
+  return type(bucket) == 'table' and type(bucket.digest) == 'string'
+      and type(bucket.usage) == 'string' and type(bucket.limit) == 'number'
+      and type(bucket.weight) == 'number' and bucket.limit >= 1
+      and bucket.limit <= 2147483647 and bucket.weight >= 1
+      and bucket.weight <= 2147483647 and bucket.limit == math.floor(bucket.limit)
+      and bucket.weight == math.floor(bucket.weight)
+end
+
+for _, bucket in ipairs(plan.buckets) do
+  if not valid_step_bucket(bucket) then return 'INVALID_PLAN' end
+end
+if function_hold ~= cjson.null and function_hold ~= nil then
+  if type(function_hold) ~= 'table' or function_hold.version ~= 1
+      or function_hold.account_id ~= plan.account_id
+      or function_hold.function_id ~= plan.function_id
+      or type(function_hold.buckets) ~= 'table' or #function_hold.buckets < 1
+      or #function_hold.buckets > 8 then
+    return 'INVALID_PLAN'
+  end
+  local seen = {}
+  for _, bucket in ipairs(function_hold.buckets) do
+    if type(bucket) ~= 'table' or type(bucket.usage) ~= 'string'
+        or type(bucket.capacity) ~= 'string' or type(bucket.limit) ~= 'number'
+        or type(bucket.weight) ~= 'number' or bucket.limit < 1
+        or bucket.limit > 2147483647 or bucket.weight < 1
+        or bucket.weight > 2147483647 or bucket.limit ~= math.floor(bucket.limit)
+        or bucket.weight ~= math.floor(bucket.weight) or seen[bucket.usage] then
+      return 'INVALID_PLAN'
+    end
+    seen[bucket.usage] = true
+  end
+end
+
+if not key_has_type(state, 'hash') or not key_has_type(terminal_receipts, 'hash')
+    or not key_has_type(step_holds, 'hash') or not key_has_type(queue_items, 'hash') then
+  return 'CORRUPT_STATE'
+end
+for i = 1, step_count do
+  if not key_has_type(KEYS[4 + i], 'zset') then return 'CORRUPT_STATE' end
+  local waiters, priority, metadata, generation = waiter_keys('STEP', i)
+  if not key_has_type(waiters, 'zset') or not key_has_type(priority, 'zset')
+      or not key_has_type(metadata, 'hash') or not key_has_type(generation, 'string') then
+    return 'CORRUPT_STATE'
+  end
+end
+for i = 1, function_count do
+  local waiters, priority, metadata, generation = waiter_keys('FUNCTION', i)
+  if not key_has_type(waiters, 'zset') or not key_has_type(priority, 'zset')
+      or not key_has_type(metadata, 'hash') or not key_has_type(generation, 'string') then
+    return 'CORRUPT_STATE'
+  end
+end
+local throttle_enabled = plan.start and throttle ~= cjson.null and throttle ~= nil
+    and throttle.period_ms > 0
+if throttle_enabled and not key_has_type(KEYS[#KEYS], 'string') then
+  return 'CORRUPT_STATE'
+end
+
 local function clear_waiters()
   for i = 1, step_count do
     local waiters, priority, metadata, generation = waiter_keys('STEP', i)
@@ -102,14 +175,12 @@ local function register_waiter(kind, i, usage)
   local waiters, priority, metadata, generation_key = waiter_keys(kind, i)
   redis.call('SET', generation_key, '0', 'NX', 'EX', 60)
   redis.call('EXPIRE', generation_key, 60)
-  local generation = tonumber(redis.call('GET', generation_key))
-  if not generation or generation < 0 or generation ~= math.floor(generation) then
-    return nil
-  end
+  local generation = redis.call('GET', generation_key)
+  if not parse_bounded_uint(generation, '9007199254740991') then return nil end
   redis.call('ZADD', waiters, now_ms + 60000, plan.job_id)
   redis.call('ZADD', priority, plan.queue_score, plan.job_id)
   redis.call('HSET', metadata, plan.job_id,
-      plan.run_id .. '|' .. tostring(plan.generation_id + 1) .. '|' .. tostring(generation))
+      plan.run_id .. '|' .. tostring(plan.generation_id + 1) .. '|' .. generation)
   redis.call('EXPIRE', waiters, 60)
   redis.call('EXPIRE', priority, 60)
   redis.call('EXPIRE', metadata, 60)
@@ -119,8 +190,6 @@ end
 local run_field = 'run:' .. plan.run_id
 local start_field = 'start:' .. plan.run_id
 local start_binding = plan.account_id .. '|' .. plan.function_id
-local throttle_enabled = plan.start and throttle ~= cjson.null and throttle ~= nil
-    and throttle.period_ms > 0
 local start_marked = false
 if throttle_enabled and function_hold ~= cjson.null and function_hold ~= nil then
   -- The durable run hold itself marks a throttled start as admitted.
@@ -161,6 +230,7 @@ end
 
 -- A retry of a start that was already admitted does not consume another
 -- throttle token. It still must obtain its current step lease below.
+local remove_expired_holder = false
 local old_holder = redis.call('HGET', step_holds, plan.holder)
 if old_holder then
   local old_ok, old = pcall(cjson.decode, old_holder)
@@ -194,7 +264,7 @@ if old_holder then
   if old.lease_until_ms > now_ms then
     return 'LEASE_CONFLICT'
   end
-  redis.call('HDEL', step_holds, plan.holder)
+  remove_expired_holder = true
 end
 
 local old_throttle = nil
@@ -208,39 +278,107 @@ end
 -- GCRA throttle. No capacity, run-hold or throttle writes happen before all
 -- admission checks pass.
 local prune_limit = 256
+local pruned_buckets = {}
+local function with_pruned_buckets(result)
+  if #pruned_buckets == 0 then return result end
+  local indexes = {}
+  for i, index in ipairs(pruned_buckets) do indexes[i] = tostring(index) end
+  return 'PRUNED:' .. table.concat(indexes, ',') .. '|' .. result
+end
+
+-- Read and validate every bounded expiry page before the first prune write.
+-- Redis scripts are atomic with respect to other clients, but command errors do
+-- not roll back earlier writes in the same script.
+local bucket_preflight = {}
 for i, bucket in ipairs(plan.buckets) do
-  if type(bucket) ~= 'table' or type(bucket.digest) ~= 'string'
-      or type(bucket.usage) ~= 'string' or type(bucket.limit) ~= 'number'
-      or type(bucket.weight) ~= 'number' or bucket.limit < 1
-      or bucket.limit > 2147483647 or bucket.weight < 1
-      or bucket.weight > 2147483647 or bucket.limit ~= math.floor(bucket.limit)
-      or bucket.weight ~= math.floor(bucket.weight) then
-    return 'INVALID_PLAN'
-  end
   local expired = redis.call('ZRANGEBYSCORE', KEYS[4 + i], '-inf', now_ms,
       'LIMIT', 0, prune_limit + 1)
   local prune_count = math.min(#expired, prune_limit)
+  local pruned_weight = 0
   for j = 1, prune_count do
-    local member = expired[j]
-    local weight = tonumber(string.match(member, '|(%d+)$'))
-    if not weight or weight < 1 or weight > 2147483647 then return 'CORRUPT_STATE' end
+    local holder, raw_weight = string.match(expired[j], '^(.-)|(%d+)$')
+    local weight = raw_weight and tonumber(raw_weight) or nil
+    if not holder or holder == '' or not weight or weight < 1
+        or weight > 2147483647 or weight ~= math.floor(weight) then
+      return 'CORRUPT_STATE'
+    end
+    pruned_weight = pruned_weight + weight
+  end
+
+  local raw_used = redis.call('HGET', state, bucket.usage)
+  local used = 0
+  if raw_used then
+    used = parse_bounded_uint(raw_used, '2147483647')
+    if not used then return 'CORRUPT_STATE' end
+  end
+  if used < pruned_weight then return 'CORRUPT_STATE' end
+
+  local signal_generation = false
+  if prune_count > 0 then
+    local _, _, _, generation_key = waiter_keys('STEP', i)
+    local raw_generation = redis.call('GET', generation_key)
+    signal_generation = raw_generation ~= false and raw_generation ~= nil
+    if signal_generation and not parse_bounded_uint(raw_generation, '9007199254740990') then
+      return 'CORRUPT_STATE'
+    end
+  end
+
+  bucket_preflight[i] = {
+    expired = expired,
+    prune_count = prune_count,
+    pruned_weight = pruned_weight,
+    used = used,
+    signal_generation = signal_generation,
+  }
+end
+
+-- Function counters and capacities also feed writes later in this script.
+-- Validate them now so a malformed state value cannot fail after pruning.
+if new_run_hold then
+  for _, bucket in ipairs(function_hold.buckets) do
+    local raw_capacity = redis.call('HGET', state, bucket.capacity)
+    local capacity = raw_capacity and tonumber(raw_capacity) or nil
+    if not capacity or capacity ~= bucket.limit then return 'CAPACITY_MISMATCH' end
+    local raw_used = redis.call('HGET', state, bucket.usage)
+    local used = 0
+    if raw_used then
+      used = parse_bounded_uint(raw_used, '2147483647')
+      if not used then return 'CORRUPT_STATE' end
+    end
+  end
+end
+
+if remove_expired_holder then redis.call('HDEL', step_holds, plan.holder) end
+for i, bucket in ipairs(plan.buckets) do
+  local checked = bucket_preflight[i]
+  for j = 1, checked.prune_count do
+    local member = checked.expired[j]
     redis.call('ZREM', KEYS[4 + i], member)
-    local used = tonumber(redis.call('HGET', state, bucket.usage)) or 0
-    if used < weight or used ~= math.floor(used) then return 'CORRUPT_STATE' end
-    used = used - weight
-    if used == 0 then redis.call('HDEL', state, bucket.usage)
-    else redis.call('HSET', state, bucket.usage, tostring(used)) end
     local expired_holder = string.match(member, '^(.-)|%d+$')
     if expired_holder then redis.call('HDEL', step_holds, expired_holder) end
   end
-  if #expired > prune_limit then return 'PRUNE_MORE' end
-  local used = tonumber(redis.call('HGET', state, bucket.usage)) or 0
-  if used < 0 or used ~= math.floor(used) then return 'CORRUPT_STATE' end
+  local used = checked.used - checked.pruned_weight
+  if checked.prune_count > 0 then
+    if used == 0 then redis.call('HDEL', state, bucket.usage)
+    else redis.call('HSET', state, bucket.usage, tostring(used)) end
+    if checked.signal_generation then
+      local generation_key = select(4, waiter_keys('STEP', i))
+      redis.call('INCR', generation_key)
+      redis.call('EXPIRE', generation_key, 60)
+      table.insert(pruned_buckets, i)
+    end
+  end
+  if #checked.expired > prune_limit then
+    clear_waiters()
+    local generation = register_waiter('STEP', i, bucket.usage)
+    if not generation then return with_pruned_buckets('CORRUPT_STATE') end
+    return with_pruned_buckets('PRUNE_MORE:STEP:' .. tostring(i) .. ':' .. tostring(generation))
+  end
   if used + bucket.weight > bucket.limit then
     clear_waiters()
     local generation = register_waiter('STEP', i, bucket.usage)
-    if not generation then return 'CORRUPT_STATE' end
-    return 'LIMITED:STEP:' .. tostring(i) .. ':' .. tostring(generation)
+    if not generation then return with_pruned_buckets('CORRUPT_STATE') end
+    return with_pruned_buckets('LIMITED:STEP:' .. tostring(i) .. ':' .. tostring(generation))
   end
 end
 
@@ -253,18 +391,22 @@ if new_run_hold then
         or bucket.limit > 2147483647 or bucket.weight < 1
         or bucket.weight > 2147483647 or bucket.limit ~= math.floor(bucket.limit)
         or bucket.weight ~= math.floor(bucket.weight) or seen[bucket.usage] then
-      return 'INVALID_PLAN'
+      return with_pruned_buckets('INVALID_PLAN')
     end
     seen[bucket.usage] = true
     local capacity = tonumber(redis.call('HGET', state, bucket.capacity))
     local used = tonumber(redis.call('HGET', state, bucket.usage)) or 0
-    if not capacity or capacity ~= bucket.limit then return 'CAPACITY_MISMATCH' end
-    if used < 0 or used ~= math.floor(used) then return 'CORRUPT_STATE' end
+    if not capacity or capacity ~= bucket.limit then
+      return with_pruned_buckets('CAPACITY_MISMATCH')
+    end
+    if used < 0 or used ~= math.floor(used) then
+      return with_pruned_buckets('CORRUPT_STATE')
+    end
     if used + bucket.weight > capacity then
       clear_waiters()
       local generation = register_waiter('FUNCTION', i, bucket.usage)
-      if not generation then return 'CORRUPT_STATE' end
-      return 'LIMITED:FUNCTION:' .. tostring(i) .. ':' .. tostring(generation)
+      if not generation then return with_pruned_buckets('CORRUPT_STATE') end
+      return with_pruned_buckets('LIMITED:FUNCTION:' .. tostring(i) .. ':' .. tostring(generation))
     end
   end
 end
@@ -276,7 +418,7 @@ if throttle_enabled then
   local limit = math.max(throttle.limit, 1)
   local emission = period / limit
   local tat = old_throttle and tonumber(old_throttle) or now_ms
-  if not tat then return 'CORRUPT_STATE' end
+  if not tat then return with_pruned_buckets('CORRUPT_STATE') end
   local increment = emission
   local candidate = tat + increment
   if now_ms > tat then candidate = now_ms + increment end
@@ -293,7 +435,7 @@ if throttle_enabled then
 end
 if throttle_retry_at then
   clear_waiters()
-  return 'THROTTLED:' .. tostring(throttle_retry_at)
+  return with_pruned_buckets('THROTTLED:' .. tostring(throttle_retry_at))
 end
 
 -- All checks passed. The following writes are one Redis transaction.
@@ -332,4 +474,4 @@ end
 if throttle_enabled and (function_hold == cjson.null or function_hold == nil) then
   redis.call('HSET', state, start_field, start_binding)
 end
-return 'ADMITTED'
+return with_pruned_buckets('ADMITTED')

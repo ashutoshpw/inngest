@@ -519,7 +519,55 @@ where
             |throttle| self.throttle_key(&plan.account_id, &throttle.key),
         );
         script.key(throttle_key).arg(encoded);
-        let result: String = script.invoke_async(&mut connection).await?;
+        let raw_result: String = script.invoke_async(&mut connection).await?;
+        let (result, pruned_buckets) = match raw_result.strip_prefix("PRUNED:") {
+            Some(pruned) => {
+                let (indexes, result) = pruned.split_once('|').ok_or(AdmissionError::Script(
+                    "pruned capacity response is malformed",
+                ))?;
+                let mut parsed = Vec::new();
+                for index in indexes.split(',') {
+                    let index = index
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|index| *index > 0 && *index <= plan.buckets.len())
+                        .ok_or(AdmissionError::Script(
+                            "pruned capacity response points outside its plan",
+                        ))?;
+                    if parsed.contains(&index) {
+                        return Err(AdmissionError::Script(
+                            "pruned capacity response repeats a bucket",
+                        ));
+                    }
+                    parsed.push(index);
+                }
+                if parsed.is_empty() {
+                    return Err(AdmissionError::Script(
+                        "pruned capacity response has no buckets",
+                    ));
+                }
+                (result.to_owned(), parsed)
+            }
+            None if raw_result.contains('|') => {
+                return Err(AdmissionError::Script(
+                    "acquire script returned a malformed response",
+                ));
+            }
+            None => (raw_result, Vec::new()),
+        };
+        for index in pruned_buckets {
+            let bucket = plan.buckets.get(index - 1).ok_or(AdmissionError::Script(
+                "pruned capacity response points outside its plan",
+            ))?;
+            if let Err(error) = self.wake_waiters_for_usage(&bucket.usage).await {
+                // Pruning and generation updates already committed in Lua.
+                // A failed scan leaves the retry fallback intact, as for an
+                // explicit release, and must not retry an admitted callback.
+                eprintln!(
+                    "direct admission: capacity waiter scan after expiry prune failed; queued retry will use its fallback: {error}"
+                );
+            }
+        }
         if result == "ADMITTED" {
             return Ok(AdmissionOutcome::Admitted);
         }
@@ -535,7 +583,10 @@ where
                 capacity_wakeup: None,
             });
         }
-        if let Some(limited) = result.strip_prefix("LIMITED:") {
+        let capacity_limit = result
+            .strip_prefix("LIMITED:")
+            .or_else(|| result.strip_prefix("PRUNE_MORE:"));
+        if let Some(limited) = capacity_limit {
             let mut fields = limited.split(':');
             let kind = fields.next();
             let index = fields
@@ -560,6 +611,11 @@ where
                     ));
                 }
             };
+            if result.starts_with("PRUNE_MORE:") && kind != "STEP" {
+                return Err(AdmissionError::Script(
+                    "prune-more response is not a step capacity wake",
+                ));
+            }
             let usage = match kind {
                 "STEP" => plan
                     .buckets
@@ -1693,6 +1749,533 @@ mod tests {
         let woken = queue.load(&retry_waiting.id).await.unwrap();
         assert_eq!(woken.generation_id, retry_waiting.generation_id);
         assert_eq!(woken.at_ms, retry_plan.queue_score);
+    }
+
+    #[tokio::test]
+    async fn expiry_prune_preflights_later_bucket_type_before_mutation() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let queue = QueueStore::new(admission.connection.clone(), admission.queue_keys.clone());
+        let now = now_ms();
+        let first = step_bucket("f:function-a:expiry-preflight-first", 2);
+        let second = step_bucket("f:function-a:expiry-preflight-second", 2);
+        let first_key = admission.step_key(&first.digest);
+        let second_key = admission.step_key(&second.digest);
+        let waiter_keys = admission.waiter_keys(&first.usage);
+        let expired_until = now - 1;
+        let expired_holder = "expired-holder-first";
+        let expired_record = StepLeaseRecord {
+            version: 1,
+            run_id: Ulid::from_parts((now - 30_000) as u64, 0).to_string(),
+            job_id: expired_holder.into(),
+            lease_id: token(expired_until),
+            lease_until_ms: expired_until,
+            buckets: vec![StoredStepBucket {
+                digest: first.digest.clone(),
+                usage: first.usage.clone(),
+                weight: 1,
+            }],
+        };
+
+        let mut connection = valkey.connection().await.unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&first_key)
+            .arg(expired_until)
+            .arg(format!("{expired_holder}|1"))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.state_key())
+            .arg(&first.usage)
+            .arg(1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.holds_key())
+            .arg(expired_holder)
+            .arg(serde_json::to_string(&expired_record).unwrap())
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&waiter_keys.generation)
+            .arg(7)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&second_key)
+            .arg("wrong-type")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        let waiter_run_id = Ulid::from_parts((now - 20_000) as u64, 0).to_string();
+        let waiter = queue
+            .enqueue(
+                priority_item("expiry-preflight-waiter", &waiter_run_id, 0),
+                now + 60_000,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        let waiter_metadata = format!("{waiter_run_id}|{}|7", waiter.generation_id);
+        let waiter_score = waiter.score(now);
+        let _: () = redis::cmd("ZADD")
+            .arg(&waiter_keys.waiters)
+            .arg(now + 60_000)
+            .arg(&waiter.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&waiter_keys.priority)
+            .arg(waiter_score)
+            .arg(&waiter.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(&waiter_keys.metadata)
+            .arg(&waiter.id)
+            .arg(&waiter_metadata)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        let run_id = Ulid::from_parts((now - 10_000) as u64, 0).to_string();
+        let plan = test_plan(
+            &run_id,
+            "expiry-preflight-candidate",
+            "candidate-holder",
+            &token(now + 30_000),
+            now + 30_000,
+            vec![first.clone(), second],
+            None,
+            None,
+            false,
+        );
+        seed_test_queue_claim(&admission, &plan).await.unwrap();
+        let queue_claim_before: String = redis::cmd("HGET")
+            .arg(admission.queue_keys.queue_item())
+            .arg(&plan.job_id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let result = admission.execute_plan(&plan).await;
+        assert!(
+            result.is_err(),
+            "malformed second bucket must fail admission"
+        );
+
+        let first_members: Vec<String> = redis::cmd("ZRANGE")
+            .arg(&first_key)
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(first_members, vec![format!("{expired_holder}|1")]);
+        let used: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&first.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(used.as_deref(), Some("1"));
+        let generation: Option<String> = redis::cmd("GET")
+            .arg(&waiter_keys.generation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(generation.as_deref(), Some("7"));
+        let expired_holder_record: Option<String> = redis::cmd("HGET")
+            .arg(admission.holds_key())
+            .arg(expired_holder)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let expected_expired_record = serde_json::to_string(&expired_record).unwrap();
+        assert_eq!(
+            expired_holder_record.as_deref(),
+            Some(expected_expired_record.as_str())
+        );
+        let candidate_holder_record: Option<String> = redis::cmd("HGET")
+            .arg(admission.holds_key())
+            .arg(&plan.holder)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(candidate_holder_record, None);
+        let candidate_lease: Option<f64> = redis::cmd("ZSCORE")
+            .arg(&first_key)
+            .arg(format!("{}|{}", plan.holder, first.weight))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(candidate_lease, None);
+        let waiter_count: usize = redis::cmd("ZCARD")
+            .arg(&waiter_keys.waiters)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(waiter_count, 1);
+        let priority_score: Option<f64> = redis::cmd("ZSCORE")
+            .arg(&waiter_keys.priority)
+            .arg(&waiter.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(priority_score, Some(waiter_score as f64));
+        let metadata: Option<String> = redis::cmd("HGET")
+            .arg(&waiter_keys.metadata)
+            .arg(&waiter.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(metadata.as_deref(), Some(waiter_metadata.as_str()));
+        assert_eq!(queue.load(&waiter.id).await.unwrap().at_ms, waiter.at_ms);
+        let queue_claim_after: String = redis::cmd("HGET")
+            .arg(admission.queue_keys.queue_item())
+            .arg(&plan.job_id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(queue_claim_after, queue_claim_before);
+        let malformed_bucket: Option<String> = redis::cmd("GET")
+            .arg(&second_key)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(malformed_bucket.as_deref(), Some("wrong-type"));
+    }
+
+    #[tokio::test]
+    async fn expiry_prune_advances_generation_and_wakes_retry_across_prune_bound() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let queue = QueueStore::new(admission.connection.clone(), admission.queue_keys.clone());
+        let now = now_ms();
+        let bucket = step_bucket("f:function-a:expiry-prune", 1);
+        let bucket_key = admission.step_key(&bucket.digest);
+        let keys = admission.waiter_keys(&bucket.usage);
+        let expired_until = now - 1;
+        let expired_record = StepLeaseRecord {
+            version: 1,
+            run_id: Ulid::from_parts((now - 30_000) as u64, 0).to_string(),
+            job_id: "expired-holder-000".into(),
+            lease_id: token(expired_until),
+            lease_until_ms: expired_until,
+            buckets: vec![StoredStepBucket {
+                digest: bucket.digest.clone(),
+                usage: bucket.usage.clone(),
+                weight: 1,
+            }],
+        };
+
+        let mut connection = valkey.connection().await.unwrap();
+        let mut seed = redis::pipe();
+        for index in 0..257 {
+            seed.cmd("ZADD")
+                .arg(&bucket_key)
+                .arg(expired_until)
+                .arg(format!("expired-holder-{index:03}|1"))
+                .ignore();
+        }
+        let _: () = seed.query_async(&mut connection).await.unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .arg(257)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        for index in [0, 256] {
+            let holder = format!("expired-holder-{index:03}");
+            let mut record = expired_record.clone();
+            record.job_id = holder.clone();
+            let _: () = redis::cmd("HSET")
+                .arg(admission.holds_key())
+                .arg(holder)
+                .arg(serde_json::to_string(&record).unwrap())
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+        }
+
+        let waiter_run_id = Ulid::from_parts((now - 20_000) as u64, 0).to_string();
+        let waiter = queue
+            .enqueue(
+                priority_item("expiry-prune-waiter", &waiter_run_id, 0),
+                now + 60_000,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.waiters)
+            .arg(now + 60_000)
+            .arg(&waiter.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.priority)
+            .arg(waiter.score(now))
+            .arg(&waiter.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(&keys.metadata)
+            .arg(&waiter.id)
+            .arg(format!("{waiter_run_id}|{}|0", waiter.generation_id))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&keys.generation)
+            .arg(0)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        let current_run_id = Ulid::from_parts((now - 10_000) as u64, 0).to_string();
+        let initial = queue
+            .enqueue(
+                priority_item("expiry-prune-current", &current_run_id, 0),
+                now,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        let lease_id = queue
+            .lease(&initial, Duration::from_secs(30), now)
+            .await
+            .unwrap();
+        let claimed = queue.load(&initial.id).await.unwrap();
+        let mut first_plan = test_plan(
+            &current_run_id,
+            &claimed.id,
+            "item:expiry-prune-current",
+            &lease_id,
+            lease_timestamp(&lease_id).unwrap(),
+            vec![bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        first_plan.generation_id = claimed.generation_id;
+        first_plan.queue_score = claimed.score(now);
+
+        seed_test_queue_claim(&admission, &first_plan)
+            .await
+            .unwrap();
+        let first_wakeup = match admission.execute_plan(&first_plan).await.unwrap() {
+            AdmissionOutcome::Limited {
+                retry_at_ms: None,
+                capacity_wakeup: Some(wakeup),
+            } => wakeup,
+            other => panic!("the first bounded prune should register a retry, got {other:?}"),
+        };
+        let _: () = redis::cmd("HSET")
+            .arg(admission.queue_keys.queue_item())
+            .arg(&claimed.id)
+            .arg(serde_json::to_string(&claimed).unwrap())
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(first_wakeup.usage, bucket.usage);
+        assert_eq!(first_wakeup.generation, 1);
+        // Before pruning advanced the generation, this waiter stayed at its
+        // fallback deadline because no capacity wake could pass the fence.
+        let generation: Option<String> = redis::cmd("GET")
+            .arg(&keys.generation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(generation.as_deref(), Some("1"));
+        let current_metadata: Option<String> = redis::cmd("HGET")
+            .arg(&keys.metadata)
+            .arg(&first_plan.job_id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let current_metadata = current_metadata.unwrap();
+        assert_eq!(
+            current_metadata,
+            format!(
+                "{}|{}|{}",
+                first_plan.run_id,
+                first_plan.generation_id + 1,
+                first_wakeup.generation
+            )
+        );
+        assert_eq!(current_metadata.split('|').count(), 3);
+        let remaining_expired: usize = redis::cmd("ZCARD")
+            .arg(&bucket_key)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(remaining_expired, 1);
+        let used: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(used.as_deref(), Some("1"));
+        let expired_holder: Option<String> = redis::cmd("HGET")
+            .arg(admission.holds_key())
+            .arg("expired-holder-000")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(expired_holder, None);
+        let woken_waiter = queue.load(&waiter.id).await.unwrap();
+        let mut expected_waiter = waiter.clone();
+        expected_waiter.at_ms = now;
+        assert_eq!(woken_waiter.at_ms, expected_waiter.score(now));
+
+        // The second bounded pass removes the last expired member while this
+        // retry is still leased. Its scan must leave the exact retry metadata
+        // for the existing post-settle hook to consume after requeue.
+        let trigger_run_id = Ulid::from_parts((now - 5_000) as u64, 0).to_string();
+        let trigger_until = now + 30_000;
+        let trigger = test_plan(
+            &trigger_run_id,
+            "expiry-prune-trigger",
+            "item:expiry-prune-trigger",
+            &token(trigger_until),
+            trigger_until,
+            vec![bucket.clone()],
+            None,
+            Some(ThrottleInput {
+                key: "expiry-prune-trigger".into(),
+                limit: 1,
+                burst: 0,
+                period_ms: 1_000,
+            }),
+            true,
+        );
+        let throttle_key = admission.throttle_key(&trigger.account_id, "expiry-prune-trigger");
+        let _: () = redis::cmd("SET")
+            .arg(&throttle_key)
+            .arg(now + 10_000)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert!(matches!(
+            execute_test_plan(&admission, &trigger).await.unwrap(),
+            AdmissionOutcome::Limited {
+                retry_at_ms: Some(_),
+                capacity_wakeup: None,
+            }
+        ));
+        let throttle_tat: Option<String> = redis::cmd("GET")
+            .arg(&throttle_key)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let expected_tat = (now + 10_000).to_string();
+        assert_eq!(throttle_tat.as_deref(), Some(expected_tat.as_str()));
+        let trigger_marker: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(format!("start:{}", trigger.run_id))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(trigger_marker, None);
+        let trigger_hold: Option<String> = redis::cmd("HGET")
+            .arg(admission.holds_key())
+            .arg(&trigger.holder)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(trigger_hold, None);
+        let generation: Option<String> = redis::cmd("GET")
+            .arg(&keys.generation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(generation.as_deref(), Some("2"));
+        let remaining_expired: usize = redis::cmd("ZCARD")
+            .arg(&bucket_key)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(remaining_expired, 0);
+        let used: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(used, None);
+        let last_expired_holder: Option<String> = redis::cmd("HGET")
+            .arg(admission.holds_key())
+            .arg("expired-holder-256")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(last_expired_holder, None);
+
+        let retry = queue
+            .requeue(
+                queue.load(&first_plan.job_id).await.unwrap(),
+                now + 60_000,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            admission
+                .wake_settled_retry(&retry, &first_wakeup)
+                .await
+                .unwrap()
+        );
+        let woken_retry = queue.load(&retry.id).await.unwrap();
+        assert_eq!(woken_retry.generation_id, retry.generation_id);
+        let mut expected_retry = retry.clone();
+        expected_retry.at_ms = now;
+        assert_eq!(woken_retry.at_ms, expected_retry.score(now));
+
+        let next_run_id = Ulid::from_parts((now - 4_000) as u64, 0).to_string();
+        let next = test_plan(
+            &next_run_id,
+            "expiry-prune-next",
+            "item:expiry-prune-next",
+            &token(trigger_until),
+            trigger_until,
+            vec![bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &next).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+        let used: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(used.as_deref(), Some("1"));
+        let active_members: Vec<String> = redis::cmd("ZRANGE")
+            .arg(&bucket_key)
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(active_members, vec![format!("{}|1", next.holder)]);
     }
 
     // These are queue-order checks only. The service_dispatch priority test
