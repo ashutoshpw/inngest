@@ -5,7 +5,12 @@ use inngest_service::{
     Config, ServiceSession, ShutdownContext, ValkeyConfig,
     executor::invoke_direct::{InvokeCompletionBridge, SqliteInvokeCompletionBridge},
 };
-use native_step_state::schedule::{ScheduleSource, ScheduleSourceV1};
+use native_step_state::schedule::ScheduleSource;
+use native_step_state::{
+    pause_store::{Pause, PauseKeys, PauseStore},
+    queue_store::QueueKeys,
+    schedule::ScheduleSourceV1,
+};
 use sdk_transport::sdk_http::AddressPolicy;
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -64,7 +69,7 @@ async fn service_dispatches_accepted_event_and_stops_on_shutdown() {
     let addr = listener.local_addr().unwrap();
     let context = ShutdownContext::new();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let mut session = ServiceSession::new(context.clone());
+    let mut session = ServiceSession::new_auto(context.clone());
     assert!(
         session
             .initialize(&config, std::future::pending())
@@ -194,7 +199,7 @@ async fn stepless_run_completes_through_worker() {
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut session = ServiceSession::new(ShutdownContext::new());
+    let mut session = ServiceSession::new_auto(ShutdownContext::new());
     assert!(
         session
             .initialize(&config, std::future::pending())
@@ -283,6 +288,7 @@ struct Harness {
     addr: std::net::SocketAddr,
     pool: sqlx::SqlitePool,
     run_id: String,
+    direct_store_id: String,
     stop: tokio::sync::oneshot::Sender<()>,
     service: tokio::task::JoinHandle<Result<(), String>>,
     _store: Store,
@@ -484,13 +490,17 @@ impl Harness {
         let mut session = if direct {
             ServiceSession::new_direct(context)
         } else {
-            ServiceSession::new(context)
+            ServiceSession::new_auto(context)
         };
         assert!(
             session
                 .initialize(&config, std::future::pending())
                 .await
                 .unwrap()
+        );
+        assert!(
+            session.is_direct_worker(),
+            "a fresh Auto-mode service_dispatch store should select direct"
         );
         session.start_dispatcher();
         // Also fires due debounces.
@@ -499,7 +509,11 @@ impl Harness {
         if let Some(seconds) = retry_interval_seconds {
             session.set_retry_interval_seconds(seconds);
         }
-        session.set_queue_workers(workers);
+        // The native scheduler needs one lane per claim category. Several
+        // run-concurrency fixtures use smaller numbers as a coarse worker
+        // limit, so run those at the minimum valid scanner width and assert
+        // concurrency through the function limits themselves.
+        session.set_queue_workers(workers.max(5));
         session
             .start_worker(&config, AddressPolicy::AllowLoopback)
             .unwrap();
@@ -547,6 +561,11 @@ impl Harness {
             .connect(&format!("sqlite://{}", sqlite.display()))
             .await
             .unwrap();
+        let direct_store_id: String =
+            sqlx::query_scalar("SELECT store_id FROM native_direct_store WHERE singleton = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let run_id = if trigger_data.is_null() {
             String::new()
         } else {
@@ -563,6 +582,7 @@ impl Harness {
             addr,
             pool,
             run_id,
+            direct_store_id,
             stop,
             service,
             _store: store,
@@ -576,15 +596,35 @@ impl Harness {
     }
 
     async fn wait_run_status(&self, run_id: &str, want: &str) -> serde_json::Value {
+        self.wait_run_status_with_context(run_id, want, None).await
+    }
+
+    async fn wait_run_status_with_context(
+        &self,
+        run_id: &str,
+        want: &str,
+        context: Option<&str>,
+    ) -> serde_json::Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let (status, body) = http_get(self.addr, &format!("/native/v1/runs/{run_id}")).await;
             if status.contains("200") && body["status"] == want {
                 return body;
             }
+            let queue_items = if tokio::time::Instant::now() >= deadline {
+                self.run_item_details(run_id).await
+            } else {
+                Vec::new()
+            };
+            let item_timing = if tokio::time::Instant::now() >= deadline {
+                self.run_item_timing_details(run_id).await
+            } else {
+                Vec::new()
+            };
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "run never reached {want}: {status} {body}"
+                "run never reached {want}: {status} {body}; direct queue items: {queue_items:?}; item timing: {item_timing:?}; context: {}",
+                context.unwrap_or("none")
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1464,7 +1504,7 @@ async fn unsupported_opcode_fails_the_run_without_redelivery() {
                 (
                     axum::http::StatusCode::PARTIAL_CONTENT,
                     SDK_HEADERS,
-                    r#"[{"op":"Gateway","id":"gateway","name":"gateway"}]"#,
+                    r#"[{"op":"SyncRunComplete","id":"sync","name":"sync"}]"#,
                 )
             }
         }),
@@ -1474,6 +1514,40 @@ async fn unsupported_opcode_fails_the_run_without_redelivery() {
     assert_eq!(harness.finish_status().await, "Failed");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_opcode_is_retried_until_the_attempt_limit() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let stub = Router::new().route(
+        "/serve",
+        post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::PARTIAL_CONTENT,
+                    SDK_HEADERS,
+                    r#"[{"op":"UnknownOpcode","id":"unknown","name":"unknown"}]"#,
+                )
+            }
+        }),
+    );
+    // Unknown JSON generator operations are InvalidGenerator request errors,
+    // which remain retryable. The large divisor shortens this retry-limit test;
+    // production's default divisor remains 1.
+    let harness = Harness::start_with(stub, None, 1000).await;
+    harness.wait_status("failed").await;
+    assert!(
+        calls.load(Ordering::SeqCst) > 1,
+        "unknown opcode was not retried"
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) <= 21,
+        "retry limit was exceeded"
+    );
     harness.shutdown().await;
 }
 
@@ -1660,7 +1734,7 @@ async fn sleep_opcode_delays_the_next_sdk_call_until_the_wake_time() {
         calls[1].0 - calls[0].0
     );
     let sleep_id = "1bf3a0f1c5e2e7d4a9c85d1b6a3e9d2f7c4b8a0e";
-    assert_eq!(calls[1].1["steps"][sleep_id], json!({"data":null}));
+    assert_eq!(calls[1].1["steps"][sleep_id], serde_json::Value::Null);
     assert_eq!(calls[1].1["ctx"]["stack"]["stack"], json!([sleep_id]));
     harness.shutdown().await;
 }
@@ -1944,15 +2018,32 @@ fn wait_stub(
 }
 
 impl Harness {
-    /// Waits until the run's pause row exists (the opcode was handled).
+    async fn pause_store(&self) -> PauseStore<redis::aio::MultiplexedConnection> {
+        PauseStore::new_direct(
+            self._store.connection().await,
+            PauseKeys::new(format!("rust-direct:{}:state", self.direct_store_id)),
+        )
+    }
+
+    async fn pauses_for_run(&self, run_id: &str) -> Vec<Pause> {
+        let store = self.pause_store().await;
+        let mut pauses = Vec::new();
+        for id in store.ids_for_run(run_id).await.unwrap() {
+            if let Some(pause) = store.by_id(&id).await.unwrap() {
+                pauses.push(pause);
+            }
+        }
+        pauses
+    }
+
+    async fn has_pause(&self) -> bool {
+        !self.pauses_for_run(&self.run_id).await.is_empty()
+    }
+
+    /// Waits until the run's Valkey pause exists (the opcode was handled).
     async fn wait_pause(&self) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM native_pauses")
-            .fetch_one(&self.pool)
-            .await
-            .unwrap()
-            == 0
-        {
+        while !self.has_pause().await {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "pause never created"
@@ -1961,11 +2052,8 @@ impl Harness {
         }
     }
 
-    async fn pause_state(&self) -> String {
-        sqlx::query_scalar("SELECT state FROM native_pauses")
-            .fetch_one(&self.pool)
-            .await
-            .unwrap()
+    async fn pause(&self) -> Option<Pause> {
+        self.pauses_for_run(&self.run_id).await.into_iter().next()
     }
 
     async fn send(&self, name: &str, data: serde_json::Value) {
@@ -1994,7 +2082,7 @@ async fn matching_event_resumes_the_run_with_the_event_as_step_output() {
         .await;
     harness.wait_status("completed").await;
     assert_eq!(harness.finish_output().await, json!({"done":true}));
-    assert_eq!(harness.pause_state().await, "consumed");
+    assert!(!harness.has_pause().await, "resumed pause must be removed");
     {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
@@ -2022,11 +2110,8 @@ async fn the_stored_wait_expression_holds_the_trigger_values() {
     let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
     let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("10s"))).await;
     harness.wait_pause().await;
-    let stored: String = sqlx::query_scalar("SELECT expression FROM native_pauses")
-        .fetch_one(&harness.pool)
-        .await
-        .unwrap();
-    assert_eq!(stored, "async.data.ok == true");
+    let stored = harness.pause().await.unwrap();
+    assert_eq!(stored.expression.as_deref(), Some("async.data.ok == true"));
     harness.shutdown().await;
 }
 
@@ -2045,11 +2130,7 @@ async fn an_invalid_wait_expression_fails_the_run() {
             && output.contains("Wait for event If expression failed to compile"),
         "{output}"
     );
-    let pauses: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_pauses")
-        .fetch_one(&harness.pool)
-        .await
-        .unwrap();
-    assert_eq!(pauses, 0);
+    assert_eq!(harness.run_pauses(&harness.run_id).await, 0);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(calls.lock().unwrap().len(), 1);
     harness.shutdown().await;
@@ -2061,11 +2142,14 @@ async fn timeout_resumes_the_run_with_null_step_output() {
     let calls: Arc<std::sync::Mutex<Vec<(u128, serde_json::Value)>>> = Default::default();
     let harness = Harness::start(wait_stub(calls.clone(), wait_opcode("2s"))).await;
     harness.wait_status("completed").await;
-    assert_eq!(harness.pause_state().await, "timed_out");
+    assert!(
+        !harness.has_pause().await,
+        "timed-out pause must be removed"
+    );
     {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1].1["steps"]["wait"], json!({"data":null}));
+        assert_eq!(calls[1].1["steps"]["wait"], serde_json::Value::Null);
         assert!(
             calls[1].0 - calls[0].0 >= 2_000,
             "second call after {}ms, before the 2s timeout",
@@ -2087,14 +2171,20 @@ async fn non_matching_events_do_not_resume_the_run() {
     harness.send("svc/continue", json!({})).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(calls.lock().unwrap().len(), 1, "run resumed early");
-    assert_eq!(harness.pause_state().await, "pending");
+    assert!(
+        harness.has_pause().await,
+        "pending pause should remain present"
+    );
     // It then resumes at the timeout with null.
     harness.wait_status("completed").await;
     assert_eq!(
         calls.lock().unwrap()[1].1["steps"]["wait"],
-        json!({"data":null})
+        serde_json::Value::Null
     );
-    assert_eq!(harness.pause_state().await, "timed_out");
+    assert!(
+        !harness.has_pause().await,
+        "timed-out pause must be removed"
+    );
     harness.shutdown().await;
 }
 
@@ -2110,7 +2200,10 @@ async fn event_after_the_timeout_does_not_resume_again() {
         2,
         "late event resumed the run again"
     );
-    assert_eq!(harness.pause_state().await, "timed_out");
+    assert!(
+        !harness.has_pause().await,
+        "timed-out pause must be removed"
+    );
     assert_eq!(harness.finish_output().await, json!({"done":true}));
     harness.shutdown().await;
 }
@@ -2416,7 +2509,7 @@ async fn parallel_sleep_finishing_last_triggers_the_discovery() {
         let calls = calls.lock().unwrap();
         assert_eq!(step_ids(&calls), ["step", "a", "step"]);
         assert_eq!(calls[2].1["steps"]["a"], json!({"data":"a-out"}));
-        assert_eq!(calls[2].1["steps"]["nap"], json!({"data":null}));
+        assert_eq!(calls[2].1["steps"]["nap"], serde_json::Value::Null);
         assert_eq!(calls[2].1["ctx"]["stack"]["stack"], json!(["a", "nap"]));
     }
     harness.shutdown().await;
@@ -2438,7 +2531,7 @@ async fn parallel_sleep_waking_first_does_not_trigger_discovery() {
     {
         let calls = calls.lock().unwrap();
         assert_eq!(step_ids(&calls), ["step", "a", "a", "step"]);
-        assert_eq!(calls[2].1["steps"]["nap"], json!({"data":null}));
+        assert_eq!(calls[2].1["steps"]["nap"], serde_json::Value::Null);
         assert_eq!(calls[3].1["ctx"]["stack"]["stack"], json!(["nap", "a"]));
     }
     harness.shutdown().await;
@@ -2466,7 +2559,7 @@ async fn parallel_wait_matched_while_a_step_is_outstanding_discovers_once() {
     harness.wait_pause().await;
     harness.send("svc/continue", json!({"n": 5})).await;
     assert_completed_once(&harness, &calls, 4).await;
-    assert_eq!(harness.pause_state().await, "consumed");
+    assert!(!harness.has_pause().await, "resumed pause must be removed");
     {
         let calls = calls.lock().unwrap();
         assert_eq!(step_ids(&calls), ["step", "a", "a", "step"]);
@@ -2505,10 +2598,13 @@ async fn parallel_wait_timeout_resumes_with_null() {
     });
     let harness = Harness::start(stub).await;
     assert_completed_once(&harness, &calls, 3).await;
-    assert_eq!(harness.pause_state().await, "timed_out");
+    assert!(
+        !harness.has_pause().await,
+        "timed-out pause must be removed"
+    );
     assert_eq!(
         calls.lock().unwrap()[2].1["steps"]["wait"],
-        json!({"data":null})
+        serde_json::Value::Null
     );
     harness.shutdown().await;
 }
@@ -2518,6 +2614,7 @@ async fn parallel_wait_timeout_resumes_with_null() {
 struct Overlap {
     in_flight: AtomicUsize,
     peak: AtomicUsize,
+    second_arrived: tokio::sync::Notify,
 }
 
 /// Each call waits (up to `hold`) for a second call to be in flight at the
@@ -2548,11 +2645,13 @@ where
                     };
                     let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                     overlap.peak.fetch_max(now, Ordering::SeqCst);
-                    let end = tokio::time::Instant::now() + hold;
-                    while overlap.peak.load(Ordering::SeqCst) < 2
-                        && tokio::time::Instant::now() < end
-                    {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    if now == 1 {
+                        // Keep the first request open for a bounded interval
+                        // so the test observes a real second admission instead
+                        // of inferring concurrency from elapsed wall time.
+                        let _ = tokio::time::timeout(hold, overlap.second_arrived.notified()).await;
+                    } else {
+                        overlap.second_arrived.notify_one();
                     }
                     overlap.in_flight.fetch_sub(1, Ordering::SeqCst);
                     let (status, _, text) = reply(&step_id, discoveries);
@@ -2583,7 +2682,6 @@ async fn sdk_calls_of_different_runs_run_concurrently() {
     );
     let harness = Harness::start_full(stub, None, 1, 4).await;
     harness.send("svc/event", json!({"second": true})).await;
-    let started = tokio::time::Instant::now();
     let runs: Vec<String> = sqlx::query_scalar("SELECT payload FROM native_outbox ORDER BY rowid")
         .fetch_all(&harness.pool)
         .await
@@ -2605,7 +2703,6 @@ async fn sdk_calls_of_different_runs_run_concurrently() {
         2,
         "the two runs' SDK calls never overlapped"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(calls.lock().unwrap().len(), 2);
     harness.shutdown().await;
 }
@@ -3033,7 +3130,7 @@ async fn invoke_resumes_the_step_with_the_invoked_run_result() {
     assert_eq!(body["output"], json!({"done":true}), "{body}");
     let child_run = harness.child_run().await;
     harness.wait_run_status(&child_run, "completed").await;
-    assert_eq!(harness.pause_state().await, "consumed");
+    assert!(!harness.has_pause().await, "resumed pause must be removed");
     let parent = path_calls(&calls, "/serve");
     assert_eq!(parent.len(), 2);
     assert_eq!(parent[1].1["steps"]["inv"], json!({"data":{"child":4}}));
@@ -3188,7 +3285,7 @@ async fn failed_invoked_run_resumes_the_step_with_its_error() {
     });
     let child_status = harness.wait_run_status(&child_run, "failed").await;
     assert_eq!(child_status["error"], expected, "{child_status}");
-    assert_eq!(harness.pause_state().await, "consumed");
+    assert!(!harness.has_pause().await, "resumed pause must be removed");
     // Go finalizeEvents/functionFinishedData.setResponse: `error` is the
     // StandardError and `result` the parsed response body.
     for name in ["inngest/function.finished", "inngest/function.failed"] {
@@ -3235,7 +3332,10 @@ async fn invoke_timeout_fails_the_step_with_a_timeout_error() {
     );
     let harness = Harness::start_invoke(stub, 0).await;
     harness.wait_status("completed").await;
-    assert_eq!(harness.pause_state().await, "timed_out");
+    assert!(
+        !harness.has_pause().await,
+        "timed-out pause must be removed"
+    );
     let parent = path_calls(&calls, "/serve");
     assert_eq!(parent.len(), 2);
     assert!(
@@ -3331,7 +3431,10 @@ async fn parallel_invoke_timeout_resumes_with_the_timeout_error() {
     let stub = invoke_stub(calls.clone(), parent, child);
     let harness = Harness::start_invoke(stub, 0).await;
     harness.wait_status("completed").await;
-    assert_eq!(harness.pause_state().await, "timed_out");
+    assert!(
+        !harness.has_pause().await,
+        "timed-out pause must be removed"
+    );
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let parent = path_calls(&calls, "/serve");
     assert_eq!(parent.len(), 3);
@@ -3371,23 +3474,83 @@ impl Harness {
     }
 
     async fn run_pauses(&self, run_id: &str) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM native_pauses WHERE run_id = ?")
-            .bind(run_id)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap()
+        i64::try_from(self.pauses_for_run(run_id).await.len()).unwrap()
+    }
+
+    /// Direct cancelOn subscriptions are currently authoritative in SQLite;
+    /// ordinary wait/sleep pauses are read from the direct Valkey PauseStore.
+    async fn direct_cancel_pauses(&self, run_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM native_pauses WHERE run_id = ? AND cancel = 1 AND state = 'pending'",
+        )
+        .bind(run_id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
     }
 
     /// Scores of the run's queue items.
     async fn run_items(&self, run_id: &str) -> Vec<(String, f64)> {
+        let keys = QueueKeys {
+            prefix: format!("rust-direct:{}:queue", self.direct_store_id),
+        };
         redis::cmd("ZRANGE")
-            .arg(format!("{{queue}}:idx:run:{run_id}"))
+            .arg(keys.run_index(run_id))
             .arg(0)
             .arg(-1)
             .arg("WITHSCORES")
             .query_async(&mut self.valkey().await)
             .await
             .unwrap()
+    }
+
+    /// Includes the stored item bytes when a run times out in `wait_run_status`.
+    async fn run_item_details(&self, run_id: &str) -> Vec<(String, f64, Option<String>)> {
+        let keys = QueueKeys {
+            prefix: format!("rust-direct:{}:queue", self.direct_store_id),
+        };
+        let scored = self.run_items(run_id).await;
+        let mut connection = self.valkey().await;
+        let mut details = Vec::with_capacity(scored.len());
+        for (item_id, score) in scored {
+            let bytes: Option<String> = redis::cmd("HGET")
+                .arg(keys.queue_item())
+                .arg(&item_id)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            details.push((item_id, score, bytes));
+        }
+        details
+    }
+
+    async fn run_item_timing_details(&self, run_id: &str) -> Vec<serde_json::Value> {
+        self.run_item_details(run_id)
+            .await
+            .into_iter()
+            .map(|(item_id, score_ms, bytes)| {
+                let Some(bytes) = bytes else {
+                    return json!({"item_id": item_id, "score_ms": score_ms, "missing": true});
+                };
+                let Ok(item) = serde_json::from_str::<serde_json::Value>(&bytes) else {
+                    return json!({
+                        "item_id": item_id,
+                        "score_ms": score_ms,
+                        "raw_item": bytes,
+                    });
+                };
+                json!({
+                    "item_id": item_id,
+                    "score_ms": score_ms,
+                    "kind": item.pointer("/data/kind"),
+                    "at_ms": item.get("at"),
+                    "enqueued_at_ms": item.get("eat"),
+                    "run_id": item.pointer("/data/identifier/runID"),
+                    "generation_id": item.get("genID"),
+                    "lease_id": item.get("leaseID"),
+                })
+            })
+            .collect()
     }
 
     /// Waits until the run's next item is held at least 5s in the future
@@ -3467,7 +3630,11 @@ async fn matching_event_cancels_a_sleeping_run() {
     let harness = Harness::start_cancel(wait_stub(calls.clone(), SLEEP_30S.into())).await;
     let run = harness.run_id.clone();
     harness.wait_held(&run).await;
-    assert_eq!(harness.run_pauses(&run).await, 1, "one cancel pause");
+    assert_eq!(
+        harness.direct_cancel_pauses(&run).await,
+        1,
+        "one cancel pause"
+    );
     // A cancellation for another ID leaves the run alone.
     harness.send("svc/cancel", json!({"id":"u2"})).await;
     harness.send("svc/cancel", json!({"id":"u1"})).await;
@@ -3482,7 +3649,7 @@ async fn matching_event_cancels_a_sleeping_run() {
     );
     harness.assert_cancelled_once(&run).await;
     // Its held item and pauses are gone; the SDK is never called again.
-    assert_eq!(harness.run_pauses(&run).await, 0);
+    assert_eq!(harness.direct_cancel_pauses(&run).await, 0);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(harness.run_items(&run).await, vec![]);
     assert_eq!(calls.lock().unwrap().len(), 1);
@@ -3554,7 +3721,7 @@ async fn non_matching_cancellation_lets_the_run_finish_and_its_pause_is_removed(
     assert_eq!(body["output"], json!({"done":true}), "{body}");
     assert_eq!(calls.lock().unwrap().len(), 2);
     // The finished run's cancel pause is gone; a later match is a no-op.
-    assert_eq!(harness.run_pauses(&run).await, 0);
+    assert_eq!(harness.direct_cancel_pauses(&run).await, 0);
     harness.send("svc/cancel", json!({"id":"u1"})).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
@@ -3622,7 +3789,7 @@ async fn cancelled_invoked_run_resumes_the_invoking_step() {
         parent[1].0 - parent[0].0 < 20_000,
         "resumed by the invoke timeout, not the cancellation"
     );
-    assert_eq!(harness.run_pauses(&child_run).await, 0);
+    assert_eq!(harness.direct_cancel_pauses(&child_run).await, 0);
     harness.shutdown().await;
 }
 
@@ -3634,6 +3801,7 @@ struct Flight {
     peak_total: AtomicUsize,
     per_user: std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
     begun: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
+    started: tokio::sync::Notify,
 }
 
 /// Holds every call for `hold`, then finishes the function. Records overlap.
@@ -3653,6 +3821,7 @@ fn flight_stub(flight: Arc<Flight>, hold: Duration) -> Router {
                     .lock()
                     .unwrap()
                     .push((user.clone(), std::time::Instant::now()));
+                flight.started.notify_one();
                 let total = flight.total.fetch_add(1, Ordering::SeqCst) + 1;
                 flight.peak_total.fetch_max(total, Ordering::SeqCst);
                 {
@@ -3668,6 +3837,24 @@ fn flight_stub(flight: Arc<Flight>, hold: Duration) -> Router {
             }
         }),
     )
+}
+
+async fn wait_for_flight_user(flight: &Flight, user: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if flight
+            .begun
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(begun, _)| begun == user)
+        {
+            return;
+        }
+        tokio::time::timeout_at(deadline, flight.started.notified())
+            .await
+            .unwrap_or_else(|_| panic!("SDK call for {user:?} did not start"));
+    }
 }
 
 /// Run IDs of every scheduled run, oldest first.
@@ -3738,6 +3925,7 @@ async fn priority_factor_runs_later_events_of_higher_priority_first() {
         |_| vec![],
     )
     .await;
+    wait_for_flight_user(&flight, "first").await;
     // `first` takes the only slot; the rest queue behind it in this order. A
     // negative factor delays the run (here by one second), as in Go.
     for (user, tier) in [("low", "low"), ("normal", "normal"), ("high", "high")] {
@@ -4058,7 +4246,7 @@ async fn throttle_burst_admits_extra_starts_at_once() {
 /// Cron triggers. Go: handleCron publishes `inngest/scheduled.timer` for the
 /// tick and schedules one run of the function; the SDK receives that event.
 #[tokio::test]
-async fn due_cron_tick_runs_the_function_once_with_the_timer_event() {
+async fn legacy_due_cron_tick_runs_once_and_keeps_go_storage_rows() {
     let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
     let seen = bodies.clone();
     let stub = Router::new().route(
@@ -4098,12 +4286,16 @@ async fn due_cron_tick_runs_the_function_once_with_the_timer_event() {
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut session = ServiceSession::new(ShutdownContext::new());
+    let mut session = ServiceSession::new_legacy(ShutdownContext::new());
     assert!(
         session
             .initialize(&config, std::future::pending())
             .await
             .unwrap()
+    );
+    assert!(
+        !session.is_direct_worker(),
+        "legacy storage assertions must opt into the legacy dispatcher"
     );
     session.start_dispatcher();
     session.start_cron_scheduler();
@@ -4383,13 +4575,11 @@ impl Harness {
     /// Waits until a signal pause exists (cancel pauses exist from schedule).
     async fn wait_signal_pause(&self) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM native_pauses WHERE signal_id IS NOT NULL",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap()
-            == 0
+        while !self
+            .pauses_for_run(&self.run_id)
+            .await
+            .iter()
+            .any(|pause| pause.signal_id.is_some())
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -4399,13 +4589,12 @@ impl Harness {
         }
     }
 
-    /// The run's pause state (None when it has no pause).
-    async fn signal_pause_state(&self, run_id: &str) -> Option<String> {
-        sqlx::query_scalar("SELECT state FROM native_pauses WHERE run_id = ?")
-            .bind(run_id)
-            .fetch_optional(&self.pool)
+    /// The run's direct Valkey signal pause, if it is still pending.
+    async fn signal_pause_state(&self, run_id: &str) -> Option<Pause> {
+        self.pauses_for_run(run_id)
             .await
-            .unwrap()
+            .into_iter()
+            .find(|pause| pause.signal_id.is_some())
     }
 }
 
@@ -4439,14 +4628,17 @@ async fn signal_resumes_the_run_with_the_signal_and_its_data() {
     )
     .await;
     assert_eq!(status, 400);
-    assert_eq!(harness.pause_state().await, "pending");
+    assert!(
+        harness.has_pause().await,
+        "pending pause should remain present"
+    );
 
     let (status, body) = harness.signal("approve", json!({"ok": true, "n": 5})).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["data"]["run_id"], json!(harness.run_id), "{body}");
     harness.wait_status("completed").await;
     assert_eq!(harness.finish_output().await, json!({"done":true}));
-    assert_eq!(harness.pause_state().await, "consumed");
+    assert!(!harness.has_pause().await, "resumed pause must be removed");
     {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
@@ -4481,11 +4673,14 @@ async fn signal_timeout_resumes_the_run_with_null() {
     )
     .await;
     harness.wait_status("completed").await;
-    assert_eq!(harness.pause_state().await, "timed_out");
+    assert!(
+        !harness.has_pause().await,
+        "timed-out pause must be removed"
+    );
     {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1].1["steps"]["wait"], json!({"data":null}));
+        assert_eq!(calls[1].1["steps"]["wait"], serde_json::Value::Null);
         assert!(
             calls[1].0 - calls[0].0 >= 2_000,
             "second call after {}ms, before the 2s timeout",
@@ -4563,7 +4758,10 @@ async fn second_wait_for_a_pending_signal_fails_its_run() {
     assert_eq!(calls.lock().unwrap().len(), 2);
     // The first run still waits for the signal and takes it.
     assert_eq!(harness.signal_pause_state(&runs[1]).await, None);
-    assert_eq!(harness.pause_state().await, "pending");
+    assert!(
+        harness.has_pause().await,
+        "pending pause should remain present"
+    );
     let (status, body) = harness.signal("approve", json!({})).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["data"]["run_id"], json!(runs[0]));
@@ -4617,7 +4815,7 @@ async fn replacing_wait_takes_over_the_signal() {
             .iter()
             .filter_map(|c| c.1["steps"].get("wait"))
             .collect();
-        assert!(waits.contains(&&json!({"data": null})), "{waits:?}");
+        assert!(waits.contains(&&serde_json::Value::Null), "{waits:?}");
         assert!(
             waits.contains(&&json!({"data": {"signal": "approve", "data": {"to": "newer"}}})),
             "{waits:?}"
