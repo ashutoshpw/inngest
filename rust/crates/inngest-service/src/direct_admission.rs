@@ -139,7 +139,7 @@ where
         item: &Item,
         function_hold: Option<FunctionHold>,
     ) -> Result<AdmissionOutcome, AdmissionError> {
-        self.verify_claim(info, item).await?;
+        let claimed = self.verify_claim(info, item).await?;
         if self.has_terminal_receipt(&item.identifier.run_id).await? {
             return Ok(AdmissionOutcome::Terminal);
         }
@@ -224,6 +224,7 @@ where
             kind: item.kind.clone(),
             job_id: info.job_id.clone(),
             generation_id: info.generation_id,
+            queue_score: claimed.score(now_ms()),
             holder,
             lease_id: current.clone(),
             lease_until_ms,
@@ -486,6 +487,9 @@ where
             script.key(&keys.waiters);
         }
         for keys in &step_waiters {
+            script.key(&keys.priority);
+        }
+        for keys in &step_waiters {
             script.key(&keys.metadata);
         }
         for keys in &step_waiters {
@@ -500,6 +504,9 @@ where
             .collect::<Vec<_>>();
         for keys in &function_waiters {
             script.key(&keys.waiters);
+        }
+        for keys in &function_waiters {
+            script.key(&keys.priority);
         }
         for keys in &function_waiters {
             script.key(&keys.metadata);
@@ -634,6 +641,7 @@ where
         );
         WaiterKeys {
             waiters: prefix.clone(),
+            priority: format!("{prefix}:priority"),
             metadata: format!("{prefix}:meta"),
             generation: format!("{prefix}:generation"),
         }
@@ -696,74 +704,121 @@ where
         let current_generation = current_generation
             .parse::<i64>()
             .map_err(|_| AdmissionError::Script("capacity wake generation is malformed"))?;
-        let mut connection = self.connection.clone();
-        let jobs: Vec<String> = redis::cmd("ZRANGE")
-            .arg(&keys.waiters)
-            .arg(0)
-            .arg(WAITER_SCAN_LIMIT)
-            .query_async(&mut connection)
-            .await?;
         let queue = QueueStore::new(self.connection.clone(), self.queue_keys.clone());
-        for job_id in jobs {
+        let now = now_ms();
+        let mut offset = 0isize;
+        loop {
+            let end = offset + WAITER_SCAN_LIMIT;
             let mut connection = self.connection.clone();
-            let metadata: Option<String> = redis::cmd("HGET")
-                .arg(&keys.metadata)
-                .arg(&job_id)
+            let jobs: Vec<(String, f64)> = redis::cmd("ZRANGE")
+                .arg(&keys.priority)
+                .arg(offset)
+                .arg(end)
+                .arg("WITHSCORES")
                 .query_async(&mut connection)
                 .await?;
-            let Some(metadata) = metadata else {
-                self.remove_waiter_without_metadata(&keys, &job_id).await?;
-                continue;
-            };
-            let Some(waiter) = ParsedWaiter::parse(&metadata) else {
-                self.remove_waiter(&keys, &job_id, &metadata).await?;
-                continue;
-            };
-            if waiter.capacity_generation >= current_generation {
-                continue;
+            if jobs.is_empty() {
+                return Ok(false);
             }
-            if self.has_terminal_receipt(&waiter.run_id).await? {
-                self.remove_waiter(&keys, &job_id, &metadata).await?;
-                continue;
-            }
-            let stored = match queue.load(&job_id).await {
-                Ok(stored) => stored,
-                Err(native_step_state::queue_store::QueueError::ItemNotFound) => {
+            let page_len = jobs.len() as isize;
+            let mut removed = 0isize;
+            let mut priority_changed = false;
+            for (job_id, indexed_score) in jobs {
+                let mut connection = self.connection.clone();
+                let metadata: Option<String> = redis::cmd("HGET")
+                    .arg(&keys.metadata)
+                    .arg(&job_id)
+                    .query_async(&mut connection)
+                    .await?;
+                let Some(metadata) = metadata else {
+                    self.remove_waiter_without_metadata(&keys, &job_id).await?;
+                    removed += 1;
+                    continue;
+                };
+                let Some(waiter) = ParsedWaiter::parse(&metadata) else {
                     self.remove_waiter(&keys, &job_id, &metadata).await?;
+                    removed += 1;
+                    continue;
+                };
+                if waiter.capacity_generation >= current_generation {
                     continue;
                 }
-                Err(error) => return Err(AdmissionError::Queue(error)),
-            };
-            if stored.data.identifier.run_id != waiter.run_id {
-                self.remove_waiter(&keys, &job_id, &metadata).await?;
-                continue;
-            }
-            if stored.generation_id < waiter.queue_generation {
-                // The callback received the capacity result but the consumer
-                // has not committed its retry yet. Its post-settle hook will
-                // check this same durable generation after requeue.
-                continue;
-            }
-            if stored.generation_id > waiter.queue_generation {
-                self.remove_waiter(&keys, &job_id, &metadata).await?;
-                continue;
-            }
-            let outcome = queue
-                .wake_requeued_if(&job_id, &waiter.run_id, waiter.queue_generation, now_ms())
-                .await?;
-            match outcome {
-                WakeRequeueOutcome::Woken => {
+                if self.has_terminal_receipt(&waiter.run_id).await? {
                     self.remove_waiter(&keys, &job_id, &metadata).await?;
-                    return Ok(true);
+                    removed += 1;
+                    continue;
                 }
-                WakeRequeueOutcome::Leased
-                | WakeRequeueOutcome::Missing
-                | WakeRequeueOutcome::Stale => {
+                let stored = match queue.load(&job_id).await {
+                    Ok(stored) => stored,
+                    Err(native_step_state::queue_store::QueueError::ItemNotFound) => {
+                        self.remove_waiter(&keys, &job_id, &metadata).await?;
+                        removed += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(AdmissionError::Queue(error)),
+                };
+                if stored.data.identifier.run_id != waiter.run_id {
                     self.remove_waiter(&keys, &job_id, &metadata).await?;
+                    removed += 1;
+                    continue;
+                }
+                if stored.generation_id < waiter.queue_generation {
+                    // The callback received the capacity result but the consumer
+                    // has not committed its retry yet. Its post-settle hook will
+                    // check this same durable generation after requeue.
+                    continue;
+                }
+                if stored.generation_id > waiter.queue_generation {
+                    self.remove_waiter(&keys, &job_id, &metadata).await?;
+                    removed += 1;
+                    continue;
+                }
+
+                // The priority index is captured from the claimed item before
+                // its delayed retry is stored. Recompute the same ready score
+                // from the durable queue payload after requeue; if the payload
+                // changed, repair the index and restart in score order.
+                let mut score_item = stored.clone();
+                score_item.at_ms = now;
+                let durable_score = score_item.score(now);
+                if indexed_score != durable_score as f64 {
+                    let _: () = redis::cmd("ZADD")
+                        .arg(&keys.priority)
+                        .arg(durable_score)
+                        .arg(&job_id)
+                        .query_async(&mut connection)
+                        .await?;
+                    priority_changed = true;
+                    break;
+                }
+
+                let outcome = queue
+                    .wake_requeued_if(&job_id, &waiter.run_id, waiter.queue_generation, now)
+                    .await?;
+                match outcome {
+                    WakeRequeueOutcome::Woken => {
+                        self.remove_waiter(&keys, &job_id, &metadata).await?;
+                        return Ok(true);
+                    }
+                    WakeRequeueOutcome::Leased
+                    | WakeRequeueOutcome::Missing
+                    | WakeRequeueOutcome::Stale => {
+                        self.remove_waiter(&keys, &job_id, &metadata).await?;
+                        removed += 1;
+                    }
                 }
             }
+            if priority_changed {
+                offset = 0;
+                continue;
+            }
+            if page_len <= WAITER_SCAN_LIMIT {
+                return Ok(false);
+            }
+            // Removed stale rows shift later entries toward the front of the
+            // index. Advance only past valid rows still present in this page.
+            offset += page_len - removed;
         }
-        Ok(false)
     }
 
     async fn wake_exact_waiter(
@@ -838,6 +893,7 @@ where
         let mut script = REMOVE_WAITER.prepare_invoke();
         script
             .key(&keys.waiters)
+            .key(&keys.priority)
             .key(&keys.metadata)
             .key(&keys.generation)
             .arg(job_id)
@@ -855,6 +911,7 @@ where
         let mut script = REMOVE_WAITER.prepare_invoke();
         script
             .key(&keys.waiters)
+            .key(&keys.priority)
             .key(&keys.metadata)
             .key(&keys.generation)
             .arg(job_id)
@@ -863,7 +920,7 @@ where
         Ok(())
     }
 
-    async fn verify_claim(&self, info: &RunInfo, item: &Item) -> Result<(), AdmissionError> {
+    async fn verify_claim(&self, info: &RunInfo, item: &Item) -> Result<QueueItem, AdmissionError> {
         let before = info
             .current_lease_id()
             .await
@@ -888,7 +945,7 @@ where
                 "queue item claim changed before admission",
             ));
         }
-        Ok(())
+        Ok(stored)
     }
 
     async fn verify_direct_run(
@@ -976,6 +1033,7 @@ struct AdmissionPlan {
     kind: String,
     job_id: String,
     generation_id: i64,
+    queue_score: i64,
     holder: String,
     lease_id: String,
     lease_until_ms: i64,
@@ -988,6 +1046,7 @@ struct AdmissionPlan {
 #[derive(Clone, Debug)]
 struct WaiterKeys {
     waiters: String,
+    priority: String,
     metadata: String,
     generation: String,
 }
@@ -1335,6 +1394,767 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn capacity_release_wakes_highest_scored_waiter_not_oldest_waiter() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let queue = QueueStore::new(admission.connection.clone(), admission.queue_keys.clone());
+        let now = now_ms();
+        let account_id = "33333333-3333-4333-8333-333333333333";
+        let function_id = "22222222-2222-4222-8222-222222222222";
+        let low_run_id = Ulid::from_parts((now + 100) as u64, 0).to_string();
+        let high_run_id = Ulid::from_parts((now + 200) as u64, 0).to_string();
+        let low = queue
+            .enqueue(
+                Item {
+                    job_id: Some("a-low-priority-waiter".into()),
+                    kind: KIND_EDGE.into(),
+                    priority_factor: Some(0),
+                    identifier: native_step_state::run_state::Identifier {
+                        run_id: low_run_id.clone(),
+                        function_id: function_id.into(),
+                        account_id: account_id.into(),
+                        ..native_step_state::run_state::Identifier::default()
+                    },
+                    ..Item::default()
+                },
+                now + 60_000,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        let high = queue
+            .enqueue(
+                Item {
+                    job_id: Some("z-high-priority-waiter".into()),
+                    kind: KIND_EDGE.into(),
+                    priority_factor: Some(600),
+                    identifier: native_step_state::run_state::Identifier {
+                        run_id: high_run_id.clone(),
+                        function_id: function_id.into(),
+                        account_id: account_id.into(),
+                        ..native_step_state::run_state::Identifier::default()
+                    },
+                    ..Item::default()
+                },
+                now + 60_000,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(high.score(now) < low.score(now));
+
+        let keys = admission.waiter_keys("same-function-capacity");
+        let mut connection = valkey.connection().await.unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.waiters)
+            .arg(now + 60_000)
+            .arg(&low.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.priority)
+            .arg(low.score(now))
+            .arg(&low.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.waiters)
+            .arg(now + 60_001)
+            .arg(&high.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.priority)
+            .arg(high.score(now))
+            .arg(&high.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(&keys.metadata)
+            .arg(&low.id)
+            .arg(format!("{low_run_id}|{}|0", low.generation_id))
+            .arg(&high.id)
+            .arg(format!("{high_run_id}|{}|0", high.generation_id))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&keys.generation)
+            .arg("1")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        assert!(
+            admission
+                .wake_waiters_for_usage("same-function-capacity")
+                .await
+                .unwrap()
+        );
+        assert_eq!(queue.load(&low.id).await.unwrap().at_ms, now + 60_000);
+        let woken_at = queue.load(&high.id).await.unwrap().at_ms;
+        assert_eq!(
+            woken_at,
+            high.score(now),
+            "the selected waiter must retain its priority-adjusted queue score"
+        );
+        let waiter_count: usize = redis::cmd("ZCARD")
+            .arg(&keys.waiters)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(waiter_count, 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_waiter_fallback_retry_registers_the_priority_index() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let queue = QueueStore::new(admission.connection.clone(), admission.queue_keys.clone());
+        let now = now_ms();
+        let run_id = Ulid::from_parts((now - 10_000) as u64, 0).to_string();
+        let enqueued = queue
+            .enqueue(priority_item("legacy-waiter", &run_id, 0), now, now, None)
+            .await
+            .unwrap();
+        let lease_id = queue
+            .lease(&enqueued, Duration::from_secs(30), now)
+            .await
+            .unwrap();
+        let claimed = queue.load(&enqueued.id).await.unwrap();
+        assert_eq!(claimed.lease_id.as_deref(), Some(lease_id.as_str()));
+
+        let bucket = step_bucket("f:function-a:legacy-waiter", 1);
+        let retry_at = now + 60_000;
+        let first_plan = test_plan(
+            &run_id,
+            &claimed.id,
+            "legacy-holder",
+            &lease_id,
+            now + 30_000,
+            vec![bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        let keys = admission.waiter_keys(&bucket.usage);
+        let bucket_key = admission.step_key(&bucket.digest);
+        let mut connection = valkey.connection().await.unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&bucket_key)
+            .arg(now + 30_000)
+            .arg("existing-holder|1")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .arg(1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let limited = execute_test_plan(&admission, &first_plan).await.unwrap();
+        let AdmissionOutcome::Limited {
+            capacity_wakeup: Some(wakeup),
+            ..
+        } = limited
+        else {
+            panic!("initial step claim should be limited");
+        };
+        let old_retry = queue.requeue(claimed, retry_at, now).await.unwrap();
+
+        // Model a waiter persisted by the previous binary: the expiry zset,
+        // metadata and generation keys exist, but no priority member was
+        // written. Capacity release must leave the durable retry untouched;
+        // its normal retry deadline remains the fallback.
+        let _: () = redis::cmd("ZREM")
+            .arg(&keys.priority)
+            .arg(&old_retry.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("INCR")
+            .arg(&keys.generation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: i64 = redis::cmd("ZREM")
+            .arg(&bucket_key)
+            .arg("existing-holder|1")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: i64 = redis::cmd("HDEL")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert!(
+            !admission
+                .wake_waiters_for_usage(&wakeup.usage)
+                .await
+                .unwrap()
+        );
+        let untouched = queue.load(&old_retry.id).await.unwrap();
+        assert_eq!(untouched.generation_id, old_retry.generation_id);
+        assert_eq!(untouched.at_ms, retry_at);
+
+        // When the fallback claim reaches admission, current code registers
+        // its priority score atomically alongside the waiter metadata.
+        let retry_lease = token(now + 90_000);
+        let mut retry_plan = test_plan(
+            &run_id,
+            &old_retry.id,
+            "legacy-holder",
+            &retry_lease,
+            now + 90_000,
+            vec![bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        retry_plan.generation_id = old_retry.generation_id;
+        let mut score_item = old_retry.clone();
+        score_item.at_ms = now;
+        retry_plan.queue_score = score_item.score(now);
+
+        let _: () = redis::cmd("ZADD")
+            .arg(&bucket_key)
+            .arg(now + 30_000)
+            .arg("existing-holder|1")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .arg(1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert!(matches!(
+            execute_test_plan(&admission, &retry_plan).await.unwrap(),
+            AdmissionOutcome::Limited {
+                capacity_wakeup: Some(_),
+                ..
+            }
+        ));
+        let indexed_score: Option<f64> = redis::cmd("ZSCORE")
+            .arg(&keys.priority)
+            .arg(&old_retry.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(indexed_score, Some(retry_plan.queue_score as f64));
+
+        let mut retry_claim = old_retry;
+        retry_claim.lease_id = Some(retry_lease);
+        let _: () = redis::cmd("HSET")
+            .arg(admission.queue_keys.queue_item())
+            .arg(&retry_claim.id)
+            .arg(serde_json::to_string(&retry_claim).unwrap())
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let retry_waiting = queue.requeue(retry_claim, retry_at, now).await.unwrap();
+        let _: i64 = redis::cmd("ZREM")
+            .arg(&bucket_key)
+            .arg("existing-holder|1")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: i64 = redis::cmd("HDEL")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: i64 = redis::cmd("INCR")
+            .arg(&keys.generation)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        assert!(
+            admission
+                .wake_waiters_for_usage(&wakeup.usage)
+                .await
+                .unwrap()
+        );
+        let woken = queue.load(&retry_waiting.id).await.unwrap();
+        assert_eq!(woken.generation_id, retry_waiting.generation_id);
+        assert_eq!(woken.at_ms, retry_plan.queue_score);
+    }
+
+    // These are queue-order checks only. The service_dispatch priority test
+    // separately verifies which callback is actually admitted and runs first.
+    #[tokio::test]
+    async fn capacity_release_keeps_unregistered_high_priority_item_at_queue_head() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let queue = QueueStore::new(admission.connection.clone(), admission.queue_keys.clone());
+        let now = now_ms();
+        let low_run_id = Ulid::from_parts((now - 10_000) as u64, 0).to_string();
+        let high_run_id = Ulid::from_parts((now - 9_000) as u64, 0).to_string();
+
+        let low_initial = queue
+            .enqueue(
+                priority_item("low-priority", &low_run_id, 0),
+                now,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        queue
+            .lease(&low_initial, Duration::from_secs(30), now)
+            .await
+            .unwrap();
+        let low_leased = queue.load(&low_initial.id).await.unwrap();
+        let low_waiting = queue.requeue(low_leased, now + 60_000, now).await.unwrap();
+        let high = queue
+            .enqueue(
+                priority_item("high-priority", &high_run_id, 600),
+                now,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(high.score(now) < low_initial.score(now));
+
+        let keys = admission.waiter_keys("same-function-capacity");
+        let mut connection = valkey.connection().await.unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.waiters)
+            .arg(now + 60_000)
+            .arg(&low_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.priority)
+            .arg(low_initial.score(now))
+            .arg(&low_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(&keys.metadata)
+            .arg(&low_waiting.id)
+            .arg(format!("{}|{}|0", low_run_id, low_waiting.generation_id))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&keys.generation)
+            .arg("1")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        assert!(
+            admission
+                .wake_waiters_for_usage("same-function-capacity")
+                .await
+                .unwrap()
+        );
+        let ready: Vec<String> = redis::cmd("ZRANGE")
+            .arg(admission.queue_keys.ready_queue("function-a"))
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(ready.first(), Some(&high.id));
+        assert!(ready.contains(&low_waiting.id));
+        let high_waiter: i64 = redis::cmd("HEXISTS")
+            .arg(&keys.metadata)
+            .arg(&high.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            high_waiter, 0,
+            "the higher-scored due item must remain outside the capacity waiter set"
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_release_priority_index_finds_high_item_past_expiry_page() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let queue = QueueStore::new(admission.connection.clone(), admission.queue_keys.clone());
+        let now = now_ms();
+        let usage = "same-function-capacity";
+        let keys = admission.waiter_keys(usage);
+
+        let mut low_items = Vec::new();
+        for index in 0..40 {
+            let run_id = Ulid::from_parts((now - 10_000 + index) as u64, 0).to_string();
+            let initial = queue
+                .enqueue(
+                    priority_item(&format!("low-{index:02}"), &run_id, 0),
+                    now,
+                    now,
+                    None,
+                )
+                .await
+                .unwrap();
+            let waiting = queue
+                .requeue(initial.clone(), now + 60_000, now)
+                .await
+                .unwrap();
+            low_items.push((run_id, initial, waiting));
+        }
+
+        // This item expires after the first page by waiter expiry, but its
+        // queue score is higher priority than every earlier waiter.
+        let high_run_id = Ulid::from_parts((now - 20_000) as u64, 0).to_string();
+        let high_initial = queue
+            .enqueue(
+                priority_item("z-high-priority", &high_run_id, 1_000),
+                now,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        let high_waiting = queue
+            .requeue(high_initial.clone(), now + 60_000, now)
+            .await
+            .unwrap();
+
+        let mut connection = valkey.connection().await.unwrap();
+        for (run_id, initial, waiting) in &low_items {
+            let _: () = redis::cmd("ZADD")
+                .arg(&keys.waiters)
+                .arg(now + 50_000)
+                .arg(&waiting.id)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let _: () = redis::cmd("ZADD")
+                .arg(&keys.priority)
+                .arg(initial.score(now))
+                .arg(&waiting.id)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let _: () = redis::cmd("HSET")
+                .arg(&keys.metadata)
+                .arg(&waiting.id)
+                .arg(format!("{run_id}|{}|0", waiting.generation_id))
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+        }
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.waiters)
+            .arg(now + 60_000)
+            .arg(&high_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.priority)
+            .arg(high_initial.score(now))
+            .arg(&high_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(&keys.metadata)
+            .arg(&high_waiting.id)
+            .arg(format!("{high_run_id}|{}|0", high_waiting.generation_id))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&keys.generation)
+            .arg("1")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        let waiter_rank: i64 = redis::cmd("ZRANK")
+            .arg(&keys.waiters)
+            .arg(&high_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert!(waiter_rank >= WAITER_SCAN_LIMIT as i64 + 1);
+        assert!(admission.wake_waiters_for_usage(usage).await.unwrap());
+        let ready: Vec<String> = redis::cmd("ZRANGE")
+            .arg(admission.queue_keys.ready_queue("function-a"))
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(ready.first(), Some(&high_waiting.id));
+    }
+
+    #[tokio::test]
+    async fn capacity_release_scans_past_stale_priority_pages() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let queue = QueueStore::new(admission.connection.clone(), admission.queue_keys.clone());
+        let now = now_ms();
+        let usage = "same-function-capacity";
+        let keys = admission.waiter_keys(usage);
+        let mut connection = valkey.connection().await.unwrap();
+
+        // Stale top-ranked registrations occupy more than one bounded page.
+        // Each is removed without hiding a live retry behind them.
+        for index in 0..40 {
+            let job_id = format!("stale-priority-{index:02}");
+            let _: () = redis::cmd("ZADD")
+                .arg(&keys.waiters)
+                .arg(now + 50_000)
+                .arg(&job_id)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let _: () = redis::cmd("ZADD")
+                .arg(&keys.priority)
+                .arg(-100_000 + index)
+                .arg(&job_id)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+        }
+
+        let live_run_id = Ulid::from_parts((now - 20_000) as u64, 0).to_string();
+        let live_initial = queue
+            .enqueue(
+                priority_item("live-after-stale", &live_run_id, 0),
+                now,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        let live_waiting = queue
+            .requeue(live_initial.clone(), now + 60_000, now)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.waiters)
+            .arg(now + 60_000)
+            .arg(&live_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg(&keys.priority)
+            .arg(live_initial.score(now))
+            .arg(&live_waiting.id)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(&keys.metadata)
+            .arg(&live_waiting.id)
+            .arg(format!("{live_run_id}|{}|0", live_waiting.generation_id))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&keys.generation)
+            .arg("1")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        assert!(admission.wake_waiters_for_usage(usage).await.unwrap());
+        let ready: Vec<String> = redis::cmd("ZRANGE")
+            .arg(admission.queue_keys.ready_queue("function-a"))
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(ready.first(), Some(&live_waiting.id));
+        let remaining: usize = redis::cmd("ZCARD")
+            .arg(&keys.priority)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn release_between_limit_and_requeue_preserves_unregistered_priority_head() {
+        let valkey = TestValkey::start().await;
+        let admission = admission(&valkey).await;
+        let queue = QueueStore::new(admission.connection.clone(), admission.queue_keys.clone());
+        let now = now_ms();
+        let bucket = step_bucket("f:function-a:release-requeue-priority", 1);
+        let blocker_deadline = now + 30_000;
+        let blocker = test_plan(
+            "01JTEST00000000000000000031",
+            "job-priority-blocker",
+            "item:priority-blocker",
+            &token(blocker_deadline),
+            blocker_deadline,
+            vec![bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &blocker).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let low_run_id = Ulid::from_parts((now - 10_000) as u64, 0).to_string();
+        let low_lease = token(now + 30_000);
+        let mut low_plan = test_plan(
+            &low_run_id,
+            "in-flight-low",
+            "item:in-flight-low",
+            &low_lease,
+            now + 30_000,
+            vec![bucket],
+            None,
+            None,
+            false,
+        );
+        low_plan.queue_score = QueueItem {
+            at_ms: now,
+            data: priority_item("in-flight-low", &low_run_id, 0),
+            ..QueueItem::default()
+        }
+        .score(now);
+        let wakeup = match execute_test_plan(&admission, &low_plan).await.unwrap() {
+            AdmissionOutcome::Limited {
+                capacity_wakeup: Some(wakeup),
+                ..
+            } => wakeup,
+            other => panic!("expected capacity-limited low item, got {other:?}"),
+        };
+        // The atomic admission helper seeds only the fields read by its Lua
+        // fence. Store a full queue record as the consumer does before
+        // exercising the real post-settle requeue path below.
+        let low_claim = QueueItem {
+            id: low_plan.job_id.clone(),
+            at_ms: now,
+            wall_time_ms: now,
+            function_id: low_plan.function_id.clone(),
+            env_id: low_plan.env_id.clone(),
+            data: priority_item("in-flight-low", &low_run_id, 0),
+            lease_id: Some(low_plan.lease_id.clone()),
+            generation_id: low_plan.generation_id,
+            ..QueueItem::default()
+        };
+        let mut connection = valkey.connection().await.unwrap();
+        let _: () = redis::cmd("HSET")
+            .arg(admission.queue_keys.queue_item())
+            .arg(&low_plan.job_id)
+            .arg(serde_json::to_string(&low_claim).unwrap())
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let low_leased = queue.load(&low_plan.job_id).await.unwrap();
+
+        let high_run_id = Ulid::from_parts((now - 9_000) as u64, 0).to_string();
+        let high = queue
+            .enqueue(
+                priority_item("in-flight-high", &high_run_id, 600),
+                now,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            admission
+                .release_holder_for_test(&blocker.holder, &blocker.lease_id)
+                .await
+                .unwrap()
+        );
+
+        let keys = admission.waiter_keys(&wakeup.usage);
+        let mut connection = valkey.connection().await.unwrap();
+        let registered: usize = redis::cmd("ZCARD")
+            .arg(&keys.waiters)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            registered, 1,
+            "release must not consume the pre-settle retry"
+        );
+
+        let low_requeued = queue.requeue(low_leased, now + 60_000, now).await.unwrap();
+        assert!(
+            admission
+                .wake_settled_retry(&low_requeued, &wakeup)
+                .await
+                .unwrap()
+        );
+        let ready: Vec<String> = redis::cmd("ZRANGE")
+            .arg(admission.queue_keys.ready_queue("function-a"))
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(ready.first(), Some(&high.id));
+        assert!(ready.contains(&low_requeued.id));
+        let scored: Vec<(String, f64)> = redis::cmd("ZRANGE")
+            .arg(admission.queue_keys.ready_queue("function-a"))
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let high_score = scored
+            .iter()
+            .find(|(job_id, _)| job_id == &high.id)
+            .map(|(_, score)| *score)
+            .unwrap();
+        let low_score = scored
+            .iter()
+            .find(|(job_id, _)| job_id == &low_requeued.id)
+            .map(|(_, score)| *score)
+            .unwrap();
+        assert!(
+            high_score < low_score,
+            "the release-race wake must preserve priority scores, not claim low directly"
+        );
+    }
+
+    fn priority_item(job_id: &str, run_id: &str, priority_factor: i64) -> Item {
+        Item {
+            job_id: Some(job_id.into()),
+            kind: KIND_EDGE.into(),
+            env_id: "workspace-a".into(),
+            priority_factor: Some(priority_factor),
+            identifier: native_step_state::run_state::Identifier {
+                run_id: run_id.into(),
+                account_id: "account-a".into(),
+                function_id: "function-a".into(),
+                app_id: "app-a".into(),
+                function_version: 1,
+                event_id: "01JTEST00000000000000000006".into(),
+                ..native_step_state::run_state::Identifier::default()
+            },
+            ..Item::default()
+        }
+    }
+
     fn token(expires_at_ms: i64) -> String {
         Ulid::from_parts(expires_at_ms as u64, 0).to_string()
     }
@@ -1363,6 +2183,7 @@ mod tests {
             kind: if start { KIND_START } else { KIND_EDGE }.into(),
             job_id: job_id.into(),
             generation_id: 1,
+            queue_score: 0,
             holder: holder.into(),
             lease_id: lease_id.into(),
             lease_until_ms: until,

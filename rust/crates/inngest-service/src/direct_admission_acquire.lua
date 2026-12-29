@@ -15,6 +15,7 @@ if not ok or type(plan) ~= 'table' or plan.version ~= 1
     or type(plan.kind) ~= 'string' or type(plan.job_id) ~= 'string'
     or type(plan.generation_id) ~= 'number' or plan.generation_id < 1
     or plan.generation_id ~= math.floor(plan.generation_id)
+    or type(plan.queue_score) ~= 'number' or plan.queue_score ~= math.floor(plan.queue_score)
     or type(plan.holder) ~= 'string'
     or type(plan.lease_id) ~= 'string' or type(plan.lease_until_ms) ~= 'number'
     or type(plan.start) ~= 'boolean' or type(plan.buckets) ~= 'table'
@@ -68,33 +69,37 @@ if function_hold ~= cjson.null and function_hold ~= nil
     and type(function_hold) == 'table' and type(function_hold.buckets) == 'table' then
   function_count = #function_hold.buckets
 end
-if #KEYS ~= 5 + 4 * step_count + 3 * function_count then return 'INVALID_PLAN' end
+if #KEYS ~= 5 + 5 * step_count + 4 * function_count then return 'INVALID_PLAN' end
 
 local function waiter_keys(kind, i)
   if kind == 'STEP' then
-    return KEYS[4 + step_count + i], KEYS[4 + 2 * step_count + i], KEYS[4 + 3 * step_count + i]
+    return KEYS[4 + step_count + i], KEYS[4 + 2 * step_count + i],
+        KEYS[4 + 3 * step_count + i], KEYS[4 + 4 * step_count + i]
   end
-  return KEYS[4 + 4 * step_count + i], KEYS[4 + 4 * step_count + function_count + i],
-      KEYS[4 + 4 * step_count + 2 * function_count + i]
+  return KEYS[4 + 5 * step_count + i], KEYS[4 + 5 * step_count + function_count + i],
+      KEYS[4 + 5 * step_count + 2 * function_count + i],
+      KEYS[4 + 5 * step_count + 3 * function_count + i]
 end
 
 local function clear_waiters()
   for i = 1, step_count do
-    local waiters, metadata, generation = waiter_keys('STEP', i)
+    local waiters, priority, metadata, generation = waiter_keys('STEP', i)
     redis.call('ZREM', waiters, plan.job_id)
+    redis.call('ZREM', priority, plan.job_id)
     redis.call('HDEL', metadata, plan.job_id)
     if redis.call('ZCARD', waiters) == 0 then redis.call('DEL', generation) end
   end
   for i = 1, function_count do
-    local waiters, metadata, generation = waiter_keys('FUNCTION', i)
+    local waiters, priority, metadata, generation = waiter_keys('FUNCTION', i)
     redis.call('ZREM', waiters, plan.job_id)
+    redis.call('ZREM', priority, plan.job_id)
     redis.call('HDEL', metadata, plan.job_id)
     if redis.call('ZCARD', waiters) == 0 then redis.call('DEL', generation) end
   end
 end
 
 local function register_waiter(kind, i, usage)
-  local waiters, metadata, generation_key = waiter_keys(kind, i)
+  local waiters, priority, metadata, generation_key = waiter_keys(kind, i)
   redis.call('SET', generation_key, '0', 'NX', 'EX', 60)
   redis.call('EXPIRE', generation_key, 60)
   local generation = tonumber(redis.call('GET', generation_key))
@@ -102,9 +107,11 @@ local function register_waiter(kind, i, usage)
     return nil
   end
   redis.call('ZADD', waiters, now_ms + 60000, plan.job_id)
+  redis.call('ZADD', priority, plan.queue_score, plan.job_id)
   redis.call('HSET', metadata, plan.job_id,
       plan.run_id .. '|' .. tostring(plan.generation_id + 1) .. '|' .. tostring(generation))
   redis.call('EXPIRE', waiters, 60)
+  redis.call('EXPIRE', priority, 60)
   redis.call('EXPIRE', metadata, 60)
   return generation
 end
@@ -191,7 +198,7 @@ if old_holder then
 end
 
 local old_throttle = nil
-local throttle_key = KEYS[5 + 4 * step_count + 3 * function_count]
+local throttle_key = KEYS[#KEYS]
 throttle_enabled = throttle_enabled and not start_marked
 if throttle_enabled then
   old_throttle = redis.call('GET', throttle_key)
