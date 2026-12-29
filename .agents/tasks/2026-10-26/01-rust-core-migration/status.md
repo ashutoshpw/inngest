@@ -1284,3 +1284,11 @@ index: `cargo +1.94.0 fmt --all -- --check` passed, the `compact_terminal_eviden
 filter passed 16/16, and `migrations::tests` passed 17/17. Both Cargo runs used
 `flock /tmp/inngest-rust-core-01-cargo.lock` with `--locked --offline`; the
 candidate index passed `git diff --cached --check`.
+
+## 2026-12-29: inactive compact terminal V32 SQL draft
+
+Added the V32 SQL reader/insert seal as an unregistered migration draft and
+included its SQL regression module only under `cfg(test)`. The focused
+`compact_terminal_evidence` filter covers 24 reader and SQL tests. V32 remains
+inactive. Activation gates remain: child V2 provenance and positive-case
+coverage, the V2 writer, and proof that replay does not rematch registrations.

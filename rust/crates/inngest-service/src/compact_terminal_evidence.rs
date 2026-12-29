@@ -4351,4 +4351,9 @@ mod tests {
         source.batch.as_mut().unwrap().events[0].event.data = json!({"order_id":"wrong"});
         assert!(!public_batch_contains_generated(&source, &generated).unwrap());
     }
+
+    #[cfg(test)]
+    mod compact_terminal_v2_sql_tests {
+        include!("compact_terminal_v2_sql_tests.rs");
+    }
 }
