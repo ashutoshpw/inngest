@@ -716,6 +716,9 @@ fn build_direct_inputs(
             identity: source.identity(),
             function_version: source.function().version,
             internal_event_id: source.internal_event_id(),
+            // Preserve the active legacy identifier shape from existing witnesses.
+            batch_id: None,
+            apply_batch_id: false,
             original_run_id: source.original_run_id(),
             rerun_from_step: source.rerun_from_step(),
             scheduled_at_ms: source.scheduled_at_ms(),
@@ -761,6 +764,8 @@ fn build_direct_inputs_versioned(
             identity: source.identity(),
             function_version: source.function().version,
             internal_event_id: source.internal_event_id(),
+            batch_id: source.batch_id(),
+            apply_batch_id: true,
             original_run_id: source.original_run_id(),
             rerun_from_step: source.rerun_from_step(),
             scheduled_at_ms: source.scheduled_at_ms(),
@@ -784,6 +789,8 @@ struct DirectScheduleFacts<'a> {
     identity: &'a RunIdentity,
     function_version: u32,
     internal_event_id: &'a str,
+    batch_id: Option<&'a str>,
+    apply_batch_id: bool,
     original_run_id: Option<&'a str>,
     rerun_from_step: Option<&'a RerunFromStepV1>,
     scheduled_at_ms: i64,
@@ -883,8 +890,12 @@ fn build_direct_inputs_from_facts(
                 data: input.clone(),
             }]
         });
+    let mut create_identifier = identifier.clone();
+    if source.apply_batch_id {
+        create_identifier.batch_id = source.batch_id.map(str::to_owned);
+    }
     let create = CreateState {
-        identifier: identifier.clone(),
+        identifier: create_identifier,
         events: events
             .iter()
             .map(|event| event.get().as_bytes().to_vec())
@@ -949,6 +960,9 @@ fn build_direct_inputs_from_facts(
     }
     let mut item = queue_item.data;
     item.job_id = Some(job_id.clone());
+    if source.apply_batch_id {
+        item.identifier.batch_id = source.batch_id.map(str::to_owned);
+    }
     Ok((create, item, job_id))
 }
 
@@ -1034,6 +1048,35 @@ fn queue_item_matches(
         && stored.function_id == expected.identifier.function_id
         && stored.env_id == expected.env_id
         && same_data)
+}
+
+#[cfg(test)]
+fn run_state_for_create(create: &CreateState) -> RunState {
+    RunState {
+        metadata: native_step_state::run_state::RunMetadata {
+            identifier: create.identifier.clone(),
+            status: RUN_STATUS_SCHEDULED,
+            state_size: 0,
+            event_size: 0,
+            step_count: 0,
+            metadata_size: 0,
+            version: 1,
+            request_version: create.request_version,
+            context: create.context.clone(),
+            force_step_plan: false,
+            span_id: create.span_id.clone(),
+            started_at_ms: 0,
+            scheduled_at_ms: create.scheduled_at_ms,
+            has_ai: false,
+            stack: Vec::new(),
+        },
+        events: create
+            .events
+            .iter()
+            .map(|event| String::from_utf8(event.clone()).unwrap())
+            .collect(),
+        steps: std::collections::BTreeMap::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1342,6 +1385,49 @@ mod tests {
             build_direct_inputs_versioned(&source_bytes, &changed_witness, &changed_witness_sha),
             Err(DirectScheduleError::InvalidWitness)
         ));
+    }
+
+    #[test]
+    fn legacy_batch_recovery_matches_pre_change_state_and_queued_start() {
+        let mut source = schedule_source("01HF7YATZ8000000000000001D");
+        source.batch = Some(ScheduleBatch {
+            id: "01HF7YATZ8000000000000001E".into(),
+            events: vec![ScheduleBatchEvent {
+                internal_event_id: "01HF7YATZ8000000000000001F".into(),
+                event: ScheduleEvent {
+                    id: "batched-event".into(),
+                    name: "test/scheduled".into(),
+                    data: json!({"ordinal": 1}),
+                    ts: NOW_MS,
+                    v: None,
+                    user: json!({}),
+                    meta: None,
+                },
+            }],
+        });
+        let legacy_source = ScheduleSource::PublicV1(source);
+        let witness = prepare_source(&legacy_source, EVENT_TS).unwrap();
+        let (create, item, job_id) = build_direct_inputs(&legacy_source, &witness).unwrap();
+
+        // The metadata ID and queue item are the exact persisted shapes from
+        // before batch IDs were added to the inactive versioned path.
+        let pre_change_identifier: Identifier =
+            serde_json::from_str(&witness.metadata()["id"]).unwrap();
+        assert_eq!(create.identifier, pre_change_identifier);
+        assert_eq!(item.identifier.batch_id, pre_change_identifier.batch_id);
+        assert!(item.identifier.batch_id.is_none());
+
+        // Crash after run-state creation: the old state can still be found
+        // and validated against the replayed schedule.
+        let pre_change_state = run_state_for_create(&create);
+        assert!(verify_run_state(&pre_change_state, &create).is_ok());
+
+        // Crash after both run-state creation and enqueue: the exact old start
+        // item still satisfies the queue's idempotent retry comparison.
+        let pre_change_queue_item: QueueItem = serde_json::from_str(witness.queue_item()).unwrap();
+        assert!(
+            queue_item_matches(&pre_change_queue_item, &item, &job_id, witness.item_id(),).unwrap()
+        );
     }
 
     #[test]

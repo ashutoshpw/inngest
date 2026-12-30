@@ -832,7 +832,9 @@ async fn attach_scheduled_child(
         .find(|decision| decision.generated_index == generated_index)
         .expect("the terminal evidence has this generated index");
     decision.matching_trigger_indices = vec![0];
-    decision.disposition = CompactMatchDispositionV2::Scheduled { scheduled };
+    decision.disposition = CompactMatchDispositionV2::Scheduled {
+        scheduled: Box::new(scheduled),
+    };
     child
 }
 

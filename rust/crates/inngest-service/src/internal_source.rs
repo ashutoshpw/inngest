@@ -1393,7 +1393,7 @@ async fn load_member_versioned(
         (
             None,
             crate::compact_terminal_evidence::CompactMatchDispositionV2::Scheduled { scheduled },
-        ) => Some(scheduled),
+        ) => Some(scheduled.as_ref()),
         (
             Some(batch),
             crate::compact_terminal_evidence::CompactMatchDispositionV2::BatchScheduled {
@@ -1818,10 +1818,12 @@ async fn load_batch_versioned(
                 };
                 let parent_id =
                     crate::run_status::ulid_bytes(&provenance.parent_run_id).ok_or_else(bad)?;
-                if !compact_parents.contains_key(&parent_id) {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    compact_parents.entry(parent_id)
+                {
                     let validated =
                         load_compact_parent_v2(c, &source.schedule.identity, provenance).await?;
-                    compact_parents.insert(parent_id, validated);
+                    entry.insert(validated);
                 }
                 let parent = compact_parents.get(&parent_id).ok_or_else(bad)?;
                 load_member_versioned(c, &single, payload, outbox_id, Some(&context), Some(parent))
@@ -1986,6 +1988,7 @@ fn valid_prior_batch_schedule_receipt(
     }
 }
 
+#[cfg(test)]
 fn valid_batch_started_and_held(
     held_batch_id: &str,
     scheduled: Option<&BatchScheduleReceipt>,
@@ -2620,6 +2623,34 @@ async fn load_original_terminal_proof(
         terminal_sha256: terminal_sha256.to_owned(),
         finished_at_ms,
     }))
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_original_terminal_proof_v2_in(
+    c: &mut SqliteConnection,
+    terminal: &native_step_state::terminal::TerminalPayloadView,
+) -> Result<(), StoreError> {
+    let source = terminal.source();
+    let proof = load_original_terminal_proof(
+        c,
+        &source.run_id,
+        source,
+        terminal.as_bytes(),
+        terminal.digest(),
+        terminal.finished_at_ms(),
+    )
+    .await?
+    .ok_or(StoreError::InvalidSource)?;
+    let mutation: serde_json::Value =
+        serde_json::from_str(&proof.original.operation().envelope().semantic.mutation)
+            .map_err(|_| StoreError::InvalidSource)?;
+    if proof.terminal_sha256 != terminal.digest()
+        || proof.finished_at_ms != terminal.finished_at_ms()
+        || mutation["terminal"]["finished_at_ms"].as_i64() != Some(terminal.finished_at_ms())
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    Ok(())
 }
 
 // TerminalPayload has already checked the exact Go receiver Event wire. Its

@@ -6,6 +6,8 @@
 //! are returned to the caller for the separately owned finalization path.
 
 use crate::executor::{Executor, Handled, Reply, Run};
+#[cfg(test)]
+use native_step_state::schedule::{VersionedPreparedScheduleV1, VersionedScheduleSource};
 use native_step_state::{
     queue_consumer::{Retry, RunError, RunInfo},
     queue_item::{
@@ -21,7 +23,7 @@ use sdk_transport::{
     sdk_response::{self, GeneratorOpcode, ParsedOutput, SdkDisposition, SdkResponseFailure},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{Acquire, Connection, Row, SqlitePool};
+use sqlx::{Acquire, Connection, Row, SqlitePool, sqlite::SqliteRow};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -90,6 +92,122 @@ struct LoadedScheduleSource {
     trace_carrier: String,
 }
 
+/// Inactive read-only adapter for retained V2/V4 schedule sources. This is
+/// deliberately separate from the active legacy loader and its callers.
+#[cfg(test)]
+pub(crate) struct VersionedLoadedScheduleSource {
+    pub(crate) outbox_id: i64,
+    pub(crate) source_bytes: Vec<u8>,
+    pub(crate) witness: VersionedPreparedScheduleV1,
+    pub(crate) source: VersionedScheduleSource,
+    pub(crate) trace_carrier: String,
+}
+
+enum ValidatedScheduleSource {
+    Legacy(LoadedScheduleSource),
+    #[cfg(test)]
+    Versioned(VersionedLoadedScheduleSource),
+}
+
+impl ValidatedScheduleSource {
+    fn identity(&self) -> &native_step_state::RunIdentity {
+        match self {
+            Self::Legacy(loaded) => loaded.source.identity(),
+            #[cfg(test)]
+            Self::Versioned(loaded) => loaded.source.identity(),
+        }
+    }
+
+    fn function(&self) -> &native_step_state::schedule::ScheduleFunction {
+        match self {
+            Self::Legacy(loaded) => loaded.source.function(),
+            #[cfg(test)]
+            Self::Versioned(loaded) => loaded.source.function(),
+        }
+    }
+
+    fn scheduled_at_ms(&self) -> i64 {
+        match self {
+            Self::Legacy(loaded) => loaded.source.scheduled_at_ms(),
+            #[cfg(test)]
+            Self::Versioned(loaded) => loaded.source.scheduled_at_ms(),
+        }
+    }
+
+    fn trace_carrier(&self) -> &str {
+        match self {
+            Self::Legacy(loaded) => &loaded.trace_carrier,
+            #[cfg(test)]
+            Self::Versioned(loaded) => &loaded.trace_carrier,
+        }
+    }
+
+    fn history_fact(
+        &self,
+        identifier: &native_step_state::run_state::Identifier,
+        attempt: i64,
+        group_id: Option<&str>,
+        kind: crate::history_store::HistoryType,
+    ) -> Result<crate::history_store::HistoryFact, String> {
+        match self {
+            Self::Legacy(loaded) => crate::history_store::fact_from_source_item(
+                &loaded.source,
+                identifier,
+                attempt,
+                group_id,
+                kind,
+            ),
+            #[cfg(test)]
+            Self::Versioned(loaded) => crate::history_store::fact_from_versioned_source_item(
+                &loaded.source,
+                identifier,
+                attempt,
+                group_id,
+                kind,
+            ),
+        }
+    }
+
+    async fn start_run_trace(
+        &self,
+        pool: &SqlitePool,
+        identity: &crate::run_trace::RunIdentity,
+        queued_at_ms: i64,
+        started_at_ms: i64,
+    ) -> Result<(), sqlx::Error> {
+        match self {
+            Self::Legacy(loaded) => {
+                crate::run_trace::start_run_from_source(
+                    pool,
+                    identity,
+                    &loaded.source,
+                    queued_at_ms,
+                    started_at_ms,
+                )
+                .await
+            }
+            #[cfg(test)]
+            Self::Versioned(loaded) => {
+                crate::run_trace::start_run_from_versioned_source(
+                    pool,
+                    identity,
+                    &loaded.source,
+                    queued_at_ms,
+                    started_at_ms,
+                )
+                .await
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SourceLookup {
+    Legacy,
+    #[cfg(test)]
+    Versioned,
+}
+
 #[derive(Clone)]
 pub struct DirectRequestAdapter<C> {
     pool: SqlitePool,
@@ -140,7 +258,27 @@ where
     /// and `Executor`. Dropping this future drops the HTTP request too, which
     /// is how `queue_consumer` fences an item after lease loss.
     pub async fn handle(&self, info: RunInfo, item: Item) -> Result<DirectRunOutcome, RunError> {
-        match self.handle_claimed(&info, item).await {
+        self.handle_with_source_lookup(info, item, SourceLookup::Legacy)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_versioned_for_test(
+        &self,
+        info: RunInfo,
+        item: Item,
+    ) -> Result<DirectRunOutcome, RunError> {
+        self.handle_with_source_lookup(info, item, SourceLookup::Versioned)
+            .await
+    }
+
+    async fn handle_with_source_lookup(
+        &self,
+        info: RunInfo,
+        item: Item,
+        source_lookup: SourceLookup,
+    ) -> Result<DirectRunOutcome, RunError> {
+        match self.handle_claimed(&info, item, source_lookup).await {
             Err(error) if error.retry == Retry::Never => {
                 if self.block_current_run(&info).await? {
                     Ok(DirectRunOutcome::NoRequest)
@@ -158,6 +296,7 @@ where
         &self,
         info: &RunInfo,
         item: Item,
+        source_lookup: SourceLookup,
     ) -> Result<DirectRunOutcome, RunError> {
         let Some(queued) = self.current_claim(info).await? else {
             return Ok(DirectRunOutcome::NoRequest);
@@ -169,8 +308,8 @@ where
             return Ok(DirectRunOutcome::NoRequest);
         }
         if item.kind == KIND_PAUSE {
-            let loaded = self.load_source(&item).await?;
-            self.handle_pause_timeout(info, &item, &loaded.source)
+            let loaded = self.load_schedule_source(&item, source_lookup).await?;
+            self.handle_pause_timeout(info, &item, loaded.identity())
                 .await?;
             return Ok(DirectRunOutcome::NoRequest);
         }
@@ -184,11 +323,10 @@ where
             ));
         }
 
-        let loaded = self.load_source(&item).await?;
-        let source = loaded.source;
+        let source = self.load_schedule_source(&item, source_lookup).await?;
         let trace_carrier = crate::run_trace::canonicalize_execution_trace_carrier(
             &source.identity().run_id,
-            &loaded.trace_carrier,
+            source.trace_carrier(),
         )
         .map_err(|error| {
             invariant(format!(
@@ -199,7 +337,7 @@ where
         // still waiting in the native queue. Finish it before invoking user
         // code; the post-response check below still fences cancellations that
         // arrive during an in-flight SDK request.
-        if self.direct_cancel_requested(&source).await? {
+        if self.direct_cancel_requested(source.identity()).await? {
             return Ok(DirectRunOutcome::Cancelled);
         }
         let step_attempts = source
@@ -218,6 +356,10 @@ where
         else {
             return Ok(DirectRunOutcome::NoRequest);
         };
+        #[cfg(test)]
+        if let ValidatedScheduleSource::Versioned(loaded) = &source {
+            validate_run_events(&run.events, loaded.witness.events())?;
+        }
 
         let generation = u64::try_from(info.generation_id)
             .ok()
@@ -252,26 +394,26 @@ where
             function_id: run_identity.function_id.clone(),
         };
         let request_started_at_ms = now_ms();
-        crate::run_trace::start_run_from_source(
-            &self.pool,
-            &trace_identity,
-            &source,
-            source.scheduled_at_ms(),
-            request_started_at_ms,
-        )
-        .await
-        .map_err(|error| retry_always(format!("could not start run trace: {error}")))?;
-        if run.item.kind == KIND_START && run.item.attempt == 0 {
-            let fact = crate::history_store::fact_from_source_item(
-                &source,
-                &run.metadata.identifier,
-                run.item.attempt,
-                Some(&run.item.group_id),
-                crate::history_store::HistoryType::FunctionStarted,
+        source
+            .start_run_trace(
+                &self.pool,
+                &trace_identity,
+                source.scheduled_at_ms(),
+                request_started_at_ms,
             )
-            .map_err(|error| {
-                retry_always(format!("invalid FunctionStarted history facts: {error}"))
-            })?;
+            .await
+            .map_err(|error| retry_always(format!("could not start run trace: {error}")))?;
+        if run.item.kind == KIND_START && run.item.attempt == 0 {
+            let fact = source
+                .history_fact(
+                    &run.metadata.identifier,
+                    run.item.attempt,
+                    Some(&run.item.group_id),
+                    crate::history_store::HistoryType::FunctionStarted,
+                )
+                .map_err(|error| {
+                    retry_always(format!("invalid FunctionStarted history facts: {error}"))
+                })?;
             crate::history_store::write_history(
                 &self.pool,
                 &format!("function-started:{}", run_identity.run_id),
@@ -362,7 +504,7 @@ where
                 }
             }
         }
-        if self.direct_cancel_requested(&source).await? {
+        if self.direct_cancel_requested(source.identity()).await? {
             return Ok(DirectRunOutcome::Cancelled);
         }
         let edge_step_id = if run.edge.generator_step.is_empty() {
@@ -398,14 +540,14 @@ where
         if !registered {
             return Ok(DirectRunOutcome::NoRequest);
         }
-        let mut step_started = crate::history_store::fact_from_source_item(
-            &source,
-            &run.metadata.identifier,
-            run.item.attempt,
-            Some(&run.item.group_id),
-            crate::history_store::HistoryType::StepStarted,
-        )
-        .map_err(|error| retry_always(format!("invalid StepStarted history facts: {error}")))?;
+        let mut step_started = source
+            .history_fact(
+                &run.metadata.identifier,
+                run.item.attempt,
+                Some(&run.item.group_id),
+                crate::history_store::HistoryType::StepStarted,
+            )
+            .map_err(|error| retry_always(format!("invalid StepStarted history facts: {error}")))?;
         let step_id = run.edge.incoming.clone();
         // Go OnStepStarted uses edge.Incoming for both fields. The display
         // name becomes available from a completed Step opcode, not the queue
@@ -658,7 +800,7 @@ where
         };
         let response = tokio::select! {
             biased;
-            _ = self.wait_for_direct_cancel(&source) => {
+            _ = self.wait_for_direct_cancel(source.identity()) => {
                 return Ok(DirectRunOutcome::Cancelled);
             }
             response = response_future => response,
@@ -670,7 +812,7 @@ where
         if self.current_claim_bounded(info).await?.is_none() {
             return Ok(DirectRunOutcome::NoRequest);
         }
-        if self.direct_cancel_requested(&source).await? {
+        if self.direct_cancel_requested(source.identity()).await? {
             return Ok(DirectRunOutcome::Cancelled);
         }
         if !self.run_is_active(&item).await? {
@@ -798,7 +940,7 @@ where
         if self.current_claim_bounded(info).await?.is_none() {
             return Ok(DirectRunOutcome::NoRequest);
         }
-        if self.direct_cancel_requested(&source).await? {
+        if self.direct_cancel_requested(source.identity()).await? {
             return Ok(DirectRunOutcome::Cancelled);
         }
         if !self.run_is_active(&item).await? {
@@ -836,7 +978,7 @@ where
             }
         }
         if lazy_handling.fenced {
-            return if self.direct_cancel_requested(&source).await? {
+            return if self.direct_cancel_requested(source.identity()).await? {
                 Ok(DirectRunOutcome::Cancelled)
             } else {
                 Ok(DirectRunOutcome::NoRequest)
@@ -968,7 +1110,7 @@ where
                 },
                 &crate::executor::invoke_direct::SqliteInvokePublisher::new(self.pool.clone()),
                 &crate::executor::gateway::ReqwestGatewayClient::new(self.address_policy),
-                self.wait_for_direct_cancel(&source),
+                self.wait_for_direct_cancel(source.identity()),
             )
             .await;
         let gateway_finished_at_ms = now_ms();
@@ -1345,7 +1487,7 @@ where
         &self,
         info: &RunInfo,
         item: &Item,
-        source: &ScheduleSource,
+        identity: &native_step_state::RunIdentity,
     ) -> Result<(), RunError> {
         let payload = item
             .payload
@@ -1355,10 +1497,10 @@ where
             .map_err(|_| invariant("pause timeout payload is invalid"))?;
         let pause = timeout.pause;
         if timeout.pause_id != pause.id
-            || pause.identifier.run_id != source.identity().run_id
-            || pause.identifier.function_id != source.identity().function_id
-            || pause.identifier.account_id != source.identity().account_id
-            || pause.workspace_id != source.identity().env_id
+            || pause.identifier.run_id != identity.run_id
+            || pause.identifier.function_id != identity.function_id
+            || pause.identifier.account_id != identity.account_id
+            || pause.workspace_id != identity.env_id
             || pause.identifier.run_id != item.identifier.run_id
             || pause.identifier.function_id != item.identifier.function_id
             || pause.identifier.account_id != item.identifier.account_id
@@ -1638,8 +1780,10 @@ where
         ))
     }
 
-    async fn direct_cancel_requested(&self, source: &ScheduleSource) -> Result<bool, RunError> {
-        let identity = source.identity();
+    async fn direct_cancel_requested(
+        &self,
+        identity: &native_step_state::RunIdentity,
+    ) -> Result<bool, RunError> {
         let run_id = crate::run_status::ulid_bytes(&identity.run_id)
             .ok_or_else(|| invariant("cancelled run has an invalid ID"))?;
         sqlx::query_scalar(
@@ -1675,12 +1819,12 @@ where
     /// The SQL pause remains the authority; the marker only wakes this poll.
     /// Errors are retried because abandoning an accepted HTTP request would
     /// make a transient Valkey read failure replay user code.
-    async fn wait_for_direct_cancel(&self, source: &ScheduleSource) {
-        let run_id = source.identity().run_id.clone();
+    async fn wait_for_direct_cancel(&self, identity: &native_step_state::RunIdentity) {
+        let run_id = identity.run_id.clone();
         let mut logged_read_error = false;
         loop {
             match self.executor.queue.cancel_wake_requested(&run_id).await {
-                Ok(true) => match self.direct_cancel_requested(source).await {
+                Ok(true) => match self.direct_cancel_requested(identity).await {
                     Ok(true) => return,
                     Ok(false) => {}
                     Err(error) if !logged_read_error => {
@@ -1791,39 +1935,7 @@ where
     }
 
     async fn load_source(&self, item: &Item) -> Result<LoadedScheduleSource, RunError> {
-        let rows = sqlx::query(
-            "SELECT o.id, o.account_id, o.workspace_id, o.payload,
-                    o.prepared_payload, o.prepared_sha256,
-                    (SELECT count(*) FROM native_outbox candidate
-                     WHERE candidate.kind = 'schedule_run'
-                       AND CASE WHEN json_valid(candidate.payload) THEN
-                           CASE json_extract(candidate.payload, '$.v')
-                               WHEN 1 THEN json_extract(candidate.payload, '$.identity.runId')
-                               WHEN 2 THEN json_extract(candidate.payload, '$.identity.runId')
-                               WHEN 3 THEN json_extract(candidate.payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(candidate.payload, '$.schedule.identity.runId')
-                           END
-                           END = ?) AS source_count
-             FROM native_run_owners ro
-             JOIN native_outbox o ON o.id = ro.outbox_id
-             WHERE ro.run_id = ? AND ro.owner = 'direct'
-               AND o.kind = 'schedule_run'",
-        )
-        .bind(&item.identifier.run_id)
-        .bind(&item.identifier.run_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| retry_always("could not read retained schedule source"))?;
-        if rows.len() != 1 {
-            return Err(invariant("run has no unique retained schedule source"));
-        }
-        let row = &rows[0];
-        if row
-            .try_get::<i64, _>("source_count")
-            .map_err(|_| invariant("schedule source count is invalid"))?
-            != 1
-        {
-            return Err(invariant("run has no unique retained schedule source"));
-        }
+        let row = retained_schedule_row(&self.pool, &item.identifier.run_id).await?;
         let outbox_id = row
             .try_get::<i64, _>("id")
             .map_err(|_| invariant("schedule source id is invalid"))?;
@@ -1889,6 +2001,23 @@ where
             source,
             trace_carrier,
         })
+    }
+
+    async fn load_schedule_source(
+        &self,
+        item: &Item,
+        lookup: SourceLookup,
+    ) -> Result<ValidatedScheduleSource, RunError> {
+        match lookup {
+            SourceLookup::Legacy => self
+                .load_source(item)
+                .await
+                .map(ValidatedScheduleSource::Legacy),
+            #[cfg(test)]
+            SourceLookup::Versioned => lookup_source_versioned(&self.pool, item)
+                .await
+                .map(ValidatedScheduleSource::Versioned),
+        }
     }
 
     async fn verify_internal_source(
@@ -2171,6 +2300,182 @@ where
     }
 }
 
+async fn retained_schedule_row(pool: &SqlitePool, run_id: &str) -> Result<SqliteRow, RunError> {
+    let rows = sqlx::query(
+        "SELECT o.id, o.account_id, o.workspace_id, o.payload,
+                o.prepared_payload, o.prepared_sha256,
+                (SELECT count(*) FROM native_outbox candidate
+                 WHERE candidate.kind = 'schedule_run'
+                   AND CASE WHEN json_valid(candidate.payload) THEN
+                       CASE json_extract(candidate.payload, '$.v')
+                           WHEN 1 THEN json_extract(candidate.payload, '$.identity.runId')
+                           WHEN 2 THEN json_extract(candidate.payload, '$.identity.runId')
+                           WHEN 3 THEN json_extract(candidate.payload, '$.schedule.identity.runId') WHEN 4 THEN json_extract(candidate.payload, '$.schedule.identity.runId')
+                       END
+                       END = ?) AS source_count
+         FROM native_run_owners ro
+         JOIN native_outbox o ON o.id = ro.outbox_id
+         WHERE ro.run_id = ? AND ro.owner = 'direct'
+           AND o.kind = 'schedule_run'",
+    )
+    .bind(run_id)
+    .bind(run_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| retry_always("could not read retained schedule source"))?;
+    if rows.len() != 1 {
+        return Err(invariant("run has no unique retained schedule source"));
+    }
+    if rows[0]
+        .try_get::<i64, _>("source_count")
+        .map_err(|_| invariant("schedule source count is invalid"))?
+        != 1
+    {
+        return Err(invariant("run has no unique retained schedule source"));
+    }
+    Ok(rows.into_iter().next().expect("row count checked above"))
+}
+
+/// Read a persisted V2/V4 source and its exact stored witness without
+/// preparing, rematching, or invoking the SDK. Kept inactive until a caller
+/// explicitly adopts the versioned direct path.
+#[cfg(test)]
+pub(crate) async fn lookup_source_versioned(
+    pool: &SqlitePool,
+    item: &Item,
+) -> Result<VersionedLoadedScheduleSource, RunError> {
+    let row = retained_schedule_row(pool, &item.identifier.run_id).await?;
+    let outbox_id = row
+        .try_get::<i64, _>("id")
+        .map_err(|_| invariant("schedule source id is invalid"))?;
+    let account_id = row
+        .try_get::<String, _>("account_id")
+        .map_err(|_| invariant("schedule source account is invalid"))?;
+    let workspace_id = row
+        .try_get::<String, _>("workspace_id")
+        .map_err(|_| invariant("schedule source workspace is invalid"))?;
+    let payload = row
+        .try_get::<String, _>("payload")
+        .map_err(|_| invariant("schedule source payload is invalid"))?;
+    let source_bytes = payload.as_bytes().to_vec();
+    let source = VersionedScheduleSource::from_bytes(&source_bytes)
+        .map_err(|_| invariant("retained schedule source is invalid"))?;
+    let canonical = source
+        .to_bytes()
+        .map_err(|_| invariant("retained schedule source is invalid"))?;
+    let wire: serde_json::Value = serde_json::from_slice(payload.as_bytes())
+        .map_err(|_| invariant("retained schedule source is invalid"))?;
+    let version = wire.get("v").and_then(serde_json::Value::as_u64);
+    let identity = source.identity();
+    if canonical.as_slice() != payload.as_bytes()
+        || !matches!(version, Some(2 | 4))
+        || identity.run_id != item.identifier.run_id
+        || identity.function_id != item.identifier.function_id
+        || identity.account_id != item.identifier.account_id
+        || identity.env_id != item.identifier.env_id
+        || identity.app_id != item.identifier.app_id
+        || item.identifier.original_run_id.as_deref() != source.original_run_id()
+        || i64::from(source.function().version) != item.identifier.function_version
+        || item.identifier.event_id != source.internal_event_id()
+        || item.identifier.event_ids != source.internal_event_ids()
+        || item.identifier.batch_id.as_deref() != source.batch_id()
+        || item.env_id != identity.env_id
+        || account_id != identity.account_id
+        || workspace_id != identity.env_id
+        || !source.function().is_admissible_direct()
+    {
+        return Err(invariant(
+            "queue item does not match retained function config",
+        ));
+    }
+
+    let prepared_payload = row
+        .try_get::<Option<String>, _>("prepared_payload")
+        .map_err(|_| invariant("schedule witness is invalid"))?
+        .ok_or_else(|| invariant("schedule witness is missing"))?;
+    let prepared_sha256 = row
+        .try_get::<Option<String>, _>("prepared_sha256")
+        .map_err(|_| invariant("schedule witness hash is invalid"))?
+        .ok_or_else(|| invariant("schedule witness hash is missing"))?;
+    let witness =
+        PreparedScheduleV1::from_bytes_versioned(prepared_payload.as_bytes(), &prepared_sha256)
+            .map_err(|_| invariant("schedule witness is invalid"))?;
+    let source_digest = source
+        .source_digest()
+        .map_err(|_| invariant("retained schedule source is invalid"))?;
+    if witness.source_digest() != source_digest
+        || witness.run_id() != identity.run_id
+        || !same_versioned_identity(witness.identity(), identity)
+    {
+        return Err(invariant("schedule witness does not bind retained source"));
+    }
+
+    let queue_item: serde_json::Value = serde_json::from_str(witness.queue_item())
+        .map_err(|_| invariant("schedule witness queue item is invalid"))?;
+    let prepared_carrier = queue_item
+        .pointer("/data/metadata/user-otel-ctx")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invariant("schedule witness has no execution trace carrier"))?;
+    let trace_carrier = execution_trace_carrier_for_item(item, prepared_carrier)?;
+
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|_| retry_always("could not open internal schedule source"))?;
+    let mut transaction = connection
+        .begin()
+        .await
+        .map_err(|_| retry_always("could not begin internal schedule source check"))?;
+    let evidence =
+        crate::internal_source::load_source_versioned(&mut transaction, &payload, outbox_id).await;
+    transaction
+        .rollback()
+        .await
+        .map_err(|_| retry_always("could not finish internal schedule source check"))?;
+    match evidence {
+        Ok(_) => {}
+        Err(crate::operation_store::StoreError::Sqlite(_)) => {
+            return Err(retry_always("could not check internal schedule source"));
+        }
+        Err(_) => return Err(invariant("internal schedule source failed validation")),
+    }
+
+    Ok(VersionedLoadedScheduleSource {
+        outbox_id,
+        source_bytes,
+        witness,
+        source,
+        trace_carrier,
+    })
+}
+
+#[cfg(test)]
+fn same_versioned_identity(
+    left: &native_step_state::RunIdentity,
+    right: &native_step_state::RunIdentity,
+) -> bool {
+    left.run_id == right.run_id
+        && left.function_id == right.function_id
+        && left.account_id == right.account_id
+        && left.env_id == right.env_id
+        && left.app_id == right.app_id
+}
+
+#[cfg(test)]
+fn validate_run_events(run_events: &[String], witness_events: &str) -> Result<(), RunError> {
+    let expected = serde_json::from_str::<Vec<Box<serde_json::value::RawValue>>>(witness_events)
+        .map_err(|_| invariant("schedule witness events are invalid"))?
+        .into_iter()
+        .map(|event| event.get().to_owned())
+        .collect::<Vec<_>>();
+    if run_events != expected.as_slice() {
+        return Err(invariant(
+            "run events do not match retained schedule witness order",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 enum TraceAfter {
     Waiting(String),
@@ -2178,7 +2483,7 @@ enum TraceAfter {
 
 async fn record_step_finished_history(
     pool: &SqlitePool,
-    source: &ScheduleSource,
+    source: &ValidatedScheduleSource,
     run: &Run,
     response: &sdk_transport::sdk_http::SdkHttpResponse,
     disposition: &SdkDisposition,
@@ -2222,8 +2527,7 @@ async fn record_step_finished_history(
         }
     };
 
-    let mut fact = match crate::history_store::fact_from_source_item(
-        source,
+    let mut fact = match source.history_fact(
         &run.metadata.identifier,
         run.item.attempt,
         Some(&run.item.group_id),
@@ -2751,6 +3055,32 @@ mod tests {
             raw: serde_json::value::RawValue::from_string(r#"{"op":"StepPlanned"}"#.to_owned())
                 .unwrap(),
         }
+    }
+
+    #[test]
+    fn run_events_must_match_the_retained_witness_in_order() {
+        let witness = r#"[{"id":"first","ts":1},{"id":"second","ts":2}]"#;
+        assert!(
+            validate_run_events(
+                &[
+                    r#"{"id":"first","ts":1}"#.into(),
+                    r#"{"id":"second","ts":2}"#.into(),
+                ],
+                witness,
+            )
+            .is_ok()
+        );
+
+        let error = validate_run_events(
+            &[
+                r#"{"id":"second","ts":2}"#.into(),
+                r#"{"id":"first","ts":1}"#.into(),
+            ],
+            witness,
+        )
+        .unwrap_err();
+        assert_eq!(error.retry, Retry::Never);
+        assert!(error.message.contains("witness order"));
     }
 
     #[test]

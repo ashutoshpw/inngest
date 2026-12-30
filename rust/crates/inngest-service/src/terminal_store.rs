@@ -42,6 +42,75 @@ enum TerminalMatchMode {
     CompactV2,
 }
 
+#[derive(Clone, Copy)]
+struct TerminalProjection<'a> {
+    source: &'a native_step_state::operation::SourceFacts,
+    status: TerminalStatus,
+    #[cfg(test)]
+    completed_step_count: u32,
+    finished_at_ms: i64,
+    finished_at: &'a str,
+    output: &'a native_step_state::terminal::TerminalOutputV1,
+    error_json: Option<&'a str>,
+    finish_output: &'a str,
+    attempt: i64,
+    group_id: Option<&'a str>,
+    history_result: Option<&'a native_step_state::terminal::TerminalHistoryResultV1>,
+    #[cfg(test)]
+    generated_count: usize,
+    bytes: &'a [u8],
+    digest: &'a str,
+    #[cfg(test)]
+    view: Option<&'a native_step_state::terminal::TerminalPayloadView>,
+}
+
+impl<'a> TerminalProjection<'a> {
+    fn from_payload(terminal: &'a TerminalPayload) -> Self {
+        let payload = terminal.payload();
+        Self {
+            source: &payload.source,
+            status: payload.status,
+            #[cfg(test)]
+            completed_step_count: payload.completed_step_count,
+            finished_at_ms: payload.finished_at_ms,
+            finished_at: &payload.finished_at,
+            output: &payload.output,
+            error_json: payload.error_json.as_deref(),
+            finish_output: &payload.finish_output,
+            attempt: payload.attempt,
+            group_id: payload.group_id.as_deref(),
+            history_result: payload.history_result.as_ref(),
+            #[cfg(test)]
+            generated_count: payload.all_generated_events().count(),
+            bytes: terminal.as_bytes(),
+            digest: terminal.digest(),
+            #[cfg(test)]
+            view: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_view(terminal: &'a native_step_state::terminal::TerminalPayloadView) -> Self {
+        Self {
+            source: terminal.source(),
+            status: terminal.status(),
+            completed_step_count: terminal.completed_step_count(),
+            finished_at_ms: terminal.finished_at_ms(),
+            finished_at: terminal.finished_at(),
+            output: terminal.output(),
+            error_json: terminal.error_json(),
+            finish_output: terminal.finish_output(),
+            attempt: terminal.attempt(),
+            group_id: terminal.group_id(),
+            history_result: terminal.history_result(),
+            generated_count: terminal.generated_count(),
+            bytes: terminal.as_bytes(),
+            digest: terminal.digest(),
+            view: Some(terminal),
+        }
+    }
+}
+
 /// A first-write source proof. The mutable connection borrow keeps this token
 /// inside the transaction that validated the source and parent event. Replay
 /// paths never construct it and continue to reload those facts from SQLite.
@@ -69,7 +138,7 @@ impl ProjectedFirstWrite<'_, '_> {
         original: &OperationSnapshot,
         proof: &NativeProof,
     ) -> Result<(), StoreError> {
-        prove_in(&mut **self.tx, original, proof).await
+        prove_in(self.tx, original, proof).await
     }
 
     async fn validate_storage(&mut self) -> Result<(), StoreError> {
@@ -80,13 +149,7 @@ impl ProjectedFirstWrite<'_, '_> {
 
     async fn receipt(&mut self, terminal: &TerminalPayload) -> Result<ConfirmedT2, StoreError> {
         self.validate_binding(terminal)?;
-        receipt_in_with_retained(
-            &mut **self.tx,
-            terminal,
-            &self.retained,
-            Some(self.parent_event),
-        )
-        .await
+        receipt_in_with_retained(self.tx, terminal, &self.retained, Some(self.parent_event)).await
     }
 }
 
@@ -442,6 +505,187 @@ pub(crate) async fn commit_t2(
     Ok(result)
 }
 
+#[cfg(test)]
+fn terminal_view_from_operation(
+    original: &OperationSnapshot,
+) -> Result<native_step_state::terminal::TerminalPayloadView, StoreError> {
+    if original.operation().envelope().kind != OperationKind::TerminalIntent {
+        return Err(StoreError::InvalidProof);
+    }
+    let envelope = original.operation().envelope();
+    let mutation: serde_json::Value = serde_json::from_str(&envelope.semantic.mutation)
+        .map_err(|_| StoreError::InvalidEnvelope)?;
+    let terminal = mutation
+        .get("terminal")
+        .ok_or(StoreError::InvalidEnvelope)?;
+    if terminal["v"].as_u64() != Some(1) {
+        return Err(StoreError::InvalidEnvelope);
+    }
+    let bytes = terminal["payload"]
+        .as_str()
+        .ok_or(StoreError::InvalidEnvelope)?
+        .as_bytes();
+    let sha256 = terminal["sha256"]
+        .as_str()
+        .ok_or(StoreError::InvalidEnvelope)?;
+    let finished_at_ms = terminal["finished_at_ms"]
+        .as_i64()
+        .ok_or(StoreError::InvalidEnvelope)?;
+    let lineage: serde_json::Value = serde_json::from_str(&envelope.semantic.predecessor_lineage)
+        .map_err(|_| StoreError::InvalidEnvelope)?;
+    let witness = native_step_state::schedule::PreparedScheduleV1::from_bytes(
+        lineage["schedule_witness"]
+            .as_str()
+            .ok_or(StoreError::InvalidSource)?
+            .as_bytes(),
+        &envelope.source.schedule_sha256,
+    )
+    .map_err(|_| StoreError::InvalidSource)?;
+    native_step_state::queue::ValidatedSource::new(envelope.source.clone(), &witness)
+        .map_err(|_| StoreError::InvalidSource)?;
+    let metadata_identifier = witness
+        .metadata()
+        .get("id")
+        .ok_or(StoreError::InvalidSource)?
+        .clone();
+    let binding = TerminalBinding::from_data(envelope.source.clone(), metadata_identifier)
+        .map_err(|_| StoreError::InvalidSource)?;
+    let view =
+        native_step_state::terminal::TerminalPayloadView::from_bytes(bytes, sha256, &binding)
+            .map_err(|_| StoreError::InvalidEnvelope)?;
+    if view.version() != 2 || view.finished_at_ms() != finished_at_ms {
+        return Err(StoreError::InvalidEnvelope);
+    }
+    Ok(view)
+}
+
+#[cfg(test)]
+async fn validate_legacy_terminal_owner_in(
+    c: &mut SqliteConnection,
+    source: &native_step_state::operation::SourceFacts,
+) -> Result<(), StoreError> {
+    let native_step_state::operation::SourceAuthority::Schedule { outbox_id } = &source.authority
+    else {
+        return Err(StoreError::InvalidSource);
+    };
+    if *outbox_id <= 0 {
+        return Err(StoreError::InvalidSource);
+    }
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT owner FROM native_run_owners WHERE run_id=? AND outbox_id=?")
+            .bind(crate::intake::ulid_string(&source.run_id))
+            .bind(*outbox_id)
+            .fetch_optional(&mut *c)
+            .await?;
+    if owner.as_deref() != Some("legacy") {
+        return Err(StoreError::InvalidSource);
+    }
+    Ok(())
+}
+
+/// Inactive journal T1 -> T2 path for authenticated compact V2 receipts. The
+/// operation proof, legacy owner, source witness, SQL projection, V32 seal, and
+/// T1 CAS all live in one immediate transaction.
+#[cfg(test)]
+pub(crate) async fn commit_t2_v2_for_test(
+    pool: &SqlitePool,
+    original: &OperationSnapshot,
+    proof: &NativeProof,
+    terminal: &native_step_state::terminal::TerminalPayloadView,
+) -> Result<(), StoreError> {
+    proof_evidence(original, proof)?;
+    let pinned = terminal_view_from_operation(original)?;
+    if proof.operation() != original.operation()
+        || terminal.version() != 2
+        || terminal.as_bytes() != pinned.as_bytes()
+        || terminal.digest() != pinned.digest()
+        || terminal.source() != &original.operation().envelope().source
+        || proof.result().terminal.as_ref().is_none_or(|result| {
+            result.sha256 != terminal.digest() || result.finished_at_ms != terminal.finished_at_ms()
+        })
+    {
+        return Err(StoreError::InvalidProof);
+    }
+
+    let mut c = pool.acquire().await?;
+    let mut tx = c.begin_with("BEGIN IMMEDIATE").await?;
+    crate::terminal_retention::validate_storage(&mut tx)
+        .await
+        .map_err(|_| StoreError::InvalidSnapshot)?;
+    if load_snapshot(&mut tx, &original.operation().envelope().operation_id)
+        .await?
+        .as_ref()
+        != Some(original)
+    {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    validate_legacy_terminal_owner_in(&mut tx, terminal.source()).await?;
+    let transaction_now_ms = crate::intake::now_millis().ok_or(StoreError::InvariantConflict)?;
+
+    let mut projection = project_terminal_data_in(
+        &mut tx,
+        TerminalProjection::from_view(terminal),
+        transaction_now_ms,
+        false,
+        TerminalMatchMode::CompactV2,
+        None,
+    )
+    .await?;
+    projection.prove(original, proof).await?;
+    projection.validate_storage().await?;
+    drop(projection);
+
+    crate::compact_terminal_evidence::verify_v32_receipt_in(&mut tx, terminal).await?;
+    crate::internal_source::verify_original_terminal_proof_v2_in(&mut tx, terminal).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Read-only verification of the committed V2 T2 and its exact proven T1.
+#[cfg(test)]
+pub(crate) async fn verify_t2_v2_for_test(
+    pool: &SqlitePool,
+    original: &OperationSnapshot,
+    proof: &NativeProof,
+    terminal: &native_step_state::terminal::TerminalPayloadView,
+) -> Result<(), StoreError> {
+    let evidence = proof_evidence(original, proof)?;
+    let pinned = terminal_view_from_operation(original)?;
+    if terminal.version() != 2
+        || terminal.as_bytes() != pinned.as_bytes()
+        || terminal.digest() != pinned.digest()
+        || terminal.source() != &original.operation().envelope().source
+        || proof.result().terminal.as_ref().is_none_or(|result| {
+            result.sha256 != terminal.digest() || result.finished_at_ms != terminal.finished_at_ms()
+        })
+    {
+        return Err(StoreError::InvalidProof);
+    }
+
+    let mut c = pool.acquire().await?;
+    let mut tx = c.begin().await?;
+    crate::terminal_retention::validate_storage(&mut tx)
+        .await
+        .map_err(|_| StoreError::InvalidSnapshot)?;
+    let current = load_snapshot(&mut tx, &original.operation().envelope().operation_id)
+        .await?
+        .ok_or(StoreError::InvalidSnapshot)?;
+    if current.operation() != original.operation()
+        || current.state() != OperationState::Proven
+        || current.revision() != 1
+        || current.evidence() != Some(evidence.as_slice())
+        || current.supersedes() != original.supersedes()
+        || current.recovery_halt().is_some()
+    {
+        return Err(StoreError::InvalidSnapshot);
+    }
+    validate_legacy_terminal_owner_in(&mut tx, terminal.source()).await?;
+    crate::compact_terminal_evidence::verify_v32_receipt_in(&mut tx, terminal).await?;
+    crate::internal_source::verify_original_terminal_proof_v2_in(&mut tx, terminal).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Direct-native terminal projection. The caller must first persist and read
 /// back `terminal` from the queue-slot receipt under its current queue lease.
 /// SQL then projects those exact immutable bytes. Replays verify the existing
@@ -540,6 +784,120 @@ pub(crate) async fn project_direct(
     Ok(confirmed)
 }
 
+/// Test-only direct-owner projection for an exact compact V2 receipt. The
+/// source, witness, ownership, journal inventory, and first-write active-state
+/// checks all stay inside the immediate SQLite transaction. Existing receipts
+/// are verified from their sealed V32 evidence and never rematched.
+#[cfg(test)]
+pub(crate) async fn project_direct_v2_for_test(
+    pool: &SqlitePool,
+    terminal: &native_step_state::terminal::TerminalPayloadView,
+) -> Result<(), StoreError> {
+    if terminal.version() != 2 {
+        return Err(StoreError::InvalidSource);
+    }
+    let run = terminal.source().run_id;
+    let mut c = pool.acquire().await?;
+    let mut tx = c.begin_with("BEGIN IMMEDIATE").await?;
+    crate::terminal_retention::validate_storage(&mut tx)
+        .await
+        .map_err(|_| StoreError::InvalidSnapshot)?;
+
+    let outbox_id = match &terminal.source().authority {
+        native_step_state::operation::SourceAuthority::Schedule { outbox_id } => *outbox_id,
+        _ => return Err(StoreError::InvalidSource),
+    };
+    let run_id = crate::intake::ulid_string(&run);
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT owner FROM native_run_owners WHERE run_id = ? AND outbox_id = ?",
+    )
+    .bind(&run_id)
+    .bind(outbox_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if owner.as_deref() != Some("direct") {
+        return Err(StoreError::InvalidSource);
+    }
+
+    let unsafe_operation: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM native_operation_intents
+            WHERE run_id = ? AND (
+                kind = 'terminal_intent'
+                OR state NOT IN ('proven', 'no_effects', 'superseded')
+                OR evidence IS NULL OR typeof(evidence) <> 'blob'
+                OR length(evidence) NOT BETWEEN 1 AND 4194304
+                OR recovery_halt IS NOT NULL OR revision <> 1
+            )
+        )",
+    )
+    .bind(run.as_slice())
+    .fetch_one(&mut *tx)
+    .await?;
+    if unsafe_operation != 0 {
+        return Err(StoreError::InvalidSource);
+    }
+
+    let retained = retained_source_in(&mut tx, run).await?;
+    if retained.facts != *terminal.source() {
+        return Err(StoreError::InvalidSource);
+    }
+    let metadata_identifier = retained
+        .witness
+        .metadata()
+        .get("id")
+        .ok_or(StoreError::InvalidSource)?
+        .clone();
+    let binding = TerminalBinding::from_data(retained.facts.clone(), metadata_identifier)
+        .map_err(|_| StoreError::InvalidSource)?;
+    let terminal = native_step_state::terminal::TerminalPayloadView::from_bytes(
+        terminal.as_bytes(),
+        terminal.digest(),
+        &binding,
+    )
+    .map_err(|_| StoreError::InvalidSource)?;
+    if terminal.version() != 2 {
+        return Err(StoreError::InvalidSource);
+    }
+
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT payload FROM native_finalizations WHERE run_id = ?")
+            .bind(run.as_slice())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(existing) = existing {
+        if existing.as_bytes() != terminal.as_bytes() {
+            return Err(StoreError::InvariantConflict);
+        }
+        crate::compact_terminal_evidence::verify_v32_receipt_in(&mut tx, &terminal).await?;
+        crate::terminal_retention::validate_receipt_storage(&mut tx, &run)
+            .await
+            .map_err(|_| StoreError::InvalidSnapshot)?;
+        tx.commit().await?;
+        return Ok(());
+    }
+
+    let transaction_now_ms = crate::intake::now_millis().ok_or(StoreError::InvariantConflict)?;
+    let mut projection = project_terminal_data_in(
+        &mut tx,
+        TerminalProjection::from_view(&terminal),
+        transaction_now_ms,
+        false,
+        TerminalMatchMode::CompactV2,
+        None,
+    )
+    .await?;
+    projection.validate_storage().await?;
+    drop(projection);
+
+    crate::compact_terminal_evidence::verify_v32_receipt_in(&mut tx, &terminal).await?;
+    crate::terminal_retention::validate_receipt_storage(&mut tx, &run)
+        .await
+        .map_err(|_| StoreError::InvalidSnapshot)?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Shared first-write projection used by journaled T2 and the isolated direct
 /// receipt path. The SQL transaction owns every legacy row, match decision,
 /// child outbox row, trace update, and retention seal as one unit.
@@ -549,49 +907,33 @@ async fn project_terminal_in<'tx, 'db>(
     transaction_now_ms: i64,
     allow_blocked_cancel: bool,
 ) -> Result<ProjectedFirstWrite<'tx, 'db>, StoreError> {
-    #[cfg(test)]
-    {
-        project_terminal_in_with_matcher(
-            tx,
-            terminal,
-            transaction_now_ms,
-            allow_blocked_cancel,
-            TerminalMatchMode::Legacy,
-            None,
-        )
-        .await
-    }
-    #[cfg(not(test))]
-    {
-        project_terminal_in_with_matcher(
-            tx,
-            terminal,
-            transaction_now_ms,
-            allow_blocked_cancel,
-            TerminalMatchMode::Legacy,
-        )
-        .await
-    }
+    project_terminal_data_in(
+        tx,
+        TerminalProjection::from_payload(terminal),
+        transaction_now_ms,
+        allow_blocked_cancel,
+        TerminalMatchMode::Legacy,
+        Some(terminal),
+    )
+    .await
 }
 
-/// Test-only entry point for the inactive V32 writer. It runs the same first
-/// write projection and SQL transaction as production, selecting only the
-/// matcher behind a test-only enum variant.
+/// Test-only first-write projection for an authenticated compact V2 view. The
+/// payload view is the sole terminal input; no V1 terminal is synthesized.
 #[cfg(test)]
 pub(crate) async fn project_terminal_v2_for_test_in<'tx, 'db>(
     tx: &'tx mut sqlx::Transaction<'db, sqlx::Sqlite>,
-    terminal: &TerminalPayload,
     terminal_view: &native_step_state::terminal::TerminalPayloadView,
     transaction_now_ms: i64,
     allow_blocked_cancel: bool,
 ) -> Result<(), StoreError> {
-    let mut projection = project_terminal_in_with_matcher(
+    let mut projection = project_terminal_data_in(
         tx,
-        terminal,
+        TerminalProjection::from_view(terminal_view),
         transaction_now_ms,
         allow_blocked_cancel,
         TerminalMatchMode::CompactV2,
-        Some(terminal_view),
+        None,
     )
     .await?;
     projection.validate_storage().await?;
@@ -599,28 +941,18 @@ pub(crate) async fn project_terminal_v2_for_test_in<'tx, 'db>(
     Ok(())
 }
 
-async fn project_terminal_in_with_matcher<'tx, 'db>(
+async fn project_terminal_data_in<'tx, 'db>(
     tx: &'tx mut sqlx::Transaction<'db, sqlx::Sqlite>,
-    terminal: &TerminalPayload,
+    terminal: TerminalProjection<'_>,
     transaction_now_ms: i64,
     allow_blocked_cancel: bool,
     matcher_mode: TerminalMatchMode,
-    #[cfg(test)] terminal_view: Option<&native_step_state::terminal::TerminalPayloadView>,
+    legacy_terminal: Option<&TerminalPayload>,
 ) -> Result<ProjectedFirstWrite<'tx, 'db>, StoreError> {
-    let t = terminal.payload();
-    #[cfg(test)]
-    let (terminal_bytes, terminal_digest) = if matches!(&matcher_mode, TerminalMatchMode::CompactV2)
-    {
-        let view = terminal_view.ok_or(StoreError::InvalidSource)?;
-        (view.as_bytes(), view.digest())
-    } else {
-        (terminal.as_bytes(), terminal.digest())
-    };
-    #[cfg(not(test))]
-    let (terminal_bytes, terminal_digest) = (terminal.as_bytes(), terminal.digest());
+    let t = terminal;
     let run = t.source.run_id;
-    let retained = retained_source_in(&mut **tx, run).await?;
-    if retained.facts != t.source {
+    let retained = retained_source_in(tx, run).await?;
+    if retained.facts != *t.source {
         return Err(StoreError::InvalidSource);
     }
     let active: i64 = sqlx::query_scalar(
@@ -635,15 +967,15 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
     if active != 1 {
         return Err(StoreError::InvalidSource);
     }
-    let parent_run = run_snapshot(&mut **tx, &run).await?;
-    let parent_event = event_snapshot(&mut **tx, &parent_run.event_id).await?;
-    if !source_event_matches(&mut **tx, &parent_event, &retained.source).await? {
+    let parent_run = run_snapshot(tx, &run).await?;
+    let parent_event = event_snapshot(tx, &parent_run.event_id).await?;
+    if !source_event_matches(tx, &parent_event, &retained.source).await? {
         return Err(StoreError::InvalidSource);
     }
     one(
         sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
             .bind(run.as_slice())
-            .bind(std::str::from_utf8(terminal_bytes).map_err(|_| StoreError::InvalidSource)?)
+            .bind(std::str::from_utf8(t.bytes).map_err(|_| StoreError::InvalidSource)?)
             .execute(&mut **tx)
             .await?
             .rows_affected(),
@@ -671,7 +1003,7 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
         &retained.source,
         &history_identifier,
         t.attempt,
-        t.group_id.as_deref(),
+        t.group_id,
         history_type,
     )
     .map_err(|_| StoreError::InvalidSource)?;
@@ -679,7 +1011,7 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
         native_step_state::terminal::TerminalStatus::Cancelled => None,
         native_step_state::terminal::TerminalStatus::Completed
         | native_step_state::terminal::TerminalStatus::Failed => {
-            let (output, raw_output, size_bytes) = if let Some(history_result) = &t.history_result {
+            let (output, raw_output, size_bytes) = if let Some(history_result) = t.history_result {
                 let size_bytes = history_result.raw_output.as_str().map_or_else(
                     || {
                         serde_json::to_vec(&history_result.raw_output)
@@ -693,7 +1025,7 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
                     size_bytes,
                 )
             } else {
-                let raw_output = match &t.output {
+                let raw_output = match t.output {
                     native_step_state::terminal::TerminalOutputV1::Object(raw)
                     | native_step_state::terminal::TerminalOutputV1::RawJson(raw) => {
                         serde_json::from_str(raw)
@@ -707,14 +1039,14 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
                         serde_json::Value::Null
                     }
                 };
-                let size_bytes = match &t.output {
+                let size_bytes = match t.output {
                     native_step_state::terminal::TerminalOutputV1::Object(raw)
                     | native_step_state::terminal::TerminalOutputV1::RawJson(raw) => raw.len(),
                     native_step_state::terminal::TerminalOutputV1::Text(text) => text.len(),
                     native_step_state::terminal::TerminalOutputV1::Absent
                     | native_step_state::terminal::TerminalOutputV1::Empty => 0,
                 };
-                (t.finish_output.clone(), raw_output, size_bytes)
+                (t.finish_output.to_owned(), raw_output, size_bytes)
             };
             Some(crate::history_store::HistoryResult {
                 duration_ms: 0,
@@ -743,9 +1075,9 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
             run_id: ulid::Ulid::from_bytes(run),
             status: t.status,
             completed_step_count: 0,
-            created_at: t.finished_at.clone(),
+            created_at: t.finished_at.to_owned(),
             created_at_ms: t.finished_at_ms,
-            output: t.finish_output.clone(),
+            output: t.finish_output.to_owned(),
         },
         history: fact,
     };
@@ -776,38 +1108,38 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
     match t.status {
         native_step_state::terminal::TerminalStatus::Completed => {
             crate::run_trace::finish_run_with_error_in(
-                &mut **tx,
+                tx,
                 &trace_identity.run_id,
                 crate::run_trace::RUN_COMPLETED,
                 t.finished_at_ms,
                 Some(t.finish_output.as_bytes()),
-                t.error_json.as_deref().map(str::as_bytes),
+                t.error_json.map(str::as_bytes),
             )
             .await?;
         }
         native_step_state::terminal::TerminalStatus::Failed => {
             crate::run_trace::finish_run_with_error_in(
-                &mut **tx,
+                tx,
                 &trace_identity.run_id,
                 crate::run_trace::RUN_FAILED,
                 t.finished_at_ms,
                 Some(t.finish_output.as_bytes()),
-                t.error_json.as_deref().map(str::as_bytes),
+                t.error_json.map(str::as_bytes),
             )
             .await?;
         }
         native_step_state::terminal::TerminalStatus::Cancelled => {
             crate::run_trace::finish_run_with_error_in(
-                &mut **tx,
+                tx,
                 &trace_identity.run_id,
                 crate::run_trace::RUN_CANCELLED,
                 t.finished_at_ms,
                 Some(t.finish_output.as_bytes()),
-                t.error_json.as_deref().map(str::as_bytes),
+                t.error_json.map(str::as_bytes),
             )
             .await?;
             crate::run_trace::ensure_cancelled_run_trace_in(
-                &mut **tx,
+                tx,
                 &trace_identity,
                 retained.source.scheduled_at_ms(),
                 t.finished_at_ms,
@@ -821,7 +1153,7 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
     // executor.Cancel consumes. A cancellation that matched while this run
     // finished is discarded here, so the run finalizes once.
     crate::pause::remove_run(
-        &mut **tx,
+        tx,
         &crate::intake::ulid_string(&run),
         t.status.as_str() == "Cancelled",
     )
@@ -831,8 +1163,8 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
         run_id: run,
         status: t.status.as_str().into(),
         completed_step_count: 0,
-        created_at: t.finished_at.clone(),
-        output: t.finish_output.clone(),
+        created_at: t.finished_at.to_owned(),
+        output: t.finish_output.to_owned(),
     };
     for (kind, role, row, target) in [
         (
@@ -851,14 +1183,14 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
         ),
         ("finish", "finish", Some(finish.rowid), Some(run)),
     ] {
-        link(&mut **tx, &run, kind, role, row, target.as_ref()).await?;
+        link(tx, &run, kind, role, row, target.as_ref()).await?;
     }
     let projected_parent_event = (parent_event.rowid, parent_event.internal_id);
     match matcher_mode {
         TerminalMatchMode::Legacy => {
             write_legacy_match_evidence(
-                &mut **tx,
-                terminal,
+                tx,
+                legacy_terminal.ok_or(StoreError::InvalidSource)?,
                 transaction_now_ms,
                 parent_run,
                 parent_event,
@@ -868,20 +1200,22 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
         }
         #[cfg(test)]
         TerminalMatchMode::CompactV2 => {
-            let view = terminal_view.ok_or(StoreError::InvalidSource)?;
+            let view = t.view.ok_or(StoreError::InvalidSource)?;
             if view.version() != 2
-                || view.source() != &t.source
+                || view.source() != t.source
                 || view.status() != t.status
                 || view.completed_step_count() != t.completed_step_count
                 || view.finished_at_ms() != t.finished_at_ms
                 || view.finished_at() != t.finished_at
-                || view.output() != &t.output
-                || view.error_json() != t.error_json.as_deref()
+                || view.output() != t.output
+                || view.error_json() != t.error_json
                 || view.finish_output() != t.finish_output
                 || view.attempt() != t.attempt
-                || view.group_id() != t.group_id.as_deref()
-                || view.history_result() != t.history_result.as_ref()
-                || view.generated_count() != t.all_generated_events().count()
+                || view.group_id() != t.group_id
+                || view.history_result() != t.history_result
+                || view.generated_count() != t.generated_count
+                || view.as_bytes() != t.bytes
+                || view.digest() != t.digest
             {
                 return Err(StoreError::InvalidSource);
             }
@@ -901,7 +1235,7 @@ async fn project_terminal_in_with_matcher<'tx, 'db>(
     Ok(ProjectedFirstWrite {
         tx,
         run_id: run,
-        terminal_sha256: terminal_digest.into(),
+        terminal_sha256: t.digest.to_owned(),
         retained,
         parent_event: projected_parent_event,
     })

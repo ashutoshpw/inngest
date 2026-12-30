@@ -216,6 +216,14 @@ pub struct HistoryResult {
     pub stack: Option<Vec<std::collections::BTreeMap<String, Value>>>,
 }
 
+#[derive(Clone, Copy)]
+struct ScheduleItemBinding<'a> {
+    identity: &'a native_step_state::RunIdentity,
+    internal_event_id: &'a str,
+    function_version: u32,
+    batch_id: Option<&'a str>,
+}
+
 /// Builds the shared identity fields from the immutable schedule source and
 /// exact queue item metadata. Callers fill in operation-specific step/result
 /// facts after this has verified the tenant and run binding.
@@ -226,30 +234,65 @@ pub(crate) fn fact_from_source_item(
     group_id: Option<&str>,
     kind: HistoryType,
 ) -> Result<HistoryFact, String> {
-    let identity = source.identity();
-    if identifier.run_id != identity.run_id
-        || identifier.function_id != identity.function_id
-        || identifier.function_version != i64::from(source.function().version)
-        || identifier.event_id != *source.internal_event_id()
-        || identifier.account_id != identity.account_id
-        || identifier.env_id != identity.env_id
-        || identifier.app_id != identity.app_id
+    fact_from_schedule_item(
+        ScheduleItemBinding {
+            identity: source.identity(),
+            internal_event_id: source.internal_event_id(),
+            function_version: source.function().version,
+            batch_id: source.batch_id(),
+        },
+        identifier,
+        attempt,
+        group_id,
+        kind,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn fact_from_versioned_source_item(
+    source: &native_step_state::schedule::VersionedScheduleSource,
+    identifier: &Identifier,
+    attempt: i64,
+    group_id: Option<&str>,
+    kind: HistoryType,
+) -> Result<HistoryFact, String> {
+    fact_from_schedule_item(
+        ScheduleItemBinding {
+            identity: source.identity(),
+            internal_event_id: source.internal_event_id(),
+            function_version: source.function().version,
+            batch_id: source.batch_id(),
+        },
+        identifier,
+        attempt,
+        group_id,
+        kind,
+    )
+}
+
+fn fact_from_schedule_item(
+    binding: ScheduleItemBinding<'_>,
+    identifier: &Identifier,
+    attempt: i64,
+    group_id: Option<&str>,
+    kind: HistoryType,
+) -> Result<HistoryFact, String> {
+    if identifier.run_id != binding.identity.run_id
+        || identifier.function_id != binding.identity.function_id
+        || identifier.function_version != i64::from(binding.function_version)
+        || identifier.event_id != binding.internal_event_id
+        || identifier.account_id != binding.identity.account_id
+        || identifier.env_id != binding.identity.env_id
+        || identifier.app_id != binding.identity.app_id
         || attempt < 0
     {
         return Err("history item does not match retained schedule identity".to_owned());
     }
     let mut fact = fact_from_identifier(identifier, attempt, group_id, kind)?;
-    let source_batch = match source {
-        ScheduleSource::PublicV1(public) => public.batch.as_ref().map(|batch| batch.id.as_str()),
-        ScheduleSource::InternalBatchV4(internal) => internal
-            .schedule
-            .batch
-            .as_ref()
-            .map(|batch| batch.id.as_str()),
-        ScheduleSource::InternalV2(_) | ScheduleSource::RerunV3(_) => None,
-    }
-    .map(|value| Ulid::from_string(value).map_err(|error| format!("invalid batch ID: {error}")))
-    .transpose()?;
+    let source_batch = binding
+        .batch_id
+        .map(|value| Ulid::from_string(value).map_err(|error| format!("invalid batch ID: {error}")))
+        .transpose()?;
     match (source_batch, fact.batch_id) {
         (Some(source), Some(item)) if source != item => {
             return Err("history batch ID does not match retained schedule".to_owned());

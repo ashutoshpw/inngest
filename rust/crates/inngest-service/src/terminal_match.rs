@@ -1,5 +1,7 @@
 //! First-T2 registry certification only. Replays use immutable retained evidence.
 use super::*;
+#[cfg(test)]
+use crate::internal_child::prepare_internal_child_versioned;
 use crate::{
     intake,
     internal_child::prepare_internal_child,
@@ -8,6 +10,10 @@ use crate::{
 #[cfg(test)]
 use native_step_state::terminal::TerminalPayloadView;
 use native_step_state::terminal::TerminalProvenanceV1;
+#[cfg(test)]
+use native_step_state::terminal::{
+    InternalSourceVersionedV2, TerminalProvenanceV2, TerminalProvenanceWire,
+};
 use native_step_state::{RunIdentity, schedule::ScheduleFunction, terminal::InternalSourceV2};
 use serde::Deserialize;
 use serde_json::Value;
@@ -147,10 +153,8 @@ async fn rollback_terminal_match_v2(c: &mut SqliteConnection) -> Result<(), Stor
     Ok(())
 }
 
-/// First coherent V2 matcher slice. Every event is pulled, inserted, validated,
-/// and committed with its ordered decisions before the next terminal event is
-/// requested. Outcomes that need child or batch writers fail closed inside a
-/// savepoint, so callers never seal partial SQL or fabricated dispositions.
+/// The test-only V2 matcher writes children and bounded sidecar evidence in
+/// one savepoint, with the V32 sidecar insert as its final write.
 #[cfg(test)]
 pub(super) async fn match_terminal_v2(
     c: &mut SqliteConnection,
@@ -225,7 +229,7 @@ async fn match_terminal_v2_in_savepoint(
         }
         let event: native_step_state::schedule::ScheduleEvent =
             crate::internal_source::terminal_event(&generated.delivery_event_json)?;
-        let _deferred_parent = deferred_parent_link(&event, &handoff.parent)?;
+        let deferred_parent = deferred_parent_link(&event, &handoff.parent)?;
         let internal = crate::run_status::ulid_bytes(&generated.internal_id)
             .ok_or(StoreError::InvalidSource)?;
         let received = intake::sqlite_timestamp(now);
@@ -305,28 +309,24 @@ async fn match_terminal_v2_in_savepoint(
                     reason: reason.to_owned(),
                 },
                 Ok(schedule) => {
-                    // Batch and child writers are intentionally outside this
-                    // first slice. An active reservation is a genuine existing
-                    // decision; every other selected outcome must roll back.
                     if schedule.batch.is_some() {
                         return Err(StoreError::UnsupportedSource);
                     }
-                    let existing = reservation(
+                    schedule_internal_child_v2(
                         c,
-                        &identity.account_id,
-                        &identity.env_id,
-                        &registration.id,
-                        &generated.external_id,
+                        terminal,
+                        &handoff.parent,
+                        handoff.parent_outbox_id,
+                        deferred_parent.as_ref(),
+                        generated,
+                        &event,
+                        &event_value,
+                        snapshot.rowid,
+                        registration,
+                        schedule,
+                        now,
                     )
-                    .await?;
-                    match existing {
-                        Some(existing) if existing.expires_at_ms >= now => {
-                            MatchDisposition::Deduplicated {
-                                reservation: existing,
-                            }
-                        }
-                        Some(_) | None => return Err(StoreError::UnsupportedSource),
-                    }
+                    .await?
                 }
             };
             decisions.push(
@@ -359,6 +359,252 @@ async fn match_terminal_v2_in_savepoint(
             .rows_affected(),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+async fn schedule_internal_child_v2(
+    c: &mut SqliteConnection,
+    terminal: &TerminalPayloadView,
+    parent: &ScheduleSource,
+    parent_outbox_id: i64,
+    deferred_parent: Option<&DeferredParentLink>,
+    generated: &native_step_state::terminal::TerminalGeneratedEventView,
+    event: &native_step_state::schedule::ScheduleEvent,
+    event_value: &Value,
+    event_rowid: i64,
+    registration: &Registration,
+    schedule: intake::FunctionSchedule,
+    now: i64,
+) -> Result<MatchDisposition, StoreError> {
+    let identity = parent.identity();
+    if let Some(existing) = reservation(
+        c,
+        &identity.account_id,
+        &identity.env_id,
+        &registration.id,
+        &generated.external_id,
+    )
+    .await?
+    .filter(|existing| existing.expires_at_ms >= now)
+    {
+        return Ok(MatchDisposition::Deduplicated {
+            reservation: existing,
+        });
+    }
+
+    let child = intake::random_ulid(now).map_err(|_| StoreError::InvalidSource)?;
+    let run_id = intake::ulid_string(&child);
+    let function_version =
+        u32::try_from(schedule.function_version).map_err(|_| StoreError::InvalidSource)?;
+    let internal =
+        crate::run_status::ulid_bytes(&generated.internal_id).ok_or(StoreError::InvalidSource)?;
+    let incoming_event: Value = serde_json::from_str(&generated.delivery_event_json)
+        .map_err(|_| StoreError::InvalidSource)?;
+    let priority_factor =
+        Some(schedule.priority_factor(&incoming_event)).filter(|factor| *factor != 0);
+    let source = InternalSourceVersionedV2 {
+        v: 2,
+        identity: RunIdentity {
+            run_id: run_id.clone(),
+            function_id: registration.id.clone(),
+            app_id: schedule.app_id.clone(),
+            account_id: identity.account_id.clone(),
+            env_id: identity.env_id.clone(),
+        },
+        internal_event_id: generated.internal_id.clone(),
+        function: ScheduleFunction {
+            version: function_version,
+            name: schedule.name.clone(),
+            slug: schedule.slug.clone(),
+            step_id: schedule.step_id.clone(),
+            step_name: schedule.step_name.clone(),
+            step_uri: schedule.step_uri.clone(),
+            retries: u32::try_from(schedule.retries).map_err(|_| StoreError::InvalidSource)?,
+            priority_factor,
+        },
+        event_json: generated.delivery_event_json.clone(),
+        received_at_ms: now,
+        scheduled_at_ms: now.max(event.ts),
+        provenance: TerminalProvenanceWire::V2(TerminalProvenanceV2 {
+            v: 2,
+            parent_run_id: identity.run_id.clone(),
+            parent_outbox_id,
+            parent_source_sha256: terminal.source().source_sha256.clone(),
+            parent_schedule_sha256: terminal.source().schedule_sha256.clone(),
+            terminal_sha256: terminal.digest().to_owned(),
+            status: terminal.status(),
+            generated_index: generated.generated_index,
+            event_rowid,
+            external_event_id: generated.external_id.clone(),
+            internal_event_id: generated.internal_id.clone(),
+        }),
+    };
+    let prepared = match prepare_internal_child_versioned(&source, now) {
+        Ok(prepared) => prepared,
+        Err(reason) => {
+            return Ok(MatchDisposition::Skipped {
+                reason: reason.as_str().into(),
+            });
+        }
+    };
+
+    let expires_at_ms = now
+        .checked_add(86_400_000)
+        .ok_or(StoreError::InvalidSource)?;
+    one(sqlx::query(
+        "INSERT INTO native_function_event_dedupe
+         (account_id,workspace_id,function_id,event_id,run_id,created_at_ms,expires_at_ms)
+         VALUES(?,?,?,?,?,?,?)
+         ON CONFLICT(account_id,workspace_id,function_id,event_id) DO UPDATE SET
+           run_id=excluded.run_id,created_at_ms=excluded.created_at_ms,
+           expires_at_ms=excluded.expires_at_ms
+         WHERE native_function_event_dedupe.expires_at_ms < excluded.created_at_ms",
+    )
+    .bind(&identity.account_id)
+    .bind(&identity.env_id)
+    .bind(&registration.id)
+    .bind(&generated.external_id)
+    .bind(child.as_slice())
+    .bind(now)
+    .bind(expires_at_ms)
+    .execute(&mut *c)
+    .await?
+    .rows_affected())?;
+    let reservation = reservation(
+        c,
+        &identity.account_id,
+        &identity.env_id,
+        &registration.id,
+        &generated.external_id,
+    )
+    .await?
+    .ok_or(StoreError::InvalidSource)?;
+    if reservation.run_id != child
+        || reservation.created_at_ms != now
+        || reservation.expires_at_ms != expires_at_ms
+    {
+        return Err(StoreError::InvariantConflict);
+    }
+
+    one(sqlx::query(
+        "INSERT INTO function_runs(run_id,run_started_at,function_id,function_version,trigger_type,event_id,workspace_id)
+         VALUES(?,?,?,?,'event',?,?)",
+    )
+    .bind(child.as_slice())
+    .bind(intake::sqlite_timestamp(now))
+    .bind(&registration.id)
+    .bind(function_version)
+    .bind(internal.as_slice())
+    .bind(&identity.env_id)
+    .execute(&mut *c)
+    .await?
+    .rows_affected())?;
+    one(sqlx::query(
+        "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+         VALUES(?,?,?,'queued')",
+    )
+    .bind(child.as_slice())
+    .bind(&registration.id)
+    .bind(internal.as_slice())
+    .execute(&mut *c)
+    .await?
+    .rows_affected())?;
+
+    let prepared_payload = String::from_utf8(prepared.witness().as_bytes().to_vec())
+        .map_err(|_| StoreError::InvalidSource)?;
+    let prepared_sha256 = prepared.witness().digest().to_owned();
+    let source_payload = prepared.source_payload().to_owned();
+    let source_sha256 = prepared.source_sha256().to_owned();
+    let dedupe_key = format!("schedule:{run_id}");
+    let outbox_row = sqlx::query(
+        "INSERT INTO native_outbox
+         (account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256,available_at)
+         VALUES(?,?,?,'schedule_run',?,?,?,?)",
+    )
+    .bind(&identity.account_id)
+    .bind(&identity.env_id)
+    .bind(&dedupe_key)
+    .bind(&source_payload)
+    .bind(&prepared_payload)
+    .bind(&prepared_sha256)
+    .bind(intake::sqlite_timestamp(now))
+    .execute(&mut *c)
+    .await?;
+    one(outbox_row.rows_affected())?;
+    let outbox_id = outbox_row.last_insert_rowid();
+    if !(1..=(1_i64 << 53) - 1).contains(&outbox_id) {
+        return Err(StoreError::UnsupportedSource);
+    }
+    let outbox = Outbox {
+        id: outbox_id,
+        account_id: identity.account_id.clone(),
+        workspace_id: identity.env_id.clone(),
+        dedupe_key,
+        kind: "schedule_run".into(),
+        payload: source_payload.clone(),
+    };
+    let run_association = run_snapshot(c, &child).await?;
+    let role = format!("child:{}:{}", generated.generated_index, registration.id);
+    link(
+        c,
+        &terminal.source().run_id,
+        "source",
+        &role,
+        Some(outbox.id),
+        None,
+    )
+    .await?;
+    link(
+        c,
+        &terminal.source().run_id,
+        "run",
+        &role,
+        Some(run_association.rowid),
+        Some(&child),
+    )
+    .await?;
+    link(
+        c,
+        &terminal.source().run_id,
+        "status",
+        &role,
+        None,
+        Some(&child),
+    )
+    .await?;
+    crate::pause::create_cancellations(
+        c,
+        &crate::pause::NewCancellations {
+            run_id: &run_id,
+            function_id: &registration.id,
+            account_id: &identity.account_id,
+            cancel: &schedule.cancel,
+            trigger_event: event_value,
+        },
+        now,
+    )
+    .await?;
+    crate::timeouts::create(
+        c,
+        &run_id,
+        &registration.id,
+        &identity.account_id,
+        schedule.timeouts.as_ref(),
+        now,
+    )
+    .await?;
+    if let Some(deferred_parent) = deferred_parent {
+        link_deferred_child_span(c, parent, deferred_parent, &generated.external_id, &run_id)
+            .await?;
+    }
+    Ok(MatchDisposition::Scheduled {
+        reservation,
+        run_association: Box::new(run_association),
+        internal_event_id: internal,
+        outbox,
+        source_payload,
+        source_sha256,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1254,6 +1500,16 @@ pub(super) async fn match_generated(
 mod tests {
     use super::*;
     use crate::compact_terminal_evidence::{CompactMatchDispositionV2, CompactMatchEvidenceV2};
+    use native_step_state::{
+        operation::{SourceAuthority, SourceFacts},
+        schedule::{ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleSourceV1},
+        terminal::{
+            CompactGeneratedRefV2, CompactLifecycleKindV2, CompactProjectionV2,
+            CompactProjectionV2Input, PinnedEventIdentityV1, ProjectionEventV1, TerminalBinding,
+            TerminalInputV1, TerminalOutputV1, TerminalPayload, TerminalStatus,
+        },
+    };
+    use serde::Serialize;
 
     /// Go `runner.functions` matches the published `inngest/function.*` events
     /// against wildcard triggers too.
@@ -1984,6 +2240,251 @@ mod tests {
         (terminal, terminal_view, generated_ids)
     }
 
+    struct TerminalJournalValkey {
+        child: std::process::Child,
+        _directory: tempfile::TempDir,
+        config: native_step_state::schedule::ScheduleStoreConfig,
+    }
+
+    impl Drop for TerminalJournalValkey {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl TerminalJournalValkey {
+        async fn start() -> Self {
+            use std::{
+                net::TcpListener,
+                path::PathBuf,
+                process::{Command, Stdio},
+                time::{Duration, Instant},
+            };
+
+            let directory = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let password = uuid::Uuid::new_v4().to_string();
+            let binary = std::env::var_os("NATIVE_SCHEDULE_VALKEY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from("/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server")
+                });
+            let child = Command::new(binary)
+                .args([
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    &address.port().to_string(),
+                    "--requirepass",
+                    &password,
+                    "--appendonly",
+                    "yes",
+                    "--appendfsync",
+                    "always",
+                    "--save",
+                    "",
+                    "--dir",
+                    directory.path().to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let valkey = Self {
+                child,
+                _directory: directory,
+                config: native_step_state::schedule::ScheduleStoreConfig {
+                    address,
+                    username: None,
+                    password,
+                    uri: None,
+                },
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if native_step_state::schedule::ScheduleClient::connect(&valkey.config)
+                    .await
+                    .is_ok()
+                {
+                    return valkey;
+                }
+                assert!(Instant::now() < deadline, "Valkey did not start");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    struct TerminalJournalPolicy;
+    impl native_step_state::schedule::BlockingPolicy for TerminalJournalPolicy {
+        async fn is_blocked(
+            &mut self,
+            _: &str,
+            _: &str,
+        ) -> Result<bool, native_step_state::schedule::ScheduleError> {
+            Ok(false)
+        }
+
+        async fn block(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: native_step_state::schedule::UnknownReason,
+        ) -> Result<(), native_step_state::schedule::ScheduleError> {
+            panic!("the terminal journal fixture must not block native work")
+        }
+    }
+
+    async fn compact_terminal_v2_journal_input(
+        pool: &sqlx::SqlitePool,
+        finished_at_ms: i64,
+    ) -> (
+        native_step_state::operation::SourceFacts,
+        PreparedScheduleV1,
+        TerminalPayloadView,
+        Vec<String>,
+    ) {
+        let op = super::super::super::tests::fixture(pool, 1, true).await;
+        let mut schedule =
+            match ScheduleSource::from_bytes(op.envelope().source.source_payload.as_bytes())
+                .unwrap()
+            {
+                ScheduleSource::PublicV1(schedule) => schedule,
+                _ => panic!("fixture parent uses a public schedule source"),
+            };
+        let scheduled_at_ms = finished_at_ms - 30_000;
+        schedule.received_at_ms = scheduled_at_ms;
+        schedule.scheduled_at_ms = scheduled_at_ms;
+        schedule.event.ts = scheduled_at_ms;
+        let source_payload = String::from_utf8(schedule.to_bytes().unwrap()).unwrap();
+        let witness = native_step_state::schedule::prepare(&schedule, scheduled_at_ms).unwrap();
+        let mut facts = op.envelope().source.clone();
+        facts.source_payload = source_payload.clone();
+        facts.source_sha256 = digest(source_payload.as_bytes());
+        facts.schedule_sha256 = witness.digest().to_owned();
+        let parent_outbox_id = sqlx::query(
+            "INSERT INTO native_outbox
+               (account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256,
+                outcome,completed_at)
+             VALUES(?,?,?,'schedule_run',?,?,?,'applied',?)",
+        )
+        .bind(&schedule.identity.account_id)
+        .bind(&schedule.identity.env_id)
+        .bind(format!("schedule:{}", schedule.identity.run_id))
+        .bind(&source_payload)
+        .bind(std::str::from_utf8(witness.as_bytes()).unwrap())
+        .bind(witness.digest())
+        .bind(intake::sqlite_timestamp(scheduled_at_ms))
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        facts.authority = native_step_state::operation::SourceAuthority::Schedule {
+            outbox_id: parent_outbox_id,
+        };
+
+        let parent_event = &schedule.event;
+        let parent_internal_id =
+            crate::run_status::ulid_bytes(&schedule.internal_event_id).unwrap();
+        sqlx::query(
+            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts,received_at)
+             VALUES(?,?,?,?,?,?,?,?)",
+        )
+        .bind(parent_internal_id.as_slice())
+        .bind(&parent_event.id)
+        .bind(&parent_event.name)
+        .bind(native_step_state::go_json::go_json(&parent_event.data).unwrap())
+        .bind(native_step_state::go_json::go_json(&parent_event.user).unwrap())
+        .bind(&parent_event.v)
+        .bind(intake::sqlite_timestamp(parent_event.ts))
+        .bind(intake::sqlite_timestamp(schedule.received_at_ms))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let binding =
+            TerminalBinding::from_data(facts.clone(), witness.metadata()["id"].clone()).unwrap();
+        let lifecycle_ids = (0..2)
+            .map(|index| native_step_state::terminal::PinnedEventIdentityV1 {
+                external_id: if index == 0 {
+                    ulid::Ulid::from_parts(finished_at_ms as u64, 700).to_string()
+                } else {
+                    intake::ulid_string(&facts.run_id)
+                },
+                internal_id: ulid::Ulid::from_parts(finished_at_ms as u64, 701 + index * 2)
+                    .to_string(),
+            })
+            .collect();
+        let finished_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(finished_at_ms)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let terminal = TerminalPayloadView::new_compact_v2(
+            &binding,
+            native_step_state::terminal::CompactTerminalInputV2 {
+                status: native_step_state::terminal::TerminalStatus::Failed,
+                finished_at_ms,
+                finished_at,
+                output: native_step_state::terminal::TerminalOutputV1::RawJson("null".into()),
+                error_json: None,
+                lifecycle_ids,
+                deferred_events: vec![],
+                attempt: 0,
+                group_id: None,
+                history_result: None,
+            },
+        )
+        .unwrap();
+        let generated_ids = (0..terminal.generated_count())
+            .map(|index| {
+                terminal
+                    .generated_at(index as u16)
+                    .unwrap()
+                    .unwrap()
+                    .external_id
+            })
+            .collect();
+        (facts, witness, terminal, generated_ids)
+    }
+
+    async fn persist_terminal_intent_for_test(
+        pool: &sqlx::SqlitePool,
+        operation: &native_step_state::queue::PreparedQueueOperation,
+    ) -> crate::operation_store::OperationSnapshot {
+        let envelope = operation.stored().envelope();
+        let native_step_state::operation::SourceAuthority::Schedule { outbox_id } =
+            &envelope.source.authority
+        else {
+            panic!("fixture terminal intent must have schedule authority")
+        };
+        let mut connection = pool.acquire().await.unwrap();
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query(
+            "INSERT INTO native_operation_intents
+               (operation_id,kind,run_id,source_kind,source_reference,source_outbox_id,
+                schedule_sha256,operation_payload,operation_sha256,send_deadline_ms)
+             VALUES(?,'terminal_intent',?,'schedule',?,?,?,?,?,?)",
+        )
+        .bind(&envelope.operation_id)
+        .bind(envelope.source.run_id.as_slice())
+        .bind(outbox_id.to_string())
+        .bind(*outbox_id)
+        .bind(&envelope.source.schedule_sha256)
+        .bind(operation.as_bytes())
+        .bind(operation.digest())
+        .bind(envelope.send_deadline_ms)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let snapshot = crate::operation_store::load_snapshot(&mut tx, &envelope.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        snapshot
+    }
+
     async fn generated_event_row_count(connection: &mut SqliteConnection, ids: &[String]) -> i64 {
         let mut count = 0;
         for id in ids {
@@ -2036,6 +2537,652 @@ mod tests {
         assert_eq!(sidecars, 0);
         assert_eq!(anchors, 0);
         assert_eq!(receipts, 0);
+    }
+
+    #[derive(Serialize)]
+    struct CompactTerminalWireTestV2 {
+        v: u32,
+        source: SourceFacts,
+        metadata_identifier: String,
+        status: TerminalStatus,
+        completed_step_count: u32,
+        finished_at_ms: i64,
+        finished_at: String,
+        output: TerminalOutputV1,
+        error_json: Option<String>,
+        finish_output: String,
+        compact_projection: CompactProjectionV2,
+        #[serde(default, skip_serializing_if = "is_zero_i64_test")]
+        attempt: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_result: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_encoding: Option<Value>,
+    }
+
+    fn is_zero_i64_test(value: &i64) -> bool {
+        *value == 0
+    }
+
+    async fn wide_terminal_v2_fixture(
+        pool: &sqlx::SqlitePool,
+        input_count: usize,
+        now: i64,
+    ) -> (TerminalPayload, TerminalPayloadView) {
+        assert!(input_count > 128);
+        let run_id = ulid::Ulid::from_parts((now - 10_000) as u64, 900).to_string();
+        let parent_event_id = ulid::Ulid::from_parts((now - 10_000) as u64, 901).to_string();
+        let identity = RunIdentity {
+            run_id: run_id.clone(),
+            function_id: "00000000-0000-4000-a000-000000000001".into(),
+            app_id: "00000000-0000-4000-c000-000000000001".into(),
+            account_id: "00000000-0000-4000-a000-000000000000".into(),
+            env_id: "00000000-0000-4000-b000-000000000000".into(),
+        };
+        let make_input = |index: usize| ScheduleEvent {
+            id: format!("input-{index}"),
+            name: native_step_state::schedule::INVOKE_EVENT_NAME.into(),
+            data: json!({
+                "_inngest": { "correlation_id": format!("correlation-{index}") },
+                "ordinal": index
+            }),
+            ts: now - 1_000,
+            v: None,
+            user: json!({}),
+            meta: None,
+        };
+        let input_events = (0..input_count).map(make_input).collect::<Vec<_>>();
+        let batch = input_events
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(index, event)| ScheduleBatchEvent {
+                internal_event_id: ulid::Ulid::from_parts(
+                    (now - 1_000) as u64,
+                    1_000 + index as u128,
+                )
+                .to_string(),
+                event: event.clone(),
+            })
+            .collect::<Vec<_>>();
+        let source = ScheduleSourceV1 {
+            v: 1,
+            identity: identity.clone(),
+            internal_event_id: parent_event_id.clone(),
+            function: ScheduleFunction {
+                version: 1,
+                name: "parent".into(),
+                slug: "parent/function".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://127.0.0.1:9999/parent".into(),
+                retries: 0,
+                priority_factor: None,
+            },
+            event: input_events[0].clone(),
+            constraints: None,
+            received_at_ms: now - 1_000,
+            scheduled_at_ms: now - 1_000,
+            batch: Some(ScheduleBatch {
+                id: ulid::Ulid::from_parts((now - 1_000) as u64, 950).to_string(),
+                events: batch,
+            }),
+        };
+        let source_payload =
+            String::from_utf8(source.to_bytes().expect("valid parent schedule source")).unwrap();
+        let prepared = native_step_state::schedule::prepare(&source, now).unwrap();
+        let prepared_payload = String::from_utf8(prepared.as_bytes().to_vec()).unwrap();
+        let outbox_id = sqlx::query(
+            "INSERT INTO native_outbox
+             (account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256)
+             VALUES(?,?,?,'schedule_run',?,?,?)",
+        )
+        .bind(&identity.account_id)
+        .bind(&identity.env_id)
+        .bind(format!("schedule:{run_id}"))
+        .bind(&source_payload)
+        .bind(&prepared_payload)
+        .bind(prepared.digest())
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let parent_batch_id = source
+            .batch
+            .as_ref()
+            .map(|batch| ulid::Ulid::from_string(&batch.id).unwrap().to_bytes());
+        sqlx::query(
+            "INSERT INTO function_runs
+             (run_id,function_id,function_version,trigger_type,event_id,batch_id,workspace_id)
+             VALUES(?,?,1,'event',?,?,?)",
+        )
+        .bind(
+            ulid::Ulid::from_string(&run_id)
+                .unwrap()
+                .to_bytes()
+                .as_slice(),
+        )
+        .bind(&identity.function_id)
+        .bind(
+            ulid::Ulid::from_string(&parent_event_id)
+                .unwrap()
+                .to_bytes()
+                .as_slice(),
+        )
+        .bind(parent_batch_id.map(|id| id.to_vec()))
+        .bind(&identity.env_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+             VALUES(?,?,?,'queued')",
+        )
+        .bind(
+            ulid::Ulid::from_string(&run_id)
+                .unwrap()
+                .to_bytes()
+                .as_slice(),
+        )
+        .bind(&identity.function_id)
+        .bind(
+            ulid::Ulid::from_string(&parent_event_id)
+                .unwrap()
+                .to_bytes()
+                .as_slice(),
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let parent_event = &input_events[0];
+        let parent_internal_id = crate::run_status::ulid_bytes(&parent_event_id).unwrap();
+        sqlx::query(
+            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts,received_at)
+             VALUES(?,?,?,?,?,?,?,?)",
+        )
+        .bind(parent_internal_id.as_slice())
+        .bind(&parent_event.id)
+        .bind(&parent_event.name)
+        .bind(native_step_state::go_json::go_json(&parent_event.data).unwrap())
+        .bind(native_step_state::go_json::go_json(&parent_event.user).unwrap())
+        .bind(&parent_event.v)
+        .bind(intake::sqlite_timestamp(parent_event.ts))
+        .bind(intake::sqlite_timestamp(source.received_at_ms))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let source_facts = SourceFacts {
+            authority: SourceAuthority::Schedule { outbox_id },
+            run_id: ulid::Ulid::from_string(&run_id).unwrap().to_bytes(),
+            source_sha256: digest(source_payload.as_bytes()),
+            source_payload,
+            schedule_sha256: prepared.digest().to_owned(),
+        };
+        let metadata_identifier = prepared.metadata()["id"].to_owned();
+        let projection_inputs = input_events
+            .iter()
+            .map(|event| {
+                ProjectionEventV1::from_json(&serde_json::to_string(event).unwrap()).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let finished_at_ms = now;
+        let mut lifecycle = Vec::with_capacity(input_count * 2);
+        for index in 0..input_count {
+            lifecycle.push(CompactGeneratedRefV2 {
+                input_index: u16::try_from(index).unwrap(),
+                kind: CompactLifecycleKindV2::Finished,
+                external_id: ulid::Ulid::from_parts(
+                    finished_at_ms as u64,
+                    10_000 + index as u128 * 2,
+                )
+                .to_string(),
+                internal_id: ulid::Ulid::from_parts(
+                    finished_at_ms as u64,
+                    20_000 + index as u128 * 2,
+                )
+                .to_string(),
+            });
+            lifecycle.push(CompactGeneratedRefV2 {
+                input_index: u16::try_from(index).unwrap(),
+                kind: CompactLifecycleKindV2::Failed,
+                external_id: run_id.clone(),
+                internal_id: ulid::Ulid::from_parts(
+                    finished_at_ms as u64,
+                    20_001 + index as u128 * 2,
+                )
+                .to_string(),
+            });
+        }
+        let terminal_pins = lifecycle
+            .iter()
+            .take(2)
+            .map(|event| PinnedEventIdentityV1 {
+                external_id: event.external_id.clone(),
+                internal_id: event.internal_id.clone(),
+            })
+            .collect::<Vec<_>>();
+        let projection = CompactProjectionV2::new(CompactProjectionV2Input {
+            status: TerminalStatus::Failed,
+            finished_at_ms,
+            function_slug: source.function.slug.clone(),
+            parent_run_id: run_id,
+            input_events: projection_inputs,
+            output: TerminalOutputV1::RawJson(serde_json::to_string("terminal failed").unwrap()),
+            error_json: None,
+            lifecycle,
+            deferred_events: vec![],
+        })
+        .unwrap();
+        let wire = CompactTerminalWireTestV2 {
+            v: 2,
+            source: source_facts.clone(),
+            metadata_identifier: metadata_identifier.clone(),
+            status: TerminalStatus::Failed,
+            completed_step_count: 0,
+            finished_at_ms,
+            finished_at: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(finished_at_ms)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            output: projection.output.clone(),
+            error_json: None,
+            finish_output: projection.finish_output().unwrap(),
+            compact_projection: projection,
+            attempt: 0,
+            group_id: None,
+            history_result: None,
+            error_encoding: None,
+        };
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let terminal_sha256 = digest(&bytes);
+        let binding =
+            TerminalBinding::from_data(source_facts.clone(), metadata_identifier).unwrap();
+        let terminal_payload = TerminalPayload::new(
+            &binding,
+            TerminalInputV1 {
+                status: TerminalStatus::Failed,
+                finished_at_ms,
+                finished_at: wire.finished_at.clone(),
+                output: wire.output.clone(),
+                error_json: None,
+                pinned_ids: terminal_pins,
+                attempt: 0,
+                group_id: None,
+                history_result: None,
+            },
+        )
+        .unwrap();
+        let terminal = TerminalPayloadView::from_bytes(&bytes, &terminal_sha256, &binding).unwrap();
+        assert_eq!(terminal.generated_count(), input_count * 2);
+        (terminal_payload, terminal)
+    }
+
+    #[tokio::test]
+    async fn single_pass_terminal_match_schedules_versioned_child_at_index_256() {
+        let (_dir, pool) = super::super::super::tests::database().await;
+        let now = 1_800_000_000_000;
+        let (terminal, terminal_view) = wide_terminal_v2_fixture(&pool, 129, now).await;
+        for (index, expected) in terminal.payload().all_generated_events().enumerate() {
+            let generated = terminal_view
+                .generated_at(u16::try_from(index).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(generated.generated_index, u16::try_from(index).unwrap());
+            assert_eq!(generated.external_id, expected.external_id);
+            assert_eq!(generated.internal_id, expected.internal_id);
+        }
+        let facts = terminal_view.source().clone();
+        let run_id = facts.run_id;
+        crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        let function_id = "33333333-3333-4333-a333-333333333333";
+        let app_id = "00000000-0000-4000-c000-000000000031";
+        insert_v2_test_function(
+            &pool,
+            app_id,
+            function_id,
+            "serve",
+            "inngest/function.finished",
+            "index-256-handler",
+            None,
+        )
+        .await;
+        let function_config_json: String =
+            sqlx::query_scalar("SELECT config FROM functions WHERE id=?")
+                .bind(function_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut function_config: Value = serde_json::from_str(&function_config_json).unwrap();
+        function_config["triggers"][0]["expression"] =
+            json!("event.data.event.data.ordinal == 128");
+        sqlx::query("UPDATE functions SET config=? WHERE id=?")
+            .bind(function_config.to_string())
+            .bind(function_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
+            &mut tx,
+            &terminal_view,
+            now,
+            false,
+        )
+        .await
+        .unwrap();
+        let evidence_bytes: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let evidence =
+            CompactMatchEvidenceV2::from_bounded_bytes(evidence_bytes.as_bytes()).unwrap();
+        assert_eq!(evidence.generated_events.len(), 258);
+        assert_eq!(evidence.matches.len(), 258);
+        for generated in &evidence.generated_events {
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE internal_id=?")
+                .bind(generated.internal_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(
+                rows, 1,
+                "each compact generated internal ID has one SQL row"
+            );
+        }
+        let scheduled_decision = evidence
+            .matches
+            .iter()
+            .find(|decision| decision.generated_index == 256)
+            .expect("generated event 256 has a match decision");
+        assert_eq!(scheduled_decision.function_id, function_id);
+        assert_eq!(scheduled_decision.matching_trigger_indices, [0]);
+        assert!(
+            evidence
+                .matches
+                .iter()
+                .filter(|decision| {
+                    matches!(
+                        decision.disposition,
+                        CompactMatchDispositionV2::Scheduled { .. }
+                    )
+                })
+                .count()
+                == 1
+        );
+        let CompactMatchDispositionV2::Scheduled { scheduled } = &scheduled_decision.disposition
+        else {
+            panic!(
+                "the matching generated event schedules one child, got {:?}",
+                scheduled_decision.disposition
+            );
+        };
+        assert_eq!(
+            scheduled.reservation.as_ref().unwrap().run_id,
+            scheduled.run.run_id
+        );
+        let retained_run_started_at: String =
+            sqlx::query_scalar("SELECT run_started_at FROM function_runs WHERE run_id=?")
+                .bind(scheduled.run.run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(retained_run_started_at, intake::sqlite_timestamp(now));
+        assert_eq!(
+            scheduled.internal_event_id,
+            evidence.generated_events[256].internal_id
+        );
+        assert_eq!(scheduled.source_sha256, scheduled.outbox.payload_sha256);
+
+        let (outbox_id, outbox_account, outbox_workspace, outbox_dedupe_key, outbox_kind,
+            source_payload, prepared_payload, prepared_sha256):
+            (i64, String, String, String, String, String, String, String) = sqlx::query_as(
+                "SELECT id,account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256
+                 FROM native_outbox WHERE id=?",
+            )
+            .bind(scheduled.outbox.id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(outbox_id, scheduled.outbox.id);
+        assert_eq!(outbox_account, scheduled.outbox.account_id);
+        assert_eq!(outbox_account, "00000000-0000-4000-a000-000000000000");
+        assert_eq!(outbox_workspace, scheduled.outbox.workspace_id);
+        assert_eq!(outbox_workspace, "00000000-0000-4000-b000-000000000000");
+        assert_eq!(outbox_dedupe_key, scheduled.outbox.dedupe_key);
+        assert_eq!(
+            outbox_dedupe_key,
+            format!("schedule:{}", intake::ulid_string(&scheduled.run.run_id))
+        );
+        assert_eq!(outbox_kind, scheduled.outbox.kind);
+        assert_eq!(outbox_kind, "schedule_run");
+        assert_eq!(scheduled.source_sha256, digest(source_payload.as_bytes()));
+        assert_eq!(
+            scheduled.outbox.payload_sha256,
+            digest(source_payload.as_bytes())
+        );
+
+        let source = InternalSourceVersionedV2::from_bytes(
+            source_payload.as_bytes(),
+            &digest(source_payload.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(
+            source.to_bytes().unwrap().as_slice(),
+            source_payload.as_bytes()
+        );
+        assert_eq!(
+            source.identity.run_id,
+            intake::ulid_string(&scheduled.run.run_id)
+        );
+        assert_eq!(source.identity.function_id, function_id);
+        let native_step_state::terminal::TerminalProvenanceWire::V2(provenance) =
+            &source.provenance
+        else {
+            panic!("the retained child source has V2 terminal provenance");
+        };
+        assert_eq!(provenance.generated_index, 256);
+        assert_eq!(provenance.event_rowid, evidence.generated_events[256].rowid);
+        assert_eq!(
+            provenance.external_event_id,
+            evidence.generated_events[256].external_id
+        );
+        assert_eq!(
+            provenance.internal_event_id,
+            intake::ulid_string(&evidence.generated_events[256].internal_id)
+        );
+        let generated_256 = terminal_view.generated_at(256).unwrap().unwrap();
+        assert_eq!(source.event_json, generated_256.delivery_event_json);
+
+        let witness = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+            prepared_payload.as_bytes(),
+            &prepared_sha256,
+        )
+        .unwrap();
+        assert_eq!(witness.as_bytes(), prepared_payload.as_bytes());
+        assert_eq!(witness.source_digest(), scheduled.source_sha256);
+        assert_eq!(witness.digest(), prepared_sha256);
+        let witness_json: Value = serde_json::from_slice(witness.as_bytes()).unwrap();
+        assert_eq!(
+            witness_json["source"],
+            serde_json::from_str::<Value>(&source_payload).unwrap()
+        );
+
+        let generated_link = sqlx::query(
+            "SELECT target_rowid,target_id FROM native_terminal_links
+             WHERE receipt_run_id=? AND kind='event' AND role='generated:256'",
+        )
+        .bind(run_id.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            generated_link
+                .try_get::<Option<i64>, _>("target_rowid")
+                .unwrap(),
+            Some(evidence.generated_events[256].rowid)
+        );
+        assert_eq!(
+            generated_link
+                .try_get::<Option<Vec<u8>>, _>("target_id")
+                .unwrap(),
+            Some(evidence.generated_events[256].internal_id.to_vec())
+        );
+        let role = format!("child:256:{function_id}");
+        let links = sqlx::query(
+            "SELECT kind,target_rowid,target_id FROM native_terminal_links
+             WHERE receipt_run_id=? AND role=? ORDER BY kind",
+        )
+        .bind(run_id.as_slice())
+        .bind(&role)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(links.len(), 3);
+        for row in links {
+            let kind: String = row.try_get("kind").unwrap();
+            match kind.as_str() {
+                "source" => {
+                    assert_eq!(
+                        row.try_get::<Option<i64>, _>("target_rowid").unwrap(),
+                        Some(scheduled.outbox.id)
+                    );
+                    assert_eq!(
+                        row.try_get::<Option<Vec<u8>>, _>("target_id").unwrap(),
+                        None
+                    );
+                }
+                "run" => {
+                    assert_eq!(
+                        row.try_get::<Option<i64>, _>("target_rowid").unwrap(),
+                        Some(scheduled.run.rowid)
+                    );
+                    assert_eq!(
+                        row.try_get::<Option<Vec<u8>>, _>("target_id").unwrap(),
+                        Some(scheduled.run.run_id.to_vec())
+                    );
+                }
+                "status" => {
+                    assert_eq!(row.try_get::<Option<i64>, _>("target_rowid").unwrap(), None);
+                    assert_eq!(
+                        row.try_get::<Option<Vec<u8>>, _>("target_id").unwrap(),
+                        Some(scheduled.run.run_id.to_vec())
+                    );
+                }
+                other => panic!("unexpected child link kind {other}"),
+            }
+        }
+        let scheduled_children: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_outbox WHERE kind='schedule_run' AND id<>?",
+        )
+        .bind(sql_schedule_id(&facts.authority).unwrap())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let child_runs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE run_id=?")
+                .bind(scheduled.run.run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let reservations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_function_event_dedupe WHERE function_id=? AND event_id=?",
+        )
+        .bind(function_id)
+        .bind(&evidence.generated_events[256].external_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let sealed: i64 =
+            sqlx::query_scalar("SELECT sealed FROM native_terminal_anchors WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(scheduled_children, 1);
+        assert_eq!(child_runs, 1);
+        assert_eq!(reservations, 1);
+        assert_eq!(sealed, 1, "the authentic V2 child seals the V32 sidecar");
+        tx.commit().await.unwrap();
+
+        sqlx::query("UPDATE functions SET config='{}',archived_at=1 WHERE id=?")
+            .bind(function_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM native_function_event_dedupe WHERE function_id=?")
+            .bind(function_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        crate::compact_terminal_evidence::validate_v32_compact_receipt_in(
+            &mut connection,
+            &terminal_view,
+        )
+        .await
+        .unwrap();
+        crate::compact_terminal_evidence::verify_v32_receipt_in(&mut connection, &terminal_view)
+            .await
+            .unwrap();
+        let scheduled_children_after_replay: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_outbox WHERE kind='schedule_run' AND id<>?",
+        )
+        .bind(sql_schedule_id(&facts.authority).unwrap())
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        let child_runs_after_replay: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE run_id=?")
+                .bind(scheduled.run.run_id.as_slice())
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let child_links_after_replay: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links WHERE receipt_run_id=? AND role=?",
+        )
+        .bind(run_id.as_slice())
+        .bind(&role)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        let reservations_after_replay: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_function_event_dedupe WHERE function_id=? AND event_id=?",
+        )
+        .bind(function_id)
+        .bind(&evidence.generated_events[256].external_id)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(scheduled_children_after_replay, 1);
+        assert_eq!(child_runs_after_replay, 1);
+        assert_eq!(child_links_after_replay, 3);
+        assert_eq!(
+            reservations_after_replay, 0,
+            "replay uses retained evidence after dedupe removal"
+        );
+        for generated in &evidence.generated_events {
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE internal_id=?")
+                .bind(generated.internal_id.as_slice())
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(rows, 1, "receipt replay does not duplicate generated rows");
+        }
+        let sidecars_after_replay: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        assert_eq!(
+            sidecars_after_replay, 1,
+            "replay does not duplicate sealed evidence"
+        );
     }
 
     #[tokio::test]
@@ -2100,11 +3247,16 @@ mod tests {
             .unwrap();
         }
 
+        let schedule_outboxes_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
         let mut connection = pool.acquire().await.unwrap();
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
         crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
             &mut tx,
-            &terminal,
             &terminal_view,
             now,
             false,
@@ -2157,6 +3309,29 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(linked, 4);
+        let reservations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_function_event_dedupe
+             WHERE function_id=? AND event_id IN (?,?)",
+        )
+        .bind(handler_function)
+        .bind(&deferred_ids[0])
+        .bind(&deferred_ids[1])
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let schedule_outboxes_after: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            reservations, 2,
+            "active duplicate reservations are retained"
+        );
+        assert_eq!(
+            schedule_outboxes_after, schedule_outboxes_before,
+            "duplicates do not publish child schedules"
+        );
         let match_evidence: Option<String> =
             sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=?")
                 .bind(run_id.as_slice())
@@ -2204,6 +3379,553 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inactive_v2_terminal_journal_commits_atomic_t1_t2_and_replays_skip_dedup() {
+        use native_step_state::operation_inspect::{OperationInspection, OperationInspector};
+        use native_step_state::{
+            queue::{QueueClient, QueueOutcome, ScanMode, ValidatedSource},
+            schedule::{ClaimEnvelope, ScheduleClient, ScheduleOutcome},
+        };
+
+        let (_dir, pool) = super::super::super::tests::database().await;
+        crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        let valkey = TerminalJournalValkey::start().await;
+        let mut scheduler = ScheduleClient::connect(&valkey.config).await.unwrap();
+        let finished_at_ms = scheduler.server_time_ms().await.unwrap();
+        let (facts, witness, terminal, generated_ids) =
+            compact_terminal_v2_journal_input(&pool, finished_at_ms).await;
+        let run_id = facts.run_id;
+        let parent = ScheduleSource::from_bytes(facts.source_payload.as_bytes()).unwrap();
+        let identity = parent.identity();
+        let handler_app = "00000000-0000-4000-c000-000000000031";
+        let handler_function = "33333333-3333-4333-a333-333333333333";
+        insert_v2_test_function(
+            &pool,
+            handler_app,
+            handler_function,
+            "serve",
+            "inngest/function.finished",
+            "finished-handler",
+            None,
+        )
+        .await;
+        let child_app = "00000000-0000-4000-c000-000000000032";
+        let child_function = "44444444-4444-4444-a444-444444444444";
+        insert_v2_test_function(
+            &pool,
+            child_app,
+            child_function,
+            "serve",
+            "inngest/function.finished",
+            "finished-child",
+            None,
+        )
+        .await;
+        let generated_finished = terminal.generated_at(0).unwrap().unwrap();
+        let existing_run = [9; 16];
+        sqlx::query(
+            "INSERT INTO native_function_event_dedupe
+               (account_id,workspace_id,function_id,event_id,run_id,created_at_ms,expires_at_ms)
+             VALUES(?,?,?,?,?,?,?)",
+        )
+        .bind(&identity.account_id)
+        .bind(&identity.env_id)
+        .bind(handler_function)
+        .bind(&generated_finished.external_id)
+        .bind(existing_run.as_slice())
+        .bind(finished_at_ms - 100)
+        .bind(finished_at_ms + 86_400_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut policy = TerminalJournalPolicy;
+        let envelope = ClaimEnvelope::new(
+            uuid::Uuid::new_v4().to_string(),
+            scheduler.server_time_ms().await.unwrap() + 30_000,
+        )
+        .unwrap();
+        assert_eq!(
+            scheduler.apply(&witness, &envelope, &mut policy).await,
+            ScheduleOutcome::Applied
+        );
+
+        let validated = ValidatedSource::new(facts.clone(), &witness).unwrap();
+        let mut queue = QueueClient::connect(&valkey.config).await.unwrap();
+        let candidate = queue
+            .scan(ScanMode::Ready)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.run_id() == intake::ulid_string(&run_id))
+            .expect("the real Valkey queue exposes the scheduled run");
+        let claim = queue.prepare_claim(&validated, candidate).await.unwrap();
+        let claim_result = queue.apply(&claim, &mut policy).await;
+        assert!(
+            matches!(&claim_result, QueueOutcome::Applied(_)),
+            "{claim_result:?}"
+        );
+        let owner = claim.owner(&claim_result).expect("claim proves its owner");
+        let mut inspector = OperationInspector::connect(&valkey.config).await.unwrap();
+        let wrong_proof = match inspector.inspect_operation(claim.stored()).await.unwrap() {
+            OperationInspection::Proven(proof) => proof,
+            other => panic!("the actual claim remains inspectable: {other:?}"),
+        };
+
+        let terminal_intent = queue.prepare_terminal_v2(&owner, &terminal).await.unwrap();
+        let original = persist_terminal_intent_for_test(&pool, &terminal_intent).await;
+        assert_eq!(
+            original.state(),
+            crate::operation_store::OperationState::Pending
+        );
+        let terminal_result = queue.apply(&terminal_intent, &mut policy).await;
+        assert!(
+            matches!(&terminal_result, QueueOutcome::Applied(_)),
+            "{terminal_result:?}"
+        );
+        let proof = match inspector
+            .inspect_operation(terminal_intent.stored())
+            .await
+            .unwrap()
+        {
+            OperationInspection::Proven(proof) => proof,
+            other => panic!("the applied T1 is proven by the real inspector: {other:?}"),
+        };
+
+        assert!(matches!(
+            crate::operation_store::terminal_store::commit_t2_v2_for_test(
+                &pool,
+                &original,
+                &wrong_proof,
+                &terminal,
+            )
+            .await,
+            Err(StoreError::InvalidProof)
+        ));
+        let mut connection = pool.acquire().await.unwrap();
+        let state_after_wrong_proof = crate::operation_store::load_snapshot(
+            &mut connection,
+            &original.operation().envelope().operation_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            state_after_wrong_proof.state(),
+            crate::operation_store::OperationState::Pending
+        );
+        drop(connection);
+
+        sqlx::query("DROP TRIGGER native_run_owners_owner_guard")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_run_owners SET owner='direct' WHERE run_id=? AND outbox_id=?")
+            .bind(intake::ulid_string(&run_id))
+            .bind(match &facts.authority {
+                native_step_state::operation::SourceAuthority::Schedule { outbox_id } => *outbox_id,
+                _ => unreachable!(),
+            })
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            crate::operation_store::terminal_store::commit_t2_v2_for_test(
+                &pool, &original, &proof, &terminal,
+            )
+            .await,
+            Err(StoreError::InvalidSource)
+        ));
+        sqlx::query("UPDATE native_run_owners SET owner='legacy' WHERE run_id=?")
+            .bind(intake::ulid_string(&run_id))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let schedule_rows_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_terminal_v2_journal_seal BEFORE INSERT ON native_terminal_evidence_v2
+             BEGIN SELECT RAISE(ABORT,'injected V32 seal rejection'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            crate::operation_store::terminal_store::commit_t2_v2_for_test(
+                &pool, &original, &proof, &terminal,
+            )
+            .await,
+            Err(StoreError::Sqlite(_))
+        ));
+        assert_no_v2_terminal_projection(&pool, &run_id, &generated_ids).await;
+        let late_reservations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_function_event_dedupe WHERE function_id=?",
+        )
+        .bind(child_function)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let late_child_runs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE function_id=?")
+                .bind(child_function)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let late_schedule_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let late_child_links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links
+             WHERE receipt_run_id=? AND role LIKE ?",
+        )
+        .bind(run_id.as_slice())
+        .bind(format!("child:%:{child_function}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            late_reservations, 0,
+            "seal rejection rolls the reservation back"
+        );
+        assert_eq!(
+            late_child_runs, 0,
+            "seal rejection rolls the child run back"
+        );
+        assert_eq!(
+            late_schedule_rows, schedule_rows_before,
+            "seal rejection rolls the child outbox back"
+        );
+        assert_eq!(late_child_links, 0, "seal rejection rolls child links back");
+        let mut connection = pool.acquire().await.unwrap();
+        let pending = crate::operation_store::load_snapshot(
+            &mut connection,
+            &original.operation().envelope().operation_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            pending.state(),
+            crate::operation_store::OperationState::Pending
+        );
+        assert_eq!(pending.revision(), 0);
+        drop(connection);
+
+        sqlx::query("DROP TRIGGER reject_terminal_v2_journal_seal")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::operation_store::terminal_store::commit_t2_v2_for_test(
+            &pool, &original, &proof, &terminal,
+        )
+        .await
+        .unwrap();
+        crate::operation_store::terminal_store::verify_t2_v2_for_test(
+            &pool, &original, &proof, &terminal,
+        )
+        .await
+        .unwrap();
+
+        let evidence_bytes: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let evidence =
+            CompactMatchEvidenceV2::from_bounded_bytes(evidence_bytes.as_bytes()).unwrap();
+        assert_eq!(evidence.generated_events.len(), 2);
+        assert_eq!(evidence.matches.len(), 4);
+        let handler_dedup = evidence
+            .matches
+            .iter()
+            .find(|decision| {
+                decision.generated_index == 0 && decision.function_id == handler_function
+            })
+            .expect("the existing handler records the deduplicated event");
+        assert!(matches!(
+            &handler_dedup.disposition,
+            CompactMatchDispositionV2::Deduplicated { .. }
+        ));
+        for function_id in [handler_function, child_function] {
+            let skipped = evidence
+                .matches
+                .iter()
+                .find(|decision| {
+                    decision.generated_index == 1 && decision.function_id == function_id
+                })
+                .expect("the other generated event records a skip decision");
+            assert!(matches!(
+                &skipped.disposition,
+                CompactMatchDispositionV2::Skipped { reason } if reason == "no_matching_trigger"
+            ));
+        }
+        let scheduled_decision = evidence
+            .matches
+            .iter()
+            .find(|decision| {
+                decision.generated_index == 0 && decision.function_id == child_function
+            })
+            .expect("the matching generated event records the child");
+        assert_eq!(scheduled_decision.matching_trigger_indices, [0]);
+        let CompactMatchDispositionV2::Scheduled { scheduled: child } =
+            &scheduled_decision.disposition
+        else {
+            panic!("the matching generated event schedules one child");
+        };
+        let child_reservation = child
+            .reservation
+            .as_ref()
+            .expect("the child schedule carries its exact dedupe reservation");
+        assert_eq!(child_reservation.account_id, identity.account_id);
+        assert_eq!(child_reservation.workspace_id, identity.env_id);
+        assert_eq!(child_reservation.function_id, child_function);
+        assert_eq!(child_reservation.event_id, generated_finished.external_id);
+        assert_eq!(child_reservation.run_id, child.run.run_id);
+        assert!(child_reservation.created_at_ms >= terminal.finished_at_ms());
+        assert_eq!(child.source_sha256, child.outbox.payload_sha256);
+
+        let (outbox_id, outbox_account, outbox_workspace, outbox_dedupe_key, outbox_kind,
+            source_payload, prepared_payload, prepared_sha256):
+            (i64, String, String, String, String, String, String, String) = sqlx::query_as(
+                "SELECT id,account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256
+                 FROM native_outbox WHERE id=?",
+            )
+            .bind(child.outbox.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outbox_id, child.outbox.id);
+        assert_eq!(outbox_account, child.outbox.account_id);
+        assert_eq!(outbox_account, identity.account_id);
+        assert_eq!(outbox_workspace, child.outbox.workspace_id);
+        assert_eq!(outbox_workspace, identity.env_id);
+        assert_eq!(outbox_dedupe_key, child.outbox.dedupe_key);
+        assert_eq!(
+            outbox_dedupe_key,
+            format!("schedule:{}", intake::ulid_string(&child.run.run_id))
+        );
+        assert_eq!(outbox_kind, child.outbox.kind);
+        assert_eq!(outbox_kind, "schedule_run");
+        assert_eq!(child.source_sha256, digest(source_payload.as_bytes()));
+
+        let child_source =
+            InternalSourceVersionedV2::from_bytes(source_payload.as_bytes(), &child.source_sha256)
+                .unwrap();
+        assert_eq!(
+            child_source.to_bytes().unwrap().as_slice(),
+            source_payload.as_bytes()
+        );
+        assert_eq!(
+            child_source.identity.run_id,
+            intake::ulid_string(&child.run.run_id)
+        );
+        assert_eq!(child_source.identity.function_id, child_function);
+        assert_eq!(child_source.identity.app_id, child_app);
+        assert_eq!(
+            child_source.event_json,
+            terminal
+                .generated_at(0)
+                .unwrap()
+                .unwrap()
+                .delivery_event_json
+        );
+        let TerminalProvenanceWire::V2(provenance) = &child_source.provenance else {
+            panic!("the child source has authenticated V2 terminal provenance");
+        };
+        assert_eq!(provenance.parent_run_id, identity.run_id);
+        assert_eq!(
+            provenance.parent_outbox_id,
+            match &facts.authority {
+                native_step_state::operation::SourceAuthority::Schedule { outbox_id } => *outbox_id,
+                _ => unreachable!(),
+            }
+        );
+        assert_eq!(provenance.terminal_sha256, terminal.digest());
+        assert_eq!(provenance.generated_index, 0);
+        assert_eq!(provenance.event_rowid, evidence.generated_events[0].rowid);
+        assert_eq!(provenance.external_event_id, generated_finished.external_id);
+        assert_eq!(provenance.internal_event_id, generated_finished.internal_id);
+
+        let child_witness =
+            PreparedScheduleV1::from_bytes_versioned(prepared_payload.as_bytes(), &prepared_sha256)
+                .unwrap();
+        assert_eq!(child_witness.as_bytes(), prepared_payload.as_bytes());
+        assert_eq!(child_witness.source_digest(), child.source_sha256);
+        assert_eq!(child_witness.digest(), prepared_sha256);
+        let child_witness_json: Value = serde_json::from_slice(child_witness.as_bytes()).unwrap();
+        assert_eq!(
+            child_witness_json["source"],
+            serde_json::from_str::<Value>(&source_payload).unwrap()
+        );
+
+        let stored_reservation: (String, String, String, String, Vec<u8>, i64, i64) =
+            sqlx::query_as(
+                "SELECT account_id,workspace_id,function_id,event_id,run_id,created_at_ms,expires_at_ms
+                 FROM native_function_event_dedupe WHERE function_id=? AND event_id=?",
+            )
+            .bind(child_function)
+            .bind(&generated_finished.external_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored_reservation.0, child_reservation.account_id);
+        assert_eq!(stored_reservation.1, child_reservation.workspace_id);
+        assert_eq!(stored_reservation.2, child_reservation.function_id);
+        assert_eq!(stored_reservation.3, child_reservation.event_id);
+        assert_eq!(
+            stored_reservation.4.as_slice(),
+            child_reservation.run_id.as_slice()
+        );
+        assert_eq!(stored_reservation.5, child_reservation.created_at_ms);
+        assert_eq!(stored_reservation.6, child_reservation.expires_at_ms);
+        let child_reservation_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_function_event_dedupe WHERE function_id=? AND event_id=?",
+        )
+        .bind(child_function)
+        .bind(&generated_finished.external_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(child_reservation_count, 1);
+
+        let child_role = format!("child:0:{child_function}");
+        let child_links = sqlx::query(
+            "SELECT kind,target_rowid,target_id FROM native_terminal_links
+             WHERE receipt_run_id=? AND role=? ORDER BY kind",
+        )
+        .bind(run_id.as_slice())
+        .bind(&child_role)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(child_links.len(), 3);
+        let mut saw_source = false;
+        let mut saw_run = false;
+        let mut saw_status = false;
+        for link in child_links {
+            let kind: String = link.try_get("kind").unwrap();
+            match kind.as_str() {
+                "source" => {
+                    saw_source = true;
+                    assert_eq!(
+                        link.try_get::<Option<i64>, _>("target_rowid").unwrap(),
+                        Some(child.outbox.id)
+                    );
+                    assert_eq!(
+                        link.try_get::<Option<Vec<u8>>, _>("target_id").unwrap(),
+                        None
+                    );
+                }
+                "run" => {
+                    saw_run = true;
+                    assert_eq!(
+                        link.try_get::<Option<i64>, _>("target_rowid").unwrap(),
+                        Some(child.run.rowid)
+                    );
+                    assert_eq!(
+                        link.try_get::<Option<Vec<u8>>, _>("target_id").unwrap(),
+                        Some(child.run.run_id.to_vec())
+                    );
+                }
+                "status" => {
+                    saw_status = true;
+                    assert_eq!(
+                        link.try_get::<Option<i64>, _>("target_rowid").unwrap(),
+                        None
+                    );
+                    assert_eq!(
+                        link.try_get::<Option<Vec<u8>>, _>("target_id").unwrap(),
+                        Some(child.run.run_id.to_vec())
+                    );
+                }
+                other => panic!("unexpected terminal child link kind {other}"),
+            }
+        }
+        assert!(saw_source && saw_run && saw_status);
+        assert_eq!(
+            schedule_rows_before + 1,
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM native_outbox WHERE kind='schedule_run'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        );
+
+        sqlx::query(
+            "UPDATE functions SET config='{}',archived_at=CURRENT_TIMESTAMP WHERE id IN (?,?)",
+        )
+        .bind(handler_function)
+        .bind(child_function)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM native_function_event_dedupe WHERE function_id IN (?,?)")
+            .bind(handler_function)
+            .bind(child_function)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let removed_reservations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_function_event_dedupe WHERE function_id IN (?,?)",
+        )
+        .bind(handler_function)
+        .bind(child_function)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(removed_reservations, 0);
+        crate::operation_store::terminal_store::verify_t2_v2_for_test(
+            &pool, &original, &proof, &terminal,
+        )
+        .await
+        .unwrap();
+        let child_runs_after_replay: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE function_id=?")
+                .bind(child_function)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let child_outboxes_after_replay: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE id=?")
+                .bind(child.outbox.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let child_links_after_replay: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links WHERE receipt_run_id=? AND role=?",
+        )
+        .bind(run_id.as_slice())
+        .bind(&child_role)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let schedule_rows_after_replay: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let reservations_after_replay: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_function_event_dedupe WHERE function_id=?",
+        )
+        .bind(child_function)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(child_runs_after_replay, 1);
+        assert_eq!(child_outboxes_after_replay, 1);
+        assert_eq!(child_links_after_replay, 3);
+        assert_eq!(schedule_rows_after_replay, schedule_rows_before + 1);
+        assert_eq!(reservations_after_replay, 0);
+    }
+
+    #[tokio::test]
     async fn single_pass_terminal_match_rolls_back_sidecar_rejection() {
         let (_dir, pool) = super::super::super::tests::database().await;
         let now = 1_800_000_000_000;
@@ -2211,8 +3933,24 @@ mod tests {
             terminal_v2_test_input(&pool, now, &["reject-sidecar"]).await;
         let run_id = terminal.payload().source.run_id;
         crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        let child_function = "33333333-3333-4333-a333-333333333333";
+        insert_v2_test_function(
+            &pool,
+            "00000000-0000-4000-c000-000000000022",
+            child_function,
+            "serve",
+            "inngest/function.finished",
+            "late-seal-child",
+            None,
+        )
+        .await;
         sqlx::query(
             "CREATE TRIGGER reject_terminal_v2_test BEFORE INSERT ON native_terminal_evidence_v2
+             WHEN EXISTS (
+                 SELECT 1 FROM native_function_event_dedupe d
+                 JOIN function_runs fr ON fr.run_id=d.run_id AND fr.function_id=d.function_id
+                 WHERE d.function_id='33333333-3333-4333-a333-333333333333'
+             )
              BEGIN SELECT RAISE(ABORT,'injected V32 seal rejection'); END",
         )
         .execute(&pool)
@@ -2221,10 +3959,14 @@ mod tests {
 
         let mut connection = pool.acquire().await.unwrap();
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let outbox_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
         assert!(matches!(
             crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
                 &mut tx,
-                &terminal,
                 &terminal_view,
                 now,
                 false,
@@ -2263,28 +4005,79 @@ mod tests {
         );
         assert_eq!(sidecars, 0);
         assert_eq!(sealed, 0, "a rejected insert leaves its anchor unsealed");
+        let reservations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_function_event_dedupe WHERE function_id=?",
+        )
+        .bind(child_function)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let child_runs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE function_id=?")
+                .bind(child_function)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let outbox_after: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let child_links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links WHERE receipt_run_id=? AND role LIKE 'child:%'",
+        )
+        .bind(run_id.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            reservations, 0,
+            "late sidecar rejection rolls back the child reservation"
+        );
+        assert_eq!(
+            child_runs, 0,
+            "late sidecar rejection rolls back the child run"
+        );
+        assert_eq!(
+            outbox_after, outbox_before,
+            "late sidecar rejection rolls back the child outbox"
+        );
+        assert_eq!(
+            child_links, 0,
+            "late sidecar rejection rolls back child links"
+        );
         tx.rollback().await.unwrap();
         assert_no_v2_terminal_projection(&pool, &run_id, &generated_ids).await;
     }
 
     #[tokio::test]
-    async fn single_pass_terminal_match_rolls_back_unsupported_child_outcome() {
+    async fn single_pass_terminal_match_rolls_back_child_sql_failure() {
         let (_dir, pool) = super::super::super::tests::database().await;
         let now = 1_800_000_000_000;
         let (terminal, terminal_view, generated_ids) =
             terminal_v2_test_input(&pool, now, &["rollback-child"]).await;
         let run_id = terminal.payload().source.run_id;
         crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        let child_function = "33333333-3333-4333-a333-333333333333";
         insert_v2_test_function(
             &pool,
             "00000000-0000-4000-c000-000000000021",
-            "33333333-3333-4333-a333-333333333333",
+            child_function,
             "serve",
-            "inngest/deferred.schedule",
+            "inngest/function.finished",
             "needs-child",
             None,
         )
         .await;
+        sqlx::query(
+            "CREATE TRIGGER fail_single_pass_child_run
+             BEFORE INSERT ON function_runs
+             WHEN NEW.function_id='33333333-3333-4333-a333-333333333333'
+             BEGIN SELECT RAISE(FAIL,'injected child run failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let mut connection = pool.acquire().await.unwrap();
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
@@ -2296,13 +4089,12 @@ mod tests {
         assert!(matches!(
             crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
                 &mut tx,
-                &terminal,
                 &terminal_view,
                 now,
                 false,
             )
             .await,
-            Err(StoreError::UnsupportedSource)
+            Err(StoreError::Sqlite(_))
         ));
         assert_eq!(generated_event_row_count(&mut *tx, &generated_ids).await, 0);
         let generated_links: i64 = sqlx::query_scalar(
@@ -2324,12 +4116,30 @@ mod tests {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
+        let reservations_after: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_function_event_dedupe WHERE function_id=?",
+        )
+        .bind(child_function)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let child_runs_after: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE function_id=?")
+                .bind(child_function)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
         assert_eq!(generated_links, 0);
         assert_eq!(
             outbox_after, outbox_before,
-            "the V2 slice writes no child outbox"
+            "child failure rolls back its outbox"
         );
-        assert_eq!(sealed, 0, "unsupported child leaves the anchor unsealed");
+        assert_eq!(
+            reservations_after, 0,
+            "child failure rolls back its reservation"
+        );
+        assert_eq!(child_runs_after, 0, "child failure rolls back its run row");
+        assert_eq!(sealed, 0, "child failure leaves the anchor unsealed");
         tx.rollback().await.unwrap();
         assert_no_v2_terminal_projection(&pool, &run_id, &generated_ids).await;
     }
@@ -2363,7 +4173,6 @@ mod tests {
         assert!(matches!(
             crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
                 &mut tx,
-                &terminal,
                 &terminal_view,
                 now,
                 false,

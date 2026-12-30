@@ -245,6 +245,42 @@ pub(crate) async fn start_run_from_source(
     .await
 }
 
+/// Test-only entry for the inactive V2/V4 worker path. It reads the validated
+/// versioned source directly and preserves its deferred parent linkage without
+/// converting it into the legacy source codec.
+#[cfg(test)]
+pub(crate) async fn start_run_from_versioned_source(
+    db: &SqlitePool,
+    identity: &RunIdentity,
+    source: &native_step_state::schedule::VersionedScheduleSource,
+    queued_at_ms: i64,
+    started_at_ms: i64,
+) -> Result<(), sqlx::Error> {
+    source
+        .to_bytes()
+        .map_err(|_| deferred_trace_source_error())?;
+    let source_identity = source.identity();
+    if source_identity.run_id != identity.run_id
+        || source_identity.account_id != identity.account_id
+        || source_identity.env_id != identity.workspace_id
+        || source_identity.app_id != identity.app_id
+        || source_identity.function_id != identity.function_id
+    {
+        return Err(deferred_trace_source_error());
+    }
+    let deferred_parent = deferred_parent_from_versioned_source(source)?;
+    start_run_with_deferred_parent(
+        db,
+        identity,
+        None,
+        None,
+        deferred_parent,
+        queued_at_ms,
+        started_at_ms,
+    )
+    .await
+}
+
 async fn start_run_with_deferred_parent(
     db: &SqlitePool,
     identity: &RunIdentity,
@@ -358,10 +394,90 @@ fn deferred_parent_from_source(
     }))
 }
 
+#[cfg(test)]
+fn deferred_parent_from_versioned_source(
+    source: &native_step_state::schedule::VersionedScheduleSource,
+) -> Result<Option<DeferredTraceParent>, sqlx::Error> {
+    let bytes = source
+        .to_bytes()
+        .map_err(|_| deferred_trace_source_error())?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| deferred_trace_source_error())?;
+    let version = value
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(deferred_trace_source_error)?;
+    let members = match version {
+        2 => vec![(
+            value
+                .get("event_json")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(deferred_trace_source_error)?,
+            value
+                .pointer("/provenance/parent_run_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(deferred_trace_source_error)?,
+        )],
+        4 => {
+            let members = value
+                .get("members")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(deferred_trace_source_error)?;
+            let mut retained = Vec::new();
+            for member in members {
+                match (
+                    member.get("event_json").and_then(serde_json::Value::as_str),
+                    member
+                        .pointer("/provenance/parent_run_id")
+                        .and_then(serde_json::Value::as_str),
+                ) {
+                    (None, None) => {}
+                    (Some(event_json), Some(parent_run_id)) => {
+                        retained.push((event_json, parent_run_id));
+                    }
+                    _ => return Err(deferred_trace_source_error()),
+                }
+            }
+            retained
+        }
+        _ => return Err(deferred_trace_source_error()),
+    };
+
+    let mut run_ids = Vec::new();
+    let mut function_slug = None;
+    for (event_json, provenance_parent_run_id) in members {
+        let event = crate::internal_source::terminal_event(event_json)
+            .map_err(|_| deferred_trace_source_error())?;
+        if let Some((run_id, slug)) = deferred_parent_member_for_run(
+            &source.identity().run_id,
+            &event,
+            provenance_parent_run_id,
+        )? {
+            run_ids.push(run_id);
+            function_slug = Some(slug);
+        }
+    }
+    let Some(function_slug) = function_slug else {
+        return Ok(None);
+    };
+    Ok(Some(DeferredTraceParent {
+        run_ids,
+        function_slug,
+    }))
+}
+
 fn deferred_parent_member(
     source: &native_step_state::schedule::ScheduleSource,
     event: &native_step_state::schedule::ScheduleEvent,
     provenance: &native_step_state::terminal::TerminalProvenanceV1,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    deferred_parent_member_for_run(&source.identity().run_id, event, &provenance.parent_run_id)
+}
+
+fn deferred_parent_member_for_run(
+    source_run_id: &str,
+    event: &native_step_state::schedule::ScheduleEvent,
+    provenance_parent_run_id: &str,
 ) -> Result<Option<(String, String)>, sqlx::Error> {
     if event.name != "inngest/deferred.schedule" {
         return Ok(None);
@@ -379,12 +495,12 @@ fn deferred_parent_member(
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty() && value.len() <= 26)
         .ok_or_else(deferred_trace_source_error)?;
-    let parent_run_id = Ulid::from_string(&provenance.parent_run_id)
+    let parent_run_id = Ulid::from_string(provenance_parent_run_id)
         .map_err(|_| deferred_trace_source_error())?
         .to_string();
-    if parent_run_id == source.identity().run_id
+    if parent_run_id == source_run_id
         || metadata_parent_run_id != parent_run_id
-        || provenance.parent_run_id != parent_run_id
+        || provenance_parent_run_id != parent_run_id
     {
         return Err(deferred_trace_source_error());
     }

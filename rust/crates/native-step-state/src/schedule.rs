@@ -577,6 +577,10 @@ impl VersionedScheduleSource {
         source_internal_event_ids(self.internal_event_id(), self.batch())
     }
 
+    pub fn batch_id(&self) -> Option<&str> {
+        self.batch().map(|batch| batch.id.as_str())
+    }
+
     pub fn run_id(&self) -> &str {
         &self.identity().run_id
     }

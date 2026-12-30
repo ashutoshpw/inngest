@@ -14,7 +14,63 @@ use native_step_state::{
 };
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::{path::PathBuf, process::Stdio, time::Instant};
 use support::{Database, Store};
+
+async fn restart_database(db: &mut Database) {
+    db.pool.close().await;
+    db.pool = SqlitePoolOptions::new()
+        .max_connections(3)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&db.path)
+                .busy_timeout(std::time::Duration::from_millis(200)),
+        )
+        .await
+        .unwrap();
+}
+
+async fn restart_store(store: &mut Store) {
+    store.child.kill().unwrap();
+    store.child.wait().unwrap();
+
+    let binary = std::env::var_os("NATIVE_SCHEDULE_VALKEY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from("/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server")
+        });
+    let port = store.config.address.port().to_string();
+    let data_dir = store._dir.path().to_path_buf();
+    store.child = std::process::Command::new(binary)
+        .args(["--bind", "127.0.0.1", "--port"])
+        .arg(port)
+        .arg("--requirepass")
+        .arg(&store.config.password)
+        .args([
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            "always",
+            "--save",
+            "",
+            "--dir",
+        ])
+        .arg(data_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if ScheduleClient::connect(&store.config).await.is_ok() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Valkey did not reload its AOF");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
 
 fn direct_inputs(source: &ScheduleSourceV1, witness: &PreparedScheduleV1) -> CreateState {
     let metadata = witness.metadata();
@@ -178,6 +234,300 @@ async fn store_witness(
         .await
         .unwrap();
     witness
+}
+
+async fn seed_batched_schedule(
+    db: &Database,
+    store: &Store,
+    suffix: &str,
+) -> (i64, ScheduleSourceV1) {
+    let mut client = ScheduleClient::connect(&store.config).await.unwrap();
+    let now = client.server_time_ms().await.unwrap();
+    let mut source = support::source(now);
+    let run_id = ulid::Ulid::new();
+    let run_id_text = run_id.to_string();
+    let scheduled_at_ms = now.max(run_id.timestamp_ms() as i64);
+    let primary_internal_id = ulid::Ulid::new().to_string();
+    let batch_internal_id = ulid::Ulid::new().to_string();
+    let batch_id = ulid::Ulid::new().to_string();
+    source.identity.run_id = run_id_text;
+    source.internal_event_id = primary_internal_id.clone();
+    source.received_at_ms = scheduled_at_ms;
+    source.scheduled_at_ms = scheduled_at_ms;
+    source.event.ts = scheduled_at_ms;
+    let batch_event = ScheduleEvent {
+        id: format!("batch-event-{suffix}"),
+        name: source.event.name.clone(),
+        data: serde_json::json!({"batch": suffix}),
+        ts: scheduled_at_ms,
+        v: None,
+        user: serde_json::json!({}),
+        meta: None,
+    };
+    source.batch = Some(ScheduleBatch {
+        id: batch_id.clone(),
+        events: vec![ScheduleBatchEvent {
+            internal_event_id: batch_internal_id.clone(),
+            event: batch_event.clone(),
+        }],
+    });
+
+    let run = support::ulid(&source.identity.run_id);
+    let primary_event = support::ulid(&primary_internal_id);
+    let batch = support::ulid(&batch_id);
+    sqlx::query(
+        "INSERT INTO function_runs(run_id,function_id,function_version,event_id,workspace_id,batch_id)
+         VALUES (?,?,?,?,?,?)",
+    )
+    .bind(run.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(i64::from(source.function.version))
+    .bind(primary_event.as_slice())
+    .bind(&source.identity.env_id)
+    .bind(batch.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_run_status(run_id,function_id,event_internal_id,status)
+         VALUES (?,?,?,'queued')",
+    )
+    .bind(run.as_slice())
+    .bind(&source.identity.function_id)
+    .bind(primary_event.as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (internal_id, event) in [
+        (primary_internal_id.as_str(), &source.event),
+        (batch_internal_id.as_str(), &batch_event),
+    ] {
+        sqlx::query(
+            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts)
+             VALUES (?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0,'unixepoch'))",
+        )
+        .bind(support::ulid(internal_id).as_slice())
+        .bind(&event.id)
+        .bind(&event.name)
+        .bind(event.data.to_string())
+        .bind(event.user.to_string())
+        .bind(&event.v)
+        .bind(event.ts)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let outbox_id = sqlx::query(
+        "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+         VALUES (?,?,?,'schedule_run',?)",
+    )
+    .bind(&source.identity.account_id)
+    .bind(&source.identity.env_id)
+    .bind(format!("schedule:{}", source.identity.run_id))
+    .bind(String::from_utf8(source.to_bytes().unwrap()).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    (outbox_id, source)
+}
+
+async fn assert_batched_schedule_recovered(
+    db: &mut Database,
+    store: &mut Store,
+    outbox_id: i64,
+    source: &ScheduleSourceV1,
+    witness: &PreparedScheduleV1,
+    interrupt_after_queue: bool,
+) {
+    assert!(
+        source
+            .batch
+            .as_ref()
+            .is_some_and(|batch| !batch.events.is_empty()),
+        "the fixture must exercise an active batched schedule"
+    );
+    let witness_bytes = witness.as_bytes().to_vec();
+    let witness_digest = witness.digest().to_owned();
+    let expected_state_id: Identifier =
+        serde_json::from_str(witness.metadata().get("id").unwrap()).unwrap();
+    let witness_item: QueueItem = serde_json::from_str(witness.queue_item()).unwrap();
+    assert!(expected_state_id.batch_id.is_none());
+    assert!(witness_item.data.identifier.batch_id.is_none());
+
+    if interrupt_after_queue {
+        // The schedule dispatcher has already written the real Valkey run
+        // state and start item when this existing SQL fault seam stops its
+        // outbox acknowledgement transaction.
+        sqlx::query(
+            "CREATE TRIGGER fail_direct_schedule_ack BEFORE UPDATE OF outcome ON native_outbox
+             BEGIN SELECT RAISE(ABORT, 'injected schedule acknowledgement failure'); END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let connection = store.connection().await;
+        let interrupted = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+            db.pool.clone(),
+            connection,
+        );
+        let error = interrupted
+            .dispatch_next()
+            .await
+            .expect_err("the injected SQLite trigger must fail the outbox acknowledgement");
+        let error_debug = format!("{error:?}");
+        assert!(
+            error_debug.contains("injected schedule acknowledgement failure"),
+            "expected the injected SQLite acknowledgement error, got {error_debug}"
+        );
+        drop(interrupted);
+        sqlx::query("DROP TRIGGER fail_direct_schedule_ack")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let outcome: Option<String> =
+            sqlx::query_scalar("SELECT outcome FROM native_outbox WHERE id=?")
+                .bind(outbox_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            outcome, None,
+            "the failed acknowledgement must leave outcome unset"
+        );
+    } else {
+        // Model the process stopping after the exact pre-change legacy run
+        // state has reached Valkey and before the queue write begins.
+        let connection = store.connection().await;
+        let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+        assert!(matches!(
+            state.create(direct_inputs(source, witness)).await.unwrap(),
+            Created::New(_)
+        ));
+        drop(state);
+        drop(connection);
+    }
+
+    let connection = store.connection().await;
+    let state = RunStateStore::new(connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(connection.clone(), QueueKeys::default());
+    assert!(state.exists(&source.identity.run_id).await.unwrap());
+    let jobs_after_interrupt = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs_after_interrupt.len(),
+        if interrupt_after_queue { 1 } else { 0 }
+    );
+    if let Some(job) = jobs_after_interrupt.first() {
+        assert_eq!(job.id, witness.item_id());
+        assert_eq!(job.data.identifier, witness_item.data.identifier);
+        assert!(job.data.identifier.batch_id.is_none());
+    }
+    let before_restart: (String, String) =
+        sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=?")
+            .bind(outbox_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(before_restart.0.as_bytes(), witness_bytes);
+    assert_eq!(before_restart.1, witness_digest);
+    drop(queue);
+    drop(state);
+    drop(connection);
+
+    restart_store(store).await;
+    restart_database(db).await;
+
+    let reloaded_connection = store.connection().await;
+    let reloaded_state = RunStateStore::new(reloaded_connection.clone(), RunStateKeys::default());
+    let reloaded_queue = QueueStore::new(reloaded_connection.clone(), QueueKeys::default());
+    assert!(
+        reloaded_state
+            .exists(&source.identity.run_id)
+            .await
+            .unwrap()
+    );
+    let reloaded_jobs = reloaded_queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        reloaded_jobs.len(),
+        if interrupt_after_queue { 1 } else { 0 },
+        "Valkey AOF reload must preserve the interrupted queue state"
+    );
+    if let Some(job) = reloaded_jobs.first() {
+        assert_eq!(job.id, witness.item_id());
+        assert_eq!(job.data.identifier, witness_item.data.identifier);
+        assert!(job.data.identifier.batch_id.is_none());
+    }
+    let retained_witness: (String, String) =
+        sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=?")
+            .bind(outbox_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(retained_witness.0.as_bytes(), witness_bytes);
+    assert_eq!(retained_witness.1, witness_digest);
+    drop(reloaded_queue);
+    drop(reloaded_state);
+    drop(reloaded_connection);
+
+    if interrupt_after_queue {
+        sqlx::query("UPDATE native_outbox SET claim_until_ms=0 WHERE id=?")
+            .bind(outbox_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let restarted_connection = store.connection().await;
+    let restarted = inngest_service::schedule_dispatch::direct::DirectScheduleConsumer::new(
+        db.pool.clone(),
+        restarted_connection.clone(),
+    );
+    assert_eq!(
+        restarted.dispatch_next().await.unwrap(),
+        inngest_service::schedule_dispatch::direct::DirectScheduleOutcome::Applied { outbox_id }
+    );
+    drop(restarted);
+
+    let state = RunStateStore::new(restarted_connection.clone(), RunStateKeys::default());
+    let queue = QueueStore::new(restarted_connection, QueueKeys::default());
+    let run = state.load_state(&source.identity.run_id).await.unwrap();
+    assert_eq!(run.metadata.identifier, expected_state_id);
+    assert!(run.metadata.identifier.batch_id.is_none());
+    assert_eq!(
+        run.events,
+        serde_json::from_str::<Vec<Box<RawValue>>>(witness.events())
+            .unwrap()
+            .iter()
+            .map(|event| event.get().to_owned())
+            .collect::<Vec<_>>()
+    );
+    let jobs = queue
+        .run_jobs(&source.identity.run_id, &source.identity.env_id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1, "recovery must leave one start item");
+    assert_eq!(jobs[0].id, witness.item_id());
+    assert_eq!(jobs[0].data.identifier, witness_item.data.identifier);
+    assert!(jobs[0].data.identifier.batch_id.is_none());
+    assert_eq!(jobs[0].data.kind, KIND_START);
+    let after_restart: (String, String, Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT prepared_payload,prepared_sha256,outcome,recovery_halt,had_unknown
+         FROM native_outbox WHERE id=?",
+    )
+    .bind(outbox_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(after_restart.0.as_bytes(), witness_bytes);
+    assert_eq!(after_restart.1, witness_digest);
+    assert_eq!(after_restart.2.as_deref(), Some("applied"));
+    assert_eq!(after_restart.3, None, "recovery must not halt");
+    assert_eq!(after_restart.4, 0);
 }
 
 async fn reserve_foreign_queue_item(
@@ -592,6 +942,36 @@ async fn direct_schedule_replays_state_to_queue_gap_from_persisted_witness() {
         .unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].data.identifier.run_id, source.identity.run_id);
+}
+
+#[tokio::test]
+async fn direct_schedule_recovers_prechange_batches_after_lost_state_and_queue_acks() {
+    let mut store = Store::start().await;
+    let mut db = Database::open(&store).await;
+
+    let (state_outbox_id, state_source) = seed_batched_schedule(&db, &store, "state-crash").await;
+    let state_witness = store_witness(&db, &store, state_outbox_id, &state_source).await;
+    assert_batched_schedule_recovered(
+        &mut db,
+        &mut store,
+        state_outbox_id,
+        &state_source,
+        &state_witness,
+        false,
+    )
+    .await;
+
+    let (queue_outbox_id, queue_source) = seed_batched_schedule(&db, &store, "queue-crash").await;
+    let queue_witness = store_witness(&db, &store, queue_outbox_id, &queue_source).await;
+    assert_batched_schedule_recovered(
+        &mut db,
+        &mut store,
+        queue_outbox_id,
+        &queue_source,
+        &queue_witness,
+        true,
+    )
+    .await;
 }
 
 #[tokio::test]

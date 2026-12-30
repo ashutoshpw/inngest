@@ -109,7 +109,7 @@ impl AppState {
         let profiler_routes = Router::new()
             .route("/debug", any(debug_index))
             .route("/debug/", any(debug_index));
-        let router = Router::new()
+        Router::new()
             .route("/health", get(health))
             .route("/ready", get(readiness))
             .merge(profiler_routes)
@@ -145,8 +145,7 @@ impl AppState {
             // Outermost, so a preflight is answered here, as Go's cors handler
             // does.
             .layer(cors())
-            .with_state(self.clone());
-        router
+            .with_state(self.clone())
     }
 }
 

@@ -16,12 +16,11 @@ use native_step_state::{
     operation::SourceAuthority,
     schedule::{
         PreparedScheduleV1, ScheduleEvent, ScheduleSource, ScheduleSourceRerunV3, ScheduleSourceV1,
-        VersionedScheduleSource,
     },
     terminal::{
         InternalBatchMemberVersioned, InternalScheduleBatchVersionedV4, InternalSourceVersionedV2,
         TerminalGeneratedEventCursor, TerminalGeneratedEventView, TerminalPayloadView,
-        TerminalProvenanceV2, TerminalProvenanceWire,
+        TerminalProvenanceWire,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -239,7 +238,7 @@ pub(crate) enum CompactMatchDispositionV2 {
         reservation: CompactReservationV2,
     },
     Scheduled {
-        scheduled: CompactScheduledRunV2,
+        scheduled: Box<CompactScheduledRunV2>,
     },
     BatchHeld {
         batch_id: String,
@@ -1115,13 +1114,16 @@ async fn verify_compact_receipt_in(
     let child_link_count = evidence
         .matches
         .iter()
-        .filter(|decision| match &decision.disposition {
-            CompactMatchDispositionV2::Scheduled { .. }
-            | CompactMatchDispositionV2::BatchScheduled { .. }
-            | CompactMatchDispositionV2::BatchStartedAndHeld {
-                scheduled: Some(_), ..
-            } => true,
-            _ => false,
+        .filter(|decision| {
+            matches!(
+                &decision.disposition,
+                CompactMatchDispositionV2::Scheduled { .. }
+                    | CompactMatchDispositionV2::BatchScheduled { .. }
+                    | CompactMatchDispositionV2::BatchStartedAndHeld {
+                        scheduled: Some(_),
+                        ..
+                    }
+            )
         })
         .count();
     let child_link_count = i64::try_from(child_link_count)
@@ -1260,7 +1262,16 @@ async fn verify_match_decision_in(
         }
         CompactMatchDispositionV2::Scheduled { scheduled } => {
             verify_scheduled_reference_in(
-                connection, terminal, receipt, decision, &generated, scheduled, None, true,
+                connection,
+                terminal,
+                receipt,
+                decision,
+                &generated,
+                scheduled,
+                ScheduledReferenceExpectation {
+                    expected_batch_id: None,
+                    require_generated_member: true,
+                },
             )
             .await?;
         }
@@ -1284,8 +1295,10 @@ async fn verify_match_decision_in(
                 decision,
                 &generated,
                 &scheduled.scheduled,
-                Some(&scheduled.batch_id),
-                true,
+                ScheduledReferenceExpectation {
+                    expected_batch_id: Some(&scheduled.batch_id),
+                    require_generated_member: true,
+                },
             )
             .await?;
         }
@@ -1314,8 +1327,10 @@ async fn verify_match_decision_in(
                     decision,
                     &generated,
                     &scheduled.scheduled,
-                    Some(&scheduled.batch_id),
-                    false,
+                    ScheduledReferenceExpectation {
+                        expected_batch_id: Some(&scheduled.batch_id),
+                        require_generated_member: false,
+                    },
                 )
                 .await?;
             }
@@ -1358,11 +1373,14 @@ async fn verify_scheduled_reference_in(
     decision: &CompactMatchDecisionV2,
     generated: &TerminalGeneratedEventView,
     scheduled: &CompactScheduledRunV2,
-    expected_batch_id: Option<&str>,
-    require_generated_member: bool,
+    expectation: ScheduledReferenceExpectation<'_>,
 ) -> Result<(), crate::operation_store::StoreError> {
     use crate::operation_store::StoreError;
 
+    let ScheduledReferenceExpectation {
+        expected_batch_id,
+        require_generated_member,
+    } = expectation;
     let invalid = || StoreError::InvalidSnapshot;
     let durable_outbox = read_outbox(connection, scheduled.outbox.id).await?;
     let outbox = &durable_outbox.outbox;
@@ -1475,14 +1493,20 @@ async fn verify_scheduled_reference_in(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ScheduledReferenceExpectation<'a> {
+    expected_batch_id: Option<&'a str>,
+    require_generated_member: bool,
+}
+
 /// A bounded, canonical view of a scheduled source. The generic native
 /// versioned adapter validates the wire and preserves V1/V3 paths; V2/V4 are
 /// decoded into their read-only provenance-aware shapes for exact comparison.
 enum VerifiedScheduledSource {
     Public(ScheduleSourceV1),
     Internal(InternalSourceVersionedV2),
-    Rerun(ScheduleSourceRerunV3),
-    InternalBatch(InternalScheduleBatchVersionedV4),
+    Rerun(Box<ScheduleSourceRerunV3>),
+    InternalBatch(Box<InternalScheduleBatchVersionedV4>),
 }
 
 impl VerifiedScheduledSource {
@@ -1502,9 +1526,11 @@ impl VerifiedScheduledSource {
                 .map(Self::Internal)
                 .map_err(|_| invalid()),
             Some(3) => ScheduleSourceRerunV3::from_bytes(bytes)
+                .map(Box::new)
                 .map(Self::Rerun)
                 .map_err(|_| invalid()),
             Some(4) => InternalScheduleBatchVersionedV4::from_bytes(bytes, &digest)
+                .map(Box::new)
                 .map(Self::InternalBatch)
                 .map_err(|_| invalid()),
             _ => Err(invalid()),
@@ -2386,14 +2412,14 @@ impl CompactMatchDecisionV2 {
                 source_payload,
                 source_sha256,
             } => CompactMatchDispositionV2::Scheduled {
-                scheduled: CompactScheduledRunV2::from_v1(
+                scheduled: Box::new(CompactScheduledRunV2::from_v1(
                     reservation,
                     run_association,
                     internal_event_id,
                     outbox,
                     source_payload,
                     source_sha256,
-                )?,
+                )?),
             },
             MatchDisposition::BatchHeld { batch_id } => CompactMatchDispositionV2::BatchHeld {
                 batch_id: batch_id.clone(),
@@ -2817,14 +2843,29 @@ impl Write for CappedWriter {
 mod tests {
     use super::*;
     use crate::internal_source::MatchDecision;
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::State,
+        http::{Response, StatusCode, header},
+        routing::post,
+    };
     use native_step_state::{
         operation::SourceFacts,
-        schedule::{ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleSourceV1},
+        pause_store::{PauseKeys, PauseStore},
+        queue_consumer::{ConsumerOptions, Retry, RunError, consume},
+        queue_item::QueueItem,
+        queue_store::{QueueKeys, QueueStore},
+        run_state::{Created, RunStateKeys, RunStateStore},
+        schedule::{
+            PreparedScheduleV1, ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleSourceV1,
+            VersionedScheduleSource,
+        },
         terminal::{
             CompactDeferredEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
             CompactProjectionV2, CompactProjectionV2Input, PinnedEventIdentityV1,
             ProjectionEventV1, TerminalBinding, TerminalInputV1, TerminalOutputV1, TerminalPayload,
-            TerminalStatus,
+            TerminalProvenanceV2, TerminalStatus,
         },
     };
     use serde_json::{Value, json};
@@ -2834,8 +2875,10 @@ mod tests {
         net::{SocketAddr, TcpListener},
         path::PathBuf,
         process::{Child, Command, Stdio},
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
+    use tokio::sync::oneshot;
 
     struct DisposableValkey {
         child: Child,
@@ -2924,6 +2967,56 @@ mod tests {
             .await
             .unwrap()
         }
+    }
+
+    #[derive(Clone)]
+    struct VersionedWorkerSdkState {
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn versioned_worker_sdk(
+        State(state): State<VersionedWorkerSdkState>,
+        body: Bytes,
+    ) -> Response<axum::body::Body> {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let index = {
+            let mut requests = state.requests.lock().unwrap();
+            let index = requests.len();
+            requests.push(request);
+            index
+        };
+        if index == 0 {
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        let response_body = match index {
+            1 => r#"[{"op":"StepPlanned","id":"child-step","name":"child step"}]"#,
+            2 => r#"[{"op":"StepRun","id":"child-step","name":"child step","data":{"ok":true}}]"#,
+            _ => r#"[{"op":"RunComplete","data":{"done":true}}]"#,
+        };
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-inngest-sdk", "inngest-js:v3.0.0")
+            .header("x-inngest-req-version", "2")
+            .body(axum::body::Body::from(response_body))
+            .unwrap()
+    }
+
+    async fn serve_versioned_worker_sdk(
+        state: VersionedWorkerSdkState,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/step", post(versioned_worker_sdk))
+            .with_state(state);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}/step"), server)
     }
 
     struct FixedVersionedClock {
@@ -3516,6 +3609,20 @@ mod tests {
         String,
         CompactProjectionV2,
     ) {
+        v31_source_fixture_with_step_uri(mutation, input_count, None)
+    }
+
+    fn v31_source_fixture_with_step_uri(
+        mutation: V31FixtureMutation,
+        input_count: usize,
+        step_uri: Option<&str>,
+    ) -> (
+        ScheduleSourceV1,
+        SourceFacts,
+        String,
+        String,
+        CompactProjectionV2,
+    ) {
         assert!((1..=native_step_state::schedule::MAX_BATCH_EVENTS).contains(&input_count));
         let fixture: Value = serde_json::from_str(include_str!(
             "../../native-step-state/tests/fixtures/terminal-v1/binding.json"
@@ -3523,6 +3630,9 @@ mod tests {
         .unwrap();
         let source_raw = fixture["source"]["source_payload"].as_str().unwrap();
         let mut schedule: ScheduleSourceV1 = serde_json::from_str(source_raw).unwrap();
+        if let Some(step_uri) = step_uri {
+            schedule.function.step_uri = step_uri.to_owned();
+        }
         let now_ms = 1_700_000_000_000_i64;
         let finished_at_ms = now_ms + 1_000;
         let public_input = input_count == 1;
@@ -3825,6 +3935,14 @@ mod tests {
         mutation: V31FixtureMutation,
         input_count: usize,
     ) -> (sqlx::SqlitePool, TerminalPayloadView) {
+        seed_v31_reader_fixture_with_input_count_and_step_uri(mutation, input_count, None).await
+    }
+
+    async fn seed_v31_reader_fixture_with_input_count_and_step_uri(
+        mutation: V31FixtureMutation,
+        input_count: usize,
+        step_uri: Option<&str>,
+    ) -> (sqlx::SqlitePool, TerminalPayloadView) {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -3833,7 +3951,7 @@ mod tests {
         crate::migrations::migrate(&pool).await.unwrap();
 
         let (schedule, source, metadata_identifier, prepared_payload, projection) =
-            v31_source_fixture(mutation, input_count);
+            v31_source_fixture_with_step_uri(mutation, input_count, step_uri);
         let base_view = compact_terminal_view_for_test(
             source.clone(),
             &metadata_identifier,
@@ -4402,7 +4520,7 @@ mod tests {
             configuration_sha256: sha256(b"test configuration"),
             matching_trigger_indices: vec![0],
             disposition: CompactMatchDispositionV2::Scheduled {
-                scheduled: CompactScheduledRunV2 {
+                scheduled: Box::new(CompactScheduledRunV2 {
                     reservation: Some(reservation),
                     run: CompactRunRefV2::from_snapshot(&run),
                     internal_event_id: run.event_id,
@@ -4415,7 +4533,7 @@ mod tests {
                         payload_sha256: source_sha256.clone(),
                     },
                     source_sha256,
-                },
+                }),
             },
         });
         save_v32_evidence(&pool, &terminal, &evidence).await;
@@ -4433,6 +4551,129 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+    }
+
+    async fn set_v32_run_owner(pool: &sqlx::SqlitePool, run_id: &str, owner: &str) {
+        sqlx::query("DROP TRIGGER IF EXISTS native_run_owners_owner_guard")
+            .execute(pool)
+            .await
+            .unwrap();
+        let changed = sqlx::query("UPDATE native_run_owners SET owner=? WHERE run_id=?")
+            .bind(owner)
+            .bind(run_id)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(changed, 1, "fixture run owner must exist");
+    }
+
+    async fn direct_item_from_outbox(
+        pool: &sqlx::SqlitePool,
+        outbox_id: i64,
+    ) -> native_step_state::queue_item::Item {
+        let row = sqlx::query(
+            "SELECT payload,prepared_payload,prepared_sha256 FROM native_outbox WHERE id=?",
+        )
+        .bind(outbox_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let payload: String = row.try_get("payload").unwrap();
+        let prepared_payload: String = row.try_get("prepared_payload").unwrap();
+        let prepared_sha256: String = row.try_get("prepared_sha256").unwrap();
+        let source = VersionedScheduleSource::from_bytes(payload.as_bytes()).unwrap();
+        let witness =
+            PreparedScheduleV1::from_bytes_versioned(prepared_payload.as_bytes(), &prepared_sha256)
+                .unwrap();
+        let queue_item: QueueItem = serde_json::from_str(witness.queue_item()).unwrap();
+        let mut item = queue_item.data;
+        // The Go start item carries the batch ID from run metadata; the prepared
+        // witness queue encoding predates that field and intentionally omits it.
+        item.identifier.batch_id = source.batch_id().map(str::to_owned);
+        item
+    }
+
+    fn retry_start_item(
+        start: &native_step_state::queue_item::Item,
+        function_step_id: &str,
+    ) -> native_step_state::queue_item::Item {
+        let mut retry = start.clone();
+        retry.attempt = 1;
+        let payload = retry.payload.as_deref().unwrap();
+        let mut edge: native_step_state::queue_item::PayloadEdge =
+            serde_json::from_str(payload.get()).unwrap();
+        edge.edge.incoming = function_step_id.to_owned();
+        edge.edge.outgoing = "$trigger".to_owned();
+        retry.payload = Some(serde_json::value::to_raw_value(&edge).unwrap());
+        retry
+    }
+
+    fn continuation_item(
+        start: &native_step_state::queue_item::Item,
+    ) -> native_step_state::queue_item::Item {
+        let mut continuation = start.clone();
+        continuation.kind = native_step_state::queue_item::KIND_EDGE.to_owned();
+        continuation.group_id = "next-group".to_owned();
+        continuation.metadata.clear();
+        let payload = native_step_state::queue_item::PayloadEdge {
+            edge: native_step_state::queue_item::Edge {
+                incoming: "$trigger".to_owned(),
+                outgoing: "step-1".to_owned(),
+                ..Default::default()
+            },
+        };
+        continuation.payload = Some(serde_json::value::to_raw_value(&payload).unwrap());
+        continuation
+    }
+
+    async fn assert_direct_lookup_rejects_event_identity_tampering(
+        pool: &sqlx::SqlitePool,
+        item: &native_step_state::queue_item::Item,
+    ) {
+        let wrong_id = Ulid::from_parts(1_800_000_000_000, 99_999).to_string();
+
+        let mut wrong_primary = item.clone();
+        wrong_primary.identifier.event_id = wrong_id.clone();
+        assert!(
+            crate::direct_worker::lookup_source_versioned(pool, &wrong_primary)
+                .await
+                .is_err(),
+            "the incoming primary event ID must match the retained source"
+        );
+
+        let mut wrong_event_ids = item.clone();
+        if wrong_event_ids.identifier.event_ids.len() > 1 {
+            wrong_event_ids.identifier.event_ids.swap(0, 1);
+        } else {
+            wrong_event_ids.identifier.event_ids[0] = wrong_id.clone();
+        }
+        assert!(
+            crate::direct_worker::lookup_source_versioned(pool, &wrong_event_ids)
+                .await
+                .is_err(),
+            "incoming event IDs must match the retained source in order"
+        );
+
+        let mut wrong_batch = item.clone();
+        wrong_batch.identifier.batch_id = Some(wrong_id);
+        assert!(
+            crate::direct_worker::lookup_source_versioned(pool, &wrong_batch)
+                .await
+                .is_err(),
+            "the incoming batch ID must match the retained source"
+        );
+
+        if item.identifier.batch_id.is_some() {
+            let mut missing_batch = item.clone();
+            missing_batch.identifier.batch_id = None;
+            assert!(
+                crate::direct_worker::lookup_source_versioned(pool, &missing_batch)
+                    .await
+                    .is_err(),
+                "a versioned batched run cannot omit its retained batch ID"
+            );
+        }
     }
 
     async fn load_v32_single_internal_child(
@@ -4453,8 +4694,18 @@ mod tests {
     }
 
     async fn seed_v32_internal_batch_fixture() -> (sqlx::SqlitePool, TerminalPayloadView) {
-        let (pool, terminal) =
-            seed_v31_reader_fixture_with_input_count(V31FixtureMutation::None, 16).await;
+        seed_v32_internal_batch_fixture_with_step_uri(None).await
+    }
+
+    async fn seed_v32_internal_batch_fixture_with_step_uri(
+        step_uri: Option<&str>,
+    ) -> (sqlx::SqlitePool, TerminalPayloadView) {
+        let (pool, terminal) = seed_v31_reader_fixture_with_input_count_and_step_uri(
+            V31FixtureMutation::None,
+            16,
+            step_uri,
+        )
+        .await;
         let evidence_bytes: String =
             sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
                 .bind(terminal.source().run_id.as_slice())
@@ -6115,7 +6366,7 @@ mod tests {
         );
 
         let ordinary_scheduled = decision(CompactMatchDispositionV2::Scheduled {
-            scheduled: CompactScheduledRunV2 {
+            scheduled: Box::new(CompactScheduledRunV2 {
                 reservation: None,
                 run: CompactRunRefV2::from_snapshot(&child),
                 internal_event_id: child.event_id,
@@ -6128,7 +6379,7 @@ mod tests {
                     payload_sha256: "b".repeat(64),
                 },
                 source_sha256: "b".repeat(64),
-            },
+            }),
         });
         assert_eq!(
             ordinary_scheduled.validate(std::slice::from_ref(&generated)),
@@ -6279,6 +6530,260 @@ mod tests {
         load_v32_single_internal_child(&pool, &child_run_id)
             .await
             .unwrap();
+
+        let item = direct_item_from_outbox(&pool, 2).await;
+        set_v32_run_owner(&pool, &item.identifier.run_id, "direct").await;
+        let persisted_witness_bytes: String =
+            sqlx::query_scalar("SELECT prepared_payload FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let loaded = crate::direct_worker::lookup_source_versioned(&pool, &item)
+            .await
+            .expect("the retained direct lookup should read V2 generated index 256");
+        assert_eq!(loaded.source.run_id(), item.identifier.run_id);
+        assert_eq!(
+            loaded.witness.as_bytes(),
+            persisted_witness_bytes.as_bytes()
+        );
+        let exact_source_bytes: String =
+            sqlx::query_scalar("SELECT payload FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(loaded.outbox_id, 2);
+        assert_eq!(
+            loaded.source_bytes.as_slice(),
+            exact_source_bytes.as_bytes()
+        );
+        assert_eq!(
+            loaded.witness.source_digest(),
+            sha256(exact_source_bytes.as_bytes())
+        );
+        assert_eq!(
+            loaded.witness.identity().run_id,
+            loaded.source.identity().run_id
+        );
+        assert_eq!(
+            loaded.witness.identity().function_id,
+            loaded.source.identity().function_id
+        );
+        assert_eq!(
+            loaded.witness.identity().account_id,
+            loaded.source.identity().account_id
+        );
+        assert_eq!(
+            loaded.witness.identity().env_id,
+            loaded.source.identity().env_id
+        );
+        assert_eq!(
+            loaded.witness.identity().app_id,
+            loaded.source.identity().app_id
+        );
+        assert_eq!(
+            loaded.trace_carrier,
+            item.metadata["user-otel-ctx"].as_str().unwrap()
+        );
+        assert_direct_lookup_rejects_event_identity_tampering(&pool, &item).await;
+
+        let retried_start = retry_start_item(&item, &loaded.source.function().step_id);
+        let retried = crate::direct_worker::lookup_source_versioned(&pool, &retried_start)
+            .await
+            .expect("a retried start item retains its authenticated event identity");
+        assert_eq!(
+            retried.witness.as_bytes(),
+            persisted_witness_bytes.as_bytes()
+        );
+
+        let continuation = continuation_item(&item);
+        let continued = crate::direct_worker::lookup_source_versioned(&pool, &continuation)
+            .await
+            .expect("a continuation item retains its authenticated event identity");
+        assert_eq!(
+            continued.witness.as_bytes(),
+            persisted_witness_bytes.as_bytes()
+        );
+
+        set_v32_run_owner(&pool, &item.identifier.run_id, "legacy").await;
+        assert!(
+            crate::direct_worker::lookup_source_versioned(&pool, &item)
+                .await
+                .is_err(),
+            "a legacy-owned run must not be read by the direct lookup"
+        );
+        set_v32_run_owner(&pool, &item.identifier.run_id, "direct").await;
+        sqlx::query("DROP TRIGGER IF EXISTS native_schedule_owner_insert")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO native_outbox(id,account_id,workspace_id,dedupe_key,kind,payload)
+             SELECT 99,account_id,workspace_id,'schedule:duplicate-direct-source','schedule_run',payload
+             FROM native_outbox WHERE id=2",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            crate::direct_worker::lookup_source_versioned(&pool, &item)
+                .await
+                .is_err(),
+            "a second retained source for the run must fail the unique-source lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn inactive_direct_versioned_lookup_rejects_v2_source_index_and_witness_tampering() {
+        let (pool, terminal, _) = seed_v32_internal_child_fixture().await;
+        set_v32_parent_direct_owner(&pool, &terminal).await;
+        let item = direct_item_from_outbox(&pool, 2).await;
+        set_v32_run_owner(&pool, &item.identifier.run_id, "direct").await;
+        let (witness_bytes, witness_sha256): (String, String) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let loaded = crate::direct_worker::lookup_source_versioned(&pool, &item)
+            .await
+            .expect("untampered V2 index 256 source and witness should load");
+        assert_eq!(loaded.witness.as_bytes(), witness_bytes.as_bytes());
+        sqlx::query("DROP TRIGGER IF EXISTS native_outbox_prepared_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET prepared_sha256=? WHERE id=2")
+            .bind("0".repeat(64))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            crate::direct_worker::lookup_source_versioned(&pool, &item)
+                .await
+                .is_err(),
+            "the exact stored witness SHA must be checked"
+        );
+        sqlx::query("UPDATE native_outbox SET prepared_sha256=? WHERE id=2")
+            .bind(&witness_sha256)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let payload: String = sqlx::query_scalar("SELECT payload FROM native_outbox WHERE id=2")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(payload.contains("\"generated_index\":256"));
+        let changed_payload =
+            payload.replacen("\"generated_index\":256", "\"generated_index\":257", 1);
+        sqlx::query("DROP TRIGGER IF EXISTS native_outbox_source_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER IF EXISTS native_terminal_source_update")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET payload=? WHERE id=2")
+            .bind(&changed_payload)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            crate::direct_worker::lookup_source_versioned(&pool, &item)
+                .await
+                .is_err(),
+            "tampering the retained generated index must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn inactive_direct_versioned_lookup_rejects_rebound_v2_source_with_wrong_generated_index()
+    {
+        let (pool, terminal, _) = seed_v32_internal_child_fixture().await;
+        assert_eq!(terminal.generated_count(), 278);
+        set_v32_parent_direct_owner(&pool, &terminal).await;
+        let original_item = direct_item_from_outbox(&pool, 2).await;
+        set_v32_run_owner(&pool, &original_item.identifier.run_id, "direct").await;
+        let payload: String = sqlx::query_scalar("SELECT payload FROM native_outbox WHERE id=2")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(payload.contains("\"generated_index\":256"));
+
+        // A newly prepared witness for the unchanged canonical source remains a valid control.
+        let source = ScheduleSource::from_bytes_versioned(payload.as_bytes()).unwrap();
+        assert_eq!(source.to_bytes().unwrap().as_slice(), payload.as_bytes());
+        replace_v32_child_source_payload(&pool, &payload, 1_700_000_002_120).await;
+        let control_item = direct_item_from_outbox(&pool, 2).await;
+        let (control_witness_bytes, control_witness_sha256): (String, String) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let control_witness = PreparedScheduleV1::from_bytes_versioned(
+            control_witness_bytes.as_bytes(),
+            &control_witness_sha256,
+        )
+        .unwrap();
+        assert_eq!(control_witness.source_digest(), sha256(payload.as_bytes()));
+        let loaded_control = crate::direct_worker::lookup_source_versioned(&pool, &control_item)
+            .await
+            .expect("a canonical source with a valid rebound witness should load");
+        assert_eq!(
+            loaded_control.witness.as_bytes(),
+            control_witness_bytes.as_bytes()
+        );
+
+        let evidence_bytes: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(terminal.source().run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let evidence = read_compact_fixture_evidence(&evidence_bytes);
+        assert!(257 < terminal.generated_count());
+        let changed_source = internal_child_source_for_test(
+            &terminal,
+            &evidence,
+            257,
+            &control_item.identifier.run_id,
+        );
+        let changed_payload = String::from_utf8(changed_source.to_bytes().unwrap()).unwrap();
+        assert!(changed_payload.contains("\"generated_index\":257"));
+        let changed_source = ScheduleSource::from_bytes_versioned(changed_payload.as_bytes())
+            .expect("the changed source must be a valid versioned source");
+        assert_eq!(
+            changed_source.to_bytes().unwrap().as_slice(),
+            changed_payload.as_bytes(),
+            "the changed source must retain its canonical encoding"
+        );
+        replace_v32_child_source_payload(&pool, &changed_payload, 1_700_000_002_120).await;
+
+        let (witness_bytes, witness_sha256): (String, String) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let witness =
+            PreparedScheduleV1::from_bytes_versioned(witness_bytes.as_bytes(), &witness_sha256)
+                .expect("the rebound witness bytes and digest must validate");
+        assert_eq!(witness.source_digest(), sha256(changed_payload.as_bytes()));
+        assert_eq!(witness.run_id(), changed_source.run_id());
+
+        let changed_item = direct_item_from_outbox(&pool, 2).await;
+        assert_eq!(
+            changed_item.identifier.run_id,
+            control_item.identifier.run_id
+        );
+        assert_eq!(
+            changed_item.identifier.function_id,
+            control_item.identifier.function_id
+        );
+        let error = crate::direct_worker::lookup_source_versioned(&pool, &changed_item)
+            .await
+            .err()
+            .expect("a fully rebound wrong generated index must fail physical evidence checks");
+        assert_eq!(error.message, "internal schedule source failed validation");
     }
 
     #[tokio::test]
@@ -6827,6 +7332,264 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inactive_versioned_worker_retries_then_runs_planned_continuation_in_event_order() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (step_uri, server) = serve_versioned_worker_sdk(VersionedWorkerSdkState {
+            requests: requests.clone(),
+        })
+        .await;
+        let (pool, terminal) = seed_v32_internal_batch_fixture_with_step_uri(Some(&step_uri)).await;
+        set_v32_parent_direct_owner(&pool, &terminal).await;
+        let item = direct_item_from_outbox(&pool, 2).await;
+        set_v32_run_owner(&pool, &item.identifier.run_id, "direct").await;
+
+        let (source_payload, witness_payload, witness_sha256): (String, String, String) =
+            sqlx::query_as(
+                "SELECT payload,prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let source = VersionedScheduleSource::from_bytes(source_payload.as_bytes()).unwrap();
+        let witness =
+            PreparedScheduleV1::from_bytes_versioned(witness_payload.as_bytes(), &witness_sha256)
+                .unwrap();
+        let retained_parent_evidence: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(terminal.source().run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let (create, start_item, _) =
+            crate::schedule_dispatch::direct::build_direct_inputs_versioned_for_test(
+                source_payload.as_bytes(),
+                witness_payload.as_bytes(),
+                &witness_sha256,
+            )
+            .unwrap();
+        assert_eq!(create.identifier.batch_id.as_deref(), source.batch_id());
+        assert_eq!(start_item.identifier.batch_id.as_deref(), source.batch_id());
+        assert_eq!(
+            start_item.identifier.event_ids,
+            source.internal_event_ids(),
+            "the exact source order must reach the initial queue item"
+        );
+        let expected_events: Vec<Value> = serde_json::from_str(witness.events()).unwrap();
+        assert_eq!(
+            expected_events.len(),
+            2,
+            "the fixture is a two-event V4 batch"
+        );
+        let expected_event_ids = expected_events
+            .iter()
+            .map(|event| event["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let sdk_expected_events = expected_events
+            .iter()
+            .cloned()
+            .map(|mut event| {
+                let fields = event.as_object_mut().expect("witness event is an object");
+                fields
+                    .entry("user".to_owned())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                event
+            })
+            .collect::<Vec<_>>();
+        let source_wire: Value = serde_json::from_slice(source_payload.as_bytes()).unwrap();
+        assert_eq!(expected_event_ids[0], source.event().unwrap().id);
+        assert_eq!(
+            expected_event_ids[1],
+            source_wire
+                .pointer("/schedule/batch/events/0/event/id")
+                .and_then(Value::as_str)
+                .unwrap()
+        );
+
+        let valkey = DisposableValkey::start().await;
+        let connection = valkey.connection().await;
+        let prefix = format!("inactive-versioned-worker:{}", uuid::Uuid::new_v4());
+        let queue_keys = QueueKeys {
+            prefix: format!("{prefix}:queue"),
+        };
+        let queue = QueueStore::new_direct(connection.clone(), queue_keys);
+        let run_state = RunStateStore::new_direct(
+            connection.clone(),
+            RunStateKeys {
+                prefix: format!("{prefix}:run-state"),
+                sharded: true,
+            },
+        );
+        let pauses = PauseStore::new_direct(connection, PauseKeys::new(format!("{prefix}:pauses")));
+        let executor = crate::executor::Executor {
+            state: run_state.clone(),
+            queue: queue.clone(),
+            pauses,
+        };
+        assert!(matches!(
+            run_state.create(create).await.unwrap(),
+            Created::New(_)
+        ));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        queue
+            .enqueue(start_item, now_ms, now_ms, None)
+            .await
+            .unwrap();
+
+        let adapter = crate::direct_worker::DirectRequestAdapter::new(
+            pool.clone(),
+            executor,
+            sdk_transport::sdk_http::AddressPolicy::AllowLoopback,
+            b"inactive-versioned-worker-test-key",
+        );
+        let (completed_tx, completed_rx) = oneshot::channel();
+        let completed_tx = Arc::new(Mutex::new(Some(completed_tx)));
+        let worker_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let worker_outcomes_for_run = worker_outcomes.clone();
+        let run = move |info, item| {
+            let adapter = adapter.clone();
+            let completed_tx = completed_tx.clone();
+            let worker_outcomes = worker_outcomes_for_run.clone();
+            async move {
+                let outcome = adapter.handle_versioned_for_test(info, item).await?;
+                worker_outcomes.lock().unwrap().push(match &outcome {
+                    crate::direct_worker::DirectRunOutcome::Continued => "continued",
+                    crate::direct_worker::DirectRunOutcome::NoRequest => "no request",
+                    crate::direct_worker::DirectRunOutcome::Cancelled => "cancelled",
+                    crate::direct_worker::DirectRunOutcome::Completed { .. } => "completed",
+                    crate::direct_worker::DirectRunOutcome::Failed { .. } => "failed",
+                });
+                match outcome {
+                    crate::direct_worker::DirectRunOutcome::Continued
+                    | crate::direct_worker::DirectRunOutcome::NoRequest
+                    | crate::direct_worker::DirectRunOutcome::Cancelled => Ok(()),
+                    crate::direct_worker::DirectRunOutcome::Completed {
+                        history_result, ..
+                    } => {
+                        if let Some(sender) = completed_tx.lock().unwrap().take() {
+                            let _ = sender.send(history_result);
+                        }
+                        Ok(())
+                    }
+                    crate::direct_worker::DirectRunOutcome::Failed { .. } => Err(RunError::new(
+                        Retry::Never,
+                        "inactive versioned worker unexpectedly failed the SDK response",
+                    )),
+                }
+            }
+        };
+        let options = ConsumerOptions {
+            workers: 8,
+            partition_workers: 2,
+            poll_tick: Duration::from_millis(10),
+            sequential: false,
+            scavenger: false,
+            retry_interval: Some(Duration::from_millis(20)),
+            ..ConsumerOptions::default()
+        };
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let consumer = tokio::spawn(consume(queue, options, run, async move {
+            let _ = shutdown_rx.await;
+        }));
+        let history_result = match tokio::time::timeout(Duration::from_secs(12), completed_rx).await
+        {
+            Ok(completed) => completed
+                .unwrap()
+                .expect("206 RunComplete lost its history output"),
+            Err(_) => {
+                let run_id = crate::run_status::ulid_bytes(&source.identity().run_id).unwrap();
+                let status: (String, Option<String>) = sqlx::query_as(
+                    "SELECT status, blocked_reason FROM native_run_status WHERE run_id=?",
+                )
+                .bind(run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                panic!(
+                    "versioned StepPlanned continuation did not complete; requests={:?}; worker outcomes={:?}; run status={:?}",
+                    requests.lock().unwrap(),
+                    worker_outcomes.lock().unwrap(),
+                    status
+                )
+            }
+        };
+        assert_eq!(history_result.output, "");
+        assert_eq!(
+            history_result.raw_output,
+            Value::String(r#"[{"op":"RunComplete","data":{"done":true}}]"#.into())
+        );
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), consumer)
+            .await
+            .expect("versioned queue consumer did not stop")
+            .unwrap()
+            .unwrap();
+        server.abort();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            4,
+            "expected retry plus planned continuation"
+        );
+        for request in &requests {
+            assert_eq!(request["ctx"]["run_id"], source.identity().run_id);
+            let events = request["events"]
+                .as_array()
+                .expect("SDK request did not retain the ordered event list");
+            assert_eq!(
+                events, &sdk_expected_events,
+                "SDK request changed retained event payload or order after Go event normalization"
+            );
+            assert_eq!(request["event"], events[0]);
+        }
+        assert_eq!(requests[0]["ctx"]["attempt"], 0);
+        assert_eq!(requests[1]["ctx"]["attempt"], 1);
+
+        let retained_after: (String, String, String) = sqlx::query_as(
+            "SELECT payload,prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retained_after.0.as_bytes(), source_payload.as_bytes());
+        assert_eq!(retained_after.1.as_bytes(), witness_payload.as_bytes());
+        assert_eq!(retained_after.2, witness_sha256);
+        let parent_evidence_after: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(terminal.source().run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(parent_evidence_after, retained_parent_evidence);
+
+        let run_id = crate::run_status::ulid_bytes(&source.identity().run_id).unwrap();
+        let scheduled_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM history WHERE run_id=? AND type='StepScheduled'",
+        )
+        .bind(run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(scheduled_count, 1);
+        let execution_statuses: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM spans WHERE run_id=? AND name='executor.execution' ORDER BY start_time,span_id",
+        )
+        .bind(&source.identity().run_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(execution_statuses.len(), 4);
+        assert!(execution_statuses.iter().any(|status| status == "Errored"));
+        let finalization_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM native_finalizations WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(finalization_count, 0, "the worker slice has no finalizer");
+    }
+
+    #[tokio::test]
     async fn compact_terminal_inactive_lookup_rechecks_v2_member_provenance_after_held_batch_take()
     {
         #[derive(Clone, Copy, Debug)]
@@ -7129,6 +7892,75 @@ mod tests {
         )
         .await;
 
+        let direct_item = direct_item_from_outbox(&pool, outbox.id).await;
+        set_v32_run_owner(&pool, &direct_item.identifier.run_id, "direct").await;
+        let loaded_direct = crate::direct_worker::lookup_source_versioned(&pool, &direct_item)
+            .await
+            .expect("the direct lookup should read a mixed V1/V2 V4 source");
+        let persisted_witness_bytes: String =
+            sqlx::query_scalar("SELECT prepared_payload FROM native_outbox WHERE id=?")
+                .bind(outbox.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(loaded_direct.source.run_id(), direct_item.identifier.run_id);
+        assert_eq!(
+            loaded_direct.witness.as_bytes(),
+            persisted_witness_bytes.as_bytes()
+        );
+        assert_eq!(loaded_direct.outbox_id, outbox.id);
+        assert_eq!(
+            loaded_direct.source_bytes.as_slice(),
+            source_payload.as_bytes()
+        );
+        assert_eq!(
+            loaded_direct.witness.source_digest(),
+            sha256(source_payload.as_bytes())
+        );
+        assert_eq!(
+            loaded_direct.witness.identity().run_id,
+            loaded_direct.source.identity().run_id
+        );
+        assert_eq!(
+            loaded_direct.witness.identity().function_id,
+            loaded_direct.source.identity().function_id
+        );
+        assert_eq!(
+            loaded_direct.witness.identity().account_id,
+            loaded_direct.source.identity().account_id
+        );
+        assert_eq!(
+            loaded_direct.witness.identity().env_id,
+            loaded_direct.source.identity().env_id
+        );
+        assert_eq!(
+            loaded_direct.witness.identity().app_id,
+            loaded_direct.source.identity().app_id
+        );
+        assert_eq!(
+            loaded_direct.trace_carrier,
+            direct_item.metadata["user-otel-ctx"].as_str().unwrap()
+        );
+        assert_direct_lookup_rejects_event_identity_tampering(&pool, &direct_item).await;
+        let retried_start =
+            retry_start_item(&direct_item, &loaded_direct.source.function().step_id);
+        let retried_direct = crate::direct_worker::lookup_source_versioned(&pool, &retried_start)
+            .await
+            .expect("a retried V4 start retains its authenticated batch event identity");
+        assert_eq!(
+            retried_direct.witness.as_bytes(),
+            persisted_witness_bytes.as_bytes()
+        );
+        let continuation = continuation_item(&direct_item);
+        let continued_direct = crate::direct_worker::lookup_source_versioned(&pool, &continuation)
+            .await
+            .expect("a V4 continuation retains its authenticated batch event identity");
+        assert_eq!(
+            continued_direct.witness.as_bytes(),
+            persisted_witness_bytes.as_bytes()
+        );
+        set_v32_run_owner(&pool, &direct_item.identifier.run_id, "legacy").await;
+
         assert!(source.members.iter().any(|member| matches!(
             member.provenance.as_ref(),
             Some(TerminalProvenanceWire::V1(_))
@@ -7205,6 +8037,14 @@ mod tests {
             changed_primary.schedule.received_at_ms,
         )
         .await;
+        let changed_item = direct_item_from_outbox(&pool, outbox.id).await;
+        set_v32_run_owner(&pool, &changed_item.identifier.run_id, "direct").await;
+        assert!(
+            crate::direct_worker::lookup_source_versioned(&pool, &changed_item)
+                .await
+                .is_err(),
+            "a changed V4 primary must fail the physical evidence check"
+        );
         let witness_row =
             sqlx::query("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=2")
                 .fetch_one(&pool)

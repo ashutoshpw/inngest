@@ -1535,3 +1535,12 @@ Added a scoped `#[expect(clippy::too_many_arguments)]` to the `invokeFunction`
 resolver. async-graphql injects `Context` into the `#[Object]` method, so the
 receiver, context, and six SDL-defined arguments are intentional. The resolver
 SDL and invocation behavior are unchanged.
+
+
+## 2026-12-30: inactive journal and direct terminal V2 replay
+
+Added the versioned direct terminal receipt and direct worker recovery paths,
+with focused coverage for direct terminal, direct worker restart, terminal
+match replay, and server routing. The journal and direct V2 implementation
+remain inactive; V1 routing and behavior are unchanged. No production V2
+activation or V32 migration registration is enabled.
