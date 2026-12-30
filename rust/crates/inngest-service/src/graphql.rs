@@ -149,6 +149,10 @@ impl MutationRoot {
     }
 
     #[graphql(name = "invokeFunction")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "async-graphql injects Context for #[Object]; the receiver, context, and six SDL arguments preserve this resolver's GraphQL signature"
+    )]
     async fn invoke_function(
         &self,
         ctx: &Context<'_>,

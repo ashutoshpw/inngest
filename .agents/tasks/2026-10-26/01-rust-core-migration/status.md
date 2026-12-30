@@ -1526,3 +1526,10 @@ opted into by test helpers only. Any production cutover requires isolation from
 workers running the legacy scripts and draining legacy waiters and outstanding
 leases before activating the new protocol. The TypeScript priority inversion
 remains unresolved, so this candidate does not establish cross-language parity.
+
+## 2026-12-30: GraphQL invoke resolver lint
+
+Added a scoped `#[expect(clippy::too_many_arguments)]` to the `invokeFunction`
+resolver. async-graphql injects `Context` into the `#[Object]` method, so the
+receiver, context, and six SDL-defined arguments are intentional. The resolver
+SDL and invocation behavior are unchanged.
