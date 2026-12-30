@@ -4,12 +4,25 @@ terminal_catalog=function(e,m,w,sw)
   local t=m.terminal
   if w.expected.phase~='scheduled' or w.expected.exp==0 or type(t)~='table' or t.v~=1 or not str(t.payload,83886080) or not hex(t.sha256,64) or not integer(t.finished_at_ms,315532800000,TIME_MAX) then return false end
   local p=decode(t.payload,83886080)
-  if not p or p.v~=1 or p.finished_at_ms~=t.finished_at_ms or p.metadata_identifier~=sw.metadata.id or type(p.source)~='table' then return false end
+  if not p or (p.v~=1 and p.v~=2) or p.finished_at_ms~=t.finished_at_ms or p.metadata_identifier~=sw.metadata.id or type(p.source)~='table' then return false end
   for _,f in ipairs({'source_payload','source_sha256','schedule_sha256'}) do if p.source[f]~=e.source[f] then return false end end
   if type(p.source.authority)~='table' or p.source.authority.kind~='schedule' or p.source.authority.outbox_id~=e.source.authority.outbox_id then return false end
+  if p.v==2 then
+    local projection=p.compact_projection
+    local source=decode(e.source.source_payload,1048576)
+    if type(p.source.run_id)~='table' or #p.source.run_id~=16 or type(e.source.run_id)~='table' or #e.source.run_id~=16 then return false end
+    for i=1,16 do if p.source.run_id[i]~=e.source.run_id[i] then return false end end
+    if p.completed_step_count~=0 or (p.status~='Completed' and p.status~='Failed' and p.status~='Cancelled') or
+      not integer(p.finished_at_ms,315532800000,TIME_MAX) or not source or not integer(source.scheduled_at_ms,315532800000,TIME_MAX) or p.finished_at_ms<source.scheduled_at_ms or
+      not str(p.finished_at,24) or not p.finished_at:match('^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d%.%d%d%dZ$') or
+      type(projection)~='table' or projection.v~=2 or projection.status~=p.status or projection.finished_at_ms~=p.finished_at_ms or
+      type(source.identity)~='table' or projection.parent_run_id~=source.identity.runId or projection.parent_run_id~=w.identity.runId or
+      type(source['function'])~='table' or not str(source['function'].slug,1024) or projection.function_slug~=source['function'].slug then return false end
+  end
   w.terminal=t
   return true
 end
+
 terminal_snapshot=function(w)
   local fields={}
   for i,f in ipairs({'term','term_sha','fin_at','op:'..w.id}) do

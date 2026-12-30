@@ -2,7 +2,7 @@
 use crate::{
     operation::{OperationError, SourceFacts},
     schedule::PreparedScheduleV1,
-    terminal::{TerminalBinding, TerminalPayload},
+    terminal::{TerminalBinding, TerminalPayloadView},
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,7 @@ pub(crate) fn validate(
     m: &TerminalMutationV1,
     source: &SourceFacts,
     witness: &PreparedScheduleV1,
-) -> Result<TerminalPayload, OperationError> {
+) -> Result<TerminalPayloadView, OperationError> {
     if m.v != 1 {
         return Err(OperationError::InvalidCatalog);
     }
@@ -39,9 +39,9 @@ pub(crate) fn validate(
             .clone(),
     )
     .map_err(|_| OperationError::InvalidSource)?;
-    let payload = TerminalPayload::from_bytes(m.payload.as_bytes(), &m.sha256, &binding)
+    let payload = TerminalPayloadView::from_bytes(m.payload.as_bytes(), &m.sha256, &binding)
         .map_err(|_| OperationError::InvalidCatalog)?;
-    if payload.payload().finished_at_ms != m.finished_at_ms {
+    if payload.finished_at_ms() != m.finished_at_ms {
         return Err(OperationError::InvalidCatalog);
     }
     Ok(payload)

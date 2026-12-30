@@ -9,7 +9,7 @@ use crate::operation::{
     self, OperationError, OperationKind, SemanticFacts, SourceAuthority, SourceFacts,
     StorageEnvelopeV1, StoredOperation,
 };
-use crate::terminal::{TerminalBinding, TerminalPayloadView};
+use crate::terminal::TerminalPayloadView;
 use crate::terminal_effect::{TerminalMutationV1, TerminalResultV1};
 use crate::{RunIdentity, enqueue::ulid_time, schedule::*};
 use redis::FromRedisValue;
@@ -1308,6 +1308,53 @@ impl QueueClient {
         draft.stored = StoredOperation::new(e).map_err(PrepareError::Codec)?;
         self.capture_prepared(draft).await
     }
+
+    /// Pins an already-validated compact V2 terminal DATA view under the actual owner.
+    /// Lua read-only admission captures the same terminal prestate used by V1;
+    /// the stored mutation retains the exact nested V2 receipt bytes.
+    pub async fn prepare_terminal_v2(
+        &mut self,
+        owner: &OwnerLease,
+        payload: &TerminalPayloadView,
+    ) -> Result<PreparedQueueOperation, PrepareError> {
+        if owner.state.phase != "scheduled" || payload.version() != 2 {
+            return Err(PrepareError::Invalid);
+        }
+        let mut draft = PreparedQueueOperation::draft(
+            owner.source.clone(),
+            owner.candidate.clone(),
+            OperationKind::TerminalIntent,
+            owner.state.exp,
+        )
+        .map_err(PrepareError::Codec)?;
+        let mutation = TerminalMutationV1 {
+            v: 1,
+            payload: String::from_utf8(payload.as_bytes().to_vec())
+                .map_err(|_| PrepareError::Invalid)?,
+            sha256: payload.digest().into(),
+            finished_at_ms: payload.finished_at_ms(),
+        };
+        let witness = PreparedScheduleV1::from_bytes(
+            owner.source.witness.as_bytes(),
+            &owner.source.facts.schedule_sha256,
+        )
+        .map_err(|_| PrepareError::Invalid)?;
+        let validated = crate::terminal_effect::validate(&mutation, &owner.source.facts, &witness)
+            .map_err(PrepareError::Codec)?;
+        if validated.version() != 2
+            || validated.as_bytes() != payload.as_bytes()
+            || validated.digest() != payload.digest()
+        {
+            return Err(PrepareError::Invalid);
+        }
+        draft.operation.terminal = Some(mutation);
+        let mut envelope = draft.stored.envelope().clone();
+        envelope.semantic.mutation =
+            serde_json::to_string(&draft.operation).map_err(|_| PrepareError::Invalid)?;
+        draft.stored = StoredOperation::new(envelope).map_err(PrepareError::Codec)?;
+        self.capture_prepared(draft).await
+    }
+
     pub async fn prepare_claim(
         &mut self,
         source: &ValidatedSource,
@@ -2195,13 +2242,7 @@ impl PreparedQueueOperation {
         )
         .ok()?;
         let term = if let Some(m) = self.terminal_mutation() {
-            let payload = crate::terminal_effect::validate(m, &self.source.facts, &witness).ok()?;
-            let binding = TerminalBinding::from_data(
-                payload.payload().source.clone(),
-                payload.payload().metadata_identifier.clone(),
-            )
-            .ok()?;
-            TerminalPayloadView::from_bytes(payload.as_bytes(), payload.digest(), &binding).ok()?
+            crate::terminal_effect::validate(m, &self.source.facts, &witness).ok()?
         } else {
             let p = serde_json::from_str::<Vec<Value>>(&self.stored.envelope().prestate).ok()?;
             crate::finalizing::captured_terminal(

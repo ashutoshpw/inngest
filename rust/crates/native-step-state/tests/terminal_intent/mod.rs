@@ -1,6 +1,7 @@
 //! T1's primary owner is the public native API against real authenticated AOF
 //! Valkey. Codec projections stay with terminal_codec; no positive receipt fixture.
 use super::*;
+use native_step_state::finalizing::{TerminalReceiptBinding, TerminalReceiptBindingV1};
 use native_step_state::terminal::*;
 use serde::Serialize;
 
@@ -249,6 +250,357 @@ fn state_raw_charge(c: &mut redis::Connection) -> usize {
     }
     charge
 }
+#[test]
+fn t1_compact_v2_real_valkey_pins_applies_and_recovers_exact_batch() {
+    let store = Store::new();
+    rt().block_on(async {
+        let finished_at_ms = 1_700_000_001_000_i64;
+        let mut scheduled = source();
+        scheduled.batch = Some(ScheduleBatch {
+            id: ulid::Ulid::from_parts(finished_at_ms as u64, 900).to_string(),
+            events: (1..129)
+                .map(|index| ScheduleBatchEvent {
+                    internal_event_id: ulid::Ulid::from_parts(
+                        finished_at_ms as u64,
+                        2_000 + index as u128,
+                    )
+                    .to_string(),
+                    event: ScheduleEvent {
+                        id: format!("batch-event-{index}"),
+                        name: INVOKE_EVENT_NAME.into(),
+                        data: json!({"_inngest": {"correlation_id": format!("parent-{index}.step")}}),
+                        ts: 1_700_000_000_000,
+                        v: None,
+                        user: json!({}),
+                        meta: None,
+                    },
+                })
+                .collect(),
+        });
+        let witness = prepare(&scheduled, 1_700_000_000_100).unwrap();
+        let source_payload = String::from_utf8(scheduled.to_bytes().unwrap()).unwrap();
+        let facts = SourceFacts {
+            authority: SourceAuthority::Schedule { outbox_id: 1 },
+            run_id: ulid::Ulid::from_string(&scheduled.identity.run_id)
+                .unwrap()
+                .to_bytes(),
+            source_sha256: terminal_digest(source_payload.as_bytes()),
+            source_payload,
+            schedule_sha256: witness.digest().into(),
+        };
+
+        let mut scheduler = ScheduleClient::connect(&store.config).await.unwrap();
+        let envelope = ClaimEnvelope::new(
+            uuid::Uuid::new_v4().to_string(),
+            scheduler.server_time_ms().await.unwrap() + 30_000,
+        )
+        .unwrap();
+        assert_eq!(
+            scheduler
+                .apply(&witness, &envelope, &mut store.policy())
+                .await,
+            ScheduleOutcome::Applied
+        );
+
+        let validated = ValidatedSource::new(facts.clone(), &witness).unwrap();
+        let mut writer = QueueClient::connect(&store.config).await.unwrap();
+        let candidate = writer.scan(ScanMode::Ready).await.unwrap().remove(0);
+        let claim = writer.prepare_claim(&validated, candidate).await.unwrap();
+        let claimed = writer.apply(&claim, &mut store.policy()).await;
+        let owner = claim.owner(&claimed).unwrap();
+        let start = writer.prepare_mark_started(&owner).await.unwrap();
+        let started = writer.apply(&start, &mut store.policy()).await;
+        let owner = start.owner(&started).unwrap();
+
+        let binding = TerminalBinding::from_data(
+            facts.clone(),
+            witness.metadata().get("id").unwrap().clone(),
+        )
+        .unwrap();
+        let mut lifecycle_ids = Vec::with_capacity(258);
+        for index in 0..129_u128 {
+            lifecycle_ids.push(PinnedEventIdentityV1 {
+                external_id: ulid::Ulid::from_parts(finished_at_ms as u64, 100 + index)
+                    .to_string(),
+                internal_id: ulid::Ulid::from_parts(finished_at_ms as u64, 1_000 + index * 2)
+                    .to_string(),
+            });
+            lifecycle_ids.push(PinnedEventIdentityV1 {
+                external_id: scheduled.identity.run_id.clone(),
+                internal_id: ulid::Ulid::from_parts(finished_at_ms as u64, 1_001 + index * 2)
+                    .to_string(),
+            });
+        }
+        let compact_input = CompactTerminalInputV2 {
+            status: TerminalStatus::Failed,
+            finished_at_ms,
+            finished_at: "2023-11-14T22:13:21.000Z".into(),
+            output: TerminalOutputV1::Text("done".into()),
+            error_json: None,
+            lifecycle_ids,
+            deferred_events: vec![],
+            attempt: 0,
+            group_id: None,
+            history_result: None,
+        };
+        let compact =
+            TerminalPayloadView::new_compact_v2(&binding, compact_input.clone()).unwrap();
+        assert_eq!(compact.version(), 2);
+        assert_eq!(compact.generated_count(), 258);
+        let at_256 = compact.generated_at(256).unwrap().unwrap();
+        assert_eq!(at_256.generated_index, 256);
+        assert_eq!(
+            serde_json::from_str::<Value>(&at_256.delivery_event_json).unwrap()["data"]["event"]["id"],
+            scheduled.batch.as_ref().unwrap().events[127].event.id
+        );
+
+        let mut legacy_identifier: Value =
+            serde_json::from_str(witness.metadata().get("id").unwrap()).unwrap();
+        legacy_identifier["eventIDs"] = json!([legacy_identifier["eventIDs"][0].clone()]);
+        let wrong_binding = TerminalBinding::from_data(
+            facts.clone(),
+            serde_json::to_string(&legacy_identifier).unwrap(),
+        )
+        .unwrap();
+        let wrong_binding_payload =
+            TerminalPayloadView::new_compact_v2(&wrong_binding, compact_input).unwrap();
+
+        let config = observer(&store);
+        let mut reader = QueueClient::connect(&config).await.unwrap();
+        let mut admin = store.connection();
+        let before_prepare = readback(&mut admin);
+        let operation = reader.prepare_terminal_v2(&owner, &compact).await.unwrap();
+        assert_read_only(&before_prepare, &readback(&mut admin));
+        assert_eq!(
+            operation.stored().envelope().kind,
+            OperationKind::TerminalIntent
+        );
+        assert_eq!(
+            operation.stored().envelope().send_deadline_ms,
+            owner.state().exp
+        );
+        let operation_size =
+            serde_json::to_vec(operation.stored().envelope()).unwrap().len();
+        assert_eq!(operation.as_bytes().len(), operation_size);
+        assert!(operation_size <= MAX_OPERATION_BYTES);
+        let reloaded =
+            PreparedQueueOperation::from_bytes(operation.as_bytes(), operation.digest()).unwrap();
+        assert_eq!(reloaded.as_bytes(), operation.as_bytes());
+        assert_eq!(reloaded.digest(), operation.digest());
+        let operation_mutation: Value =
+            serde_json::from_str(&reloaded.stored().envelope().semantic.mutation).unwrap();
+        let nested_payload = operation_mutation["terminal"]["payload"]
+            .as_str()
+            .unwrap();
+        assert_eq!(nested_payload.as_bytes(), compact.as_bytes());
+        assert_eq!(
+            operation_mutation["terminal"]["sha256"].as_str(),
+            Some(compact.digest())
+        );
+        let reconstructed = TerminalPayloadView::from_bytes(
+            nested_payload.as_bytes(),
+            operation_mutation["terminal"]["sha256"]
+                .as_str()
+                .unwrap(),
+            &binding,
+        )
+        .unwrap();
+        assert_eq!(reconstructed.as_bytes(), compact.as_bytes());
+        assert_eq!(reconstructed.digest(), compact.digest());
+        assert_eq!(reconstructed.generated_at(256).unwrap(), Some(at_256));
+
+        let before_rejections = readback(&mut admin);
+        assert!(reader
+            .prepare_terminal_v2(&owner, &wrong_binding_payload)
+            .await
+            .is_err());
+        assert_read_only(&before_rejections, &readback(&mut admin));
+
+        let mut tampered_mutation: Value =
+            serde_json::from_str(&operation.stored().envelope().semantic.mutation).unwrap();
+        let original_nested = tampered_mutation["terminal"]["payload"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let changed_nested = original_nested.replacen("done", "dune", 1);
+        assert_ne!(changed_nested, original_nested);
+        tampered_mutation["terminal"]["payload"] = json!(changed_nested);
+        let mut tampered_envelope = operation.stored().envelope().clone();
+        tampered_envelope.semantic.mutation = serde_json::to_string(&tampered_mutation).unwrap();
+        let tampered_stored = StoredOperation::new(tampered_envelope).unwrap();
+        assert!(PreparedQueueOperation::from_bytes(
+            tampered_stored.as_bytes(),
+            tampered_stored.sha256()
+        )
+        .is_err());
+        assert_read_only(&before_rejections, &readback(&mut admin));
+
+        let mut expired_envelope = operation.stored().envelope().clone();
+        expired_envelope.send_deadline_ms = writer.server_time_ms().await.unwrap() - 1;
+        let expired_stored = StoredOperation::new(expired_envelope).unwrap();
+        let expired_operation =
+            PreparedQueueOperation::from_bytes(expired_stored.as_bytes(), expired_stored.sha256())
+                .unwrap();
+        assert_eq!(
+            writer
+                .apply(&expired_operation, &mut store.policy())
+                .await,
+            QueueOutcome::Deadline
+        );
+        assert_read_only(&before_rejections, &readback(&mut admin));
+
+        let before_apply = readback(&mut admin);
+        let applied = writer.apply(&reloaded, &mut store.policy()).await;
+        let QueueOutcome::Applied(result) = applied else {
+            panic!("compact terminal apply returned {applied:?}")
+        };
+        assert_eq!(result.terminal.as_ref().unwrap().sha256, compact.digest());
+        assert_eq!(
+            admin.hget::<_, _, String>(key("native"), "term").unwrap().as_bytes(),
+            compact.as_bytes()
+        );
+        assert_eq!(
+            admin.hget::<_, _, String>(key("native"), "term_sha").unwrap(),
+            compact.digest()
+        );
+        let mut after_apply_without_native = readback(&mut admin);
+        let mut before_apply_without_native = before_apply;
+        after_apply_without_native.facts.remove(&key("native"));
+        after_apply_without_native.dumps.remove(&key("native"));
+        before_apply_without_native.facts.remove(&key("native"));
+        before_apply_without_native.dumps.remove(&key("native"));
+        assert_read_only(&before_apply_without_native, &after_apply_without_native);
+
+        let mut inspector = OperationInspector::connect(&config).await.unwrap();
+        let before_replay = readback(&mut admin);
+        let OperationInspection::Proven(proof) = inspector
+            .inspect_terminal_operation(reloaded.stored(), &mut store.policy())
+            .await
+            .unwrap()
+        else {
+            panic!("missing compact terminal proof immediately after apply")
+        };
+        assert_eq!(proof.operation(), reloaded.stored());
+        assert_eq!(proof.result(), &result);
+        assert_eq!(
+            writer.apply(&reloaded, &mut store.policy()).await,
+            QueueOutcome::Already(result.clone())
+        );
+        assert_read_only(&before_replay, &readback(&mut admin));
+
+        let finalizing_owner = reloaded
+            .finalizing_owner(&QueueOutcome::Applied(result.clone()))
+            .unwrap();
+        assert_eq!(finalizing_owner.terminal().as_bytes(), compact.as_bytes());
+        let remaining =
+            (finalizing_owner.state().exp - writer.server_time_ms().await.unwrap() + 10).max(0)
+                as u64;
+        tokio::time::sleep(Duration::from_millis(remaining)).await;
+        let expired_candidate = writer
+            .scan_finalizing(ScanMode::Expired)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(expired_candidate.terminal().as_bytes(), compact.as_bytes());
+        assert_eq!(expired_candidate.terminal().digest(), compact.digest());
+        let scavenge = writer
+            .prepare_finalizing_scavenge(&validated, expired_candidate)
+            .await
+            .unwrap();
+        let scavenged = writer.apply(&scavenge, &mut store.policy()).await;
+        assert!(matches!(scavenged, QueueOutcome::Applied(_)), "{scavenged:?}");
+        let ready_candidate = writer
+            .scan_finalizing(ScanMode::Ready)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(ready_candidate.terminal().as_bytes(), compact.as_bytes());
+        let finalizing_claim = writer
+            .prepare_finalizing_claim(&validated, ready_candidate)
+            .await
+            .unwrap();
+        let claimed_finalizing = writer
+            .apply(&finalizing_claim, &mut store.policy())
+            .await;
+        let finalizing_owner = finalizing_claim.finalizing_owner(&claimed_finalizing).unwrap();
+        assert_eq!(finalizing_owner.terminal().as_bytes(), compact.as_bytes());
+
+        let receipt_binding = TerminalReceiptBinding::from_data(TerminalReceiptBindingV1 {
+            v: 1,
+            parent_run_id: scheduled.identity.run_id.clone(),
+            parent_outbox_id: 1,
+            source_sha256: facts.source_sha256.clone(),
+            schedule_sha256: facts.schedule_sha256.clone(),
+            terminal_sha256: compact.digest().into(),
+            finished_at_ms,
+            receipt_rowid: 17,
+            evidence_sha256: terminal_digest(b"native T1 test binding DATA"),
+        })
+        .unwrap();
+        let cleanup = writer
+            .prepare_cleanup(&finalizing_owner, &receipt_binding)
+            .await
+            .unwrap();
+        let cleaned = writer.apply(&cleanup, &mut store.policy()).await;
+        assert!(matches!(cleaned, QueueOutcome::Applied(_)), "{cleaned:?}");
+        assert_eq!(
+            admin.hget::<_, _, String>(key("native"), "term").unwrap().as_bytes(),
+            compact.as_bytes()
+        );
+        assert_eq!(
+            admin.hget::<_, _, String>(key("native"), "term_sha").unwrap(),
+            compact.digest()
+        );
+
+        let before_historical_replay = readback(&mut admin);
+        for request in [&reloaded, &cleanup] {
+            let OperationInspection::Proven(proof) = inspector
+                .inspect_terminal_operation(request.stored(), &mut store.policy())
+                .await
+                .unwrap()
+            else {
+                panic!("missing historical terminal proof after cleanup")
+            };
+            assert_eq!(proof.operation(), request.stored());
+            assert!(matches!(
+                writer.apply(request, &mut store.policy()).await,
+                QueueOutcome::Already(_)
+            ));
+        }
+        assert_eq!(
+            writer.apply(&reloaded, &mut store.policy()).await,
+            QueueOutcome::Already(result)
+        );
+        let mut schedule = ScheduleClient::connect(&store.config).await.unwrap();
+        let schedule_claim = ClaimEnvelope::new(
+            uuid::Uuid::new_v4().to_string(),
+            schedule.server_time_ms().await.unwrap() + 30_000,
+        )
+        .unwrap();
+        assert_eq!(
+            schedule
+                .apply(&witness, &schedule_claim, &mut store.policy())
+                .await,
+            ScheduleOutcome::Already {
+                phase: "finished".into()
+            }
+        );
+        let mut schedule_inspector =
+            native_step_state::schedule_inspect::ScheduleInspector::connect(&config)
+                .await
+                .unwrap();
+        assert!(matches!(
+            schedule_inspector
+                .inspect_prepared(&witness, None)
+                .await
+                .unwrap(),
+            native_step_state::schedule_inspect::Inspection::Proven(_)
+        ));
+        assert_read_only(&before_historical_replay, &readback(&mut admin));
+        assert!(!store.policy().0.exists());
+    });
+}
+
 #[test]
 fn t1_canonical_factory_atomic_pin_readonly_inspection_and_schedule_lineage() {
     let store = Store::new();
