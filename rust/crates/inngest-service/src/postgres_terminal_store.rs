@@ -94,6 +94,8 @@ const MIGRATION_V1_SQL: &str =
     include_str!("../postgres_migrations/000004_native_terminal_projection.sql");
 const MIGRATION_V2_SQL: &str =
     include_str!("../postgres_migrations/000007_native_terminal_completed_failed.sql");
+const MIGRATION_V3_SQL: &str =
+    include_str!("../postgres_migrations/000011_native_terminal_child_lifecycle.sql");
 const MAX_EXACT_MS: i64 = (1_i64 << 53) - 1;
 // SHA-256 over the sorted PostgreSQL catalog rows (constraint name, table,
 // type, deferrability, validation, key columns, and normalized definition).
@@ -267,55 +269,50 @@ impl PostgresTerminalStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| format!("could not read terminal migration ledger: {e}"))?;
-        let checksum_v1 = Sha256::digest(MIGRATION_V1_SQL.as_bytes()).to_vec();
-        let checksum_v2 = Sha256::digest(MIGRATION_V2_SQL.as_bytes()).to_vec();
-        match rows.as_slice() {
-            [] => {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION_V1_SQL))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| format!("PostgreSQL terminal migration v1 failed: {e}"))?;
-                sqlx::query(
-                    "INSERT INTO inngest_rust_terminal_migrations(version, checksum) VALUES (1,$1)",
-                )
-                .bind(&checksum_v1)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("could not record PostgreSQL terminal migration v1: {e}"))?;
-                sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION_V2_SQL))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| format!("PostgreSQL terminal migration v2 failed: {e}"))?;
-                sqlx::query(
-                    "INSERT INTO inngest_rust_terminal_migrations(version, checksum) VALUES (2,$1)",
-                )
-                .bind(&checksum_v2)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("could not record PostgreSQL terminal migration v2: {e}"))?;
+        let migrations = [
+            (
+                1,
+                MIGRATION_V1_SQL,
+                Sha256::digest(MIGRATION_V1_SQL.as_bytes()).to_vec(),
+            ),
+            (
+                2,
+                MIGRATION_V2_SQL,
+                Sha256::digest(MIGRATION_V2_SQL.as_bytes()).to_vec(),
+            ),
+            (
+                3,
+                MIGRATION_V3_SQL,
+                Sha256::digest(MIGRATION_V3_SQL.as_bytes()).to_vec(),
+            ),
+        ];
+        if rows.len() > migrations.len() {
+            return Err("PostgreSQL terminal migration ledger is not contiguous".into());
+        }
+        for (index, (version, checksum)) in rows.iter().enumerate() {
+            let (expected_version, _, expected_checksum) = &migrations[index];
+            if version != expected_version {
+                return Err("PostgreSQL terminal migration ledger is not contiguous".into());
             }
-            [(1, stored_v1)] if stored_v1 == &checksum_v1 => {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION_V2_SQL))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| format!("PostgreSQL terminal migration v2 failed: {e}"))?;
-                sqlx::query(
-                    "INSERT INTO inngest_rust_terminal_migrations(version, checksum) VALUES (2,$1)",
-                )
-                .bind(&checksum_v2)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("could not record PostgreSQL terminal migration v2: {e}"))?;
-            }
-            [(1, stored_v1), (2, stored_v2)]
-                if stored_v1 == &checksum_v1 && stored_v2 == &checksum_v2 => {}
-            [(1, _)] => {
+            if checksum != expected_checksum {
                 return Err("PostgreSQL terminal migration checksum changed".into());
             }
-            [(1, _), (2, _)] => {
-                return Err("PostgreSQL terminal migration checksum changed".into());
-            }
-            _ => return Err("PostgreSQL terminal migration ledger is not contiguous".into()),
+        }
+        for (version, migration, checksum) in migrations.iter().skip(rows.len()) {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(*migration))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("PostgreSQL terminal migration v{version} failed: {e}"))?;
+            sqlx::query(
+                "INSERT INTO inngest_rust_terminal_migrations(version, checksum) VALUES ($1,$2)",
+            )
+            .bind(*version)
+            .bind(checksum)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                format!("could not record PostgreSQL terminal migration v{version}: {e}")
+            })?;
         }
         validate_schema(&mut tx).await?;
         tx.commit()
@@ -1279,14 +1276,17 @@ fn terminal_functions_match(actual: &[TerminalFunctionRow]) -> bool {
 }
 
 fn migration_function_body(name: &str) -> Option<&'static str> {
-    let migration = if name == "native_terminal_projection_guard" {
-        MIGRATION_V2_SQL
-    } else {
-        MIGRATION_V1_SQL
+    let migration = match name {
+        "native_terminal_projection_guard" => MIGRATION_V2_SQL,
+        "native_terminal_row_guard" => MIGRATION_V3_SQL,
+        _ => return None,
     };
     let marker = format!(
         "CREATE{} FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$",
-        if migration == MIGRATION_V2_SQL {
+        if matches!(
+            name,
+            "native_terminal_projection_guard" | "native_terminal_row_guard"
+        ) {
             " OR REPLACE"
         } else {
             ""
@@ -3502,9 +3502,9 @@ pub(crate) mod tests {
             .fetch_all(&pool)
             .await
             .unwrap();
-            assert_eq!(terminal_versions, [1, 2]);
+            assert_eq!(terminal_versions, [1, 2, 3]);
             if database_index == 0 {
-                sqlx::query("DELETE FROM inngest_rust_terminal_migrations WHERE version=2")
+                sqlx::query("DELETE FROM inngest_rust_terminal_migrations WHERE version IN (2,3)")
                     .execute(&pool)
                     .await
                     .unwrap();
@@ -3515,7 +3515,7 @@ pub(crate) mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-                assert_eq!(upgraded_versions, [1, 2]);
+                assert_eq!(upgraded_versions, [1, 2, 3]);
             }
             let (uncancelled_source, uncancelled_run) = seed_cancellable_run(&pool).await;
             let uncancelled_terminal = settle_and_build_terminal(
