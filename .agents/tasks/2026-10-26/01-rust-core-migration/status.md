@@ -1634,3 +1634,9 @@ filters passed: `nested` 2/2, `terminal_match` 6/6, `internal_source` 5/5,
 `git diff --cached --check`, and strict default-feature plus all-feature
 workspace/all-target Clippy with `-D warnings` passed. The private export and
 per-command logs are recorded in `/tmp/inngest-r008-candidate.txvvpP/VALIDATION.md`.
+
+## 2026-12-30: test-only PostgreSQL generated multi-child terminal seal
+
+Integrated approved patch `4d52f572ee0e6a13d2e7aa69ad46868cba82120a076f34d35b90d86236e28260` in `generated_no_match.rs`. It adds a PostgreSQL test-only path that selects the generated-event/registration decision matrix, reserves function-event deduplication keys in sorted order before child creation, seals the decisions and child receipts, and verifies replay from retained evidence.
+
+Coverage includes selected and all-deduplicated sets, expired-key replacement and pruning, repeated reservation keys and duplicate terminal IDs rejected before writes, overlapping reservations in sorted order, evidence bounds, rollback after late seal failures, and replay checks for missing or tampered child rows. The path remains under `#[cfg(test)]`; production generated-event fanout remains inactive, and no migration or runtime activation is added.
