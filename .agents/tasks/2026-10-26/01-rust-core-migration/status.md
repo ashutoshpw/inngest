@@ -1483,3 +1483,12 @@ derives lifecycle positions from the bound input batch, validates shared
 external-ID uniqueness and generated-event limits, and checks the full nested
 operation wire budget. The constructor and version-aware reader remain
 unselected by service routing; V31 remains the latest registered migration.
+
+## 2026-12-30: compact terminal intent and service regression fixtures
+
+Native queue handling now prepares compact V2 terminal intents under the
+current owner, preserves the exact nested receipt bytes, and validates V2
+projection bindings during catalog recovery. The service regression fixtures
+now assert Go-compatible integer JSON bytes, model the topology checks before a
+stalled startup probe, and include `is_deferred` in the pause test schema. These
+fixture updates do not change service routing or register a schema migration.

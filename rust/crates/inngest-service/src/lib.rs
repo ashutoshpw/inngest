@@ -2023,13 +2023,15 @@ pub(crate) mod tests {
         for (id, name, data, user, version, timestamp) in stored {
             assert_eq!(id, "x");
             assert_eq!(name, "test/event");
+            assert_eq!(data, r#"{"n":9007199254740992}"#);
+            assert_eq!(user, r#"{"n":9007199254740992}"#);
             assert_eq!(
-                serde_json::from_str::<Value>(&data).unwrap(),
-                json!({"n": 9007199254740992.0})
+                serde_json::from_str::<Value>(&data).unwrap()["n"].as_f64(),
+                Some(9007199254740992.0)
             );
             assert_eq!(
-                serde_json::from_str::<Value>(&user).unwrap(),
-                json!({"n": 9007199254740992.0})
+                serde_json::from_str::<Value>(&user).unwrap()["n"].as_f64(),
+                Some(9007199254740992.0)
             );
             assert_eq!(version, "v1");
             assert_eq!(timestamp, "2100-01-01 00:00:00.000");
@@ -2048,6 +2050,14 @@ pub(crate) mod tests {
                 "user": {"n": 9007199254740992.0}, "v": "v1", "ts": 4102444800000_i64
             })
         );
+        assert_eq!(
+            payload["event"]["data"]["n"].as_f64(),
+            Some(9007199254740992.0)
+        );
+        assert_eq!(
+            payload["event"]["user"]["n"].as_f64(),
+            Some(9007199254740992.0)
+        );
         assert_eq!(payload["scheduled_at_ms"], 4102444800000_i64);
 
         // Go decodes repeated and aliased fields in order: the last one wins,
@@ -2060,7 +2070,7 @@ pub(crate) mod tests {
             ),
             (
                 r#""id":"m","data":{"first":1},"DATA":{"second":2}"#,
-                ("m", r#"{"first":1.0,"second":2.0}"#),
+                ("m", r#"{"first":1,"second":2}"#),
             ),
         ] {
             let body = format!(r#"{{"name":"test/event",{body}}}"#);
@@ -2127,14 +2137,12 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(id, "x");
-        assert_eq!(
-            serde_json::from_str::<Value>(&data).unwrap(),
-            json!({"nested":{"value":2.0}})
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&user).unwrap(),
-            json!({"value":2.0})
-        );
+        let data: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(data, json!({"nested":{"value":2_u64}}));
+        assert_eq!(data["nested"]["value"].as_f64(), Some(2.0));
+        let user: Value = serde_json::from_str(&user).unwrap();
+        assert_eq!(user, json!({"value":2_u64}));
+        assert_eq!(user["value"].as_f64(), Some(2.0));
         let (status, response) = post(address, r#"{"name":"inngeſt/internal","data":{}}"#).await;
         assert_eq!(status, 200, "{response}");
         stop_tx.send(()).unwrap();
@@ -2771,9 +2779,10 @@ pub(crate) mod tests {
                 .unwrap();
         assert_eq!(stored.len(), 2);
         for data in stored {
+            assert_eq!(data, r#"{"n":9007199254740992}"#);
             assert_eq!(
-                serde_json::from_str::<Value>(&data).unwrap(),
-                json!({"n": 9007199254740992.0})
+                serde_json::from_str::<Value>(&data).unwrap()["n"].as_f64(),
+                Some(9007199254740992.0)
             );
         }
         state.close().await;
@@ -3598,6 +3607,14 @@ pub(crate) mod tests {
                             pings += 1;
                             b"+PONG\r\n".as_slice()
                         }
+                        "INFO" => {
+                            assert!(authenticated);
+                            b"+cluster_enabled:0\r\n".as_slice()
+                        }
+                        "ROLE" => {
+                            assert!(authenticated);
+                            b"*3\r\n$6\r\nmaster\r\n$1\r\n0\r\n*0\r\n".as_slice()
+                        }
                         "CLIENT" | "SELECT" => b"+OK\r\n".as_slice(),
                         _ => panic!("unexpected RESP command: {name}"),
                     };
@@ -3639,7 +3656,8 @@ pub(crate) mod tests {
     }
 
     async fn stalled_readiness_shutdown(abort: bool) {
-        let mut peer = StalledValkey::start("PING", 1).await;
+        // Startup verifies primary topology and then runs the probe PING.
+        let mut peer = StalledValkey::start("PING", 2).await;
         let directory = TempDir::new().unwrap();
         let state = AppState::open(&Config {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -3934,7 +3952,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn session_cutoff_cancels_readiness_and_retains_same_server() {
-        let mut peer = StalledValkey::start("PING", 1).await;
+        // Startup verifies primary topology and then runs the probe PING.
+        let mut peer = StalledValkey::start("PING", 2).await;
         let directory = TempDir::new().unwrap();
         let stop = ShutdownContext::new();
         let mut session = ServiceSession::new(stop.clone());
