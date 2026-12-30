@@ -7,6 +7,8 @@
 
 ## Notes
 
+- **Service core lint cleanup, 2026-12-30.** Applied 11 targeted lint fixes across the CLI, gateway, executor, GraphQL, intake/rerun, lifecycle, startup, and Redis URI code. The remaining resolver lint is still open.
+
 - **Inactive V32 skip/dedup and versioned due batches, 2026-12-30.** V32 remains unregistered in the production migration table; its test-only setup skips the V31 terminal evidence insert trigger before applying the V32 checks, and replay coverage includes skipped and deduplicated decisions. Version-aware batch append and due-fire helpers remain test-only, while the service loop continues to use the legacy due-fire path. The production versioned batch writer remains outstanding.
 
 

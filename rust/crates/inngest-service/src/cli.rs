@@ -219,7 +219,7 @@ pub struct CliInvocation {
 }
 
 pub enum CliAction {
-    Server(CliInvocation),
+    Server(Box<CliInvocation>),
     InspectStoreMode {
         path: PathBuf,
         json: bool,
@@ -269,10 +269,10 @@ pub fn parse() -> Result<Option<CliAction>, String> {
                 }))
             }
         },
-        Command::Dev(args) => prepare_dev(args).map(|invocation| invocation.map(CliAction::Server)),
-        Command::Start(args) => {
-            prepare_start(args).map(|invocation| invocation.map(CliAction::Server))
-        }
+        Command::Dev(args) => prepare_dev(args)
+            .map(|invocation| invocation.map(|invocation| CliAction::Server(Box::new(invocation)))),
+        Command::Start(args) => prepare_start(args)
+            .map(|invocation| invocation.map(|invocation| CliAction::Server(Box::new(invocation)))),
     }
 }
 

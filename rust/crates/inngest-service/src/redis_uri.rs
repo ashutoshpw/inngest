@@ -153,9 +153,9 @@ pub(crate) fn parse(uri: &str) -> Result<RedisUri, String> {
             let mut sentinel_settings = RedisConnectionInfo::default()
                 .set_protocol(ProtocolVersion::RESP2)
                 .set_skip_set_lib_name()
-                .set_username(username.to_owned());
+                .set_username(username);
             if let Some(password) = info.redis_settings().password() {
-                sentinel_settings = sentinel_settings.set_password(password.to_owned());
+                sentinel_settings = sentinel_settings.set_password(password);
             }
             sentinel_settings
         } else {

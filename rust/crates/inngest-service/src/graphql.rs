@@ -809,19 +809,19 @@ impl WorkerConnectionStatus {
 enum WorkerConnectionsOrderByField {
     #[default]
     #[graphql(name = "CONNECTED_AT")]
-    ConnectedAt,
+    Connected,
     #[graphql(name = "LAST_HEARTBEAT_AT")]
-    LastHeartbeatAt,
+    LastHeartbeat,
     #[graphql(name = "DISCONNECTED_AT")]
-    DisconnectedAt,
+    Disconnected,
 }
 
 impl WorkerConnectionsOrderByField {
     fn cursor_key(self) -> &'static str {
         match self {
-            Self::ConnectedAt => "connected_at",
-            Self::LastHeartbeatAt => "last_heartbeat_at",
-            Self::DisconnectedAt => "disconnected_at",
+            Self::Connected => "connected_at",
+            Self::LastHeartbeat => "last_heartbeat_at",
+            Self::Disconnected => "disconnected_at",
         }
     }
 }
@@ -840,7 +840,7 @@ enum WorkerConnectionsOrderByDirection {
 struct WorkerConnectionsFilter {
     from: Option<GraphqlTime>,
     until: Option<GraphqlTime>,
-    #[graphql(default_with = "Some(WorkerConnectionsOrderByField::ConnectedAt)")]
+    #[graphql(default_with = "Some(WorkerConnectionsOrderByField::Connected)")]
     time_field: Option<WorkerConnectionsOrderByField>,
     status: Option<Vec<WorkerConnectionStatus>>,
     #[graphql(name = "appIDs")]
@@ -972,7 +972,7 @@ fn paginate_worker_connections(
             snapshot,
             filter
                 .time_field
-                .unwrap_or(WorkerConnectionsOrderByField::ConnectedAt),
+                .unwrap_or(WorkerConnectionsOrderByField::Connected),
         )
         .is_some_and(|timestamp| timestamp >= from && timestamp < until)
             && (app_ids.is_empty()
@@ -1008,29 +1008,29 @@ fn paginate_worker_connections(
                 .ok()
         })
         .and_then(|bytes| serde_json::from_slice::<WorkerConnectionPageCursor>(&bytes).ok());
-    if let Some(cursor) = request_cursor.as_ref() {
-        if !cursor.id.is_empty() {
-            snapshots.retain(|snapshot| {
-                normalized_order.iter().all(|(field, direction)| {
-                    let Some(cursor_value) = cursor.cursors.get(field.cursor_key()) else {
-                        return true;
-                    };
-                    let Some(value) = worker_connection_time(snapshot, *field) else {
-                        return false;
-                    };
-                    match direction {
-                        WorkerConnectionsOrderByDirection::Asc => {
-                            value > cursor_value.value
-                                || (value == cursor_value.value && snapshot.id > cursor.id)
-                        }
-                        WorkerConnectionsOrderByDirection::Desc => {
-                            value < cursor_value.value
-                                || (value == cursor_value.value && snapshot.id > cursor.id)
-                        }
+    if let Some(cursor) = request_cursor.as_ref()
+        && !cursor.id.is_empty()
+    {
+        snapshots.retain(|snapshot| {
+            normalized_order.iter().all(|(field, direction)| {
+                let Some(cursor_value) = cursor.cursors.get(field.cursor_key()) else {
+                    return true;
+                };
+                let Some(value) = worker_connection_time(snapshot, *field) else {
+                    return false;
+                };
+                match direction {
+                    WorkerConnectionsOrderByDirection::Asc => {
+                        value > cursor_value.value
+                            || (value == cursor_value.value && snapshot.id > cursor.id)
                     }
-                })
-            });
-        }
+                    WorkerConnectionsOrderByDirection::Desc => {
+                        value < cursor_value.value
+                            || (value == cursor_value.value && snapshot.id > cursor.id)
+                    }
+                }
+            })
+        });
     }
 
     snapshots.sort_by(|left, right| {
@@ -1089,9 +1089,9 @@ fn worker_connection_time(
     field: WorkerConnectionsOrderByField,
 ) -> Option<i64> {
     match field {
-        WorkerConnectionsOrderByField::ConnectedAt => Some(snapshot.connected_at_ms),
-        WorkerConnectionsOrderByField::LastHeartbeatAt => snapshot.last_heartbeat_at_ms,
-        WorkerConnectionsOrderByField::DisconnectedAt => snapshot.disconnected_at_ms,
+        WorkerConnectionsOrderByField::Connected => Some(snapshot.connected_at_ms),
+        WorkerConnectionsOrderByField::LastHeartbeat => snapshot.last_heartbeat_at_ms,
+        WorkerConnectionsOrderByField::Disconnected => snapshot.disconnected_at_ms,
     }
 }
 
@@ -1179,7 +1179,6 @@ impl WorkerConnection {
             .filter(|timestamp| *timestamp > 0)
             .map(|timestamp| time_from_ms(timestamp).map(GraphqlTime))
             .transpose()
-            .map_err(Into::into)
     }
 
     async fn disconnected_at(&self) -> Option<GraphqlTime> {
@@ -8489,13 +8488,13 @@ mod tests {
             until: Some(GraphqlTime(
                 DateTime::<Utc>::from_timestamp_millis(3_000).unwrap(),
             )),
-            time_field: Some(WorkerConnectionsOrderByField::ConnectedAt),
+            time_field: Some(WorkerConnectionsOrderByField::Connected),
             status: Some(vec![WorkerConnectionStatus::Ready]),
             app_ids: None,
         };
         let order = || {
             vec![WorkerConnectionsOrderBy {
-                field: WorkerConnectionsOrderByField::ConnectedAt,
+                field: WorkerConnectionsOrderByField::Connected,
                 direction: WorkerConnectionsOrderByDirection::Desc,
             }]
         };
@@ -8555,7 +8554,7 @@ mod tests {
             until: Some(GraphqlTime(
                 DateTime::<Utc>::from_timestamp_millis(2_000).unwrap(),
             )),
-            time_field: Some(WorkerConnectionsOrderByField::DisconnectedAt),
+            time_field: Some(WorkerConnectionsOrderByField::Disconnected),
             status: None,
             app_ids: None,
         };
@@ -8582,7 +8581,7 @@ mod tests {
             None,
             Vec::new(),
             WorkerConnectionsFilter {
-                time_field: Some(WorkerConnectionsOrderByField::LastHeartbeatAt),
+                time_field: Some(WorkerConnectionsOrderByField::LastHeartbeat),
                 ..filter()
             },
         )

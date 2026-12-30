@@ -125,11 +125,13 @@ pub(crate) async fn schedule(
         &parent.source.identity().function_id,
         &parent.event_id,
         &event,
-        provenance,
-        from_step_plan,
-        debug_session_id,
-        debug_run_id,
-        now_ms,
+        intake::RerunScheduleOptions {
+            provenance,
+            from_step: from_step_plan,
+            debug_session_id,
+            debug_run_id,
+            now_ms,
+        },
     )
     .await?;
     transaction
@@ -286,7 +288,7 @@ async fn reconstruct_from_step(
         }
     }
     let mut ordered = latest.into_values().collect::<Vec<_>>();
-    ordered.sort_by(|left, right| trace_step_order(left, right));
+    ordered.sort_by(trace_step_order);
     let target_index = ordered
         .iter()
         .position(|step| step.id == step_id)

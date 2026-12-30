@@ -383,7 +383,7 @@ async fn resolve_session_mode(
     if direct_store_ids.len() > 1 {
         return Err("direct store identity is malformed".to_owned());
     }
-    let has_direct_marker = direct_store_ids.first().is_some();
+    let has_direct_marker = !direct_store_ids.is_empty();
     if let Some(store_id) = direct_store_ids.first() {
         uuid::Uuid::parse_str(store_id)
             .map_err(|_| "direct store identity is malformed".to_owned())?;

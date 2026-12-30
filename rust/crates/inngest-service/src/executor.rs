@@ -416,12 +416,14 @@ where
                     .push(format!("unsupported lazy opcode: {other}")),
             }
         }
-        if fallback_discovery && !lazy_ops.is_empty() && !handling.fenced {
-            if let Err(error) = self.restart_discovery(run).await {
-                handling
-                    .failures
-                    .push(format!("lazy-op discovery fallback: {}", error.message));
-            }
+        if fallback_discovery
+            && !lazy_ops.is_empty()
+            && !handling.fenced
+            && let Err(error) = self.restart_discovery(run).await
+        {
+            handling
+                .failures
+                .push(format!("lazy-op discovery fallback: {}", error.message));
         }
         handling
     }

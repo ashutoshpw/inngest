@@ -284,7 +284,7 @@ impl ConnectWorkerPool {
                 let Some(worker) = state.workers.get(connection_id) else {
                     return Ok((Some(pool), Vec::new()));
                 };
-                let status = status.unwrap_or_else(|| {
+                let status = status.unwrap_or({
                     if worker.draining {
                         2
                     } else if worker.ready {

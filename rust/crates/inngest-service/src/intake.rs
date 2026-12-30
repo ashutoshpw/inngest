@@ -1486,17 +1486,28 @@ pub(crate) async fn schedule_debounced(
 /// parent source, event and owner inside the same immediate transaction.
 /// Function registration is resolved now, matching Go's rerun lookup; run and
 /// outbox persistence remain atomic with that validation transaction.
+pub(crate) struct RerunScheduleOptions {
+    pub(crate) provenance: RerunProvenanceV1,
+    pub(crate) from_step: Option<native_step_state::schedule::RerunFromStepV1>,
+    pub(crate) debug_session_id: Option<String>,
+    pub(crate) debug_run_id: Option<String>,
+    pub(crate) now_ms: i64,
+}
+
 pub(crate) async fn schedule_rerun(
     transaction: &mut SqliteConnection,
     function_id: &str,
     internal_id: &[u8; 16],
     event: &EventInput,
-    provenance: RerunProvenanceV1,
-    from_step: Option<native_step_state::schedule::RerunFromStepV1>,
-    debug_session_id: Option<String>,
-    debug_run_id: Option<String>,
-    now_ms: i64,
+    options: RerunScheduleOptions,
 ) -> Result<String, IntakeError> {
+    let RerunScheduleOptions {
+        provenance,
+        from_step,
+        debug_session_id,
+        debug_run_id,
+        now_ms,
+    } = options;
     let schedule = match current_schedule(&mut *transaction, function_id)
         .await
         .map_err(|_| error(500, "could not read the active function registration"))?

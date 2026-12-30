@@ -26,7 +26,7 @@ fn main() -> ExitCode {
         }
     };
     let invocation = match action {
-        CliAction::Server(invocation) => invocation,
+        CliAction::Server(invocation) => *invocation,
         CliAction::InspectStoreMode { path, json } => return inspect_store_mode(&path, json),
         CliAction::TransitionStore {
             path,
