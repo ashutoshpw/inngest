@@ -72,10 +72,22 @@ end
 local handoff = plan.priority_handoff == true
 local resource_count = step_count + function_count
 local base_key_count = 5 + 5 * step_count + 4 * function_count
-if #KEYS ~= base_key_count + (handoff and (4 * resource_count + 1) or 0) then
+if #KEYS ~= base_key_count + (handoff and (4 * resource_count + 2) or 0) then
   return 'INVALID_PLAN'
 end
 local manifest_key = handoff and KEYS[base_key_count + 4 * resource_count + 1] or nil
+local protocol_key = handoff and KEYS[base_key_count + 4 * resource_count + 2] or nil
+if handoff then
+  local protocol_type = redis.call('TYPE', protocol_key)
+  if type(protocol_type) == 'table' then protocol_type = protocol_type.ok end
+  local expected_protocol = ARGV[2]
+  if protocol_type ~= 'string'
+      or type(expected_protocol) ~= 'string'
+      or not string.match(expected_protocol, '^priority%-handoff:v1:[1-9]%d*$')
+      or redis.call('GET', protocol_key) ~= expected_protocol then
+    return 'HANDOFF_EPOCH_MISMATCH'
+  end
+end
 
 local function handoff_keys(kind, i)
   if not handoff then return nil, nil, nil, nil end

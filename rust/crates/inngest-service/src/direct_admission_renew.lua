@@ -3,6 +3,20 @@ local holder = ARGV[1]
 local expected = ARGV[2]
 local updated_raw = ARGV[3]
 local deadline = tonumber(ARGV[4])
+local handoff = ARGV[5] == '1'
+local bucket_key_count = #KEYS - 1 - (handoff and 1 or 0)
+if handoff then
+  local protocol_key = KEYS[#KEYS]
+  local protocol_type = redis.call('TYPE', protocol_key)
+  if type(protocol_type) == 'table' then protocol_type = protocol_type.ok end
+  local expected_protocol = ARGV[6]
+  if protocol_type ~= 'string'
+      or type(expected_protocol) ~= 'string'
+      or not string.match(expected_protocol, '^priority%-handoff:v1:[1-9]%d*$')
+      or redis.call('GET', protocol_key) ~= expected_protocol then
+    return 'EPOCH_MISMATCH'
+  end
+end
 local actual = redis.call('HGET', holds, holder)
 if not actual then return 'MISSING' end
 if actual ~= expected then return 'STALE' end
@@ -15,7 +29,7 @@ if not ok or not new_ok or type(old) ~= 'table' or type(updated) ~= 'table'
     or old.version ~= 1 or updated.version ~= 1
     or type(old.run_id) ~= 'string' or type(old.job_id) ~= 'string'
     or type(old.lease_id) ~= 'string' or type(old.lease_until_ms) ~= 'number'
-    or type(old.buckets) ~= 'table' or #old.buckets ~= #KEYS - 1
+    or type(old.buckets) ~= 'table' or #old.buckets ~= bucket_key_count
     or updated.run_id ~= old.run_id or updated.job_id ~= old.job_id
     or updated.lease_until_ms ~= deadline or type(updated.lease_id) ~= 'string'
     or type(updated.buckets) ~= 'table' or #updated.buckets ~= #old.buckets

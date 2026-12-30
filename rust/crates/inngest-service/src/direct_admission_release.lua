@@ -4,6 +4,18 @@ local holder = ARGV[1]
 local expected = ARGV[2]
 local token = ARGV[3]
 local handoff = ARGV[4] == '1'
+local protocol_base = handoff and 3 or 2
+if handoff then
+  local protocol_type = redis.call('TYPE', KEYS[3])
+  if type(protocol_type) == 'table' then protocol_type = protocol_type.ok end
+  local expected_protocol = ARGV[5]
+  if protocol_type ~= 'string'
+      or type(expected_protocol) ~= 'string'
+      or not string.match(expected_protocol, '^priority%-handoff:v1:[1-9]%d*$')
+      or redis.call('GET', KEYS[3]) ~= expected_protocol then
+    return 'EPOCH_MISMATCH'
+  end
+end
 local actual = redis.call('HGET', holds, holder)
 if not actual then return 'ALREADY_RELEASED' end
 if actual ~= expected then return 'STALE' end
@@ -11,7 +23,7 @@ if actual ~= expected then return 'STALE' end
 local ok, record = pcall(cjson.decode, actual)
 local bucket_count = ok and type(record) == 'table' and type(record.buckets) == 'table'
     and #record.buckets or -1
-local expected_key_count = 2 + bucket_count * (handoff and 6 or 2)
+local expected_key_count = protocol_base + bucket_count * (handoff and 6 or 2)
 if not ok or type(record) ~= 'table' or record.version ~= 1
     or type(record.lease_id) ~= 'string' or type(record.buckets) ~= 'table'
     or #KEYS ~= expected_key_count or bucket_count < 0 then
@@ -33,10 +45,10 @@ for i, bucket in ipairs(record.buckets) do
     return 'CORRUPT'
   end
   local member = holder .. '|' .. tostring(bucket.weight)
-  local exists = redis.call('ZSCORE', KEYS[i + 2], member)
-  local generation_key = KEYS[2 + bucket_count + i]
+  local exists = redis.call('ZSCORE', KEYS[protocol_base + i], member)
+  local generation_key = KEYS[protocol_base + bucket_count + i]
   if handoff then
-    local handoff_offset = 2 + 2 * bucket_count + (i - 1) * 4
+    local handoff_offset = protocol_base + 2 * bucket_count + (i - 1) * 4
     if not key_has_type(generation_key, 'string')
         or not key_has_type(KEYS[handoff_offset + 1], 'zset')
         or not key_has_type(KEYS[handoff_offset + 2], 'string')
@@ -58,16 +70,16 @@ for i, bucket in ipairs(record.buckets) do
 end
 for i, value in ipairs(members) do
   if value[2] == 1 then
-    redis.call('ZREM', KEYS[i + 2], value[1])
+    redis.call('ZREM', KEYS[protocol_base + i], value[1])
     local remaining = used_values[i] - value[4]
     if remaining == 0 then redis.call('HDEL', state, value[3])
     else redis.call('HSET', state, value[3], tostring(remaining)) end
-    local generation_key = KEYS[2 + bucket_count + i]
+    local generation_key = KEYS[protocol_base + bucket_count + i]
     if redis.call('EXISTS', generation_key) == 1 then
       local next_generation = redis.call('INCR', generation_key)
       redis.call('EXPIRE', generation_key, 60)
       if handoff then
-        local handoff_offset = 2 + 2 * bucket_count + (i - 1) * 4
+        local handoff_offset = protocol_base + 2 * bucket_count + (i - 1) * 4
         local waiters = KEYS[handoff_offset + 1]
         local pending = KEYS[handoff_offset + 2]
         local reservation = KEYS[handoff_offset + 3]

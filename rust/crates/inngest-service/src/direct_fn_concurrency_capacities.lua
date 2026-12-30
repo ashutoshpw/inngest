@@ -4,6 +4,19 @@ local state = KEYS[1]
 local config_field = ARGV[1]
 local encoded = ARGV[2]
 local version = tonumber(ARGV[3])
+local handoff = ARGV[4] == '1'
+if #KEYS ~= (handoff and 2 or 1) then return 'INVALID' end
+if handoff then
+  local protocol_type = redis.call('TYPE', KEYS[2])
+  if type(protocol_type) == 'table' then protocol_type = protocol_type.ok end
+  local expected_protocol = ARGV[5]
+  if protocol_type ~= 'string'
+      or type(expected_protocol) ~= 'string'
+      or not string.match(expected_protocol, '^priority%-handoff:v1:[1-9]%d*$')
+      or redis.call('GET', KEYS[2]) ~= expected_protocol then
+    return 'EPOCH_MISMATCH'
+  end
+end
 local ok, entries = pcall(cjson.decode, encoded)
 if not ok or type(entries) ~= 'table' or #entries > 8
     or not version or version < 0 or version > 9007199254740991

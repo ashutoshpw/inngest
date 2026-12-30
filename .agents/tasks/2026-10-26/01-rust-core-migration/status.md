@@ -1512,3 +1512,13 @@ warnings: unused `TerminalProvenanceV2` / `VersionedScheduleSource` imports and
 dead `valid_batch_started_and_held`. Strict Clippy passed for
 `native-step-state` with all targets/features and `-D warnings`. The full
 `native-step-state` test run passed all 224 tests with one test thread.
+
+## 2026-12-30: direct admission priority handoff candidate
+
+Integrated the approved direct-admission and function-concurrency priority
+handoff changes, including bounded waiter scan resumption and queue wake support.
+The production default remains on the legacy admission path; the new protocol is
+opted into by test helpers only. Any production cutover requires isolation from
+workers running the legacy scripts and draining legacy waiters and outstanding
+leases before activating the new protocol. The TypeScript priority inversion
+remains unresolved, so this candidate does not establish cross-language parity.

@@ -6,6 +6,19 @@ local terminal_receipts = KEYS[2]
 local run_field = ARGV[1]
 local run_id = ARGV[2]
 local encoded = ARGV[3]
+local handoff = ARGV[4] == '1'
+if #KEYS ~= (handoff and 3 or 2) then return 'INVALID_RECORD' end
+if handoff then
+  local protocol_type = redis.call('TYPE', KEYS[3])
+  if type(protocol_type) == 'table' then protocol_type = protocol_type.ok end
+  local expected_protocol = ARGV[5]
+  if protocol_type ~= 'string'
+      or type(expected_protocol) ~= 'string'
+      or not string.match(expected_protocol, '^priority%-handoff:v1:[1-9]%d*$')
+      or redis.call('GET', KEYS[3]) ~= expected_protocol then
+    return 'EPOCH_MISMATCH'
+  end
+end
 
 local ok, requested = pcall(cjson.decode, encoded)
 if not ok or type(requested) ~= 'table' or requested.version ~= 1

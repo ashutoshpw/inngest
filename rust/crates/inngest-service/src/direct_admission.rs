@@ -24,6 +24,15 @@ const MAX_CAPACITY: i64 = i32::MAX as i64;
 const WAITER_SCAN_LIMIT: isize = 31;
 #[cfg(test)]
 const MAX_HANDOFF_SCAN_PAGES: usize = 128;
+#[cfg(test)]
+const PRIORITY_HANDOFF_PROTOCOL_VERSION: u8 = 1;
+#[cfg(test)]
+const DEFAULT_PRIORITY_HANDOFF_EPOCH: u64 = 1;
+
+#[cfg(test)]
+pub(crate) fn priority_handoff_protocol_value_for_test(epoch: u64) -> String {
+    format!("priority-handoff:v{PRIORITY_HANDOFF_PROTOCOL_VERSION}:{epoch}")
+}
 
 static ACQUIRE: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("direct_admission_acquire.lua")));
@@ -122,7 +131,7 @@ pub(crate) struct DirectAdmission<C> {
     connection: C,
     queue_keys: QueueKeys,
     #[cfg(test)]
-    priority_handoff: bool,
+    priority_handoff_protocol: Option<String>,
 }
 
 impl<C> DirectAdmission<C>
@@ -135,7 +144,7 @@ where
             connection,
             queue_keys,
             #[cfg(test)]
-            priority_handoff: false,
+            priority_handoff_protocol: None,
         }
     }
 
@@ -143,8 +152,30 @@ where
     /// Enables the inactive handoff protocol for deterministic Valkey tests.
     /// Production use requires an explicit mixed-worker rollout fence.
     pub(crate) fn with_priority_handoff_for_test(mut self) -> Self {
-        self.priority_handoff = true;
+        self.priority_handoff_protocol = Some(priority_handoff_protocol_value_for_test(
+            DEFAULT_PRIORITY_HANDOFF_EPOCH,
+        ));
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_priority_handoff_epoch_for_test(mut self, epoch: u64) -> Self {
+        self.priority_handoff_protocol = Some(priority_handoff_protocol_value_for_test(epoch));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_priority_handoff_protocol_for_test(mut self, protocol: String) -> Self {
+        self.priority_handoff_protocol = Some(protocol);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handoff_protocol_key_for_test(&self) -> String {
+        format!(
+            "{{{}}}:direct:admission-handoff:protocol",
+            self.queue_keys.prefix
+        )
     }
 
     /// Validates a live queue claim and direct SQL owner, then atomically
@@ -250,7 +281,7 @@ where
             buckets,
             throttle,
             #[cfg(test)]
-            priority_handoff: self.priority_handoff,
+            priority_handoff: self.priority_handoff_protocol.is_some(),
         };
         let outcome = self.execute_plan(&plan).await?;
         let after = info
@@ -367,10 +398,18 @@ where
             script.key(key);
         }
         script.arg(&holder).arg(raw).arg(updated).arg(deadline);
+        #[cfg(test)]
+        if let Some(protocol) = &self.priority_handoff_protocol {
+            script.key(self.handoff_protocol_key_for_test());
+            script.arg("1").arg(protocol);
+        }
         let result: String = script.invoke_async(&mut connection).await?;
         match result.as_str() {
             "RENEWED" | "ALREADY_RENEWED" => Ok(true),
             "MISSING" | "STALE" | "EXPIRED" => Ok(false),
+            "EPOCH_MISMATCH" => Err(AdmissionError::Script(
+                "priority handoff protocol epoch changed",
+            )),
             _ => Err(AdmissionError::Script(
                 "renew script returned an unknown result",
             )),
@@ -451,6 +490,10 @@ where
         let mut connection = self.connection.clone();
         let mut script = RELEASE.prepare_invoke();
         script.key(self.state_key()).key(self.holds_key());
+        #[cfg(test)]
+        if self.priority_handoff_protocol.is_some() {
+            script.key(self.handoff_protocol_key_for_test());
+        }
         for key in &bucket_keys {
             script.key(key);
         }
@@ -458,7 +501,7 @@ where
             script.key(key);
         }
         #[cfg(test)]
-        if self.priority_handoff {
+        if self.priority_handoff_protocol.is_some() {
             for keys in &waiter_keys {
                 script
                     .key(&keys.waiters)
@@ -469,8 +512,8 @@ where
         }
         script.arg(holder).arg(raw).arg(token);
         #[cfg(test)]
-        if self.priority_handoff {
-            script.arg("1");
+        if let Some(protocol) = &self.priority_handoff_protocol {
+            script.arg("1").arg(protocol);
         }
         let result: String = script.invoke_async(&mut connection).await?;
         match result.as_str() {
@@ -489,6 +532,9 @@ where
                 Ok(true)
             }
             "ALREADY_RELEASED" | "STALE" => Ok(false),
+            "EPOCH_MISMATCH" => Err(AdmissionError::Script(
+                "priority handoff protocol epoch changed",
+            )),
             _ => Err(AdmissionError::Script(
                 "release script returned an unknown result",
             )),
@@ -506,7 +552,7 @@ where
 
     async fn execute_plan(&self, plan: &AdmissionPlan) -> Result<AdmissionOutcome, AdmissionError> {
         #[cfg(test)]
-        if self.priority_handoff {
+        if self.priority_handoff_protocol.is_some() {
             let mut usages = plan
                 .buckets
                 .iter()
@@ -530,7 +576,7 @@ where
         #[cfg(test)]
         let encoded = {
             let mut encoded_plan = plan.clone();
-            encoded_plan.priority_handoff = self.priority_handoff;
+            encoded_plan.priority_handoff = self.priority_handoff_protocol.is_some();
             serde_json::to_string(&encoded_plan)
         }
         .map_err(|_| AdmissionError::Invalid("admission plan could not be encoded"))?;
@@ -589,7 +635,7 @@ where
         );
         script.key(throttle_key);
         #[cfg(test)]
-        if self.priority_handoff {
+        if self.priority_handoff_protocol.is_some() {
             let all_waiters = step_waiters
                 .iter()
                 .chain(function_waiters.iter())
@@ -607,8 +653,13 @@ where
                 script.key(&keys.cursor);
             }
             script.key(&self.handoff_manifest_key(&plan.job_id));
+            script.key(self.handoff_protocol_key_for_test());
         }
         script.arg(encoded);
+        #[cfg(test)]
+        if let Some(protocol) = &self.priority_handoff_protocol {
+            script.arg(protocol);
+        }
         let raw_result: String = script.invoke_async(&mut connection).await?;
         let (result, pruned_buckets) = match raw_result.strip_prefix("PRUNED:") {
             Some(pruned) => {
@@ -743,6 +794,7 @@ where
             "CORRUPT_STATE" => "stored admission state is malformed",
             "LEASE_EXPIRED" => "queue claim expired before admission",
             "QUEUE_CLAIM_CHANGED" => "queue claim changed before atomic admission",
+            "HANDOFF_EPOCH_MISMATCH" => "priority handoff protocol epoch changed",
             _ => "acquire script returned an unknown result",
         }))
     }
@@ -832,7 +884,7 @@ where
         wakeup: &CapacityWakeup,
     ) -> Result<bool, AdmissionError> {
         #[cfg(test)]
-        if self.priority_handoff {
+        if self.priority_handoff_protocol.is_some() {
             return self.wake_priority_handoff_waiter(&wakeup.usage).await;
         }
         self.wake_exact_waiter(
@@ -846,7 +898,7 @@ where
 
     pub(crate) async fn wake_waiters_for_usage(&self, usage: &str) -> Result<bool, AdmissionError> {
         #[cfg(test)]
-        if self.priority_handoff {
+        if self.priority_handoff_protocol.is_some() {
             return self.wake_priority_handoff_waiter(usage).await;
         }
         let keys = self.waiter_keys(usage);
@@ -1003,6 +1055,13 @@ where
 
     #[cfg(test)]
     async fn wake_priority_handoff_waiter(&self, usage: &str) -> Result<bool, AdmissionError> {
+        let protocol = self
+            .priority_handoff_protocol
+            .as_deref()
+            .ok_or(AdmissionError::Invalid(
+                "priority handoff protocol is disabled",
+            ))?;
+        let protocol_key = self.handoff_protocol_key_for_test();
         let keys = self.waiter_keys(usage);
         let queue = QueueStore::new(self.connection.clone(), self.queue_keys.clone());
         for _ in 0..MAX_HANDOFF_SCAN_PAGES {
@@ -1019,7 +1078,9 @@ where
                 .key(&keys.eligibility)
                 .key(&keys.pending)
                 .key(&keys.reservation)
-                .key(&keys.cursor);
+                .key(&keys.cursor)
+                .key(&protocol_key);
+            script.arg(protocol);
             let raw: String = script.invoke_async(&mut connection).await?;
             let response: HandoffScanResponse = serde_json::from_str(&raw)
                 .map_err(|_| AdmissionError::Script("handoff scan response is malformed"))?;
@@ -1029,6 +1090,11 @@ where
                 "CORRUPT" => {
                     return Err(AdmissionError::Script(
                         "handoff scan found malformed capacity state",
+                    ));
+                }
+                "EPOCH_MISMATCH" => {
+                    return Err(AdmissionError::Script(
+                        "priority handoff protocol epoch changed",
                     ));
                 }
                 "RESERVED" => {
@@ -1047,7 +1113,13 @@ where
                         AdmissionError::Script("handoff reservation has no queue generation"),
                     )?;
                     let outcome = queue
-                        .wake_requeued_if(job_id, run_id, queue_generation, now_ms())
+                        .wake_requeued_if_with_protocol_fence(
+                            job_id,
+                            run_id,
+                            queue_generation,
+                            now_ms(),
+                            Some((&protocol_key, protocol)),
+                        )
                         .await?;
                     match outcome {
                         WakeRequeueOutcome::Woken => return Ok(true),
@@ -1143,10 +1215,20 @@ where
             .arg(job_id)
             .arg(expected_metadata);
         #[cfg(test)]
-        if self.priority_handoff {
-            script.key(&keys.eligibility).key(&keys.cursor).arg("1");
+        if let Some(protocol) = &self.priority_handoff_protocol {
+            script
+                .key(&keys.eligibility)
+                .key(&keys.cursor)
+                .key(self.handoff_protocol_key_for_test())
+                .arg("1")
+                .arg(protocol);
         }
-        let _: String = script.invoke_async(&mut connection).await?;
+        let result: String = script.invoke_async(&mut connection).await?;
+        if result == "EPOCH_MISMATCH" {
+            return Err(AdmissionError::Script(
+                "priority handoff protocol epoch changed",
+            ));
+        }
         Ok(())
     }
 
@@ -1165,10 +1247,20 @@ where
             .arg(job_id)
             .arg("");
         #[cfg(test)]
-        if self.priority_handoff {
-            script.key(&keys.eligibility).key(&keys.cursor).arg("1");
+        if let Some(protocol) = &self.priority_handoff_protocol {
+            script
+                .key(&keys.eligibility)
+                .key(&keys.cursor)
+                .key(self.handoff_protocol_key_for_test())
+                .arg("1")
+                .arg(protocol);
         }
-        let _: String = script.invoke_async(&mut connection).await?;
+        let result: String = script.invoke_async(&mut connection).await?;
+        if result == "EPOCH_MISMATCH" {
+            return Err(AdmissionError::Script(
+                "priority handoff protocol epoch changed",
+            ));
+        }
         Ok(())
     }
 
@@ -3081,7 +3173,15 @@ mod tests {
         let keys = QueueKeys {
             prefix: prefix.into(),
         };
-        let connection = valkey.connection().await.unwrap();
+        let mut connection = valkey.connection().await.unwrap();
+        let protocol_key = format!("{{{prefix}}}:direct:admission-handoff:protocol");
+        let protocol = priority_handoff_protocol_value_for_test(DEFAULT_PRIORITY_HANDOFF_EPOCH);
+        let _: String = redis::cmd("SET")
+            .arg(protocol_key)
+            .arg(protocol)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
         let admission = DirectAdmission::new(pool.clone(), connection.clone(), keys.clone())
             .with_priority_handoff_for_test();
         let function_concurrency = crate::direct_fn_concurrency::DirectFnConcurrency::new(
@@ -3271,11 +3371,486 @@ mod tests {
             .await
     }
 
+    async fn set_priority_handoff_protocol(
+        admission: &DirectAdmission<redis::aio::MultiplexedConnection>,
+        protocol: Option<&str>,
+    ) {
+        let mut connection = admission.connection.clone();
+        if let Some(protocol) = protocol {
+            let _: String = redis::cmd("SET")
+                .arg(admission.handoff_protocol_key_for_test())
+                .arg(protocol)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+        } else {
+            let _: i64 = redis::cmd("DEL")
+                .arg(admission.handoff_protocol_key_for_test())
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+        }
+    }
+
     fn trace_priority(phase: &str, detail: serde_json::Value) {
         eprintln!(
             "priority-inversion-trace {phase} {}",
             serde_json::to_string(&detail).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn priority_handoff_rejects_missing_wrong_and_stale_protocol_epochs() {
+        let (_valkey, admission, _owner, _queue) = priority_fixture("priority-epoch-invalid").await;
+        let now = now_ms();
+        let bucket = step_bucket("priority-epoch-invalid", 1);
+        let run_id = Ulid::from_parts((now - 100) as u64, 81).to_string();
+        let until = now + 30_000;
+        let lease = token(until);
+        let holder = format!("item:{run_id}:priority-epoch-invalid");
+        let plan = test_plan(
+            &run_id,
+            "priority-epoch-invalid-job",
+            &holder,
+            &lease,
+            until,
+            vec![bucket.clone()],
+            None,
+            None,
+            false,
+        );
+
+        for protocol in [
+            None,
+            Some("priority-handoff:v2:1"),
+            Some("priority-handoff:v1:2"),
+        ] {
+            set_priority_handoff_protocol(&admission, protocol).await;
+            let error = execute_test_plan(&admission, &plan)
+                .await
+                .expect_err("an opted-in worker must fail closed on a missing or changed epoch");
+            assert_eq!(
+                error.to_string(),
+                "direct admission: priority handoff protocol epoch changed"
+            );
+        }
+
+        let mut connection = admission.connection.clone();
+        let usage: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let hold: Option<String> = redis::cmd("HGET")
+            .arg(admission.holds_key())
+            .arg(&holder)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let waiter_count: i64 = redis::cmd("ZCARD")
+            .arg(admission.waiter_keys(&bucket.usage).waiters)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(usage, None);
+        assert_eq!(hold, None);
+        assert_eq!(waiter_count, 0);
+    }
+
+    #[tokio::test]
+    async fn stale_priority_handoff_worker_cannot_admit_release_or_scan_after_epoch_change() {
+        let (_valkey, admission, owner, queue) = priority_fixture("priority-epoch-stale").await;
+        let now = now_ms();
+        let step = step_bucket("priority-epoch-stale-step", 1);
+        let step_run = Ulid::from_parts((now - 30) as u64, 82).to_string();
+        let step_until = now + 30_000;
+        let step_token = token(step_until);
+        let step_holder = format!("item:{step_run}:priority-epoch-stale-step");
+        let step_plan = test_plan(
+            &step_run,
+            "priority-epoch-stale-step-job",
+            &step_holder,
+            &step_token,
+            step_until,
+            vec![step.clone()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&admission, &step_plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let stale_function_hold = FunctionHold {
+            version: 1,
+            account_id: "account-a".into(),
+            function_id: "function-a".into(),
+            buckets: vec![FunctionBucket {
+                usage: "usage:account-a:fn:function-a:stale-epoch-release".into(),
+                capacity: "cap:account-a:fn:function-a:stale-epoch-release".into(),
+                limit: 1,
+                weight: 1,
+            }],
+        };
+        let mut connection = admission.connection.clone();
+        let _: i64 = redis::cmd("HSET")
+            .arg(admission.state_key())
+            .arg(&stale_function_hold.buckets[0].capacity)
+            .arg(1)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let stale_function_run = Ulid::from_parts((now - 20) as u64, 83).to_string();
+        assert_eq!(
+            owner
+                .acquire_record_for_test(&stale_function_run, stale_function_hold.clone())
+                .await
+                .unwrap(),
+            crate::direct_fn_concurrency::AcquireOutcome::Acquired
+        );
+        let stale_function_receipt = format!("terminal-receipt:{stale_function_run}");
+        let _: i64 = redis::cmd("HSET")
+            .arg(admission.terminal_receipts_key())
+            .arg(&stale_function_run)
+            .arg(&stale_function_receipt)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        let shared_hold = function_hold();
+        let shared_holder_run = Ulid::from_parts((now - 10) as u64, 84).to_string();
+        occupy_function_slot(&owner, &shared_holder_run, &shared_hold).await;
+        let high_run = Ulid::from_parts((now - 1_000) as u64, 85).to_string();
+        let high_item =
+            enqueue_priority_start(&queue, now, "priority-epoch-high", &high_run, 600).await;
+        let high_claim = lease_priority_start(&queue, &high_item, now).await;
+        let (limited, _) =
+            admit_priority_claim(&admission, &high_claim, shared_hold.clone(), now).await;
+        assert!(matches!(limited, AdmissionOutcome::Limited { .. }));
+        let high_waiting = queue.requeue(high_claim, now + 60_000, now).await.unwrap();
+        assert!(high_waiting.generation_id > 1);
+        assert!(matches!(
+            terminally_release_function_slot(
+                &admission,
+                &owner,
+                "priority-epoch-stale",
+                &shared_holder_run,
+                true,
+            )
+            .await,
+            Err(
+                crate::direct_fn_concurrency::DirectFnConcurrencyError::Injected(
+                    crate::direct_fn_concurrency::DirectFnConcurrencyFaultPoint::AfterReleaseWrite
+                )
+            )
+        ));
+
+        let waiter_keys = admission.waiter_keys(&shared_hold.buckets[0].usage);
+        let pending_before: Option<String> = redis::cmd("GET")
+            .arg(&waiter_keys.pending)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let priority_count_before: i64 = redis::cmd("ZCARD")
+            .arg(&waiter_keys.priority)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert!(pending_before.is_some());
+
+        let next_protocol = priority_handoff_protocol_value_for_test(2);
+        set_priority_handoff_protocol(&admission, Some(&next_protocol)).await;
+
+        let protocol_key = admission.handoff_protocol_key_for_test();
+        let prior_protocol = priority_handoff_protocol_value_for_test(1);
+        let waiting_before = queue.load(&high_waiting.id).await.unwrap();
+        let wake_error = queue
+            .wake_requeued_if_with_protocol_fence(
+                &high_waiting.id,
+                &high_run,
+                high_waiting.generation_id,
+                now,
+                Some((&protocol_key, &prior_protocol)),
+            )
+            .await
+            .expect_err("a stale scanner must not wake the queue item after epoch rotation");
+        assert!(wake_error.to_string().contains("protocol epoch changed"));
+        let waiting_after = queue.load(&high_waiting.id).await.unwrap();
+        assert_eq!(waiting_after.at_ms, waiting_before.at_ms);
+        assert_eq!(waiting_after.generation_id, waiting_before.generation_id);
+        assert_eq!(waiting_after.lease_id, waiting_before.lease_id);
+
+        let admission_bucket = step_bucket("priority-epoch-stale-new-admission", 1);
+        let admission_run = Ulid::from_parts((now - 5) as u64, 86).to_string();
+        let admission_until = now + 30_000;
+        let admission_token = token(admission_until);
+        let admission_holder = format!("item:{admission_run}:priority-epoch-stale-new-admission");
+        let admission_plan = test_plan(
+            &admission_run,
+            "priority-epoch-stale-new-admission-job",
+            &admission_holder,
+            &admission_token,
+            admission_until,
+            vec![admission_bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        let admission_error = execute_test_plan(&admission, &admission_plan)
+            .await
+            .expect_err("the prior epoch must not admit a new hold");
+        assert!(
+            admission_error
+                .to_string()
+                .contains("protocol epoch changed")
+        );
+
+        let changed_registration = serde_json::json!({"concurrency": {"fn": [{"limit": 2}]}});
+        let registration_error = owner
+            .sync_registration("account-a", "function-a", 2, &changed_registration)
+            .await
+            .expect_err("the prior epoch must not change function capacity registration");
+        assert!(
+            registration_error
+                .to_string()
+                .contains("protocol epoch changed")
+        );
+
+        let release_error = admission
+            .release_holder_for_test(&step_holder, &step_token)
+            .await
+            .expect_err("the prior epoch must not release a step hold");
+        assert!(release_error.to_string().contains("protocol epoch changed"));
+
+        let function_release_error = owner
+            .release_record_for_test(
+                &stale_function_run,
+                "account-a",
+                "function-a",
+                stale_function_receipt.as_bytes(),
+            )
+            .await
+            .expect_err("the prior epoch must not release a function hold");
+        assert!(
+            function_release_error
+                .to_string()
+                .contains("protocol epoch changed")
+        );
+
+        let scan_error = admission
+            .wake_waiters_for_usage(&shared_hold.buckets[0].usage)
+            .await
+            .expect_err("the prior epoch must not mutate a pending handoff scan");
+        assert!(scan_error.to_string().contains("protocol epoch changed"));
+
+        let step_usage: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&step.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let step_record: Option<String> = redis::cmd("HGET")
+            .arg(admission.holds_key())
+            .arg(&step_holder)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let stale_function_usage: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&stale_function_hold.buckets[0].usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let stale_function_record: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(format!("run:{stale_function_run}"))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let registration_capacity: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&shared_hold.buckets[0].capacity)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let new_admission_usage: Option<String> = redis::cmd("HGET")
+            .arg(admission.state_key())
+            .arg(&admission_bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let pending_after: Option<String> = redis::cmd("GET")
+            .arg(&waiter_keys.pending)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let priority_count_after: i64 = redis::cmd("ZCARD")
+            .arg(&waiter_keys.priority)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(step_usage.as_deref(), Some("1"));
+        assert!(step_record.is_some());
+        assert_eq!(stale_function_usage.as_deref(), Some("1"));
+        assert!(stale_function_record.is_some());
+        assert_eq!(registration_capacity.as_deref(), Some("1"));
+        assert_eq!(new_admission_usage, None);
+        assert_eq!(pending_after, pending_before);
+        assert_eq!(priority_count_after, priority_count_before);
+
+        let recovered_admission = DirectAdmission::new(
+            admission.pool.clone(),
+            admission.connection.clone(),
+            admission.queue_keys.clone(),
+        )
+        .with_priority_handoff_epoch_for_test(2);
+        let recovery_bucket = step_bucket("priority-epoch-recovery", 1);
+        let recovery_run = Ulid::from_parts((now - 4) as u64, 89).to_string();
+        let recovery_until = now + 30_000;
+        let recovery_token = token(recovery_until);
+        let recovery_holder = format!("item:{recovery_run}:priority-epoch-recovery");
+        let recovery_plan = test_plan(
+            &recovery_run,
+            "priority-epoch-recovery-job",
+            &recovery_holder,
+            &recovery_token,
+            recovery_until,
+            vec![recovery_bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&recovered_admission, &recovery_plan)
+                .await
+                .unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let recovered_owner = crate::direct_fn_concurrency::DirectFnConcurrency::new(
+            admission.pool.clone(),
+            admission.connection.clone(),
+            admission.queue_keys.clone(),
+        )
+        .with_priority_handoff_epoch_for_test(2);
+        assert_eq!(
+            recovered_owner
+                .release_record_for_test(
+                    &stale_function_run,
+                    "account-a",
+                    "function-a",
+                    stale_function_receipt.as_bytes(),
+                )
+                .await
+                .unwrap(),
+            crate::direct_fn_concurrency::ReleaseOutcome::Released
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_handoff_fresh_keyspace_isolated_from_legacy_worker_on_old_prefix() {
+        // Legacy scripts do not read the epoch key. Isolation here comes from
+        // giving opted-in work a fresh prefix that the paused legacy worker
+        // cannot address.
+        let valkey = TestValkey::start().await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let old_keys = QueueKeys {
+            prefix: "priority-legacy-old-prefix".into(),
+        };
+        let fresh_keys = QueueKeys {
+            prefix: "priority-handoff-fresh-prefix".into(),
+        };
+        let mut connection = valkey.connection().await.unwrap();
+        let fresh_protocol = format!(
+            "{{{}}}:direct:admission-handoff:protocol",
+            fresh_keys.prefix
+        );
+        let _: String = redis::cmd("SET")
+            .arg(fresh_protocol)
+            .arg(priority_handoff_protocol_value_for_test(
+                DEFAULT_PRIORITY_HANDOFF_EPOCH,
+            ))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let legacy = DirectAdmission::new(pool.clone(), connection.clone(), old_keys.clone());
+        let fresh = DirectAdmission::new(pool, connection.clone(), fresh_keys.clone())
+            .with_priority_handoff_for_test();
+        let old_bucket = step_bucket("priority-legacy-shared-item", 1);
+        let fresh_bucket = StepBucket {
+            usage: old_bucket.usage.clone(),
+            digest: old_bucket.digest.clone(),
+            limit: old_bucket.limit,
+            weight: old_bucket.weight,
+        };
+        let now = now_ms();
+        let old_run = Ulid::from_parts((now - 20) as u64, 87).to_string();
+        let old_until = now + 30_000;
+        let old_token = token(old_until);
+        let old_holder = format!("item:{old_run}:priority-legacy-old-prefix");
+        let old_plan = test_plan(
+            &old_run,
+            "priority-legacy-old-job",
+            &old_holder,
+            &old_token,
+            old_until,
+            vec![old_bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&legacy, &old_plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        let fresh_run = Ulid::from_parts((now - 10) as u64, 88).to_string();
+        let fresh_until = now + 30_000;
+        let fresh_token = token(fresh_until);
+        let fresh_holder = format!("item:{fresh_run}:priority-handoff-fresh-prefix");
+        let fresh_plan = test_plan(
+            &fresh_run,
+            "priority-handoff-fresh-job",
+            &fresh_holder,
+            &fresh_token,
+            fresh_until,
+            vec![fresh_bucket.clone()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            execute_test_plan(&fresh, &fresh_plan).await.unwrap(),
+            AdmissionOutcome::Admitted
+        );
+
+        assert!(
+            legacy
+                .release_holder_for_test(&old_holder, &old_token)
+                .await
+                .unwrap()
+        );
+        let fresh_usage: Option<String> = redis::cmd("HGET")
+            .arg(fresh.state_key())
+            .arg(&fresh_bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let old_usage: Option<String> = redis::cmd("HGET")
+            .arg(legacy.state_key())
+            .arg(&old_bucket.usage)
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(fresh_usage.as_deref(), Some("1"));
+        assert_eq!(old_usage, None);
+        assert_ne!(legacy.state_key(), fresh.state_key());
     }
 
     #[tokio::test]

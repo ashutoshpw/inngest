@@ -187,7 +187,7 @@ pub(crate) struct DirectFnConcurrency<C> {
     queue_keys: QueueKeys,
     faults: DirectFnConcurrencyFaults,
     #[cfg(test)]
-    priority_handoff: bool,
+    priority_handoff_protocol: Option<String>,
 }
 
 impl<C> DirectFnConcurrency<C>
@@ -201,7 +201,7 @@ where
             queue_keys,
             faults: DirectFnConcurrencyFaults::default(),
             #[cfg(test)]
-            priority_handoff: false,
+            priority_handoff_protocol: None,
         }
     }
 
@@ -209,8 +209,24 @@ where
     /// Enables the inactive handoff protocol for deterministic Valkey tests.
     /// Production use requires an explicit mixed-worker rollout fence.
     pub(crate) fn with_priority_handoff_for_test(mut self) -> Self {
-        self.priority_handoff = true;
+        self.priority_handoff_protocol =
+            Some(crate::direct_admission::priority_handoff_protocol_value_for_test(1));
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_priority_handoff_epoch_for_test(mut self, epoch: u64) -> Self {
+        self.priority_handoff_protocol =
+            Some(crate::direct_admission::priority_handoff_protocol_value_for_test(epoch));
+        self
+    }
+
+    #[cfg(test)]
+    fn handoff_protocol_key(&self) -> String {
+        format!(
+            "{{{}}}:direct:admission-handoff:protocol",
+            self.queue_keys.prefix
+        )
     }
 
     #[cfg(test)]
@@ -535,8 +551,8 @@ where
             .map(|bucket| admission.handoff_release_keys_for_test(&bucket.usage))
             .collect::<Vec<_>>();
         #[cfg(test)]
-        let admission = if self.priority_handoff {
-            admission.with_priority_handoff_for_test()
+        let admission = if let Some(protocol) = &self.priority_handoff_protocol {
+            admission.with_priority_handoff_protocol_for_test(protocol.clone())
         } else {
             admission
         };
@@ -544,11 +560,15 @@ where
         script
             .key(self.state_key())
             .key(self.terminal_receipts_key());
+        #[cfg(test)]
+        if self.priority_handoff_protocol.is_some() {
+            script.key(admission.handoff_protocol_key_for_test());
+        }
         for key in &generation_keys {
             script.key(key);
         }
         #[cfg(test)]
-        if self.priority_handoff {
+        if self.priority_handoff_protocol.is_some() {
             for (waiters, pending, reservation, cursor) in &waiter_keys {
                 script
                     .key(waiters)
@@ -565,8 +585,8 @@ where
             .arg(terminal_bytes)
             .arg(raw_hold.as_deref().unwrap_or(""));
         #[cfg(test)]
-        if self.priority_handoff {
-            script.arg("1");
+        if let Some(protocol) = &self.priority_handoff_protocol {
+            script.arg("1").arg(protocol);
         }
         let mut connection = self.connection.clone();
         let result: String = script.invoke_async(&mut connection).await?;
@@ -586,6 +606,11 @@ where
             "TERMINAL_RECEIPT_MISMATCH" => {
                 return Err(DirectFnConcurrencyError::Script(
                     "terminal release receipt bytes changed".into(),
+                ));
+            }
+            "EPOCH_MISMATCH" => {
+                return Err(DirectFnConcurrencyError::Script(
+                    "priority handoff protocol epoch changed".into(),
                 ));
             }
             "HOLD_MISMATCH" => {
@@ -739,14 +764,28 @@ where
             ));
         }
         let mut connection = self.connection.clone();
-        let result: String = ACQUIRE
+        let mut script = ACQUIRE.prepare_invoke();
+        script
             .key(self.state_key())
-            .key(self.terminal_receipts_key())
-            .arg(run_field(run_id))
-            .arg(run_id)
-            .arg(json)
-            .invoke_async(&mut connection)
-            .await?;
+            .key(self.terminal_receipts_key());
+        #[cfg(test)]
+        if let Some(protocol) = &self.priority_handoff_protocol {
+            let admission = crate::direct_admission::DirectAdmission::new(
+                self.pool.clone(),
+                self.connection.clone(),
+                self.queue_keys.clone(),
+            );
+            script.key(admission.handoff_protocol_key_for_test());
+            script
+                .arg(run_field(run_id))
+                .arg(run_id)
+                .arg(json)
+                .arg("1")
+                .arg(protocol);
+        } else {
+            script.arg(run_field(run_id)).arg(run_id).arg(json);
+        }
+        let result: String = script.invoke_async(&mut connection).await?;
         let outcome = match result.as_str() {
             "ACQUIRED" => AcquireOutcome::Acquired,
             "ALREADY_HELD" => AcquireOutcome::AlreadyHeld,
@@ -765,6 +804,11 @@ where
             "INVALID_RECORD" => {
                 return Err(DirectFnConcurrencyError::Script(
                     "stored function concurrency state is malformed".into(),
+                ));
+            }
+            "EPOCH_MISMATCH" => {
+                return Err(DirectFnConcurrencyError::Script(
+                    "priority handoff protocol epoch changed".into(),
                 ));
             }
             _ => {
@@ -803,13 +847,20 @@ where
         let bytes = serde_json::to_string(entries)
             .map_err(|_| DirectFnConcurrencyError::Invalid("capacities could not be encoded"))?;
         let mut connection = self.connection.clone();
-        let result: String = SET_CAPACITIES
+        let mut script = SET_CAPACITIES.prepare_invoke();
+        script
             .key(self.state_key())
             .arg(config_field(account_id, function_id))
             .arg(bytes)
-            .arg(version)
-            .invoke_async(&mut connection)
-            .await?;
+            .arg(version);
+        #[cfg(test)]
+        if let Some(protocol) = &self.priority_handoff_protocol {
+            script
+                .key(self.handoff_protocol_key())
+                .arg("1")
+                .arg(protocol);
+        }
+        let result: String = script.invoke_async(&mut connection).await?;
         match result.as_str() {
             "OK" => Ok(()),
             "STALE" => Err(DirectFnConcurrencyError::Retryable(
@@ -820,6 +871,9 @@ where
             )),
             "CORRUPT_REGISTRATION" => Err(DirectFnConcurrencyError::Script(
                 "stored function concurrency registration is malformed".into(),
+            )),
+            "EPOCH_MISMATCH" => Err(DirectFnConcurrencyError::Script(
+                "priority handoff protocol epoch changed".into(),
             )),
             _ => Err(DirectFnConcurrencyError::Script(
                 "capacity script returned an unknown result".into(),
@@ -2211,6 +2265,252 @@ mod tests {
                 "queue item lease is missing"
             ))
         ));
+
+        consumer.abort();
+        let _ = consumer.await;
+    }
+
+    #[tokio::test]
+    async fn renew_claimed_rejects_rotated_priority_epoch_without_mutating_hold() {
+        use native_step_state::{
+            queue_consumer::{ConsumerOptions, RetryWakeup, RunError, consume_with_retry_wakeup},
+            queue_item::KIND_EDGE,
+        };
+        use tokio::sync::mpsc;
+
+        let valkey = TestValkey::start().await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let connection = valkey.connection().await.unwrap();
+        let queue_keys = QueueKeys {
+            prefix: "direct-renew-epoch-test".into(),
+        };
+        let queue = QueueStore::new(connection.clone(), queue_keys.clone());
+        let admission = crate::direct_admission::DirectAdmission::new(
+            pool.clone(),
+            connection.clone(),
+            queue_keys.clone(),
+        )
+        .with_priority_handoff_epoch_for_test(1);
+        let _: String = redis::cmd("SET")
+            .arg(admission.handoff_protocol_key_for_test())
+            .arg(crate::direct_admission::priority_handoff_protocol_value_for_test(1))
+            .query_async(&mut connection.clone())
+            .await
+            .unwrap();
+
+        let run_id = Ulid::new().to_string();
+        let now = now_ms();
+        queue
+            .enqueue(
+                Item {
+                    job_id: Some("direct-renew-epoch-job".into()),
+                    kind: KIND_EDGE.into(),
+                    env_id: "workspace-a".into(),
+                    identifier: native_step_state::run_state::Identifier {
+                        run_id,
+                        account_id: "account-a".into(),
+                        function_id: "function-a".into(),
+                        app_id: "app-a".into(),
+                        function_version: 1,
+                        event_id: "01JTEST00000000000000000006".into(),
+                        env_id: "workspace-a".into(),
+                        ..native_step_state::run_state::Identifier::default()
+                    },
+                    ..Item::default()
+                },
+                now,
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (evidence_tx, mut evidence_rx) = mpsc::unbounded_channel();
+        let callback_admission = admission.clone();
+        let callback_connection = connection.clone();
+        let callback_pool = pool.clone();
+        let callback_queue_keys = queue_keys.clone();
+        let callback = move |info: RunInfo, item: Item| {
+            let admission = callback_admission.clone();
+            let connection = callback_connection.clone();
+            let pool = callback_pool.clone();
+            let queue_keys = callback_queue_keys.clone();
+            let evidence = evidence_tx.clone();
+            async move {
+                let result: Result<(String, String, String, Option<f64>, Option<f64>), String> =
+                    async {
+                        let lease_id = info
+                            .current_lease_id()
+                            .await
+                            .ok_or_else(|| "queue claim has no current lease".to_owned())?;
+                        let lease_until_ms = Ulid::from_string(&lease_id)
+                            .map_err(|error| error.to_string())?
+                            .timestamp_ms() as i64;
+                        let holder = format!(
+                            "item:{:x}",
+                            Sha256::digest(
+                                format!("{}:{}", item.identifier.run_id, info.job_id).as_bytes()
+                            )
+                        );
+                        let bucket_digest =
+                            format!("{:x}", Sha256::digest(b"direct-renew-epoch-test-bucket"));
+                        let bucket_usage = format!("step-usage:{bucket_digest}");
+                        let bucket_key = admission.step_key(&bucket_digest);
+                        let hold = json!({
+                            "version": 1,
+                            "run_id": item.identifier.run_id,
+                            "job_id": info.job_id,
+                            "lease_id": lease_id,
+                            "lease_until_ms": lease_until_ms,
+                            "buckets": [{
+                                "digest": bucket_digest,
+                                "usage": bucket_usage,
+                                "weight": 1,
+                            }],
+                        })
+                        .to_string();
+                        let mut check_connection = connection.clone();
+                        let _: () = redis::cmd("ZADD")
+                            .arg(&bucket_key)
+                            .arg(lease_until_ms)
+                            .arg(format!("{holder}|1"))
+                            .query_async(&mut check_connection)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let _: () = redis::cmd("HSET")
+                            .arg(admission.holds_key())
+                            .arg(&holder)
+                            .arg(hold)
+                            .query_async(&mut check_connection)
+                            .await
+                            .map_err(|error| error.to_string())?;
+
+                        if !admission
+                            .renew_claimed(&info, &item)
+                            .await
+                            .map_err(|error| error.to_string())?
+                        {
+                            return Err("positive-control renewal was not accepted".into());
+                        }
+
+                        let hold_before: String = redis::cmd("HGET")
+                            .arg(admission.holds_key())
+                            .arg(&holder)
+                            .query_async(&mut check_connection)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let deadline_before: Option<f64> = redis::cmd("ZSCORE")
+                            .arg(&bucket_key)
+                            .arg(format!("{holder}|1"))
+                            .query_async(&mut check_connection)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let _: String = redis::cmd("SET")
+                            .arg(admission.handoff_protocol_key_for_test())
+                            .arg(
+                                crate::direct_admission::priority_handoff_protocol_value_for_test(
+                                    2,
+                                ),
+                            )
+                            .query_async(&mut check_connection)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let stale_error = match admission.renew_claimed(&info, &item).await {
+                            Err(crate::direct_admission::AdmissionError::Script(
+                                "priority handoff protocol epoch changed",
+                            )) => "EPOCH_MISMATCH".to_owned(),
+                            Err(error) => {
+                                return Err(format!(
+                                    "stale renewal returned the wrong error: {error}"
+                                ));
+                            }
+                            Ok(renewed) => {
+                                return Err(format!(
+                                    "stale epoch renewal unexpectedly returned {renewed}"
+                                ));
+                            }
+                        };
+                        let hold_after: String = redis::cmd("HGET")
+                            .arg(admission.holds_key())
+                            .arg(&holder)
+                            .query_async(&mut check_connection)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let deadline_after: Option<f64> = redis::cmd("ZSCORE")
+                            .arg(&bucket_key)
+                            .arg(format!("{holder}|1"))
+                            .query_async(&mut check_connection)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let current_admission = crate::direct_admission::DirectAdmission::new(
+                            pool, connection, queue_keys,
+                        )
+                        .with_priority_handoff_epoch_for_test(2);
+                        if !current_admission
+                            .renew_claimed(&info, &item)
+                            .await
+                            .map_err(|error| error.to_string())?
+                        {
+                            return Err("current-epoch positive control was not accepted".into());
+                        }
+
+                        Ok((
+                            stale_error,
+                            hold_before,
+                            hold_after,
+                            deadline_before,
+                            deadline_after,
+                        ))
+                    }
+                    .await;
+                let _ = evidence.send(result);
+                Ok::<(), RunError>(())
+            }
+        };
+        let (capacity_wakeup_tx, _capacity_wakeup_rx) =
+            mpsc::channel::<(native_step_state::queue_item::QueueItem, RetryWakeup)>(1);
+        let consumer = tokio::spawn(consume_with_retry_wakeup(
+            queue,
+            ConsumerOptions {
+                workers: 5,
+                poll_tick: Duration::from_millis(10),
+                sequential: true,
+                scavenger: false,
+                lease_duration: Duration::from_secs(30),
+                ..ConsumerOptions::default()
+            },
+            callback,
+            capacity_wakeup_tx,
+            std::future::pending::<()>(),
+        ));
+
+        let evidence = tokio::time::timeout(Duration::from_secs(8), evidence_rx.recv())
+            .await
+            .expect("queue consumer did not run the renewal test callback");
+        let evidence = match evidence {
+            Some(evidence) => evidence.unwrap(),
+            None => {
+                let consumer_result = consumer.await;
+                panic!("renewal callback channel closed; consumer result: {consumer_result:?}");
+            }
+        };
+        assert_eq!(evidence.0, "EPOCH_MISMATCH");
+        assert_eq!(
+            evidence.1, evidence.2,
+            "stale renewal changed the stored hold"
+        );
+        assert_eq!(
+            evidence.3, evidence.4,
+            "stale renewal changed the bucket deadline"
+        );
+        assert!(
+            evidence.3.is_some(),
+            "test hold did not have a bucket deadline"
+        );
 
         consumer.abort();
         let _ = consumer.await;

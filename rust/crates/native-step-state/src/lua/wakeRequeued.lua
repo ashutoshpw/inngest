@@ -17,6 +17,19 @@ local partitionID  = ARGV[5]
 local accountID    = ARGV[6]
 local expectedRun  = ARGV[7]
 local expectedGen  = tonumber(ARGV[8])
+local protocol_fence = ARGV[9] == '1'
+if #KEYS ~= (protocol_fence and 8 or 7) then return -4 end
+if protocol_fence then
+  local protocol_type = redis.call('TYPE', KEYS[8])
+  if type(protocol_type) == 'table' then protocol_type = protocol_type.ok end
+  local expected_protocol = ARGV[10]
+  if protocol_type ~= 'string'
+      or type(expected_protocol) ~= 'string'
+      or not string.match(expected_protocol, '^priority%-handoff:v1:[1-9]%d*$')
+      or redis.call('GET', KEYS[8]) ~= expected_protocol then
+    return -4
+  end
+end
 
 -- $include(decode_ulid_time.lua)
 -- $include(get_queue_item.lua)

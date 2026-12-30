@@ -12,6 +12,16 @@ local eligibility = KEYS[8]
 local pending = KEYS[9]
 local reservation = KEYS[10]
 local cursor = KEYS[11]
+local protocol_key = KEYS[12]
+local protocol_type = redis.call('TYPE', protocol_key)
+if type(protocol_type) == 'table' then protocol_type = protocol_type.ok end
+local expected_protocol = ARGV[1]
+if protocol_type ~= 'string'
+    or type(expected_protocol) ~= 'string'
+    or not string.match(expected_protocol, '^priority%-handoff:v1:[1-9]%d*$')
+    or redis.call('GET', protocol_key) ~= expected_protocol then
+  return cjson.encode({status = 'EPOCH_MISMATCH'})
+end
 
 local function key_has_type(key, expected_type)
   local actual_type = redis.call('TYPE', key)

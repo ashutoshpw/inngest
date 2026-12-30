@@ -9,6 +9,18 @@ local function_id = ARGV[4]
 local expected_terminal = ARGV[5]
 local expected_hold = ARGV[6]
 local handoff = ARGV[7] == '1'
+local protocol_base = handoff and 3 or 2
+if handoff then
+  local protocol_type = redis.call('TYPE', KEYS[3])
+  if type(protocol_type) == 'table' then protocol_type = protocol_type.ok end
+  local expected_protocol = ARGV[8]
+  if protocol_type ~= 'string'
+      or type(expected_protocol) ~= 'string'
+      or not string.match(expected_protocol, '^priority%-handoff:v1:[1-9]%d*$')
+      or redis.call('GET', KEYS[3]) ~= expected_protocol then
+    return 'EPOCH_MISMATCH'
+  end
+end
 local start_field = 'start:' .. run_id
 
 local receipt = redis.call('HGET', terminal_receipts, run_id)
@@ -29,7 +41,9 @@ end
 if held.account_id ~= account_id or held.function_id ~= function_id then
   return 'BINDING_MISMATCH'
 end
-if #KEYS ~= 2 + #held.buckets * (handoff and 5 or 1) then return 'INVALID_RECORD' end
+if #KEYS ~= protocol_base + #held.buckets * (handoff and 5 or 1) then
+  return 'INVALID_RECORD'
+end
 
 local function key_has_type(key, expected_type)
   local actual_type = redis.call('TYPE', key)
@@ -43,9 +57,9 @@ for i, bucket in ipairs(held.buckets) do
       or bucket.weight > 2147483647 or bucket.weight ~= math.floor(bucket.weight) then
     return 'INVALID_RECORD'
   end
-  local generation_key = KEYS[i + 2]
+  local generation_key = KEYS[protocol_base + i]
   if handoff then
-    local handoff_offset = 2 + #held.buckets + (i - 1) * 4
+    local handoff_offset = protocol_base + #held.buckets + (i - 1) * 4
     if not key_has_type(generation_key, 'string')
         or not key_has_type(KEYS[handoff_offset + 1], 'zset')
         or not key_has_type(KEYS[handoff_offset + 2], 'string')
@@ -72,12 +86,12 @@ for i, bucket in ipairs(held.buckets) do
   local next_used = math.max(0, used - bucket.weight)
   if next_used == 0 then redis.call('HDEL', state, bucket.usage)
   else redis.call('HSET', state, bucket.usage, tostring(next_used)) end
-  local generation_key = KEYS[i + 2]
+  local generation_key = KEYS[protocol_base + i]
   if redis.call('EXISTS', generation_key) == 1 then
     local next_generation = redis.call('INCR', generation_key)
     redis.call('EXPIRE', generation_key, 60)
     if handoff then
-      local handoff_offset = 2 + #held.buckets + (i - 1) * 4
+      local handoff_offset = protocol_base + #held.buckets + (i - 1) * 4
       local waiters = KEYS[handoff_offset + 1]
       local pending = KEYS[handoff_offset + 2]
       local reservation = KEYS[handoff_offset + 3]

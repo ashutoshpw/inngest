@@ -770,6 +770,27 @@ where
         expected_generation: i64,
         now_ms: i64,
     ) -> Result<WakeRequeueOutcome, QueueError> {
+        self.wake_requeued_if_with_protocol_fence(
+            stored_id,
+            expected_run_id,
+            expected_generation,
+            now_ms,
+            None,
+        )
+        .await
+    }
+
+    /// Moves an exact capacity retry only while the supplied protocol scope
+    /// still has the expected version and epoch. The extra fence is used by
+    /// the inactive direct admission handoff protocol.
+    pub async fn wake_requeued_if_with_protocol_fence(
+        &self,
+        stored_id: &str,
+        expected_run_id: &str,
+        expected_generation: i64,
+        now_ms: i64,
+        protocol_fence: Option<(&str, &str)>,
+    ) -> Result<WakeRequeueOutcome, QueueError> {
         let item = match self.load(stored_id).await {
             Ok(item) => item,
             Err(QueueError::ItemNotFound) => return Ok(WakeRequeueOutcome::Missing),
@@ -779,7 +800,7 @@ where
         let keys = &self.keys;
         let partition = Partition::of(&item);
         let account = account(&item);
-        let names = [
+        let mut names = vec![
             keys.queue_item(),
             keys.partition_item(),
             keys.global_partition_index(),
@@ -788,8 +809,12 @@ where
             keys.ready_queue(partition.id),
             keys.earliest_peek_time(&item.id),
         ];
+        if let Some((protocol_key, _)) = protocol_fence {
+            names.push(protocol_key.to_owned());
+        }
         let mut connection = self.connection.clone();
-        let status: i64 = keyed(&WAKE_REQUEUED, &names)
+        let mut script = keyed(&WAKE_REQUEUED, &names);
+        script
             .arg(stored_id)
             .arg(wake_score)
             .arg(now_ms)
@@ -797,14 +822,19 @@ where
             .arg(partition.id)
             .arg(account)
             .arg(expected_run_id)
-            .arg(expected_generation)
-            .invoke_async(&mut connection)
-            .await?;
+            .arg(expected_generation);
+        if let Some((_, expected_protocol)) = protocol_fence {
+            script.arg("1").arg(expected_protocol);
+        }
+        let status: i64 = script.invoke_async(&mut connection).await?;
         match status {
             0 => Ok(WakeRequeueOutcome::Woken),
             -1 => Ok(WakeRequeueOutcome::Missing),
             -2 => Ok(WakeRequeueOutcome::Leased),
             -3 => Ok(WakeRequeueOutcome::Stale),
+            -4 => Err(QueueError::Invalid(
+                "priority handoff protocol epoch changed".into(),
+            )),
             other => Err(unknown("waking a capacity-limited item", other)),
         }
     }
