@@ -7,6 +7,8 @@
 
 ## Notes
 
+- **Inactive PostgreSQL generated-event delivery receipts, 2026-12-30.** Added a transaction-scoped, fail-closed enqueue path for ordered generated-event receipts, binding the parent run/outbox/event identity and terminal digest to each generated index, event identity, JSON payload, and timestamp. The separate `000009` schema enforces immutable delivery rows, exact-millisecond range checks for `terminal_finished_at_ms` and `event_ts_ms` (0 through 9,007,199,254,740,991), and schema drift checks; `created_at` is database audit time. A savepoint rolls back a failed receipt set as a unit. The migration is test-invoked and not registered in production startup; the module is gated behind `postgres-history`, and generated-event fanout remains inactive. Coverage includes timestamp boundaries, replay, identity conflicts, schema drift, and savepoint rollback.
+
 - **Profiler and UI router parity, 2026-12-30.** The dev and cloud routers now match Go's profiler-root redirects and UI fallback behavior, including the root redirect query-string cases and reserved diagnostic paths. Valid `/debug/pprof/*` and `/debug/vars` (expvar) handlers remain unsupported, as does sandbox-enabled routing.
 
 - **PostgreSQL store lint cleanup, 2026-12-30.** Applied lint fixes in the PostgreSQL event-run, pause, schedule and terminal store modules, with the history call sites updated.

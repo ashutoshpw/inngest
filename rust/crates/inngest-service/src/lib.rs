@@ -41,6 +41,9 @@ mod pause;
 #[cfg(feature = "postgres-repositories")]
 #[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
 mod postgres_app_function_store;
+#[cfg(feature = "postgres-history")]
+#[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
+mod postgres_event_delivery;
 #[cfg(feature = "postgres-repositories")]
 #[allow(dead_code)] // Not wired into service startup while PostgreSQL support is incomplete.
 mod postgres_event_run_store;

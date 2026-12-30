@@ -114,6 +114,7 @@ pub(crate) enum PostgresTerminalError {
     MissingConsumedCancel,
     Conflict,
     UnsupportedTerminal,
+    GeneratedFanoutUnavailable,
 }
 
 impl std::fmt::Display for PostgresTerminalError {
@@ -202,6 +203,15 @@ struct RetainedParent {
     witness: PreparedScheduleV1,
     run_row_id: i64,
     event_row_id: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GeneratedEventParent {
+    pub(crate) account_id: String,
+    pub(crate) workspace_id: String,
+    pub(crate) parent_run_id: [u8; 16],
+    pub(crate) parent_outbox_id: i64,
+    pub(crate) parent_event_internal_id: [u8; 16],
 }
 
 impl PostgresTerminalStore {
@@ -341,9 +351,13 @@ impl PostgresTerminalStore {
         &self,
         terminal: &TerminalPayload,
     ) -> Result<PostgresConfirmedTerminal, PostgresTerminalError> {
-        if terminal.payload().all_generated_events().next().is_some()
-            || terminal.payload().finished_at_ms > MAX_EXACT_MS
-        {
+        // Generated events require event delivery, pause matching, and child
+        // scheduling to participate in this transaction. Until PostgreSQL has
+        // those writers, reject the complete fanout before creating a receipt.
+        if terminal.payload().all_generated_events().next().is_some() {
+            return Err(PostgresTerminalError::GeneratedFanoutUnavailable);
+        }
+        if terminal.payload().finished_at_ms > MAX_EXACT_MS {
             return Err(PostgresTerminalError::UnsupportedTerminal);
         }
         let is_cancelled = terminal.payload().status == TerminalStatus::Cancelled;
@@ -1480,6 +1494,27 @@ async fn load_parent(
         witness,
         run_row_id,
         event_row_id: matching[0],
+    })
+}
+
+pub(crate) async fn load_generated_event_parent(
+    tx: &mut PgConnection,
+    terminal: &TerminalPayload,
+) -> Result<GeneratedEventParent, PostgresTerminalError> {
+    let parent = load_parent(tx, terminal).await?;
+    let parent_outbox_id = match &parent.facts.authority {
+        SourceAuthority::Schedule { outbox_id } => *outbox_id,
+        SourceAuthority::Adoption { .. } => return Err(PostgresTerminalError::InvalidSource),
+    };
+    let parent_event_internal_id = Ulid::from_string(parent.source.internal_event_id())
+        .map_err(|_| PostgresTerminalError::InvalidSource)?
+        .to_bytes();
+    Ok(GeneratedEventParent {
+        account_id: parent.source.identity().account_id.clone(),
+        workspace_id: parent.source.identity().env_id.clone(),
+        parent_run_id: parent.facts.run_id,
+        parent_outbox_id,
+        parent_event_internal_id,
     })
 }
 
@@ -2828,7 +2863,7 @@ async fn verify_cancelled_trace(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         event_run_store::{EventRunSchedulingRepository, ScheduledRunRow},
@@ -2839,13 +2874,13 @@ mod tests {
     };
     use native_step_state::{
         schedule::{ScheduleSourceV1, prepare_source},
-        terminal::{TerminalInputV1, TerminalOutputV1},
+        terminal::{PinnedEventIdentityV1, TerminalInputV1, TerminalOutputV1},
     };
     use sqlx::{
         Connection,
         postgres::{PgPool, PgPoolOptions},
     };
-    use std::{env, time::Duration};
+    use std::{collections::BTreeMap, env, time::Duration};
 
     async fn database(uri: &str) -> PgPool {
         PgPoolOptions::new()
@@ -2865,6 +2900,36 @@ mod tests {
             (170_000..180_000).contains(&version),
             "terminal tests require PostgreSQL 17, got {version}"
         );
+    }
+
+    async fn terminal_projection_snapshot(pool: &PgPool) -> BTreeMap<&'static str, String> {
+        let mut snapshot = BTreeMap::new();
+        macro_rules! snapshot_table {
+            ($table:literal) => {{
+                let query = concat!(
+                    "SELECT COALESCE(jsonb_agg(row_json ORDER BY row_json::text), ",
+                    "'[]'::jsonb)::text FROM (SELECT to_jsonb(table_row) AS row_json FROM ",
+                    $table,
+                    " AS table_row) AS ordered_rows"
+                );
+                let rows: String = sqlx::query_scalar(query).fetch_one(pool).await.unwrap();
+                snapshot.insert($table, rows);
+            }};
+        }
+        snapshot_table!("events");
+        snapshot_table!("function_runs");
+        snapshot_table!("native_run_status");
+        snapshot_table!("native_finalizations");
+        snapshot_table!("native_terminal_anchors");
+        snapshot_table!("native_terminal_links");
+        snapshot_table!("native_function_event_dedupe");
+        snapshot_table!("native_outbox");
+        snapshot_table!("history");
+        snapshot_table!("function_finishes");
+        snapshot_table!("native_pauses");
+        snapshot_table!("trace_runs");
+        snapshot_table!("spans");
+        snapshot
     }
 
     async fn install_terminal_v1_only(pool: &PgPool) {
@@ -2892,11 +2957,16 @@ mod tests {
     }
 
     async fn seed_cancellable_run(pool: &PgPool) -> (ScheduleSource, ScheduledRunRow) {
+        seed_run_with_event_name(pool, "inngest/function.finished").await
+    }
+
+    async fn seed_run_with_event_name(
+        pool: &PgPool,
+        event_name: &str,
+    ) -> (ScheduleSource, ScheduledRunRow) {
         let (mut event, reservation, mut run) = crate::event_run_store::tests::fixture();
         let mut public: ScheduleSourceV1 = serde_json::from_str(&run.source_payload).unwrap();
-        // These internal lifecycle events have no generated terminal event
-        // fan-out; this slice exercises the receipt/proof/retention path only.
-        public.event.name = "inngest/function.finished".to_owned();
+        public.event.name = event_name.to_owned();
         event.event_name = public.event.name.clone();
         let source = ScheduleSource::PublicV1(public);
         run.source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
@@ -2957,6 +3027,18 @@ mod tests {
         run: &ScheduledRunRow,
         status: TerminalStatus,
         add_cancel_pause: bool,
+    ) -> TerminalPayload {
+        settle_and_build_terminal_with_pins(pool, source, run, status, add_cancel_pause, vec![])
+            .await
+    }
+
+    async fn settle_and_build_terminal_with_pins(
+        pool: &PgPool,
+        source: &ScheduleSource,
+        run: &ScheduledRunRow,
+        status: TerminalStatus,
+        add_cancel_pause: bool,
+        pinned_ids: Vec<PinnedEventIdentityV1>,
     ) -> TerminalPayload {
         let store = PostgresScheduleStore::new(pool.clone());
         let sampled = source.scheduled_at_ms() + 1_000;
@@ -3027,7 +3109,7 @@ mod tests {
                 finished_at,
                 output: TerminalOutputV1::Absent,
                 error_json: None,
-                pinned_ids: vec![],
+                pinned_ids,
                 attempt: 0,
                 group_id: Some(uuid::Uuid::new_v4().to_string()),
                 history_result: None,
@@ -3035,6 +3117,32 @@ mod tests {
         )
         .unwrap();
         terminal
+    }
+
+    pub(crate) async fn generated_event_delivery_terminal_fixture(
+        pool: &PgPool,
+    ) -> TerminalPayload {
+        let (source, run) = seed_run_with_event_name(pool, "sample/input").await;
+        let finished_at_ms = source.scheduled_at_ms() + 3_000;
+        let pins = vec![
+            PinnedEventIdentityV1 {
+                external_id: Ulid::from_parts(finished_at_ms as u64, 101).to_string(),
+                internal_id: Ulid::from_parts(finished_at_ms as u64, 102).to_string(),
+            },
+            PinnedEventIdentityV1 {
+                external_id: source.identity().run_id.clone(),
+                internal_id: Ulid::from_parts(finished_at_ms as u64, 103).to_string(),
+            },
+        ];
+        settle_and_build_terminal_with_pins(
+            pool,
+            &source,
+            &run,
+            TerminalStatus::Failed,
+            false,
+            pins,
+        )
+        .await
     }
 
     async fn seed_running_trace(pool: &PgPool, source: &ScheduleSource) {
@@ -3211,6 +3319,120 @@ mod tests {
         .await
         .unwrap();
         execution_span_id
+    }
+
+    #[tokio::test]
+    async fn postgres_00_generated_terminal_fanout_fails_closed_before_writes() {
+        let Some(uri) = env::var("RUST_TERMINAL_TEST_FRESH_URI").ok() else {
+            eprintln!(
+                "skipping PostgreSQL generated terminal contract; run rust/scripts/test-postgres-history.sh"
+            );
+            return;
+        };
+        let pool = database(&uri).await;
+        require_pg17(&pool).await;
+        let store = PostgresTerminalStore::new(pool.clone());
+        store.migrate().await.unwrap();
+
+        let (source, run) = seed_run_with_event_name(&pool, "sample/input").await;
+        let finished_at_ms = source.scheduled_at_ms() + 3_000;
+        let pins = vec![
+            PinnedEventIdentityV1 {
+                external_id: Ulid::from_parts(finished_at_ms as u64, 101).to_string(),
+                internal_id: Ulid::from_parts(finished_at_ms as u64, 102).to_string(),
+            },
+            PinnedEventIdentityV1 {
+                external_id: source.identity().run_id.clone(),
+                internal_id: Ulid::from_parts(finished_at_ms as u64, 103).to_string(),
+            },
+        ];
+        let terminal = settle_and_build_terminal_with_pins(
+            &pool,
+            &source,
+            &run,
+            TerminalStatus::Failed,
+            true,
+            pins,
+        )
+        .await;
+        let generated_names: Vec<String> = terminal
+            .payload()
+            .all_generated_events()
+            .map(|event| {
+                native_step_state::terminal::ProjectionEventV1::from_json(
+                    &event.delivery_event_json,
+                )
+                .unwrap()
+                .name
+            })
+            .collect();
+        assert_eq!(
+            generated_names,
+            ["inngest/function.finished", "inngest/function.failed"]
+        );
+
+        for (event_name, registration_suffix) in [
+            ("inngest/function.finished", "finished"),
+            ("inngest/function.failed", "failed"),
+        ] {
+            let config = serde_json::json!({
+                "fv": 1,
+                "triggers": [{"event": event_name}],
+            });
+            sqlx::query(
+                "INSERT INTO functions(id,app_id,name,slug,config)
+                 VALUES ($1,$2,$3,$3,$4)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&source.identity().app_id)
+            .bind(format!("generated-{registration_suffix}"))
+            .bind(config.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // Seed a supported terminal projection so the snapshot compares real
+        // existing rows in the history, finish, trace, and native ledgers.
+        let (baseline_source, baseline_run) = seed_cancellable_run(&pool).await;
+        let baseline_terminal = settle_and_build_terminal(
+            &pool,
+            &baseline_source,
+            &baseline_run,
+            TerminalStatus::Completed,
+            false,
+        )
+        .await;
+        seed_running_trace(&pool, &baseline_source).await;
+        store
+            .project_non_cancelled(&baseline_terminal)
+            .await
+            .unwrap();
+
+        let run_id = Ulid::from_string(&source.identity().run_id)
+            .unwrap()
+            .to_bytes();
+        let before = terminal_projection_snapshot(&pool).await;
+        for (table, rows) in &before {
+            assert_ne!(rows, "[]", "fixture should populate {table}");
+        }
+        assert!(matches!(
+            store.project_non_cancelled(&terminal).await,
+            Err(PostgresTerminalError::GeneratedFanoutUnavailable)
+        ));
+        let after = terminal_projection_snapshot(&pool).await;
+        assert_eq!(
+            before, after,
+            "unsupported fanout must preserve every ordered row in terminal projection tables"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM native_run_status WHERE run_id=$1")
+                .bind(run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            "queued"
+        );
     }
 
     #[tokio::test]
