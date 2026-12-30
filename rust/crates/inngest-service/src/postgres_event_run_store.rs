@@ -14,6 +14,33 @@ use crate::event_run_store::{
     FunctionEventReservation, ScheduledRunRow,
 };
 
+type EventRunColumnRow = (String, String, String, Option<i32>, String, String);
+type EventRunIndexRow = (
+    String,
+    String,
+    String,
+    bool,
+    bool,
+    bool,
+    i16,
+    i16,
+    Vec<String>,
+    Option<String>,
+);
+type EventRunFunctionRow = (
+    String,
+    String,
+    String,
+    String,
+    i16,
+    bool,
+    String,
+    bool,
+    bool,
+    String,
+    bool,
+);
+
 const MIGRATION_VERSION: i64 = 1;
 const MIGRATION_SQL: &str =
     include_str!("../postgres_migrations/000002_event_run_scheduling_repository.sql");
@@ -319,7 +346,7 @@ pub(crate) async fn migrate(pool: &PgPool) -> Result<(), String> {
                 format!("could not inspect Rust event/run migration ledger: {error}")
             })?;
     if !ledger_exists {
-        if has_extension_artifacts(&mut *transaction).await? {
+        if has_extension_artifacts(&mut transaction).await? {
             return Err(
                 "unversioned Rust event/run extension exists; refusing to adopt it".to_owned(),
             );
@@ -380,7 +407,7 @@ pub(crate) async fn migrate(pool: &PgPool) -> Result<(), String> {
         }
         _ => return Err("Rust event/run migration ledger is incomplete".to_owned()),
     }
-    validate_schema(&mut *transaction).await?;
+    validate_schema(&mut transaction).await?;
     transaction
         .commit()
         .await
@@ -406,7 +433,7 @@ async fn has_extension_artifacts(connection: &mut PgConnection) -> Result<bool, 
 }
 
 async fn validate_schema(connection: &mut PgConnection) -> Result<(), String> {
-    let columns: Vec<(String, String, String, Option<i32>, String, String)> = sqlx::query_as(
+    let columns: Vec<EventRunColumnRow> = sqlx::query_as(
         "SELECT table_name, column_name, data_type, character_maximum_length,
                 is_nullable, is_identity
          FROM information_schema.columns
@@ -457,18 +484,7 @@ async fn validate_schema(connection: &mut PgConnection) -> Result<(), String> {
     .fetch_all(&mut *connection)
     .await
     .map_err(|error| format!("could not validate native event/run constraints: {error}"))?;
-    let indexes: Vec<(
-        String,
-        String,
-        String,
-        bool,
-        bool,
-        bool,
-        i16,
-        i16,
-        Vec<String>,
-        Option<String>,
-    )> = sqlx::query_as(
+    let indexes: Vec<EventRunIndexRow> = sqlx::query_as(
         "SELECT index_class.relname, table_class.relname, access_method.amname,
                     index_info.indisunique, index_info.indisvalid, index_info.indisready,
                     index_info.indnkeyatts, index_info.indnatts,
@@ -506,19 +522,7 @@ async fn validate_schema(connection: &mut PgConnection) -> Result<(), String> {
     .fetch_all(&mut *connection)
     .await
     .map_err(|error| format!("could not validate native event/run triggers: {error}"))?;
-    let functions: Vec<(
-        String,
-        String,
-        String,
-        String,
-        i16,
-        bool,
-        String,
-        bool,
-        bool,
-        String,
-        bool,
-    )> = sqlx::query_as(
+    let functions: Vec<EventRunFunctionRow> = sqlx::query_as(
         "SELECT procedure.proname, procedure.prosrc, language.lanname,
                 pg_get_function_result(procedure.oid), procedure.pronargs,
                 procedure.prosecdef, procedure.provolatile::text,
@@ -592,9 +596,7 @@ fn event_run_defaults_match(actual: &[(String, String, String)]) -> bool {
     expected == actual
 }
 
-fn event_run_columns_match(
-    actual: &[(String, String, String, Option<i32>, String, String)],
-) -> bool {
+fn event_run_columns_match(actual: &[EventRunColumnRow]) -> bool {
     let mut expected = vec![
         ("events", "rust_row_id", "bigint", None, "NO", "YES"),
         ("function_runs", "rust_row_id", "bigint", None, "NO", "YES"),
@@ -907,20 +909,7 @@ fn event_run_constraints_match(actual: &[(String, String, String, bool, bool, bo
         )
 }
 
-fn event_run_indexes_match(
-    actual: &[(
-        String,
-        String,
-        String,
-        bool,
-        bool,
-        bool,
-        i16,
-        i16,
-        Vec<String>,
-        Option<String>,
-    )],
-) -> bool {
+fn event_run_indexes_match(actual: &[EventRunIndexRow]) -> bool {
     let expected = [
         (
             "events_rust_row_id_unique",
@@ -1060,21 +1049,7 @@ fn event_run_triggers_match(actual: &[(String, String, String, i16, String)]) ->
         )
 }
 
-fn event_run_functions_match(
-    actual: &[(
-        String,
-        String,
-        String,
-        String,
-        i16,
-        bool,
-        String,
-        bool,
-        bool,
-        String,
-        bool,
-    )],
-) -> bool {
+fn event_run_functions_match(actual: &[EventRunFunctionRow]) -> bool {
     let expected_names = [
         "native_outbox_preserve_source",
         "native_run_owner_guard",

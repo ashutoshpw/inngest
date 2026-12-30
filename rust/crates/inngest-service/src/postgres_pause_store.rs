@@ -56,6 +56,16 @@ pub(crate) struct ResumedSignal {
     pub resume_data: String,
 }
 
+struct SignalSpanCompletion<'a> {
+    run_id: &'a str,
+    step_id: &'a str,
+    function_id: &'a str,
+    account_id: &'a str,
+    workspace_id: &'a str,
+    ended_at_ms: i64,
+    resume_data: &'a str,
+}
+
 impl PostgresPauseStore {
     pub(crate) fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -223,8 +233,7 @@ impl PostgresPauseStore {
                 .is_some_and(|expression| !expression.is_empty())
             || pause.expires_at_ms < now_ms
             || pause.expires_at_ms > MAX_EXACT_MS
-            || now_ms < 0
-            || now_ms > MAX_EXACT_MS
+            || !(0..=MAX_EXACT_MS).contains(&now_ms)
             || pause.trigger_event.len() > native_step_state::terminal::MAX_SCHEDULE_EVENT_BYTES
             || !serde_json::from_str::<serde_json::Value>(pause.trigger_event)
                 .is_ok_and(|value| value.is_object())
@@ -386,8 +395,7 @@ impl PostgresPauseStore {
     ) -> Result<Option<ResumedSignal>, PostgresPauseError> {
         if uuid::Uuid::parse_str(workspace_id).is_err()
             || signal_id.is_empty()
-            || now_ms < 0
-            || now_ms > MAX_EXACT_MS
+            || !(0..=MAX_EXACT_MS).contains(&now_ms)
         {
             return Err(PostgresPauseError::InvalidPause);
         }
@@ -482,13 +490,15 @@ impl PostgresPauseStore {
         }
         finish_signal_span(
             &mut tx,
-            &run_id,
-            &step_id,
-            &function_id,
-            &account_id,
-            workspace_id,
-            now_ms,
-            &resume_data,
+            SignalSpanCompletion {
+                run_id: &run_id,
+                step_id: &step_id,
+                function_id: &function_id,
+                account_id: &account_id,
+                workspace_id,
+                ended_at_ms: now_ms,
+                resume_data: &resume_data,
+            },
         )
         .await?;
         tx.commit().await?;
@@ -674,14 +684,17 @@ async fn validate_legacy_run(
 
 async fn finish_signal_span(
     tx: &mut PgConnection,
-    run_id: &str,
-    step_id: &str,
-    function_id: &str,
-    account_id: &str,
-    workspace_id: &str,
-    ended_at_ms: i64,
-    resume_data: &str,
+    completion: SignalSpanCompletion<'_>,
 ) -> Result<(), PostgresPauseError> {
+    let SignalSpanCompletion {
+        run_id,
+        step_id,
+        function_id,
+        account_id,
+        workspace_id,
+        ended_at_ms,
+        resume_data,
+    } = completion;
     let trace_id = crate::run_trace::trace_id(run_id);
     let root_span_id = crate::run_trace::root_span_id(run_id);
     let span = sqlx::query(

@@ -12,6 +12,8 @@ use crate::schedule_authority::{
     ScheduleClaim, ScheduleClaimOwner, ScheduleOutcomeEvidence, ScheduleStoreError,
 };
 
+type ScheduleRecoveryIndexRow = (String, String, bool, bool, bool, String, i16, i16);
+
 const MIGRATION_VERSION: i64 = 1;
 const MIGRATION_SQL: &str =
     include_str!("../postgres_migrations/000003_native_schedule_authority.sql");
@@ -773,7 +775,7 @@ async fn validate_schema(
 async fn validate_schedule_block_triggers(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), String> {
-    let indexes: Vec<(String, String, bool, bool, bool, String, i16, i16)> = sqlx::query_as(
+    let indexes: Vec<ScheduleRecoveryIndexRow> = sqlx::query_as(
         "SELECT index_class.relname, access_method.amname, index_info.indisunique,
                 index_info.indisvalid, index_info.indisready,
                 pg_get_indexdef(index_info.indexrelid, 1, TRUE),

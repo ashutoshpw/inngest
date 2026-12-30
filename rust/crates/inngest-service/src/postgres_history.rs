@@ -112,7 +112,7 @@ pub(crate) async fn migrate(pool: &PgPool) -> Result<(), String> {
     let checksum = Sha256::digest(RUST_MIGRATION_SQL.as_bytes()).to_vec();
     match migrations.as_slice() {
         [] => {
-            if has_extension_artifacts(&mut *transaction).await? {
+            if has_extension_artifacts(&mut transaction).await? {
                 return Err(
                     "unversioned Rust PostgreSQL history extension exists; refusing to adopt it"
                         .to_owned(),
@@ -134,7 +134,7 @@ pub(crate) async fn migrate(pool: &PgPool) -> Result<(), String> {
         [(version, stored_checksum)]
             if *version == RUST_MIGRATION_VERSION && *stored_checksum == checksum =>
         {
-            validate_extension(&mut *transaction).await?;
+            validate_extension(&mut transaction).await?;
         }
         [(version, _)] if *version == RUST_MIGRATION_VERSION => {
             return Err("Rust PostgreSQL history migration checksum changed".to_owned());

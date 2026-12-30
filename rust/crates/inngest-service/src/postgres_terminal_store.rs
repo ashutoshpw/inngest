@@ -24,6 +24,72 @@ use crate::{
     postgres_history::PostgresHistoryTerminalRepository,
 };
 
+type TerminalColumnRow = (String, String, String, Option<i32>, String, String);
+type TerminalIndexRow = (
+    String,
+    String,
+    String,
+    bool,
+    bool,
+    bool,
+    i16,
+    i16,
+    Vec<String>,
+    Option<String>,
+);
+type TerminalConstraintRow = (
+    String,
+    String,
+    String,
+    bool,
+    bool,
+    bool,
+    Vec<String>,
+    String,
+);
+type TerminalFunctionRow = (
+    String,
+    String,
+    String,
+    String,
+    i16,
+    bool,
+    String,
+    bool,
+    bool,
+    String,
+    bool,
+);
+
+struct FinalizationSpanProof<'a> {
+    parent: &'a RetainedParent,
+    trace_id: &'a str,
+    root_span_id: &'a str,
+    span_status: &'a str,
+    queued_at: i64,
+    ended_at: i64,
+    expected_output: &'a serde_json::Value,
+}
+
+struct ExecutionOutputSpanProof<'a> {
+    parent: &'a RetainedParent,
+    terminal: &'a TerminalPayload,
+    trace_id: &'a str,
+    root_span_id: &'a str,
+    span_status: &'a str,
+    expected_output: &'a serde_json::Value,
+}
+
+struct SealedReceiptValidation<'a> {
+    terminal: &'a TerminalPayload,
+    parent: &'a RetainedParent,
+    pauses: &'a [CancelPauseEvidence],
+    receipt_id: i64,
+    evidence: &'a TerminalProjectionEvidenceV1,
+    binding: &'a TerminalReceiptBinding,
+    links: &'a [Link],
+}
+
 const MIGRATION_V1_SQL: &str =
     include_str!("../postgres_migrations/000004_native_terminal_projection.sql");
 const MIGRATION_V2_SQL: &str =
@@ -436,7 +502,16 @@ impl PostgresTerminalStore {
             return Err(PostgresTerminalError::Conflict);
         }
         validate_sealed_receipt(
-            &mut tx, terminal, &parent, &pauses, receipt_id, &evidence, &binding, &links,
+            &mut tx,
+            &SealedReceiptValidation {
+                terminal,
+                parent: &parent,
+                pauses: &pauses,
+                receipt_id,
+                evidence: &evidence,
+                binding: &binding,
+                links: &links,
+            },
         )
         .await?;
         tx.commit().await?;
@@ -516,7 +591,7 @@ async fn validate_schema(tx: &mut PgConnection) -> Result<(), String> {
             "PostgreSQL terminal schema has {columns} recognized columns, expected 48 or 49"
         ));
     }
-    let columns: Vec<(String, String, String, Option<i32>, String, String)> = sqlx::query_as(
+    let columns: Vec<TerminalColumnRow> = sqlx::query_as(
         "SELECT table_name, column_name, data_type, character_maximum_length,
                 is_nullable, is_identity
          FROM information_schema.columns
@@ -550,18 +625,7 @@ async fn validate_schema(tx: &mut PgConnection) -> Result<(), String> {
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| format!("could not validate PostgreSQL terminal defaults: {e}"))?;
-    let indexes: Vec<(
-        String,
-        String,
-        String,
-        bool,
-        bool,
-        bool,
-        i16,
-        i16,
-        Vec<String>,
-        Option<String>,
-    )> = sqlx::query_as(
+    let indexes: Vec<TerminalIndexRow> = sqlx::query_as(
         "SELECT index_class.relname,table_class.relname,access_method.amname,
                 index_info.indisunique,index_info.indisvalid,index_info.indisready,
                 index_info.indnkeyatts,index_info.indnatts,
@@ -583,16 +647,7 @@ async fn validate_schema(tx: &mut PgConnection) -> Result<(), String> {
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| format!("could not validate PostgreSQL terminal indexes: {e}"))?;
-    let constraints: Vec<(
-        String,
-        String,
-        String,
-        bool,
-        bool,
-        bool,
-        Vec<String>,
-        String,
-    )> = sqlx::query_as(
+    let constraints: Vec<TerminalConstraintRow> = sqlx::query_as(
         "SELECT constraint_row.conname, relation.relname, constraint_row.contype::text,
                 constraint_row.condeferrable, constraint_row.condeferred,
                 constraint_row.convalidated,
@@ -626,8 +681,7 @@ async fn validate_schema(tx: &mut PgConnection) -> Result<(), String> {
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| format!("could not validate PostgreSQL terminal triggers: {e}"))?;
-    let functions: Vec<(String, String, String, String, i16, bool, String, bool, bool, String, bool)> =
-        sqlx::query_as(
+    let functions: Vec<TerminalFunctionRow> = sqlx::query_as(
             "SELECT procedure.proname,procedure.prosrc,language.lanname,
                     pg_get_function_result(procedure.oid),procedure.pronargs,
                     procedure.prosecdef,procedure.provolatile::text,procedure.proisstrict,
@@ -677,9 +731,7 @@ async fn validate_schema(tx: &mut PgConnection) -> Result<(), String> {
     Ok(())
 }
 
-fn terminal_columns_match(
-    actual: &[(String, String, String, Option<i32>, String, String)],
-) -> bool {
+fn terminal_columns_match(actual: &[TerminalColumnRow]) -> bool {
     let mut expected = Vec::new();
     macro_rules! column {
         ($table:literal,$name:literal,$type:literal,$length:expr,$nullable:literal,$identity:literal) => {
@@ -974,18 +1026,7 @@ fn terminal_columns_match(
     actual == expected || actual == scoped_expected
 }
 
-fn terminal_constraint_signature(
-    actual: &[(
-        String,
-        String,
-        String,
-        bool,
-        bool,
-        bool,
-        Vec<String>,
-        String,
-    )],
-) -> String {
+fn terminal_constraint_signature(actual: &[TerminalConstraintRow]) -> String {
     let mut signature = String::new();
     for (name, table, kind, deferrable, deferred, validated, columns, definition) in actual {
         use std::fmt::Write as _;
@@ -1000,18 +1041,7 @@ fn terminal_constraint_signature(
     digest(signature.as_bytes())
 }
 
-fn terminal_constraints_match(
-    actual: &[(
-        String,
-        String,
-        String,
-        bool,
-        bool,
-        bool,
-        Vec<String>,
-        String,
-    )],
-) -> bool {
+fn terminal_constraints_match(actual: &[TerminalConstraintRow]) -> bool {
     actual.len() == 39
         && matches!(
             terminal_constraint_signature(actual).as_str(),
@@ -1039,20 +1069,7 @@ fn terminal_defaults_match(actual: &[(String, String, String)]) -> bool {
         })
 }
 
-fn terminal_indexes_match(
-    actual: &[(
-        String,
-        String,
-        String,
-        bool,
-        bool,
-        bool,
-        i16,
-        i16,
-        Vec<String>,
-        Option<String>,
-    )],
-) -> bool {
+fn terminal_indexes_match(actual: &[TerminalIndexRow]) -> bool {
     let expected = [
         (
             "function_finishes_rust_row_id_unique",
@@ -1218,21 +1235,7 @@ fn terminal_triggers_match(actual: &[(String, String, String, i16, String)]) -> 
         })
 }
 
-fn terminal_functions_match(
-    actual: &[(
-        String,
-        String,
-        String,
-        String,
-        i16,
-        bool,
-        String,
-        bool,
-        bool,
-        String,
-        bool,
-    )],
-) -> bool {
+fn terminal_functions_match(actual: &[TerminalFunctionRow]) -> bool {
     let expected_names = [
         "native_terminal_projection_guard",
         "native_terminal_row_guard",
@@ -1312,8 +1315,7 @@ async fn load_parent(
     };
     if !(1..=MAX_EXACT_MS).contains(&outbox_id)
         || digest(facts.source_payload.as_bytes()) != facts.source_sha256
-        || facts.source_payload.as_bytes().len()
-            > native_step_state::terminal::MAX_INTERNAL_SOURCE_BYTES
+        || facts.source_payload.len() > native_step_state::terminal::MAX_INTERNAL_SOURCE_BYTES
     {
         return Err(PostgresTerminalError::InvalidSource);
     }
@@ -1417,7 +1419,7 @@ async fn load_parent(
         .ok_or(PostgresTerminalError::InvalidSource)?;
     let binding = TerminalBinding::from_data(facts.clone(), metadata_id)
         .map_err(|_| PostgresTerminalError::InvalidSource)?;
-    let parsed = TerminalPayload::from_bytes(terminal.as_bytes(), &terminal.digest(), &binding)
+    let parsed = TerminalPayload::from_bytes(terminal.as_bytes(), terminal.digest(), &binding)
         .map_err(|_| PostgresTerminalError::InvalidSource)?;
     if parsed.as_bytes() != terminal.as_bytes() {
         return Err(PostgresTerminalError::InvalidSource);
@@ -1874,22 +1876,30 @@ async fn project_finished_trace(
     )?;
     let expected_final_output: serde_json::Value =
         serde_json::from_str(&final_output).map_err(|_| PostgresTerminalError::InvalidSource)?;
+    let execution_proof = ExecutionOutputSpanProof {
+        parent,
+        terminal,
+        trace_id: &trace_id,
+        root_span_id: &root_span_id,
+        span_status,
+        expected_output: &expected_final_output,
+    };
+    let finalization_proof = FinalizationSpanProof {
+        parent,
+        trace_id: &trace_id,
+        root_span_id: &root_span_id,
+        span_status,
+        queued_at,
+        ended_at,
+        expected_output: &expected_final_output,
+    };
     let output_span_id = match terminal.payload().group_id.as_deref() {
         Some(group_id) => {
             let attempt = u32::try_from(terminal.payload().attempt)
                 .map_err(|_| PostgresTerminalError::Conflict)?;
             let execution_span_id = crate::run_trace::execution_attempt_span_id(group_id, attempt);
-            let is_output = verify_execution_output_span(
-                tx,
-                parent,
-                terminal,
-                &trace_id,
-                &root_span_id,
-                &execution_span_id,
-                span_status,
-                &expected_final_output,
-            )
-            .await?;
+            let is_output =
+                verify_execution_output_span(tx, &execution_proof, &execution_span_id).await?;
             if is_output {
                 let has_finalization: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM spans WHERE run_id=$1 AND trace_id=$2 AND name='Finalization')",
@@ -1903,34 +1913,10 @@ async fn project_finished_trace(
                 }
                 execution_span_id
             } else {
-                project_finalization_output_span(
-                    tx,
-                    parent,
-                    terminal,
-                    &trace_id,
-                    &root_span_id,
-                    span_status,
-                    queued_at,
-                    ended_at,
-                    &expected_final_output,
-                )
-                .await?
+                project_finalization_output_span(tx, &finalization_proof).await?
             }
         }
-        None => {
-            project_finalization_output_span(
-                tx,
-                parent,
-                terminal,
-                &trace_id,
-                &root_span_id,
-                span_status,
-                queued_at,
-                ended_at,
-                &expected_final_output,
-            )
-            .await?
-        }
+        None => project_finalization_output_span(tx, &finalization_proof).await?,
     };
 
     Ok(TraceRef {
@@ -1942,15 +1928,15 @@ async fn project_finished_trace(
 
 async fn project_finalization_output_span(
     tx: &mut PgConnection,
-    parent: &RetainedParent,
-    terminal: &TerminalPayload,
-    trace_id: &str,
-    root_span_id: &str,
-    span_status: &str,
-    queued_at: i64,
-    ended_at: i64,
-    expected_output: &serde_json::Value,
+    proof: &FinalizationSpanProof<'_>,
 ) -> Result<String, PostgresTerminalError> {
+    let parent = proof.parent;
+    let trace_id = proof.trace_id;
+    let root_span_id = proof.root_span_id;
+    let span_status = proof.span_status;
+    let queued_at = proof.queued_at;
+    let ended_at = proof.ended_at;
+    let expected_output = proof.expected_output;
     let identity = parent.source.identity();
     let span_id = crate::run_trace::finalization_span_id(&identity.run_id);
     let output_id = crate::run_trace::span_output_id(&identity.run_id, trace_id, &span_id);
@@ -2004,34 +1990,22 @@ async fn project_finalization_output_span(
     .bind(span_status)
     .execute(&mut *tx)
     .await?;
-    verify_finalization_output_span(
-        tx,
-        parent,
-        terminal,
-        trace_id,
-        root_span_id,
-        &span_id,
-        span_status,
-        queued_at,
-        ended_at,
-        expected_output,
-    )
-    .await?;
+    verify_finalization_output_span(tx, proof, &span_id).await?;
     Ok(span_id)
 }
 
 async fn verify_finalization_output_span(
     tx: &mut PgConnection,
-    parent: &RetainedParent,
-    _terminal: &TerminalPayload,
-    trace_id: &str,
-    root_span_id: &str,
+    proof: &FinalizationSpanProof<'_>,
     span_id: &str,
-    span_status: &str,
-    queued_at: i64,
-    ended_at: i64,
-    expected_output: &serde_json::Value,
 ) -> Result<(), PostgresTerminalError> {
+    let parent = proof.parent;
+    let trace_id = proof.trace_id;
+    let root_span_id = proof.root_span_id;
+    let span_status = proof.span_status;
+    let queued_at = proof.queued_at;
+    let ended_at = proof.ended_at;
+    let expected_output = proof.expected_output;
     let identity = parent.source.identity();
     let row = sqlx::query(
         "SELECT span_id,trace_id,parent_span_id,name,dynamic_span_id,account_id,app_id,function_id,
@@ -2093,14 +2067,15 @@ async fn verify_finalization_output_span(
 
 async fn verify_execution_output_span(
     tx: &mut PgConnection,
-    parent: &RetainedParent,
-    terminal: &TerminalPayload,
-    trace_id: &str,
-    root_span_id: &str,
+    proof: &ExecutionOutputSpanProof<'_>,
     span_id: &str,
-    span_status: &str,
-    expected_output: &serde_json::Value,
 ) -> Result<bool, PostgresTerminalError> {
+    let parent = proof.parent;
+    let terminal = proof.terminal;
+    let trace_id = proof.trace_id;
+    let root_span_id = proof.root_span_id;
+    let span_status = proof.span_status;
+    let expected_output = proof.expected_output;
     let identity = parent.source.identity();
     let Some(row) = sqlx::query(
         "SELECT span_id,trace_id,parent_span_id,name,dynamic_span_id,account_id,app_id,function_id,
@@ -2450,14 +2425,15 @@ async fn read_links(
 
 async fn validate_sealed_receipt(
     tx: &mut PgConnection,
-    terminal: &TerminalPayload,
-    parent: &RetainedParent,
-    pauses: &[CancelPauseEvidence],
-    receipt_id: i64,
-    evidence: &TerminalProjectionEvidenceV1,
-    binding: &TerminalReceiptBinding,
-    links: &[Link],
+    validation: &SealedReceiptValidation<'_>,
 ) -> Result<(), PostgresTerminalError> {
+    let terminal = validation.terminal;
+    let parent = validation.parent;
+    let pauses = validation.pauses;
+    let receipt_id = validation.receipt_id;
+    let evidence = validation.evidence;
+    let binding = validation.binding;
+    let links = validation.links;
     let row = sqlx::query(
         "SELECT f.receipt_id,f.payload,f.payload_sha256,f.match_evidence,f.match_evidence_sha256,
                 f.receipt_binding,f.receipt_binding_sha256,a.sealed,a.legacy_unknown,
@@ -2484,8 +2460,8 @@ async fn validate_sealed_receipt(
         || row.try_get::<String, _>("match_evidence_sha256")? != evidence_sha
         || stored_binding.as_deref() != Some(binding.as_bytes())
         || stored_binding_sha.as_deref() != Some(binding.digest())
-        || row.try_get::<bool, _>("sealed")? != true
-        || row.try_get::<bool, _>("legacy_unknown")? != false
+        || !row.try_get::<bool, _>("sealed")?
+        || row.try_get::<bool, _>("legacy_unknown")?
         || row.try_get::<i64, _>("source_outbox_id")? != evidence.outbox_id
         || row.try_get::<String, _>("source_sha256")? != parent.facts.source_sha256
         || row.try_get::<String, _>("schedule_sha256")? != parent.facts.schedule_sha256
@@ -2569,7 +2545,16 @@ async fn verify_replay(
     let finish_row_id = evidence.finish_row_id;
     let links = expected_links(parent, finish_row_id, pauses, &trace);
     validate_sealed_receipt(
-        tx, terminal, parent, pauses, receipt_id, &evidence, &binding, &links,
+        tx,
+        &SealedReceiptValidation {
+            terminal,
+            parent,
+            pauses,
+            receipt_id,
+            evidence: &evidence,
+            binding: &binding,
+            links: &links,
+        },
     )
     .await?;
     PostgresHistoryTerminalRepository
@@ -2689,6 +2674,23 @@ async fn verify_finished_trace(
     )?;
     let expected_final_output: serde_json::Value =
         serde_json::from_str(&final_output).map_err(|_| PostgresTerminalError::InvalidSource)?;
+    let execution_proof = ExecutionOutputSpanProof {
+        parent,
+        terminal,
+        trace_id: &trace.trace_id,
+        root_span_id: &trace.root_span_id,
+        span_status,
+        expected_output: &expected_final_output,
+    };
+    let finalization_proof = FinalizationSpanProof {
+        parent,
+        trace_id: &trace.trace_id,
+        root_span_id: &trace.root_span_id,
+        span_status,
+        queued_at: parent.source.scheduled_at_ms(),
+        ended_at: terminal.payload().finished_at_ms,
+        expected_output: &expected_final_output,
+    };
     let current_execution_span = terminal
         .payload()
         .group_id
@@ -2701,18 +2703,7 @@ async fn verify_finished_trace(
         .transpose()?;
     let canonical_finalization_span = crate::run_trace::finalization_span_id(&identity.run_id);
     if Some(output_span_id) == current_execution_span.as_deref() {
-        if !verify_execution_output_span(
-            tx,
-            parent,
-            terminal,
-            &trace.trace_id,
-            &trace.root_span_id,
-            output_span_id,
-            span_status,
-            &expected_final_output,
-        )
-        .await?
-        {
+        if !verify_execution_output_span(tx, &execution_proof, output_span_id).await? {
             return Err(PostgresTerminalError::Conflict);
         }
         let has_finalization: bool = sqlx::query_scalar(
@@ -2726,21 +2717,10 @@ async fn verify_finished_trace(
             return Err(PostgresTerminalError::Conflict);
         }
     } else if output_span_id == canonical_finalization_span {
-        if let Some(execution_span_id) = current_execution_span {
-            if verify_execution_output_span(
-                tx,
-                parent,
-                terminal,
-                &trace.trace_id,
-                &trace.root_span_id,
-                &execution_span_id,
-                span_status,
-                &expected_final_output,
-            )
-            .await?
-            {
-                return Err(PostgresTerminalError::Conflict);
-            }
+        if let Some(execution_span_id) = current_execution_span
+            && verify_execution_output_span(tx, &execution_proof, &execution_span_id).await?
+        {
+            return Err(PostgresTerminalError::Conflict);
         }
         let other_finalization: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM spans WHERE run_id=$1 AND trace_id=$2 AND name='Finalization' AND span_id<>$3)",
@@ -2753,19 +2733,8 @@ async fn verify_finished_trace(
         if other_finalization {
             return Err(PostgresTerminalError::Conflict);
         }
-        verify_finalization_output_span(
-            tx,
-            parent,
-            terminal,
-            &trace.trace_id,
-            &trace.root_span_id,
-            &canonical_finalization_span,
-            span_status,
-            parent.source.scheduled_at_ms(),
-            terminal.payload().finished_at_ms,
-            &expected_final_output,
-        )
-        .await?;
+        verify_finalization_output_span(tx, &finalization_proof, &canonical_finalization_span)
+            .await?;
     } else {
         return Err(PostgresTerminalError::Conflict);
     }
