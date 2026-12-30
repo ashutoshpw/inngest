@@ -1817,29 +1817,8 @@ pub(crate) async fn schedule_started_batch_with_receipt_versioned(
             return Ok(None);
         }
     };
-    let has_internal_member = started.items.iter().any(|item| {
-        item.internal_member
-            .as_ref()
-            .is_some_and(|member| member.event_json.is_some() || member.provenance.is_some())
-    });
-    if !has_internal_member {
-        let legacy_started = crate::batch::Started {
-            id: started.id,
-            items: started
-                .items
-                .into_iter()
-                .map(|item| crate::batch::Item {
-                    internal_id: item.internal_id,
-                    event: item.event,
-                    internal_member: None,
-                })
-                .collect(),
-        };
-        return schedule_batch(transaction, schedule, legacy_started, now_ms, now_ms)
-            .await
-            .map_err(|failed| format!("{label}: {}", failed.message));
-    }
-
+    // The test-only source builder retains public-only batches as V1 while
+    // still writing the prepared witness required by compact V32 replay.
     let Some(first) = started.items.first() else {
         return Ok(None);
     };

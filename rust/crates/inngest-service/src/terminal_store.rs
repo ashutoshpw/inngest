@@ -10,6 +10,10 @@ use native_step_state::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 #[path = "terminal_match.rs"]
+#[cfg(test)]
+pub(crate) mod matcher;
+#[path = "terminal_match.rs"]
+#[cfg(not(test))]
 mod matcher;
 
 pub(crate) struct ConfirmedT2 {

@@ -2,7 +2,10 @@
 -- untouched, and V31 empty receipts remain replayable. SQL binds durable IDs,
 -- tenant/source/witness/child/status facts, and batch provenance at insertion.
 -- SHA-256 contents and canonical ULID string-to-byte parsing remain Rust-only
--- validation boundaries; replay recomputes payload/event commitments before use.
+-- validation boundaries. Batch queue IDs also use Go-compatible xxhash/base36,
+-- which SQLite does not expose here. The trusted Rust writer checks the exact
+-- source event and batch IDs plus the derived queue ID before this seal; replay
+-- repeats those checks before a decision is used.
 -- V32 continues V31's compact evidence sidecar and V1 seal unchanged. It
 -- records the complete decision set that was current when the sidecar was
 -- inserted. Replay validates only this durable evidence and its links; it
@@ -873,32 +876,49 @@ BEGIN
             AND o.account_id IS p.account_id AND o.workspace_id IS p.workspace_id
             AND typeof(o.payload)='text' AND json_valid(o.payload)
             AND json_type(o.payload,'$.v') IS 'integer'
-            AND json_extract(o.payload,'$.v') IN (2,4)
+            AND (json_extract(o.payload,'$.v') IN (2,4)
+                 OR (json_extract(o.payload,'$.v')=1
+                     AND m.disposition_kind='batch_started_and_held'))
             AND o.dedupe_key IS 'schedule:'||CASE json_extract(o.payload,'$.v')
+              WHEN 1 THEN json_extract(o.payload,'$.identity.runId')
               WHEN 2 THEN json_extract(o.payload,'$.identity.runId')
               WHEN 4 THEN json_extract(o.payload,'$.schedule.identity.runId') END
             AND CASE json_extract(o.payload,'$.v')
+              WHEN 1 THEN json_extract(o.payload,'$.identity.functionId')
               WHEN 2 THEN json_extract(o.payload,'$.identity.functionId')
               WHEN 4 THEN json_extract(o.payload,'$.schedule.identity.functionId') END IS m.function_id
             AND CASE json_extract(o.payload,'$.v')
+              WHEN 1 THEN json_extract(o.payload,'$.identity.appId')
               WHEN 2 THEN json_extract(o.payload,'$.identity.appId')
               WHEN 4 THEN json_extract(o.payload,'$.schedule.identity.appId') END IS json_extract(m.item,'$.app_id')
             AND CASE json_extract(o.payload,'$.v')
+              WHEN 1 THEN json_extract(o.payload,'$.identity.accountId')
               WHEN 2 THEN json_extract(o.payload,'$.identity.accountId')
               WHEN 4 THEN json_extract(o.payload,'$.schedule.identity.accountId') END IS p.account_id
             AND CASE json_extract(o.payload,'$.v')
+              WHEN 1 THEN json_extract(o.payload,'$.identity.envId')
               WHEN 2 THEN json_extract(o.payload,'$.identity.envId')
               WHEN 4 THEN json_extract(o.payload,'$.schedule.identity.envId') END IS p.workspace_id
             AND CASE json_extract(o.payload,'$.v')
+              WHEN 1 THEN json_extract(o.payload,'$.function.version')
               WHEN 2 THEN json_extract(o.payload,'$.function.version')
               WHEN 4 THEN json_extract(o.payload,'$.schedule.function.version') END IS json_extract(m.item,'$.function_version')
             AND CASE json_extract(o.payload,'$.v')
+              WHEN 1 THEN json_extract(o.payload,'$.identity.functionId')
               WHEN 2 THEN json_extract(o.payload,'$.identity.functionId')
               WHEN 4 THEN json_extract(o.payload,'$.schedule.identity.functionId') END IS m.function_id
             AND typeof(o.prepared_payload)='text' AND json_valid(o.prepared_payload)
             AND typeof(o.prepared_sha256)='text' AND length(o.prepared_sha256)=64
             AND o.prepared_sha256 NOT GLOB '*[^0-9a-f]*'
             AND json(json_extract(o.prepared_payload,'$.source')) IS json(o.payload)
+            AND json_extract(o.prepared_payload,'$.source.v') IS json_extract(o.payload,'$.v')
+            AND json_type(o.prepared_payload,'$.item_id') IS 'text'
+            AND length(json_extract(o.prepared_payload,'$.item_id'))>0
+            AND json_type(o.prepared_payload,'$.queue_args') IS 'array'
+            AND json_type(o.prepared_payload,'$.queue_args[0]') IS 'text'
+            AND json_valid(json_extract(o.prepared_payload,'$.queue_args[0]'))
+            AND json_extract(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.id') IS
+                json_extract(o.prepared_payload,'$.item_id')
             AND json_extract(o.prepared_payload,'$.source_sha256') IS json_extract(m.scheduled_json,'$.source_sha256')
             AND json_extract(m.scheduled_json,'$.source_sha256') IS json_extract(m.scheduled_json,'$.outbox.payload_sha256')
             AND f.run_id IS NOT NULL
@@ -952,6 +972,22 @@ BEGIN
                     AND json_array_length(o.payload,'$.members')=json_array_length(o.payload,'$.schedule.batch.events')+1
                     AND json_type(o.payload,'$.schedule.internal_event_id') IS 'text'
                     AND json_type(o.payload,'$.schedule.event.id') IS 'text'
+                    AND json_extract(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.evtID') IS
+                        json_extract(o.payload,'$.schedule.internal_event_id')
+                    AND json_type(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.eventIDs') IS 'array'
+                    AND json_array_length(
+                          json_extract(o.prepared_payload,'$.queue_args[0]'),
+                          '$.data.identifier.eventIDs')=json_array_length(o.payload,'$.schedule.batch.events')+1
+                    AND NOT EXISTS(
+                      SELECT 1 FROM json_each(
+                        json_extract(o.prepared_payload,'$.queue_args[0]'),
+                        '$.data.identifier.eventIDs') qi
+                      WHERE (CAST(qi.key AS INTEGER)=0
+                             AND qi.value IS NOT json_extract(o.payload,'$.schedule.internal_event_id'))
+                         OR EXISTS(
+                           SELECT 1 FROM json_each(o.payload,'$.schedule.batch.events') be
+                           WHERE CAST(qi.key AS INTEGER)=CAST(be.key AS INTEGER)+1
+                             AND qi.value IS NOT json_extract(be.value,'$.internal_event_id')))
                     AND NOT EXISTS(
                       SELECT 1 FROM json_each(o.payload,'$.schedule.batch.events') be
                       WHERE json_type(be.value,'$.internal_event_id') IS NOT 'text'
@@ -968,7 +1004,64 @@ BEGIN
                       SELECT json_extract(be.value,'$.event.id')
                       FROM json_each(o.payload,'$.schedule.batch.events') be
                     ))=json_array_length(o.payload,'$.schedule.batch.events')+1
-                    AND json_extract(o.payload,'$.schedule.batch.id') IS m.scheduled_batch_id))
+                    AND json_extract(o.payload,'$.schedule.batch.id') IS m.scheduled_batch_id)
+                 OR (m.disposition_kind='batch_started_and_held'
+                    AND json_extract(o.payload,'$.v')=1
+                    AND f.batch_id IS NOT NULL
+                    AND json_type(o.payload,'$.batch') IS 'object'
+                    AND json_type(o.payload,'$.batch.id') IS 'text'
+                    AND json_type(o.payload,'$.batch.events') IS 'array'
+                    AND json_type(o.payload,'$.internal_event_id') IS 'text'
+                    AND json_type(o.payload,'$.event.id') IS 'text'
+                    AND json_extract(o.payload,'$.batch.id') IS m.scheduled_batch_id
+                    AND json_type(o.payload,'$.members') IS NULL
+                    AND json_type(o.payload,'$.provenance') IS NULL
+                    AND json_extract(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.runID') IS
+                        json_extract(o.payload,'$.identity.runId')
+                    AND json_extract(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.wID') IS
+                        json_extract(o.payload,'$.identity.functionId')
+                    AND json_extract(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.wv') IS
+                        json_extract(o.payload,'$.function.version')
+                    AND json_extract(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.evtID') IS
+                        json_extract(o.payload,'$.internal_event_id')
+                    AND json_extract(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.aID') IS
+                        json_extract(o.payload,'$.identity.accountId')
+                    AND json_extract(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.wsID') IS
+                        json_extract(o.payload,'$.identity.envId')
+                    AND json_extract(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.appID') IS
+                        json_extract(o.payload,'$.identity.appId')
+                    AND json_type(json_extract(o.prepared_payload,'$.queue_args[0]'),'$.data.identifier.eventIDs') IS 'array'
+                    AND json_array_length(
+                          json_extract(o.prepared_payload,'$.queue_args[0]'),
+                          '$.data.identifier.eventIDs')=json_array_length(o.payload,'$.batch.events')+1
+                    AND NOT EXISTS(
+                      SELECT 1 FROM json_each(
+                        json_extract(o.prepared_payload,'$.queue_args[0]'),
+                        '$.data.identifier.eventIDs') qi
+                      WHERE (CAST(qi.key AS INTEGER)=0
+                             AND qi.value IS NOT json_extract(o.payload,'$.internal_event_id'))
+                         OR EXISTS(
+                           SELECT 1 FROM json_each(o.payload,'$.batch.events') be
+                           WHERE CAST(qi.key AS INTEGER)=CAST(be.key AS INTEGER)+1
+                             AND qi.value IS NOT json_extract(be.value,'$.internal_event_id')))
+                    AND NOT EXISTS(
+                      SELECT 1 FROM json_each(o.payload,'$.batch.events') be
+                      WHERE json_type(be.value,'$.internal_event_id') IS NOT 'text'
+                         OR json_type(be.value,'$.event.id') IS NOT 'text'
+                         OR json_type(be.value,'$.provenance') IS NOT NULL
+                         OR json_type(be.value,'$.event.provenance') IS NOT NULL)
+                    AND (SELECT count(DISTINCT internal_event_id) FROM (
+                      SELECT json_extract(o.payload,'$.internal_event_id') AS internal_event_id
+                      UNION ALL
+                      SELECT json_extract(be.value,'$.internal_event_id')
+                      FROM json_each(o.payload,'$.batch.events') be
+                    ))=json_array_length(o.payload,'$.batch.events')+1
+                    AND (SELECT count(DISTINCT event_id) FROM (
+                      SELECT json_extract(o.payload,'$.event.id') AS event_id
+                      UNION ALL
+                      SELECT json_extract(be.value,'$.event.id')
+                      FROM json_each(o.payload,'$.batch.events') be
+                    ))=json_array_length(o.payload,'$.batch.events')+1))
             AND (m.disposition_kind<>'batch_scheduled' OR
                  (SELECT count(*) FROM json_each(o.payload,'$.members') bm
                  WHERE (
@@ -1086,6 +1179,49 @@ BEGIN
             AND json_extract(bi.source_provenance,'$.provenance.generated_index') IS m.generated_index
             AND json_extract(bi.source_provenance,'$.provenance.event_rowid') IS g.rowid
             AND json_extract(bi.source_provenance,'$.provenance.external_event_id') IS g.external_id
-            AND json_extract(bi.source_provenance,'$.provenance.internal_event_id') IS g.internal_id))
+            AND json_extract(bi.source_provenance,'$.provenance.internal_event_id') IS g.internal_id)
+        -- A later generated member can take this open batch. In that case the
+        -- held decision remains durable in the same receipt's V4 schedule
+        -- manifest, even though taking the batch removed its live item row.
+        AND NOT EXISTS(SELECT 1 FROM matches taken
+          JOIN native_outbox o ON o.id IS json_extract(taken.scheduled_json,'$.outbox.id')
+          WHERE taken.generated_index>m.generated_index
+            AND taken.function_id IS m.function_id
+            AND taken.disposition_kind IN ('batch_scheduled','batch_started_and_held')
+            AND taken.scheduled_batch_id IS m.held_batch_id
+            AND json_extract(o.payload,'$.v') IS 4
+            AND json_extract(o.payload,'$.schedule.batch.id') IS m.held_batch_id
+            AND EXISTS(SELECT 1 FROM json_each(o.payload,'$.members') bm
+              WHERE (
+                (CAST(bm.key AS INTEGER)=0
+                 AND json_extract(o.payload,'$.schedule.internal_event_id') IS g.internal_id
+                 AND json_extract(o.payload,'$.schedule.event.id') IS g.external_id)
+                OR EXISTS(SELECT 1 FROM json_each(o.payload,'$.schedule.batch.events') be
+                  WHERE CAST(be.key AS INTEGER)+1=CAST(bm.key AS INTEGER)
+                    AND json_extract(be.value,'$.internal_event_id') IS g.internal_id
+                    AND json_extract(be.value,'$.event.id') IS g.external_id))
+                AND json_type(bm.value,'$.event_json') IS 'text'
+                AND json_extract(bm.value,'$.event_json') IS g.event_json
+                AND json_type(bm.value,'$.provenance') IS 'object'
+                AND (SELECT count(*) FROM json_each(bm.value,'$.provenance'))=11
+                AND json_type(bm.value,'$.provenance.v') IS 'integer'
+                AND json_extract(bm.value,'$.provenance.v') IS 2
+                AND json_extract(bm.value,'$.provenance.parent_run_id') IS
+                    (SELECT run_id FROM parent_identity)
+                AND json_extract(bm.value,'$.provenance.parent_outbox_id') IS
+                    (SELECT outbox_id FROM parent)
+                AND json_extract(bm.value,'$.provenance.parent_source_sha256') IS
+                    (SELECT source_sha256 FROM parent)
+                AND json_extract(bm.value,'$.provenance.parent_schedule_sha256') IS
+                    (SELECT schedule_sha256 FROM parent)
+                AND json_extract(bm.value,'$.provenance.terminal_sha256') IS
+                    (SELECT terminal_sha256 FROM parent)
+                AND json_extract(bm.value,'$.provenance.status') IS
+                    (SELECT status FROM parent)
+                AND json_type(bm.value,'$.provenance.generated_index') IS 'integer'
+                AND json_extract(bm.value,'$.provenance.generated_index') IS m.generated_index
+                AND json_extract(bm.value,'$.provenance.event_rowid') IS g.rowid
+                AND json_extract(bm.value,'$.provenance.external_event_id') IS g.external_id
+                AND json_extract(bm.value,'$.provenance.internal_event_id') IS g.internal_id)))
  THEN RAISE(ABORT,'invalid compact terminal evidence decisions') END;
 END;

@@ -1520,6 +1520,14 @@ async fn assert_insert_seals_v32_evidence(
     terminal: &TerminalPayloadView,
     evidence: &CompactMatchEvidenceV2,
 ) {
+    let mut connection = pool.acquire().await.unwrap();
+    crate::compact_terminal_evidence::validate_v32_batch_receipts_before_seal_in(
+        &mut connection,
+        evidence,
+    )
+    .await
+    .expect("trusted writer validates exact batch queue, source, and run bindings before seal");
+    drop(connection);
     sqlx::query("INSERT INTO native_terminal_evidence_v2(run_id,evidence) VALUES(?,?)")
         .bind(terminal.source().run_id.as_slice())
         .bind(String::from_utf8(evidence.bounded_bytes().unwrap()).unwrap())
@@ -1541,6 +1549,38 @@ async fn assert_insert_seals_v32_evidence(
     .unwrap();
     assert_eq!(sealed, 1, "valid V32 batch evidence seals its anchor");
     assert_eq!(invalid_count, 0, "valid V32 batch evidence replays cleanly");
+}
+
+async fn assert_v32_preseal_rejects_and_stays_unsealed(
+    pool: &sqlx::SqlitePool,
+    terminal: &TerminalPayloadView,
+    evidence: &CompactMatchEvidenceV2,
+    message: &str,
+) {
+    let mut connection = pool.acquire().await.unwrap();
+    let rejected =
+        crate::compact_terminal_evidence::validate_v32_batch_receipts_before_seal_in(
+            &mut connection,
+            evidence,
+        )
+        .await;
+    assert!(rejected.is_err(), "{message}");
+    drop(connection);
+
+    let evidence_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM native_terminal_evidence_v2 WHERE run_id=?")
+            .bind(terminal.source().run_id.as_slice())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let sealed: i64 =
+        sqlx::query_scalar("SELECT sealed FROM native_terminal_anchors WHERE run_id=?")
+            .bind(terminal.source().run_id.as_slice())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(evidence_count, 0, "{message}: invalid evidence was not inserted");
+    assert_eq!(sealed, 0, "{message}: invalid evidence did not seal its anchor");
 }
 
 fn rebind_child_fixture(
@@ -2710,6 +2750,221 @@ async fn v32_batch_started_and_held_separates_old_scheduled_batch_from_new_membe
     );
 
     assert_insert_seals_v32_evidence(&pool, &terminal, &evidence).await;
+}
+
+#[tokio::test]
+async fn v32_batch_preseal_rejects_coordinated_queue_item_id_rewrite() {
+    let (pool, terminal, mut evidence, function_id) =
+        seed_v32_insertable_fixture_with_input_count(16).await;
+    let generated_index = 32;
+    attach_v4_batch_child(
+        &pool,
+        &terminal,
+        &mut evidence,
+        &function_id,
+        generated_index,
+        false,
+    )
+    .await;
+    let (outbox_id, batch_id) = evidence
+        .matches
+        .iter()
+        .find_map(|decision| match &decision.disposition {
+            CompactMatchDispositionV2::BatchScheduled { scheduled } => {
+                Some((scheduled.scheduled.outbox.id, scheduled.batch_id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the fixture contains one V4 batch schedule");
+    let mut connection = pool.acquire().await.unwrap();
+    crate::compact_terminal_evidence::validate_v32_batch_receipts_before_seal_in(
+        &mut connection,
+        &evidence,
+    )
+    .await
+    .expect("the matched source, witness, and child run pass before tampering");
+    drop(connection);
+
+    let prepared_payload: String = sqlx::query_scalar(
+        "SELECT prepared_payload FROM native_outbox WHERE id=?",
+    )
+    .bind(outbox_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut prepared: Value = serde_json::from_str(&prepared_payload).unwrap();
+    let wrong_item_id = native_step_state::queue_item::hash_id("coordinated-wrong-batch-item");
+    let logical_key = format!(
+        "{}-{}",
+        native_step_state::queue_item::hash_id(&function_id),
+        native_step_state::queue_item::hash_id(&batch_id),
+    );
+    let expected_item_id = native_step_state::queue_item::hash_id(&format!(
+        "{function_id}:{logical_key}"
+    ));
+    assert_ne!(wrong_item_id, expected_item_id);
+    prepared["item_id"] = json!(wrong_item_id);
+    let mut queue_item: Value =
+        serde_json::from_str(prepared["queue_args"][0].as_str().unwrap()).unwrap();
+    queue_item["id"] = json!(wrong_item_id);
+    prepared["queue_args"][0] = json!(serde_json::to_string(&queue_item).unwrap());
+    let prepared_payload = serde_json::to_string(&prepared).unwrap();
+    let prepared_sha256 = sha256(prepared_payload.as_bytes());
+
+    permit_outbox_source_tampering_for_test(&pool).await;
+    sqlx::query(
+        "UPDATE native_outbox SET prepared_payload=?,prepared_sha256=? WHERE id=?",
+    )
+    .bind(prepared_payload)
+    .bind(prepared_sha256)
+    .bind(outbox_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_v32_preseal_rejects_and_stays_unsealed(
+        &pool,
+        &terminal,
+        &evidence,
+        "coordinated item_id and queue_args retampering is rejected",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn v32_batch_preseal_binds_source_internal_event_to_child_run() {
+    let (pool, terminal, mut evidence, function_id) =
+        seed_v32_insertable_fixture_with_input_count(16).await;
+    let generated_index = 32;
+    attach_v4_batch_child(
+        &pool,
+        &terminal,
+        &mut evidence,
+        &function_id,
+        generated_index,
+        false,
+    )
+    .await;
+    let (outbox_id, batch_id) = evidence
+        .matches
+        .iter()
+        .find_map(|decision| match &decision.disposition {
+            CompactMatchDispositionV2::BatchScheduled { scheduled } => {
+                Some((scheduled.scheduled.outbox.id, scheduled.batch_id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the fixture contains one V4 batch schedule");
+
+    let source_payload: String = sqlx::query_scalar("SELECT payload FROM native_outbox WHERE id=?")
+        .bind(outbox_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut source_json: Value = serde_json::from_str(&source_payload).unwrap();
+    let original_primary_internal_id = source_json["schedule"]["internal_event_id"].clone();
+    let original_primary_event = source_json["schedule"]["event"].clone();
+    let first_batch_internal_id = source_json["schedule"]["batch"]["events"][0]
+        ["internal_event_id"]
+        .clone();
+    let first_batch_event = source_json["schedule"]["batch"]["events"][0]["event"].clone();
+    source_json["schedule"]["internal_event_id"] = first_batch_internal_id.clone();
+    source_json["schedule"]["event"] = first_batch_event;
+    source_json["schedule"]["batch"]["events"][0]["internal_event_id"] =
+        original_primary_internal_id.clone();
+    source_json["schedule"]["batch"]["events"][0]["event"] = original_primary_event;
+    source_json["members"].as_array_mut().unwrap().swap(0, 1);
+    let source: InternalScheduleBatchVersionedV4 =
+        serde_json::from_value(source_json).unwrap();
+    let source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+    let source_sha256 = sha256(source_payload.as_bytes());
+    let source_for_witness = native_step_state::schedule::VersionedScheduleSource::from_bytes(
+        &source.to_bytes().unwrap(),
+    )
+    .unwrap();
+    let prepared = native_step_state::schedule::prepare_source_versioned(
+        &source_for_witness,
+        source.schedule.received_at_ms,
+    )
+    .unwrap();
+    let prepared_payload = String::from_utf8(prepared.as_bytes().to_vec()).unwrap();
+    let prepared_sha256 = prepared.digest().to_owned();
+
+    permit_outbox_source_tampering_for_test(&pool).await;
+    sqlx::query(
+        "UPDATE native_outbox SET payload=?,prepared_payload=?,prepared_sha256=? WHERE id=?",
+    )
+    .bind(source_payload)
+    .bind(prepared_payload)
+    .bind(prepared_sha256)
+    .bind(outbox_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let scheduled = evidence
+        .matches
+        .iter_mut()
+        .find_map(|decision| match &mut decision.disposition {
+            CompactMatchDispositionV2::BatchScheduled { scheduled } => Some(scheduled),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(scheduled.batch_id, batch_id);
+    scheduled.scheduled.source_sha256 = source_sha256.clone();
+    scheduled.scheduled.outbox.payload_sha256 = source_sha256;
+
+    assert_v32_preseal_rejects_and_stays_unsealed(
+        &pool,
+        &terminal,
+        &evidence,
+        "source.internal_event_id must match the compact receipt and function_runs.event_id",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn v32_batch_preseal_requires_function_run_batch_id_to_match_source() {
+    let (pool, terminal, mut evidence, function_id) =
+        seed_v32_insertable_fixture_with_input_count(16).await;
+    let generated_index = 32;
+    attach_v4_batch_child(
+        &pool,
+        &terminal,
+        &mut evidence,
+        &function_id,
+        generated_index,
+        false,
+    )
+    .await;
+    let (run_rowid, batch_id) = evidence
+        .matches
+        .iter()
+        .find_map(|decision| match &decision.disposition {
+            CompactMatchDispositionV2::BatchScheduled { scheduled } => {
+                Some((scheduled.scheduled.run.rowid, scheduled.batch_id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the fixture contains one V4 batch schedule");
+    let wrong_batch_id = Ulid::from_parts(1_700_000_004_000, 99_031).to_string();
+    assert_ne!(batch_id, wrong_batch_id);
+    sqlx::query("DROP TRIGGER native_terminal_run_update")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE function_runs SET batch_id=? WHERE rowid=?")
+        .bind(crate::run_status::ulid_bytes(&wrong_batch_id).unwrap().as_slice())
+        .bind(run_rowid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_v32_preseal_rejects_and_stays_unsealed(
+        &pool,
+        &terminal,
+        &evidence,
+        "function_runs.batch_id must equal the scheduled source batch ID",
+    )
+    .await;
 }
 
 #[tokio::test]

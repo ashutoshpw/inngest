@@ -1544,3 +1544,14 @@ with focused coverage for direct terminal, direct worker restart, terminal
 match replay, and server routing. The journal and direct V2 implementation
 remain inactive; V1 routing and behavior are unchanged. No production V2
 activation or V32 migration registration is enabled.
+
+## 2026-12-30: inactive V32 batch dispositions and rollback/replay
+
+The batch-only candidate seals all six compact matcher dispositions: skipped,
+deduplicated, scheduled, batch-held, batch-scheduled, and started-and-held.
+Regression coverage checks rollback of the original batch byte count and item
+rows after a rejected overflow append, and replay after a batch is taken and
+registrations are removed. Rust validates canonical source, event, and batch
+ULIDs and the Go-compatible xxhash/base36 queue ID before sealing. Versioned
+append and due-fire helpers remain test-only, production dispatch stays on the
+legacy path, and V32 remains unregistered; no production activation is enabled.

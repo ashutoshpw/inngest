@@ -532,15 +532,25 @@ async fn fire_one_versioned(db: &SqlitePool, batch_id: &str, now_ms: i64) -> Res
     )
     .await
     .map_err(sql)?;
-    let fired = crate::intake::schedule_started_batch_with_receipt_versioned(
+    let scheduled = crate::intake::schedule_started_batch_with_receipt_versioned(
         &mut transaction,
         &function_id,
         started,
         now_ms,
     )
     .await
-    .map_err(|error| format!("batch {batch_id}: {error}"))?
-    .is_some();
+    .map_err(|error| format!("batch {batch_id}: {error}"))?;
+    #[cfg(test)]
+    if let Some(scheduled) = &scheduled {
+        crate::operation_store::terminal_store::matcher::batch_v2::link_deferred_spans_after_take(
+            &mut transaction,
+            &scheduled.source_payload,
+            &scheduled.run_id,
+        )
+        .await
+        .map_err(|error| format!("batch {batch_id}: {error}"))?;
+    }
+    let fired = scheduled.is_some();
     transaction.commit().await.map_err(sql)?;
     Ok(fired)
 }

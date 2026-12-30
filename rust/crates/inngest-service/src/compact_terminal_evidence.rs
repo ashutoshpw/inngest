@@ -817,6 +817,84 @@ pub(crate) async fn validate_v32_compact_receipt_in(
     verify_compact_receipt_in(connection, terminal, true).await
 }
 
+/// Check the batch schedule bindings SQLite cannot derive before the V32
+/// insert trigger seals the sidecar. The queue item ID uses Go-compatible
+/// xxhash/base36 and source IDs need canonical ULID parsing, so only this
+/// trusted Rust write path can prove those relationships at seal time.
+pub(crate) async fn validate_v32_batch_receipts_before_seal_in(
+    connection: &mut SqliteConnection,
+    evidence: &CompactMatchEvidenceV2,
+) -> Result<(), crate::operation_store::StoreError> {
+    use crate::operation_store::StoreError;
+
+    let invalid = || StoreError::InvalidSnapshot;
+    for decision in &evidence.matches {
+        let batch_receipt = match &decision.disposition {
+            CompactMatchDispositionV2::BatchScheduled { scheduled } => {
+                Some((scheduled.batch_id.as_str(), &scheduled.scheduled, true))
+            }
+            CompactMatchDispositionV2::BatchStartedAndHeld {
+                scheduled: Some(scheduled),
+                ..
+            } => Some((scheduled.batch_id.as_str(), &scheduled.scheduled, false)),
+            _ => None,
+        };
+        let Some((batch_id, scheduled, require_generated_member)) = batch_receipt else {
+            continue;
+        };
+        let durable_outbox = read_outbox(connection, scheduled.outbox.id).await?;
+        scheduled
+            .verify_outbox(&durable_outbox.outbox)
+            .map_err(|_| invalid())?;
+        scheduled
+            .verify_source_payload(&durable_outbox.outbox.payload)
+            .map_err(|_| invalid())?;
+        let source = VerifiedScheduledSource::from_bytes(durable_outbox.outbox.payload.as_bytes())?;
+        verify_scheduled_batch_source_kind(&source, decision, batch_id, require_generated_member)?;
+
+        let source_batch_id = source.batch_id().ok_or_else(invalid)?;
+        let source_batch_bytes =
+            crate::run_status::ulid_bytes(source_batch_id).ok_or_else(invalid)?;
+        let source_event_bytes =
+            crate::run_status::ulid_bytes(source.internal_event_id()).ok_or_else(invalid)?;
+        if source_batch_id != batch_id
+            || scheduled.internal_event_id != source_event_bytes
+            || scheduled.run.event_id != source_event_bytes
+        {
+            return Err(invalid());
+        }
+
+        let child_run = read_run_snapshot(connection, &scheduled.run.run_id).await?;
+        if child_run.batch_id != Some(source_batch_bytes)
+            || child_run.event_id != source_event_bytes
+        {
+            return Err(invalid());
+        }
+        scheduled
+            .run
+            .verify_snapshot(&child_run)
+            .map_err(|_| invalid())?;
+
+        let witness = PreparedScheduleV1::from_bytes_versioned(
+            durable_outbox.prepared_payload.as_bytes(),
+            &durable_outbox.prepared_sha256,
+        )
+        .map_err(|_| invalid())?;
+        let queue_item: native_step_state::queue_item::QueueItem =
+            serde_json::from_str(witness.queue_item()).map_err(|_| invalid())?;
+        let expected_item_id = batch_schedule_item_id(&decision.function_id, batch_id);
+        if witness.source_digest() != sha256(durable_outbox.outbox.payload.as_bytes())
+            || witness.run_id() != source.identity().run_id
+            || witness.item_id() != expected_item_id
+            || queue_item.data.identifier.event_ids
+                != source_internal_event_ids(&source).ok_or_else(invalid)?
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct ValidatedCompactReceipt {
     evidence: CompactMatchEvidenceV2,
     retained: crate::operation_store::RetainedSource,
@@ -1402,12 +1480,21 @@ async fn verify_scheduled_reference_in(
         &durable_outbox.prepared_sha256,
     )
     .map_err(|_| invalid())?;
+    let queue_item: native_step_state::queue_item::QueueItem =
+        serde_json::from_str(witness.queue_item()).map_err(|_| invalid())?;
+    let expected_event_ids = source_internal_event_ids(&source).ok_or_else(invalid)?;
     if witness.source_digest() != sha256(outbox.payload.as_bytes())
         || witness.run_id() != source.identity().run_id
+        || queue_item.data.identifier.event_ids != expected_event_ids
     {
         return Err(invalid());
     }
     if source.batch_id() != expected_batch_id {
+        return Err(invalid());
+    }
+    if let Some(batch_id) = expected_batch_id
+        && witness.item_id() != batch_schedule_item_id(&decision.function_id, batch_id)
+    {
         return Err(invalid());
     }
     match (expected_batch_id, scheduled.reservation.as_ref()) {
@@ -1428,20 +1515,18 @@ async fn verify_scheduled_reference_in(
         (Some(_), None) => {}
         _ => return Err(invalid()),
     }
+    if let Some(batch_id) = expected_batch_id {
+        verify_scheduled_batch_source_kind(&source, decision, batch_id, require_generated_member)?;
+    }
     match (&source, expected_batch_id, require_generated_member) {
         (VerifiedScheduledSource::Internal(source), None, true) => {
             verify_single_internal_child(terminal, receipt, decision, generated, source)?;
         }
-        (VerifiedScheduledSource::Public(source), Some(_), true) => {
-            if !public_batch_contains_generated(source, generated)? {
-                return Err(invalid());
-            }
-        }
         (VerifiedScheduledSource::InternalBatch(source), Some(batch_id), true) => {
             verify_internal_batch_member(terminal, receipt, decision, generated, source, batch_id)?;
         }
-        (VerifiedScheduledSource::Public(_), Some(_), false)
-        | (VerifiedScheduledSource::InternalBatch(_), Some(_), false) => {}
+        (VerifiedScheduledSource::Public(_), Some(_), false) => {}
+        (VerifiedScheduledSource::InternalBatch(_), Some(_), false) => {}
         _ => return Err(invalid()),
     }
 
@@ -1451,6 +1536,17 @@ async fn verify_scheduled_reference_in(
         .verify_snapshot(&child_run)
         .map_err(|_| invalid())?;
     verify_child_run_source(&source, &child_run, scheduled)?;
+    if let Some(batch_id) = expected_batch_id {
+        let expected_batch_id = crate::run_status::ulid_bytes(batch_id).ok_or_else(invalid)?;
+        let source_event_id =
+            crate::run_status::ulid_bytes(source.internal_event_id()).ok_or_else(invalid)?;
+        if child_run.batch_id != Some(expected_batch_id)
+            || source_event_id != scheduled.internal_event_id
+            || child_run.event_id != source_event_id
+        {
+            return Err(invalid());
+        }
+    }
     verify_child_status_in(
         connection,
         &child_run.run_id,
@@ -1497,6 +1593,111 @@ async fn verify_scheduled_reference_in(
 struct ScheduledReferenceExpectation<'a> {
     expected_batch_id: Option<&'a str>,
     require_generated_member: bool,
+}
+
+fn source_internal_event_ids(source: &VerifiedScheduledSource) -> Option<Vec<String>> {
+    let (internal_event_id, batch_events) = match source {
+        VerifiedScheduledSource::Public(source) => (
+            source.internal_event_id.as_str(),
+            source
+                .batch
+                .as_ref()
+                .map_or(&[][..], |batch| batch.events.as_slice()),
+        ),
+        VerifiedScheduledSource::Internal(source) => (source.internal_event_id.as_str(), &[][..]),
+        VerifiedScheduledSource::Rerun(source) => {
+            (source.schedule.internal_event_id.as_str(), &[][..])
+        }
+        VerifiedScheduledSource::InternalBatch(source) => (
+            source.schedule.internal_event_id.as_str(),
+            source.schedule.batch.as_ref()?.events.as_slice(),
+        ),
+    };
+    Some(
+        std::iter::once(internal_event_id.to_owned())
+            .chain(
+                batch_events
+                    .iter()
+                    .map(|event| event.internal_event_id.clone()),
+            )
+            .collect(),
+    )
+}
+
+fn batch_schedule_item_id(function_id: &str, batch_id: &str) -> String {
+    let logical_key = format!(
+        "{}-{}",
+        native_step_state::queue_item::hash_id(function_id),
+        native_step_state::queue_item::hash_id(batch_id),
+    );
+    native_step_state::queue_item::hash_id(&format!("{function_id}:{logical_key}"))
+}
+
+fn verify_scheduled_batch_source_kind(
+    source: &VerifiedScheduledSource,
+    decision: &CompactMatchDecisionV2,
+    batch_id: &str,
+    require_generated_member: bool,
+) -> Result<(), crate::operation_store::StoreError> {
+    use crate::operation_store::StoreError;
+
+    let invalid = || StoreError::InvalidSnapshot;
+    match (source, require_generated_member) {
+        // A public V1 batch can only be the earlier scheduled batch carried by
+        // a byte-overflow disposition. It cannot certify the current generated
+        // member as a V1 BatchScheduled receipt.
+        (VerifiedScheduledSource::Public(_), true) => Err(invalid()),
+        (VerifiedScheduledSource::Public(public), false)
+            if is_prior_public_overflow_receipt(decision, batch_id)
+                && public.batch.as_ref().is_some_and(|batch| {
+                    batch.id == batch_id && public_batch_has_unique_ids(public)
+                }) =>
+        {
+            Ok(())
+        }
+        (VerifiedScheduledSource::InternalBatch(_), _) => Ok(()),
+        _ => Err(invalid()),
+    }
+}
+
+fn is_prior_public_overflow_receipt(
+    decision: &CompactMatchDecisionV2,
+    scheduled_batch_id: &str,
+) -> bool {
+    matches!(
+        &decision.disposition,
+        CompactMatchDispositionV2::BatchStartedAndHeld {
+            held_batch_id,
+            scheduled: Some(scheduled),
+        } if scheduled.batch_id == scheduled_batch_id && held_batch_id != scheduled_batch_id
+    )
+}
+
+fn public_batch_has_unique_ids(source: &ScheduleSourceV1) -> bool {
+    let Some(batch) = source.batch.as_ref() else {
+        return false;
+    };
+    let internal_ids = std::iter::once(source.internal_event_id.as_str())
+        .chain(
+            batch
+                .events
+                .iter()
+                .map(|event| event.internal_event_id.as_str()),
+        )
+        .collect::<Vec<_>>();
+    let external_ids = std::iter::once(source.event.id.as_str())
+        .chain(batch.events.iter().map(|event| event.event.id.as_str()))
+        .collect::<Vec<_>>();
+    internal_ids
+        .iter()
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        == internal_ids.len()
+        && external_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == external_ids.len()
 }
 
 /// A bounded, canonical view of a scheduled source. The generic native
@@ -1573,15 +1774,6 @@ impl VerifiedScheduledSource {
                 .batch
                 .as_ref()
                 .map(|batch| batch.id.as_str()),
-        }
-    }
-
-    fn received_at_ms(&self) -> i64 {
-        match self {
-            Self::Public(source) => source.received_at_ms,
-            Self::Internal(source) => source.received_at_ms,
-            Self::Rerun(source) => source.schedule.received_at_ms,
-            Self::InternalBatch(source) => source.schedule.received_at_ms,
         }
     }
 }
@@ -1995,6 +2187,9 @@ fn verify_child_run_source(
         Some(batch_id) => Some(canonical_ulid(batch_id).ok_or_else(invalid)?),
         None => None,
     };
+    // SQLite records run_started_at from its clock at insert time. The
+    // schedule source's received_at_ms is a separate scheduler timestamp;
+    // CompactRunRefV2 binds the exact persisted run row, including its time.
     if run.run_id != run_id
         || run.event_id != event_id
         || run.batch_id != batch_id
@@ -2005,7 +2200,6 @@ fn verify_child_run_source(
         || run.cron.is_some()
         || run.workspace_id != identity.env_id
         || scheduled.internal_event_id != event_id
-        || !timestamp_matches(&run.run_started_at, source.received_at_ms())
     {
         return Err(invalid());
     }
@@ -8150,6 +8344,67 @@ mod tests {
             }],
         });
         assert!(public_batch_contains_generated(&source, &generated).unwrap());
+
+        let batch_id = source.batch.as_ref().unwrap().id.clone();
+        let scheduled = CompactBatchScheduleV2 {
+            batch_id: batch_id.clone(),
+            scheduled: CompactScheduledRunV2 {
+                reservation: None,
+                run: CompactRunRefV2 {
+                    rowid: 5,
+                    run_id: [5; 16],
+                    event_id: [6; 16],
+                    function_id: "function".into(),
+                    function_version: 1,
+                    workspace_id: "workspace".into(),
+                    row_sha256: "a".repeat(64),
+                },
+                internal_event_id: [6; 16],
+                outbox: CompactOutboxRefV2 {
+                    id: 8,
+                    account_id: "account".into(),
+                    workspace_id: "workspace".into(),
+                    dedupe_key: "schedule:child".into(),
+                    kind: "schedule_run".into(),
+                    payload_sha256: "b".repeat(64),
+                },
+                source_sha256: "b".repeat(64),
+            },
+        };
+        let decision = |disposition| CompactMatchDecisionV2 {
+            generated_index: 0,
+            function_id: "function".into(),
+            app_id: Some("app".into()),
+            function_version: Some(1),
+            configuration_sha256: "c".repeat(64),
+            matching_trigger_indices: vec![0],
+            disposition,
+        };
+        assert!(
+            verify_scheduled_batch_source_kind(
+                &VerifiedScheduledSource::Public(source.clone()),
+                &decision(CompactMatchDispositionV2::BatchScheduled {
+                    scheduled: Box::new(scheduled.clone()),
+                }),
+                &batch_id,
+                true,
+            )
+            .is_err(),
+            "a generated member does not make a public V1 BatchScheduled receipt valid"
+        );
+        let overflow_decision = decision(CompactMatchDispositionV2::BatchStartedAndHeld {
+            held_batch_id: Ulid::from_parts(1_700_000_001_000, 88_003).to_string(),
+            scheduled: Some(Box::new(scheduled)),
+        });
+        assert!(
+            verify_scheduled_batch_source_kind(
+                &VerifiedScheduledSource::Public(source.clone()),
+                &overflow_decision,
+                &batch_id,
+                false,
+            )
+            .is_ok()
+        );
 
         source.batch.as_mut().unwrap().events[0].event.data = json!({"order_id":"wrong"});
         assert!(!public_batch_contains_generated(&source, &generated).unwrap());

@@ -29,6 +29,10 @@ struct Registration {
 const MAX_TERMINAL_MATCH_PAIRS_V2: usize = 32_768;
 
 #[cfg(test)]
+#[path = "terminal_match/batch_v2.rs"]
+pub(crate) mod batch_v2;
+
+#[cfg(test)]
 async fn load_registration_inventory(
     c: &mut SqliteConnection,
 ) -> Result<Vec<Registration>, StoreError> {
@@ -309,24 +313,39 @@ async fn match_terminal_v2_in_savepoint(
                     reason: reason.to_owned(),
                 },
                 Ok(schedule) => {
-                    if schedule.batch.is_some() {
-                        return Err(StoreError::UnsupportedSource);
-                    }
-                    schedule_internal_child_v2(
+                    match batch_v2::append_and_schedule(
                         c,
                         terminal,
                         &handoff.parent,
                         handoff.parent_outbox_id,
-                        deferred_parent.as_ref(),
-                        generated,
-                        &event,
+                        &generated,
                         &event_value,
                         snapshot.rowid,
-                        registration,
-                        schedule,
+                        &registration.id,
+                        &schedule,
                         now,
                     )
                     .await?
+                    {
+                        batch_v2::BatchDecision::Disposition(disposition) => disposition,
+                        batch_v2::BatchDecision::Unbatched => {
+                            schedule_internal_child_v2(
+                                c,
+                                terminal,
+                                &handoff.parent,
+                                handoff.parent_outbox_id,
+                                deferred_parent.as_ref(),
+                                &generated,
+                                &event,
+                                &event_value,
+                                snapshot.rowid,
+                                registration,
+                                schedule,
+                                now,
+                            )
+                            .await?
+                        }
+                    }
                 }
             };
             decisions.push(
@@ -348,6 +367,14 @@ async fn match_terminal_v2_in_savepoint(
             .map_err(compact_store_error)?;
     }
     let evidence = builder.finish_bounded().map_err(compact_store_error)?;
+    let compact_evidence =
+        crate::compact_terminal_evidence::CompactMatchEvidenceV2::from_bounded_bytes(&evidence)
+            .map_err(compact_store_error)?;
+    crate::compact_terminal_evidence::validate_v32_batch_receipts_before_seal_in(
+        c,
+        &compact_evidence,
+    )
+    .await?;
     let evidence_text = std::str::from_utf8(&evidence).map_err(|_| StoreError::InvalidSource)?;
     // V32 validates the links and seals the anchor here; leave no later writes.
     one(
@@ -1499,6 +1526,10 @@ pub(super) async fn match_generated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[path = "../tests/terminal_match_batch_v2.rs"]
+    mod batch_v2_tests;
+
     use crate::compact_terminal_evidence::{CompactMatchDispositionV2, CompactMatchEvidenceV2};
     use native_step_state::{
         operation::{SourceAuthority, SourceFacts},
@@ -3379,6 +3410,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_pass_terminal_match_mixes_child_and_batch_without_rematching() {
+        let (_dir, pool) = super::super::super::tests::database().await;
+        let now = 1_800_000_000_000;
+        let (terminal, terminal_view, generated_ids) =
+            terminal_v2_test_input(&pool, now, &["mixed-child-batch"]).await;
+        let run_id = terminal.payload().source.run_id;
+        crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        let child_function = "11111111-1111-4111-a111-111111111111";
+        let batch_function = "33333333-3333-4333-a333-333333333333";
+        insert_v2_test_function(
+            &pool,
+            "00000000-0000-4000-c000-000000000011",
+            child_function,
+            "serve",
+            "inngest/deferred.schedule",
+            "mixed-single-child",
+            None,
+        )
+        .await;
+        insert_v2_test_function(
+            &pool,
+            "00000000-0000-4000-c000-000000000021",
+            batch_function,
+            "serve",
+            "inngest/deferred.schedule",
+            "mixed-versioned-batch",
+            Some(json!({"maxSize": 1, "timeout": "10s"})),
+        )
+        .await;
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
+            &mut transaction,
+            &terminal_view,
+            now,
+            false,
+        )
+        .await
+        .unwrap();
+        let evidence_bytes: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        let evidence =
+            CompactMatchEvidenceV2::from_bounded_bytes(evidence_bytes.as_bytes()).unwrap();
+        assert_eq!(evidence.generated_events.len(), 3);
+        assert_eq!(evidence.matches.len(), 6);
+        for (position, decision) in evidence.matches.iter().enumerate() {
+            assert_eq!(decision.generated_index, (position / 2) as u16);
+        }
+        for decision in &evidence.matches[..4] {
+            assert!(matches!(
+                &decision.disposition,
+                CompactMatchDispositionV2::Skipped { reason } if reason == "no_matching_trigger"
+            ));
+        }
+        let child_decision = &evidence.matches[4];
+        assert_eq!(child_decision.function_id, child_function);
+        assert_eq!(child_decision.matching_trigger_indices, [0]);
+        let CompactMatchDispositionV2::Scheduled { scheduled } = &child_decision.disposition else {
+            panic!("the single-child registration keeps its selected schedule disposition")
+        };
+        let batch_decision = &evidence.matches[5];
+        assert_eq!(batch_decision.function_id, batch_function);
+        assert_eq!(batch_decision.matching_trigger_indices, [0]);
+        let CompactMatchDispositionV2::BatchScheduled { scheduled: batch } =
+            &batch_decision.disposition
+        else {
+            panic!("the batch registration keeps its versioned schedule disposition")
+        };
+        assert_ne!(scheduled.run.run_id, batch.scheduled.run.run_id);
+        crate::compact_terminal_evidence::verify_v32_receipt_in(&mut transaction, &terminal_view)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        let children_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE function_id IN (?,?)")
+                .bind(child_function)
+                .bind(batch_function)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let outboxes_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let generated_rows_before =
+            generated_event_row_count(&mut *connection, &generated_ids).await;
+        sqlx::query("DELETE FROM functions WHERE id IN (?,?)")
+            .bind(child_function)
+            .bind(batch_function)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM native_function_event_dedupe WHERE function_id=?")
+            .bind(child_function)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        crate::compact_terminal_evidence::verify_v32_receipt_in(&mut *connection, &terminal_view)
+            .await
+            .expect("replay validates retained mixed decisions without registry matching");
+        let children_after: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE function_id IN (?,?)")
+                .bind(child_function)
+                .bind(batch_function)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let outboxes_after: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let generated_rows_after =
+            generated_event_row_count(&mut *connection, &generated_ids).await;
+        assert_eq!(children_after, children_before);
+        assert_eq!(outboxes_after, outboxes_before);
+        assert_eq!(generated_rows_after, generated_rows_before);
+    }
+
+    #[tokio::test]
     async fn inactive_v2_terminal_journal_commits_atomic_t1_t2_and_replays_skip_dedup() {
         use native_step_state::operation_inspect::{OperationInspection, OperationInspector};
         use native_step_state::{
@@ -4145,23 +4303,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_pass_terminal_match_rolls_back_unsupported_batch_outcome() {
+    async fn single_pass_terminal_match_rolls_back_batch_on_injected_seal_failure() {
         let (_dir, pool) = super::super::super::tests::database().await;
         let now = 1_800_000_000_000;
         let (terminal, terminal_view, generated_ids) =
-            terminal_v2_test_input(&pool, now, &["rollback-batch"]).await;
+            terminal_v2_test_input(&pool, now, &["batch-seal-failure"]).await;
         let run_id = terminal.payload().source.run_id;
         crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        let function_id = "33333333-3333-4333-a333-333333333333";
         insert_v2_test_function(
             &pool,
             "00000000-0000-4000-c000-000000000021",
-            "33333333-3333-4333-a333-333333333333",
+            function_id,
             "serve",
             "inngest/deferred.schedule",
             "needs-batch",
             Some(json!({"maxSize": 5, "timeout": "10s"})),
         )
         .await;
+        sqlx::query(
+            "CREATE TRIGGER reject_batch_terminal_v2_test
+             BEFORE INSERT ON native_terminal_evidence_v2
+             BEGIN SELECT RAISE(ABORT,'injected batch V32 seal rejection'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let mut connection = pool.acquire().await.unwrap();
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
@@ -4178,7 +4345,7 @@ mod tests {
                 false,
             )
             .await,
-            Err(StoreError::UnsupportedSource)
+            Err(StoreError::Sqlite(_))
         ));
         assert_eq!(generated_event_row_count(&mut *tx, &generated_ids).await, 0);
         let generated_links: i64 = sqlx::query_scalar(
@@ -4200,12 +4367,34 @@ mod tests {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
-        assert_eq!(generated_links, 0);
+        let batch_items: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_batch_items WHERE event_id IN (?,?,?)")
+                .bind(&generated_ids[0])
+                .bind(&generated_ids[1])
+                .bind(&generated_ids[2])
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let sidecars: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
         assert_eq!(
             outbox_after, outbox_before,
-            "the V2 slice writes no child outbox"
+            "late seal rejection rolls back batch scheduling outbox rows"
         );
-        assert_eq!(sealed, 0, "unsupported batch leaves the anchor unsealed");
+        assert_eq!(
+            generated_links, 0,
+            "batch failure rolls generated links back"
+        );
+        assert_eq!(batch_items, 0, "batch failure rolls held members back");
+        assert_eq!(sidecars, 0, "a rejected batch seal writes no sidecar");
+        assert_eq!(
+            sealed, 0,
+            "a rejected batch seal leaves the anchor unsealed"
+        );
         tx.rollback().await.unwrap();
         assert_no_v2_terminal_projection(&pool, &run_id, &generated_ids).await;
     }
