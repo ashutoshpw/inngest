@@ -7,6 +7,8 @@
 
 ## Notes
 
+- **Profiler and UI router parity, 2026-12-30.** The dev and cloud routers now match Go's profiler-root redirects and UI fallback behavior, including the root redirect query-string cases and reserved diagnostic paths. Valid `/debug/pprof/*` and `/debug/vars` (expvar) handlers remain unsupported, as does sandbox-enabled routing.
+
 - **PostgreSQL store lint cleanup, 2026-12-30.** Applied lint fixes in the PostgreSQL event-run, pause, schedule and terminal store modules, with the history call sites updated.
 
 - **Service core lint cleanup, 2026-12-30.** Applied 11 targeted lint fixes across the CLI, gateway, executor, GraphQL, intake/rerun, lifecycle, startup, and Redis URI code. The remaining resolver lint is still open.

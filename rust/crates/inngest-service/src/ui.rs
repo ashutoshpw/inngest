@@ -12,20 +12,27 @@ use axum::body::to_bytes;
 include!(concat!(env!("OUT_DIR"), "/ui_assets.rs"));
 
 pub(crate) async fn fallback(request: Request) -> Response {
-    if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-
     let uri = request.uri();
     let Some(path) = decoded_path(uri) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return crate::server::not_found_response();
     };
     if path.is_empty() {
         return serve_shell(request.method());
     }
 
+    let registered_static_path = is_registered_static_path(&path);
+    if registered_static_path && request.method() != Method::GET {
+        return method_not_allowed();
+    }
+    if UI_ASSETS.is_empty() {
+        return crate::server::not_found_response();
+    }
+
     if let Some((_, bytes)) = UI_ASSETS.iter().find(|(asset, _)| *asset == path) {
         return serve_asset(&path, bytes, request.method(), false);
+    }
+    if registered_static_path {
+        return crate::server::not_found_response();
     }
 
     if uri.path().ends_with('/') && uri.path() != "/" {
@@ -42,11 +49,29 @@ pub(crate) async fn fallback(request: Request) -> Response {
         return Redirect::to(&location).into_response();
     }
 
-    let basename = path.rsplit('/').next().unwrap_or(&path);
-    if basename.contains('.') {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     serve_shell(request.method())
+}
+
+fn is_registered_static_path(path: &str) -> bool {
+    if path.starts_with("images/") || path.starts_with("assets/") {
+        return true;
+    }
+    if path.contains('/') {
+        return false;
+    }
+
+    [".txt", ".svg", ".jpg", ".png"].iter().any(|extension| {
+        path.strip_suffix(extension)
+            .is_some_and(|filename| !filename.is_empty())
+    })
+}
+
+fn method_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
 }
 
 fn decoded_path(uri: &Uri) -> Option<String> {
@@ -66,7 +91,7 @@ fn decoded_path(uri: &Uri) -> Option<String> {
 
 fn serve_shell(method: &Method) -> Response {
     let Some((_, shell)) = UI_ASSETS.iter().find(|(asset, _)| *asset == "_shell.html") else {
-        return StatusCode::NOT_FOUND.into_response();
+        return crate::server::not_found_response();
     };
     serve_asset("_shell.html", shell, method, true)
 }
@@ -132,6 +157,68 @@ use axum::http::HeaderValue;
 mod tests {
     use super::*;
 
+    #[test]
+    fn registered_static_paths_match_go_patterns_and_prefix_boundaries() {
+        for path in [
+            "assets/missing.js",
+            "assets/missing",
+            "images/missing.png",
+            "images/missing",
+            "missing.txt",
+            "missing.svg",
+            "missing.jpg",
+            "missing.png",
+        ] {
+            assert!(is_registered_static_path(path), "{path}");
+        }
+        for path in [
+            "assetsx/missing.js",
+            "imagesx/missing.png",
+            "asset/missing.js",
+            "nested/missing.svg",
+            "missing.js",
+            "missing.svg/nested",
+        ] {
+            assert!(!is_registered_static_path(path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_static_paths_are_get_only_and_missing_assets_stay_404() {
+        for path in [
+            "/assets/__missing_static_route__",
+            "/images/__missing_static_route__",
+            "/__missing_static_route__.txt",
+            "/__missing_static_route__.svg",
+            "/__missing_static_route__.jpg",
+            "/__missing_static_route__.png",
+        ] {
+            for method in [Method::HEAD, Method::POST] {
+                let response = fallback(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{method} {path}"
+                );
+                assert_eq!(
+                    response.headers().get(header::ALLOW).unwrap(),
+                    "GET",
+                    "{method} {path}"
+                );
+            }
+            let response =
+                fallback(Request::builder().uri(path).body(Body::empty()).unwrap()).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "GET {path}");
+        }
+    }
+
     #[tokio::test]
     async fn built_ui_serves_assets_shell_and_safe_missing_paths() {
         if UI_ASSETS.is_empty() {
@@ -183,11 +270,8 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(head.status(), StatusCode::OK);
-        assert_eq!(
-            head.headers().get(header::CONTENT_LENGTH).unwrap(),
-            asset_bytes.len().to_string().as_str()
-        );
+        assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(head.headers().get(header::ALLOW).unwrap(), "GET");
         assert!(
             to_bytes(head.into_body(), usize::MAX)
                 .await
@@ -203,6 +287,23 @@ mod tests {
         )
         .await;
         assert_eq!(spa.status(), StatusCode::OK);
+
+        let post_fallback = fallback(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/fn/no-such")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(post_fallback.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(post_fallback.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            shell_body.as_ref()
+        );
 
         let missing_asset = fallback(
             Request::builder()

@@ -43,6 +43,15 @@ struct Server {
 
 impl Server {
     async fn start(server_kind: ServerKind, signing_key: &str, event_keys: &[&str]) -> Self {
+        Self::start_with_ui(server_kind, signing_key, event_keys, true).await
+    }
+
+    async fn start_with_ui(
+        server_kind: ServerKind,
+        signing_key: &str,
+        event_keys: &[&str],
+        ui_enabled: bool,
+    ) -> Self {
         let valkey = TestValkey::start().await;
         let directory = TempDir::new().unwrap();
         let state = AppState::open(&Config {
@@ -54,7 +63,8 @@ impl Server {
             valkey: valkey.config(VALKEY_PASSWORD),
         })
         .await
-        .unwrap();
+        .unwrap()
+        .with_ui_enabled(ui_enabled);
         Self {
             state,
             _valkey: valkey,
@@ -124,6 +134,24 @@ async fn no_ui_disables_playground_graphql_and_static_routes_without_disabling_s
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
     }
 
+    let unknown = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/unknown/page")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, body) = unknown.into_parts();
+    assert_eq!(parts.status, StatusCode::NOT_FOUND);
+    assert_eq!(parts.headers["x-inngest-server-kind"], "dev");
+    assert_eq!(
+        to_bytes(body, 1 << 20).await.unwrap().as_ref(),
+        b"404 page not found\n"
+    );
+
     let health = router
         .clone()
         .oneshot(
@@ -147,6 +175,136 @@ async fn no_ui_disables_playground_graphql_and_static_routes_without_disabling_s
         .await
         .unwrap();
     assert_eq!(signed.status(), StatusCode::UNAUTHORIZED);
+    server.state.close().await;
+}
+
+#[tokio::test]
+async fn profiler_root_matches_go_redirects_and_reserves_its_mount_for_dev_and_cloud() {
+    for kind in [ServerKind::Dev, ServerKind::Cloud] {
+        let server = Server::start(kind, SIGNING_KEY, &[]).await;
+        for (uri, location, body) in [
+            (
+                "/debug",
+                "/debug/pprof/",
+                "<a href=\"/debug/pprof/\">Moved Permanently</a>.\n\n",
+            ),
+            (
+                "/debug?x=1",
+                "/debug?x=1/pprof/",
+                "<a href=\"/debug?x=1/pprof/\">Moved Permanently</a>.\n\n",
+            ),
+            (
+                "/debug/",
+                "/debug/pprof/",
+                "<a href=\"/debug/pprof/\">Moved Permanently</a>.\n\n",
+            ),
+            (
+                "/debug/?x=1",
+                "/debug/?x=1/pprof/",
+                "<a href=\"/debug/?x=1/pprof/\">Moved Permanently</a>.\n\n",
+            ),
+        ] {
+            let (status, headers, response_body) = server.call(Method::GET, uri, &[], "").await;
+            assert_eq!(status, StatusCode::MOVED_PERMANENTLY, "{kind:?} {uri}");
+            assert_eq!(headers[header::LOCATION], location, "{kind:?} {uri}");
+            assert_eq!(headers["x-inngest-server-kind"], kind.as_str(), "{uri}");
+            assert_eq!(
+                headers[header::CONTENT_TYPE],
+                "text/html; charset=utf-8",
+                "{kind:?} {uri}"
+            );
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "no-cache, no-store, no-transform, must-revalidate, private, max-age=0",
+                "{kind:?} {uri}"
+            );
+            assert_eq!(
+                headers[header::EXPIRES],
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+                "{kind:?} {uri}"
+            );
+            assert_eq!(headers[header::PRAGMA], "no-cache", "{kind:?} {uri}");
+            assert_eq!(headers["x-accel-expires"], "0", "{kind:?} {uri}");
+            assert_eq!(response_body, body, "{kind:?} {uri}");
+        }
+
+        for uri in ["/debug", "/debug/"] {
+            for method in [Method::HEAD, Method::POST] {
+                let (status, headers, body) = server.call(method.clone(), uri, &[], "").await;
+                assert_eq!(
+                    status,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{kind:?} {method} {uri}"
+                );
+                assert_eq!(headers[header::ALLOW], "GET", "{kind:?} {method} {uri}");
+                assert_eq!(
+                    headers[header::CACHE_CONTROL],
+                    "no-cache, no-store, no-transform, must-revalidate, private, max-age=0",
+                    "{kind:?} {method} {uri}"
+                );
+                assert!(body.is_empty(), "{kind:?} {method} {uri}");
+            }
+        }
+
+        for uri in ["/debug/no-such", "/debug/pprof/"] {
+            let (status, headers, body) = server.call(Method::GET, uri, &[], "").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{kind:?} {uri}");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "no-cache, no-store, no-transform, must-revalidate, private, max-age=0"
+            );
+            assert_eq!(body, "404 page not found\n", "{kind:?} {uri}");
+        }
+        server.state.close().await;
+    }
+}
+
+#[tokio::test]
+async fn unknown_non_get_routes_keep_ui_fallback_auth_and_method_errors() {
+    let server = Server::start(ServerKind::Dev, SIGNING_KEY, &[]).await;
+    let origin = ("origin", "https://app.example.com");
+    let (status, headers, body) = server
+        .call(Method::POST, "/fn/no-such", &[origin], "")
+        .await;
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin.1);
+    assert_eq!(headers["x-inngest-server-kind"], "dev");
+    if crate::ui::UI_ASSETS.is_empty() {
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "404 page not found\n");
+    } else {
+        let shell = crate::ui::UI_ASSETS
+            .iter()
+            .find(|(path, _)| *path == "_shell.html")
+            .expect("a built UI includes a shell")
+            .1;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_bytes(), shell);
+    }
+
+    let (status, _, body) = server.call(Method::POST, "/fn/register", &[], "{}").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, AUTH_FAILED);
+
+    let (status, _, body) = server.call(Method::GET, "/fn/register", &[], "").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(body.is_empty());
+    server.state.close().await;
+}
+
+#[tokio::test]
+async fn enabled_test_api_owns_its_mount_before_ui_fallback() {
+    if !crate::test_api::enabled() {
+        return;
+    }
+
+    let server = Server::start(ServerKind::Dev, SIGNING_KEY, &[]).await;
+    let (status, _, body) = server.call(Method::GET, "/test", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "OK");
+
+    let (status, _, body) = server.call(Method::GET, "/test/no-such", &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, "404 page not found\n");
     server.state.close().await;
 }
 
@@ -183,34 +341,153 @@ async fn built_ui_assets_are_served_through_the_dev_router() {
         );
         assert_eq!(body.as_bytes(), *asset_bytes);
 
+        for path in [
+            "/assets/__missing_registered_asset__",
+            "/images/__missing_registered_asset__",
+            "/__missing_registered_asset__.txt",
+            "/__missing_registered_asset__.svg",
+            "/__missing_registered_asset__.jpg",
+            "/__missing_registered_asset__.png",
+        ] {
+            let (status, _, body) = server.call(Method::GET, path, &[], "").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{kind:?} GET {path}");
+            assert_eq!(body, "404 page not found\n", "{kind:?} GET {path}");
+
+            for method in [Method::HEAD, Method::POST] {
+                let (status, headers, body) = server.call(method.clone(), path, &[], "").await;
+                assert_eq!(
+                    status,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{kind:?} {method} {path}"
+                );
+                assert_eq!(headers[header::ALLOW], "GET", "{kind:?} {method} {path}");
+                assert!(body.is_empty(), "{kind:?} {method} {path}");
+            }
+        }
+
+        let origin = ("origin", "https://app.example.com");
+        let (status, headers, _) = server
+            .call(
+                Method::POST,
+                "/assets/__missing_registered_asset__",
+                &[origin],
+                "",
+            )
+            .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers[header::ALLOW], "GET");
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin.1);
+        assert_eq!(headers["x-inngest-server-kind"], kind.as_str());
+
         let (status, headers, body) = server
             .call(Method::HEAD, &format!("/{asset_path}"), &[], "")
             .await;
-        assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            headers[header::CONTENT_LENGTH],
-            asset_bytes.len().to_string()
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{kind:?} {asset_path}"
         );
+        assert_eq!(headers[header::ALLOW], "GET", "{kind:?} {asset_path}");
         assert!(body.is_empty());
 
         let (status, headers, shell) = server.call(Method::GET, "/", &[], "").await;
         assert_eq!(status, StatusCode::OK, "{kind:?} shell route");
+        assert_eq!(headers["x-inngest-server-kind"], kind.as_str());
         assert_eq!(
             headers[header::CACHE_CONTROL],
             "no-cache, no-store, must-revalidate"
         );
         assert!(shell.starts_with("<!DOCTYPE html>"));
 
-        let (status, _, spa) = server
+        let (status, headers, spa) = server
             .call(Method::GET, "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV", &[], "")
             .await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["x-inngest-server-kind"], kind.as_str());
         assert_eq!(spa, shell);
 
-        let (status, _, _) = server
+        for (path, shell_fallback) in [
+            ("/v2", false),
+            ("/v2/no-such-route", false),
+            ("/v2near/no-such-route", true),
+            ("/api/v2", false),
+            ("/api/v2/no-such-route", false),
+            ("/api/v2near/no-such-route", true),
+            ("/v2/sandboxes/no-such-route", false),
+            ("/api/v2/sandboxes/no-such-route", false),
+            ("/debugger/no-such-route", true),
+            ("/assets", true),
+            ("/assets-near/no-such.js", true),
+            ("/images-near/no-such.png", true),
+            ("/nested/no-such.svg", true),
+            ("/v1/no-such-route", true),
+            ("/dev/cloud", true),
+        ] {
+            let (status, headers, body) = server.call(Method::GET, path, &[], "").await;
+            assert_eq!(headers["x-inngest-server-kind"], kind.as_str(), "{path}");
+            if shell_fallback {
+                assert_eq!(status, StatusCode::OK, "{path}");
+                assert_eq!(body, shell, "{path}");
+            } else {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+                assert_eq!(body, "404 page not found\n", "{path}");
+            }
+        }
+
+        let test_api_enabled = crate::test_api::enabled();
+        let (status, headers, test_root) = server.call(Method::GET, "/test", &[], "").await;
+        assert_eq!(headers["x-inngest-server-kind"], kind.as_str());
+        if test_api_enabled {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(test_root, "OK");
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(test_root, shell);
+        }
+
+        let (status, headers, test_miss) = server
+            .call(Method::GET, "/test/no-such-route", &[], "")
+            .await;
+        assert_eq!(headers["x-inngest-server-kind"], kind.as_str());
+        if test_api_enabled {
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(test_miss, "404 page not found\n");
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(test_miss, shell);
+        }
+
+        let (status, headers, fallback) = server
+            .call(Method::POST, "/fn/no-such-route", &[], "")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["x-inngest-server-kind"], kind.as_str());
+        assert_eq!(fallback, shell);
+
+        let (status, headers, missing_debug) = server
+            .call(Method::GET, "/debug/no-such-route", &[], "")
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{kind:?}");
+        assert_eq!(headers["x-inngest-server-kind"], kind.as_str());
+        assert_eq!(missing_debug, "404 page not found\n");
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "no-cache, no-store, no-transform, must-revalidate, private, max-age=0"
+        );
+
+        let (status, headers, near_prefix) = server
+            .call(Method::POST, "/debugger/no-such-route", &[], "")
+            .await;
+        assert_eq!(headers["x-inngest-server-kind"], kind.as_str());
+        assert_eq!(status, StatusCode::OK, "{kind:?}");
+        assert_eq!(near_prefix, shell);
+
+        let (status, headers, body) = server
             .call(Method::GET, "/assets/not-built.js", &[], "")
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "404 page not found\n");
+        assert_eq!(headers["x-inngest-server-kind"], kind.as_str());
 
         let (status, _, _) = server.call(Method::GET, "/%2e%2e/secret.js", &[], "").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -220,7 +497,7 @@ async fn built_ui_assets_are_served_through_the_dev_router() {
 
 #[tokio::test]
 async fn unknown_paths_and_methods() {
-    let server = Server::start(ServerKind::Cloud, SIGNING_KEY, &[]).await;
+    let server = Server::start_with_ui(ServerKind::Cloud, SIGNING_KEY, &[], false).await;
     for (method, uri, expected, text) in [
         (
             Method::GET,
@@ -267,7 +544,14 @@ async fn cors_mirrors_the_origin_and_answers_preflights() {
     let origin = ("origin", "https://app.example.com");
 
     // A preflight carries no credentials and never reaches auth or a handler.
-    for uri in ["/fn/register", "/e/key", "/v1/events", "/nope"] {
+    for uri in [
+        "/fn/register",
+        "/e/key",
+        "/v1/events",
+        "/fn/no-such",
+        "/debug",
+        "/nope",
+    ] {
         let (status, headers, body) = server
             .call(
                 Method::OPTIONS,
@@ -432,6 +716,20 @@ async fn run_limit_controls_are_dev_only_signed_and_keep_go_errors() {
         (status, body.as_str()),
         (StatusCode::NOT_FOUND, "404 page not found\n")
     );
+    let (status, headers, body) = cloud.call(Method::GET, "/nope", &[], "").await;
+    if crate::ui::UI_ASSETS.is_empty() {
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "404 page not found\n");
+    } else {
+        let shell = crate::ui::UI_ASSETS
+            .iter()
+            .find(|(path, _)| *path == "_shell.html")
+            .expect("embedded UI includes a shell")
+            .1;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_bytes(), shell);
+    }
+    assert_eq!(headers["x-inngest-server-kind"], "cloud");
     cloud.state.close().await;
 }
 

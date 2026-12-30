@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{any, delete, get, post},
 };
 use serde::Serialize;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
@@ -83,7 +83,8 @@ impl AppState {
                 require_signing_key,
             ));
         let server_kind = HeaderValue::from_static(self.server_kind.as_str());
-        let test_api = if test_api::enabled() {
+        let test_api_enabled = test_api::enabled();
+        let test_api = if test_api_enabled {
             test_api::routes()
         } else {
             Router::new()
@@ -102,9 +103,16 @@ impl AppState {
         } else {
             Router::new()
         };
+        // Go mounts its profiler router for both dev and cloud server kinds.
+        // Keep only the root redirects; diagnostic descendants remain reserved
+        // and return 404 through the fallback below.
+        let profiler_routes = Router::new()
+            .route("/debug", any(debug_index))
+            .route("/debug/", any(debug_index));
         let router = Router::new()
             .route("/health", get(health))
             .route("/ready", get(readiness))
+            .merge(profiler_routes)
             .merge(playground_routes)
             .route(
                 "/e/{event_key}",
@@ -117,6 +125,13 @@ impl AppState {
             .merge(signed)
             .merge(test_api)
             .merge(realtime)
+            // Go's UI NotFound handler is outside the signed route group, but
+            // still receives the outer server-kind and CORS middleware.
+            .fallback(
+                move |State(state): State<AppState>, request: Request| async move {
+                    fallback(state, request, test_api_enabled).await
+                },
+            )
             .layer(DefaultBodyLimit::max(REGISTRATION_BODY_LIMIT))
             .layer(middleware::map_response(move |mut response: Response| {
                 let server_kind = server_kind.clone();
@@ -129,12 +144,9 @@ impl AppState {
             }))
             // Outermost, so a preflight is answered here, as Go's cors handler
             // does.
-            .layer(cors());
-        if self.ui_enabled {
-            router.fallback(ui::fallback).with_state(self.clone())
-        } else {
-            router.fallback(not_found).with_state(self.clone())
-        }
+            .layer(cors())
+            .with_state(self.clone());
+        router
     }
 }
 
@@ -154,11 +166,131 @@ fn cors() -> CorsLayer {
         .max_age(Duration::from_secs(60 * 60))
 }
 
+async fn fallback(state: AppState, request: Request, test_api_enabled: bool) -> Response {
+    let path = request.uri().path();
+    if is_profiler_path(path) {
+        return with_profiler_no_cache(not_found_response());
+    }
+    if !state.ui_enabled
+        || is_api_fallback_path(path, test_api_enabled)
+        || (state.server_kind == crate::ServerKind::Cloud && is_cloud_run_limit_path(path))
+    {
+        return not_found().await;
+    }
+
+    ui::fallback(request).await
+}
+
+async fn debug_index(request: Request) -> Response {
+    if request.method() != Method::GET {
+        return with_profiler_no_cache(method_not_allowed_response());
+    }
+
+    let uri = request.uri();
+    let path = if uri.query().is_none() {
+        uri.path().trim_end_matches('/')
+    } else {
+        uri.path()
+    };
+    let mut location = path.to_owned();
+    if let Some(query) = uri.query() {
+        location.push('?');
+        location.push_str(query);
+    }
+    location.push_str("/pprof/");
+    let escaped_location = escape_redirect_html(&location);
+    with_profiler_no_cache(
+        (
+            StatusCode::MOVED_PERMANENTLY,
+            [
+                (
+                    header::LOCATION,
+                    HeaderValue::from_bytes(location.as_bytes())
+                        .expect("a request URI is a valid redirect target"),
+                ),
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/html; charset=utf-8"),
+                ),
+            ],
+            format!("<a href=\"{escaped_location}\">Moved Permanently</a>.\n\n"),
+        )
+            .into_response(),
+    )
+}
+
+fn method_not_allowed_response() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+fn with_profiler_no_cache(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(
+            "no-cache, no-store, no-transform, must-revalidate, private, max-age=0",
+        ),
+    );
+    headers.insert(
+        header::EXPIRES,
+        HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"),
+    );
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        HeaderName::from_static("x-accel-expires"),
+        HeaderValue::from_static("0"),
+    );
+    response
+}
+
+fn escape_redirect_html(location: &str) -> String {
+    location
+        .replace('&', "&amp;")
+        .replace('\'', "&#39;")
+        .replace('\"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn is_profiler_path(path: &str) -> bool {
+    path == "/debug"
+        || path
+            .strip_prefix("/debug")
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+// Only top-level API mounts bypass devAPI's SPA fallback. Nested routes like
+// /v1 share devAPI's NotFound handler and can still serve the shell on misses.
+fn is_api_fallback_path(path: &str, test_api_enabled: bool) -> bool {
+    ["/metrics", "/v0", "/v2", "/api/v2"].iter().any(|mount| {
+        path == *mount
+            || path
+                .strip_prefix(mount)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }) || (test_api_enabled
+        && (path == "/test"
+            || path
+                .strip_prefix("/test")
+                .is_some_and(|tail| tail.starts_with('/'))))
+}
+
+fn is_cloud_run_limit_path(path: &str) -> bool {
+    matches!(path, "/fn/step-limit" | "/fn/state-size-limit")
+}
+
 async fn require_signing_key(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
+    // chi rejects a wrong method on this registered path before route auth.
+    if request.uri().path() == "/fn/register" && request.method() != Method::POST {
+        return next.run(request).await;
+    }
     if state.is_authorized(request.headers()) {
         return next.run(request).await;
     }
@@ -171,6 +303,10 @@ fn plain_error(status: StatusCode, body: &'static str) -> Response {
 }
 
 async fn not_found() -> Response {
+    not_found_response()
+}
+
+pub(crate) fn not_found_response() -> Response {
     plain_error(StatusCode::NOT_FOUND, "404 page not found\n")
 }
 
