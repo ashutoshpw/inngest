@@ -1327,7 +1327,14 @@ async fn load_parent(
     tx: &mut PgConnection,
     terminal: &TerminalPayload,
 ) -> Result<RetainedParent, PostgresTerminalError> {
-    let facts = terminal.payload().source.clone();
+    load_retained_parent(tx, terminal.payload().source.clone(), Some(terminal)).await
+}
+
+async fn load_retained_parent(
+    tx: &mut PgConnection,
+    facts: SourceFacts,
+    terminal_to_validate: Option<&TerminalPayload>,
+) -> Result<RetainedParent, PostgresTerminalError> {
     let SourceAuthority::Schedule { outbox_id } = facts.authority else {
         return Err(PostgresTerminalError::InvalidSource);
     };
@@ -1430,17 +1437,13 @@ async fn load_parent(
     {
         return Err(PostgresTerminalError::InvalidSource);
     }
-    let metadata_id = witness
-        .metadata()
-        .get("id")
-        .cloned()
-        .ok_or(PostgresTerminalError::InvalidSource)?;
-    let binding = TerminalBinding::from_data(facts.clone(), metadata_id)
-        .map_err(|_| PostgresTerminalError::InvalidSource)?;
-    let parsed = TerminalPayload::from_bytes(terminal.as_bytes(), terminal.digest(), &binding)
-        .map_err(|_| PostgresTerminalError::InvalidSource)?;
-    if parsed.as_bytes() != terminal.as_bytes() {
-        return Err(PostgresTerminalError::InvalidSource);
+    if let Some(terminal) = terminal_to_validate {
+        let binding = terminal_binding_from_witness(facts.clone(), &witness)?;
+        let parsed = TerminalPayload::from_bytes(terminal.as_bytes(), terminal.digest(), &binding)
+            .map_err(|_| PostgresTerminalError::InvalidSource)?;
+        if parsed.as_bytes() != terminal.as_bytes() {
+            return Err(PostgresTerminalError::InvalidSource);
+        }
     }
     let event = source
         .event()
@@ -1499,6 +1502,24 @@ async fn load_parent(
         run_row_id,
         event_row_id: matching[0],
     })
+}
+
+fn terminal_binding_from_witness(
+    facts: SourceFacts,
+    witness: &PreparedScheduleV1,
+) -> Result<TerminalBinding, PostgresTerminalError> {
+    let metadata_id = witness
+        .metadata()
+        .get("id")
+        .cloned()
+        .ok_or(PostgresTerminalError::InvalidSource)?;
+    TerminalBinding::from_data(facts, metadata_id).map_err(|_| PostgresTerminalError::InvalidSource)
+}
+
+fn retained_parent_terminal_binding(
+    parent: &RetainedParent,
+) -> Result<TerminalBinding, PostgresTerminalError> {
+    terminal_binding_from_witness(parent.facts.clone(), &parent.witness)
 }
 
 pub(crate) async fn load_generated_event_parent(

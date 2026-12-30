@@ -1599,3 +1599,13 @@ The incremental candidate was exported from an alternate Git index rooted at
 rust/scripts/test-postgres-history.sh unchanged, which runs the PostgreSQL
 Rust tests serially with one test thread. Candidate logs and tree evidence are
 saved alongside the private export.
+
+## 2026-12-30: test-only PostgreSQL generated no-match delivery lookup
+
+Added a test-only lookup that reconstructs parent schedule facts from retained
+PostgreSQL state, authenticates the parent and sealed terminal payload, verifies
+the no-match projection and delivery evidence, then returns only the requested
+generated-event receipt. Terminal bytes and registration evidence come from the
+sealed receipt. Missing, partial, unsealed, legacy-unknown, mismatched, or
+non-replayed state fails closed. Production terminal rejection and inactive
+generated-event fanout remain unchanged.
