@@ -2028,8 +2028,65 @@ pub fn first_claim_envelope_bound(
     witness: &PreparedScheduleV1,
 ) -> Result<usize, OperationError> {
     ValidatedSource::new(facts.clone(), witness)?;
+    first_claim_envelope_bound_data(
+        facts,
+        witness.as_bytes(),
+        witness.item_id(),
+        witness.queue_item(),
+    )
+}
+
+/// Version-aware DATA-only first-claim capacity check. The source is validated
+/// through its opt-in codec and remains versioned all the way through witness
+/// binding; no legacy source or witness conversion is performed.
+pub fn first_claim_envelope_bound_versioned(
+    facts: &SourceFacts,
+    witness: &VersionedPreparedScheduleV1,
+) -> Result<usize, OperationError> {
+    match &facts.authority {
+        SourceAuthority::Schedule { outbox_id } if (1..=MAX as i64).contains(outbox_id) => {}
+        SourceAuthority::Adoption { .. } => return Err(OperationError::UnsupportedSource),
+        _ => return Err(OperationError::InvalidSource),
+    }
+    let source = VersionedScheduleSource::from_bytes(facts.source_payload.as_bytes())
+        .map_err(|_| OperationError::InvalidSource)?;
+    let witness_identity = witness.identity();
+    let source_identity = source.identity();
+    if operation::digest(facts.source_payload.as_bytes()) != facts.source_sha256
+        || operation::digest(
+            &source
+                .to_bytes()
+                .map_err(|_| OperationError::InvalidSource)?,
+        ) != witness.source_digest()
+        || witness.source_digest() != facts.source_sha256
+        || witness.digest() != facts.schedule_sha256
+        || operation::run_bytes(&source.identity().run_id) != Some(facts.run_id)
+        || witness.run_id() != source_identity.run_id
+        || witness_identity.run_id != source_identity.run_id
+        || witness_identity.function_id != source_identity.function_id
+        || witness_identity.account_id != source_identity.account_id
+        || witness_identity.env_id != source_identity.env_id
+        || witness_identity.app_id != source_identity.app_id
+        || !witness.metadata().contains_key("id")
+    {
+        return Err(OperationError::InvalidSource);
+    }
+    first_claim_envelope_bound_data(
+        facts,
+        witness.as_bytes(),
+        witness.item_id(),
+        witness.queue_item(),
+    )
+}
+
+fn first_claim_envelope_bound_data(
+    facts: &SourceFacts,
+    witness_bytes: &[u8],
+    item_id: &str,
+    queue_item: &str,
+) -> Result<usize, OperationError> {
     let lineage = serde_json::to_string(&Lineage {
-        schedule_witness: String::from_utf8(witness.as_bytes().to_vec())
+        schedule_witness: String::from_utf8(witness_bytes.to_vec())
             .map_err(|_| OperationError::InvalidSource)?,
     })
     .map_err(|_| OperationError::InvalidEnvelope)?;
@@ -2039,14 +2096,14 @@ pub fn first_claim_envelope_bound(
     let mutation = serde_json::to_string(&Mutation {
         expected: OwnerState {
             phase: "scheduled".into(),
-            cur: witness.item_id().into(),
+            cur: item_id.into(),
             epoch: 0,
             tok: String::new(),
             exp: 0,
             lease: String::new(),
         },
-        raw: witness.queue_item().into(),
-        item_id: witness.item_id().into(),
+        raw: queue_item.into(),
+        item_id: item_id.into(),
         item_kind: "start".into(),
         next_token: "ffffffff-ffff-4fff-afff-ffffffffffff".into(),
         entropy: "ZZZZZZZZZZZZZZZZ".into(),

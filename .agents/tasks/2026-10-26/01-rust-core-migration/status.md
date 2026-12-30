@@ -7,6 +7,8 @@
 
 ## Notes
 
+- **Versioned internal-child preflight, 2026-12-29.** Added an opt-in preflight that preserves canonical versioned source bytes and provenance, prepares the stored witness, checks source identity and request-size limits, and uses a version-aware native queue envelope bound. The legacy path remains the default; dispatch is not enabled.
+
 - **Direct worker stale lease regression, 2026-12-29.** Added integration coverage that removes a leased queue item before adapter handling, then asserts the stale lease is skipped without an SDK call, response or history writes, or run and queue recovery blocks.
 
 - **Inactive versioned schedule gap and expiry regressions, 2026-12-29.** Added three service regressions covering V2 generated index 256 and mixed V1/V2/V4 sibling replay across a state-to-queue gap, plus outbox proof expiry that loses its claim and retries with the persisted witness. These tests exercise the inactive versioned path without enabling dispatch.
