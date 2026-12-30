@@ -820,14 +820,14 @@ fn schedule_payload(
         },
     };
     let source = match origin {
-        RunOrigin::Rerun(rerun) => ScheduleSource::RerunV3(ScheduleSourceRerunV3 {
+        RunOrigin::Rerun(rerun) => ScheduleSource::RerunV3(Box::new(ScheduleSourceRerunV3 {
             v: 3,
             schedule: source,
             rerun: rerun.provenance.clone(),
             from_step: rerun.from_step.clone(),
             debug_session_id: rerun.debug_session_id.clone(),
             debug_run_id: rerun.debug_run_id.clone(),
-        }),
+        })),
         RunOrigin::InternalBatch(run) => {
             ScheduleSource::InternalBatchV4(native_step_state::terminal::InternalScheduleBatchV4 {
                 v: 4,

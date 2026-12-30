@@ -258,9 +258,9 @@ mod tests {
         operation::{self, OperationError},
         schedule::ScheduleSource,
         terminal::{
-            CompactGeneratedRefV2, CompactLifecycleKindV2, CompactProjectionV2, InternalSourceV2,
-            ProjectionEventV1, TerminalOutputV1, TerminalProvenanceV2, TerminalProvenanceWire,
-            TerminalStatus,
+            CompactGeneratedRefV2, CompactLifecycleKindV2, CompactProjectionV2,
+            CompactProjectionV2Input, InternalSourceV2, ProjectionEventV1, TerminalOutputV1,
+            TerminalProvenanceV2, TerminalProvenanceWire, TerminalStatus,
         },
     };
     use serde_json::{Value, json};
@@ -317,17 +317,17 @@ mod tests {
                 .to_string(),
             });
         }
-        let projection = CompactProjectionV2::new(
-            TerminalStatus::Failed,
-            PREPARED_AT_MS,
-            source.function.slug.clone(),
+        let projection = CompactProjectionV2::new(CompactProjectionV2Input {
+            status: TerminalStatus::Failed,
+            finished_at_ms: PREPARED_AT_MS,
+            function_slug: source.function.slug.clone(),
             parent_run_id,
             input_events,
-            TerminalOutputV1::Absent,
-            None,
+            output: TerminalOutputV1::Absent,
+            error_json: None,
             lifecycle,
-            vec![],
-        )
+            deferred_events: vec![],
+        })
         .unwrap();
         let generated = projection.generated_at(256).unwrap().unwrap();
         source.event_json = generated.delivery_event_json;

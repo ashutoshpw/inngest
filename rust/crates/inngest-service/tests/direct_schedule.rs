@@ -876,7 +876,7 @@ async fn direct_schedule_rejects_rerun_with_changed_parent_before_native_effects
     let child_run_id = "01JQDAE4RQF8MBCR55T5AK4KXW";
     let mut child_schedule = parent.clone();
     child_schedule.identity.run_id = child_run_id.into();
-    let child = ScheduleSource::RerunV3(ScheduleSourceRerunV3 {
+    let child = ScheduleSource::RerunV3(Box::new(ScheduleSourceRerunV3 {
         v: 3,
         schedule: child_schedule,
         rerun: RerunProvenanceV1 {
@@ -891,7 +891,7 @@ async fn direct_schedule_rejects_rerun_with_changed_parent_before_native_effects
         from_step: None,
         debug_session_id: None,
         debug_run_id: None,
-    });
+    }));
     let child_payload = String::from_utf8(child.to_bytes().unwrap()).unwrap();
     let child_run = support::ulid(child_run_id);
     let parent_run = support::ulid(&parent.identity.run_id);

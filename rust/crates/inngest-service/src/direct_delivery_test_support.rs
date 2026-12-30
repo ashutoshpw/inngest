@@ -174,7 +174,7 @@ impl Fixture {
         let source = if rerun_v3 {
             let parent_run_id =
                 Ulid::from_parts(now_ms.saturating_sub(2_000) as u64, 0).to_string();
-            ScheduleSource::RerunV3(ScheduleSourceRerunV3 {
+            ScheduleSource::RerunV3(Box::new(ScheduleSourceRerunV3 {
                 v: 3,
                 schedule,
                 rerun: RerunProvenanceV1 {
@@ -187,7 +187,7 @@ impl Fixture {
                 from_step: None,
                 debug_session_id: None,
                 debug_run_id: None,
-            })
+            }))
         } else {
             ScheduleSource::PublicV1(schedule)
         };

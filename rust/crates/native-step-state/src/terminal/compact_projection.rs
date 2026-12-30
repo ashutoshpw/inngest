@@ -80,29 +80,34 @@ pub struct CompactProjectionV2 {
     pub deferred_events: Vec<CompactDeferredEventV2>,
 }
 
+/// Input values for a compact projection. Keeping the constructor input in a
+/// named type makes the shared projection basis explicit at call sites.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactProjectionV2Input {
+    pub status: TerminalStatus,
+    pub finished_at_ms: i64,
+    pub function_slug: String,
+    pub parent_run_id: String,
+    pub input_events: Vec<ProjectionEventV1>,
+    pub output: TerminalOutputV1,
+    pub error_json: Option<String>,
+    pub lifecycle: Vec<CompactGeneratedRefV2>,
+    pub deferred_events: Vec<CompactDeferredEventV2>,
+}
+
 impl CompactProjectionV2 {
-    pub fn new(
-        status: TerminalStatus,
-        finished_at_ms: i64,
-        function_slug: String,
-        parent_run_id: String,
-        input_events: Vec<ProjectionEventV1>,
-        output: TerminalOutputV1,
-        error_json: Option<String>,
-        lifecycle: Vec<CompactGeneratedRefV2>,
-        deferred_events: Vec<CompactDeferredEventV2>,
-    ) -> Result<Self, TerminalError> {
+    pub fn new(input: CompactProjectionV2Input) -> Result<Self, TerminalError> {
         let value = Self {
             v: 2,
-            status,
-            finished_at_ms,
-            function_slug,
-            parent_run_id,
-            input_events,
-            output,
-            error_json,
-            lifecycle,
-            deferred_events,
+            status: input.status,
+            finished_at_ms: input.finished_at_ms,
+            function_slug: input.function_slug,
+            parent_run_id: input.parent_run_id,
+            input_events: input.input_events,
+            output: input.output,
+            error_json: input.error_json,
+            lifecycle: input.lifecycle,
+            deferred_events: input.deferred_events,
         };
         value.validate()?;
         Ok(value)
@@ -963,22 +968,22 @@ mod tests {
         );
 
         let finished_at_ms = 1_700_000_000_000_i64;
-        let compact = super::CompactProjectionV2::new(
-            super::TerminalStatus::Completed,
+        let compact = super::CompactProjectionV2::new(super::CompactProjectionV2Input {
+            status: super::TerminalStatus::Completed,
             finished_at_ms,
-            "test/function".into(),
-            Ulid::from_parts(finished_at_ms as u64 - 1, 1).to_string(),
-            vec![event],
-            super::TerminalOutputV1::Absent,
-            None,
-            vec![super::CompactGeneratedRefV2 {
+            function_slug: "test/function".into(),
+            parent_run_id: Ulid::from_parts(finished_at_ms as u64 - 1, 1).to_string(),
+            input_events: vec![event],
+            output: super::TerminalOutputV1::Absent,
+            error_json: None,
+            lifecycle: vec![super::CompactGeneratedRefV2 {
                 input_index: 0,
                 kind: super::CompactLifecycleKindV2::Finished,
                 external_id: Ulid::from_parts(finished_at_ms as u64, 2).to_string(),
                 internal_id: Ulid::from_parts(finished_at_ms as u64, 3).to_string(),
             }],
-            vec![],
-        )
+            deferred_events: vec![],
+        })
         .unwrap();
         assert!(!compact.as_bytes().unwrap().is_empty());
     }
@@ -998,22 +1003,22 @@ mod tests {
                 ProjectionEventV1::from_json(&raw).unwrap()
             })
             .collect::<Vec<_>>();
-        let compact = super::CompactProjectionV2::new(
-            super::TerminalStatus::Completed,
+        let compact = super::CompactProjectionV2::new(super::CompactProjectionV2Input {
+            status: super::TerminalStatus::Completed,
             finished_at_ms,
-            "test/function".into(),
-            Ulid::from_parts(finished_at_ms as u64 - 1, 1).to_string(),
+            function_slug: "test/function".into(),
+            parent_run_id: Ulid::from_parts(finished_at_ms as u64 - 1, 1).to_string(),
             input_events,
-            super::TerminalOutputV1::Absent,
-            None,
-            vec![super::CompactGeneratedRefV2 {
+            output: super::TerminalOutputV1::Absent,
+            error_json: None,
+            lifecycle: vec![super::CompactGeneratedRefV2 {
                 input_index: 0,
                 kind: super::CompactLifecycleKindV2::Finished,
                 external_id: Ulid::from_parts(finished_at_ms as u64, 2).to_string(),
                 internal_id: Ulid::from_parts(finished_at_ms as u64, 3).to_string(),
             }],
-            vec![],
-        )
+            deferred_events: vec![],
+        })
         .unwrap();
 
         let reflection_calls = Cell::new(0);

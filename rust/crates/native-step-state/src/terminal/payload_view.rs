@@ -2,10 +2,11 @@
 //! separate from lifecycle authority and service routing.
 use super::compact_projection::CompactGeneratedCursor;
 use super::{
-    CompactGeneratedEventV2, CompactGeneratedRefV2, CompactProjectionV2, CompactTerminalInputV2,
-    GeneratedEventV1, MAX_TERMINAL_BYTES, MAX_TERMINAL_HISTORY_RESULT_BYTES, ProjectionEventV1,
-    TerminalBinding, TerminalError, TerminalErrorDataV1, TerminalErrorEncodingV1,
-    TerminalHistoryResultV1, TerminalOutputV1, TerminalPayload, TerminalStatus,
+    CompactGeneratedEventV2, CompactGeneratedRefV2, CompactProjectionV2, CompactProjectionV2Input,
+    CompactTerminalInputV2, GeneratedEventV1, MAX_TERMINAL_BYTES,
+    MAX_TERMINAL_HISTORY_RESULT_BYTES, ProjectionEventV1, TerminalBinding, TerminalError,
+    TerminalErrorDataV1, TerminalErrorEncodingV1, TerminalHistoryResultV1, TerminalOutputV1,
+    TerminalPayload, TerminalStatus,
 };
 use crate::{
     operation::{self, OperationKind, StorageEnvelopeV1},
@@ -186,17 +187,17 @@ impl TerminalPayloadView {
                 })
             })
             .collect::<Result<Vec<_>, TerminalError>>()?;
-        let compact_projection = CompactProjectionV2::new(
-            input.status,
-            input.finished_at_ms,
-            binding.slug.clone(),
-            binding.identity.run_id.clone(),
+        let compact_projection = CompactProjectionV2::new(CompactProjectionV2Input {
+            status: input.status,
+            finished_at_ms: input.finished_at_ms,
+            function_slug: binding.slug.clone(),
+            parent_run_id: binding.identity.run_id.clone(),
             input_events,
-            input.output.clone(),
-            error_json.clone(),
+            output: input.output.clone(),
+            error_json: error_json.clone(),
             lifecycle,
-            input.deferred_events,
-        )?;
+            deferred_events: input.deferred_events,
+        })?;
         let payload = CompactTerminalPayloadV2 {
             v: 2,
             source: binding.facts.clone(),
@@ -672,17 +673,17 @@ mod tests {
             output: old.output.clone(),
             error_json: old.error_json.clone(),
             finish_output: old.finish_output.clone(),
-            compact_projection: CompactProjectionV2::new(
-                old.status,
-                old.finished_at_ms,
-                binding.slug.clone(),
-                binding.identity.run_id.clone(),
+            compact_projection: CompactProjectionV2::new(CompactProjectionV2Input {
+                status: old.status,
+                finished_at_ms: old.finished_at_ms,
+                function_slug: binding.slug.clone(),
+                parent_run_id: binding.identity.run_id.clone(),
                 input_events,
-                old.output.clone(),
-                old.error_json.clone(),
+                output: old.output.clone(),
+                error_json: old.error_json.clone(),
                 lifecycle,
-                vec![],
-            )
+                deferred_events: vec![],
+            })
             .unwrap(),
             attempt: old.attempt,
             group_id: old.group_id.clone(),
@@ -1249,17 +1250,17 @@ mod tests {
                 }]
             })
             .unwrap_or_default();
-        let compact = CompactProjectionV2::new(
-            TerminalStatus::Completed,
+        let compact = CompactProjectionV2::new(CompactProjectionV2Input {
+            status: TerminalStatus::Completed,
             finished_at_ms,
-            binding.slug.clone(),
-            binding.identity.run_id.clone(),
+            function_slug: binding.slug.clone(),
+            parent_run_id: binding.identity.run_id.clone(),
             input_events,
-            TerminalOutputV1::Absent,
-            None,
+            output: TerminalOutputV1::Absent,
+            error_json: None,
             lifecycle,
-            vec![],
-        )
+            deferred_events: vec![],
+        })
         .unwrap();
         let finish_output = compact.finish_output().unwrap();
         CompactTerminalPayloadV2 {

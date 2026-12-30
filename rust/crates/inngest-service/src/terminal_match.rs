@@ -1797,7 +1797,7 @@ mod tests {
     ) -> TerminalPayloadView {
         use native_step_state::terminal::{
             CompactDeferredEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
-            CompactProjectionV2, ProjectionEventV1,
+            CompactProjectionV2, CompactProjectionV2Input, ProjectionEventV1,
         };
 
         let payload = terminal.payload();
@@ -1837,17 +1837,17 @@ mod tests {
                 sql_user_json: event.sql_user_json.clone(),
             })
             .collect();
-        let compact_projection = CompactProjectionV2::new(
-            payload.status,
-            payload.finished_at_ms,
-            source.function().slug.clone(),
-            source.identity().run_id.clone(),
+        let compact_projection = CompactProjectionV2::new(CompactProjectionV2Input {
+            status: payload.status,
+            finished_at_ms: payload.finished_at_ms,
+            function_slug: source.function().slug.clone(),
+            parent_run_id: source.identity().run_id.clone(),
             input_events,
-            payload.output.clone(),
-            payload.error_json.clone(),
+            output: payload.output.clone(),
+            error_json: payload.error_json.clone(),
             lifecycle,
             deferred_events,
-        )
+        })
         .unwrap();
         let wire = CompactTerminalPayloadTestV2 {
             v: 2,

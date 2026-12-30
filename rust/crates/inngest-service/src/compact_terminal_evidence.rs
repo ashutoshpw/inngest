@@ -2822,8 +2822,9 @@ mod tests {
         schedule::{ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleSourceV1},
         terminal::{
             CompactDeferredEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
-            CompactProjectionV2, PinnedEventIdentityV1, ProjectionEventV1, TerminalBinding,
-            TerminalInputV1, TerminalOutputV1, TerminalPayload, TerminalStatus,
+            CompactProjectionV2, CompactProjectionV2Input, PinnedEventIdentityV1,
+            ProjectionEventV1, TerminalBinding, TerminalInputV1, TerminalOutputV1, TerminalPayload,
+            TerminalStatus,
         },
     };
     use serde_json::{Value, json};
@@ -3669,17 +3670,17 @@ mod tests {
                 sql_user_json: "null".into(),
             });
         }
-        let projection = CompactProjectionV2::new(
-            TerminalStatus::Failed,
+        let projection = CompactProjectionV2::new(CompactProjectionV2Input {
+            status: TerminalStatus::Failed,
             finished_at_ms,
-            schedule.function.slug.clone(),
-            schedule.identity.run_id.clone(),
+            function_slug: schedule.function.slug.clone(),
+            parent_run_id: schedule.identity.run_id.clone(),
             input_events,
-            TerminalOutputV1::Text("failed output".into()),
-            None,
+            output: TerminalOutputV1::Text("failed output".into()),
+            error_json: None,
             lifecycle,
             deferred_events,
-        )
+        })
         .unwrap();
         assert_eq!(projection.generated_count(), input_count * 2 + 20);
         (

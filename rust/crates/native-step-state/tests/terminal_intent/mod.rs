@@ -60,17 +60,17 @@ fn compact_v2_bytes(payload: &TerminalPayload) -> (Vec<u8>, String) {
             }
         })
         .collect();
-    let compact_projection = CompactProjectionV2::new(
-        old.status,
-        old.finished_at_ms,
-        source.function.slug.clone(),
-        source.identity.run_id.clone(),
-        vec![input],
-        old.output.clone(),
-        old.error_json.clone(),
+    let compact_projection = CompactProjectionV2::new(CompactProjectionV2Input {
+        status: old.status,
+        finished_at_ms: old.finished_at_ms,
+        function_slug: source.function.slug.clone(),
+        parent_run_id: source.identity.run_id.clone(),
+        input_events: vec![input],
+        output: old.output.clone(),
+        error_json: old.error_json.clone(),
         lifecycle,
-        vec![],
-    )
+        deferred_events: vec![],
+    })
     .unwrap();
     let wire = CompactTerminalPayloadV2Test {
         v: 2,

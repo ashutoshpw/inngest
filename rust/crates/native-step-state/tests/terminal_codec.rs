@@ -160,7 +160,10 @@ fn deferred_generated_events_round_trip_after_sdk_projection() {
     let terminal =
         TerminalPayload::new_with_deferred_events(&b, payload_input, vec![event.clone()]).unwrap();
     assert_eq!(terminal.payload().generated_events.len(), 1);
-    assert_eq!(terminal.payload().deferred_events, [event.clone()]);
+    assert_eq!(
+        terminal.payload().deferred_events,
+        std::slice::from_ref(&event)
+    );
     assert_eq!(
         terminal.payload().all_generated_events().count(),
         2,
@@ -723,17 +726,17 @@ fn compact_projection_with_failed_batch(input_count: usize) -> CompactProjection
                 .to_string(),
         });
     }
-    CompactProjectionV2::new(
-        TerminalStatus::Failed,
+    CompactProjectionV2::new(CompactProjectionV2Input {
+        status: TerminalStatus::Failed,
         finished_at_ms,
-        "test/function".into(),
+        function_slug: "test/function".into(),
         parent_run_id,
         input_events,
-        TerminalOutputV1::Absent,
-        None,
+        output: TerminalOutputV1::Absent,
+        error_json: None,
         lifecycle,
-        vec![],
-    )
+        deferred_events: vec![],
+    })
     .unwrap()
 }
 

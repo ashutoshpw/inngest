@@ -2,7 +2,6 @@
 use super::super::continuation::{clone_go_state, go_lua, go_save, go_snapshot};
 use super::*;
 use native_step_state::continuation::OrdinaryStepRun;
-use native_step_state::finalizing::*;
 fn binding(t1: &PreparedQueueOperation, p: &TerminalPayloadView) -> TerminalReceiptBinding {
     let s = &t1.stored().envelope().source;
     TerminalReceiptBinding::from_data(TerminalReceiptBindingV1 {

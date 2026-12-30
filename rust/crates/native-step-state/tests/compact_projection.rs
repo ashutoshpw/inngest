@@ -5,9 +5,9 @@ use native_step_state::{
     schedule::MAX_BATCH_EVENTS,
     terminal::{
         CompactDeferredEventV2, CompactGeneratedEventV2, CompactGeneratedRefV2,
-        CompactLifecycleKindV2, CompactProjectionV2, MAX_COMPACT_FINALIZE_EVENTS,
-        MAX_COMPACT_INPUT_BYTES, ProjectionEventV1, TerminalError, TerminalOutputV1,
-        TerminalStatus,
+        CompactLifecycleKindV2, CompactProjectionV2, CompactProjectionV2Input,
+        MAX_COMPACT_FINALIZE_EVENTS, MAX_COMPACT_INPUT_BYTES, ProjectionEventV1, TerminalError,
+        TerminalOutputV1, TerminalStatus,
     },
 };
 use serde::Deserialize;
@@ -114,17 +114,17 @@ fn compact_case(fixture: &OracleFixture, case: &OracleCase) -> CompactProjection
         });
     }
     let error_json = (!case.error_json.is_empty()).then(|| case.error_json.clone());
-    CompactProjectionV2::new(
+    CompactProjectionV2::new(CompactProjectionV2Input {
         status,
-        fixture.finished_at_ms,
-        fixture.function_slug.clone(),
-        fixture.parent_run_id.clone(),
+        finished_at_ms: fixture.finished_at_ms,
+        function_slug: fixture.function_slug.clone(),
+        parent_run_id: fixture.parent_run_id.clone(),
         input_events,
         output,
         error_json,
         lifecycle,
-        compact_deferred_events(fixture, case),
-    )
+        deferred_events: compact_deferred_events(fixture, case),
+    })
     .unwrap()
 }
 
@@ -280,17 +280,17 @@ fn large_index_projection(input_count: usize) -> CompactProjectionV2 {
                 .to_string(),
         });
     }
-    CompactProjectionV2::new(
-        TerminalStatus::Failed,
+    CompactProjectionV2::new(CompactProjectionV2Input {
+        status: TerminalStatus::Failed,
         finished_at_ms,
-        "test/function".into(),
+        function_slug: "test/function".into(),
         parent_run_id,
         input_events,
-        TerminalOutputV1::Absent,
-        None,
+        output: TerminalOutputV1::Absent,
+        error_json: None,
         lifecycle,
-        vec![],
-    )
+        deferred_events: vec![],
+    })
     .unwrap()
 }
 
@@ -323,22 +323,22 @@ fn compact_projection_matches_independent_v2_serialized_byte_golden() {
         r#"{"id":"golden-input","name":"test/golden","data":{"n":1},"ts":1700000000000}"#,
     )
     .unwrap();
-    let projection = CompactProjectionV2::new(
-        TerminalStatus::Completed,
+    let projection = CompactProjectionV2::new(CompactProjectionV2Input {
+        status: TerminalStatus::Completed,
         finished_at_ms,
-        "test/function".into(),
-        "01HF7YAT000000000000000001".into(),
-        vec![input],
-        TerminalOutputV1::Absent,
-        None,
-        vec![CompactGeneratedRefV2 {
+        function_slug: "test/function".into(),
+        parent_run_id: "01HF7YAT000000000000000001".into(),
+        input_events: vec![input],
+        output: TerminalOutputV1::Absent,
+        error_json: None,
+        lifecycle: vec![CompactGeneratedRefV2 {
             input_index: 0,
             kind: CompactLifecycleKindV2::Finished,
             external_id: "01HF7YATZ8000000000000001A".into(),
             internal_id: "01HF7YATZ8000000000000001B".into(),
         }],
-        vec![],
-    )
+        deferred_events: vec![],
+    })
     .unwrap();
 
     let golden = include_str!("fixtures/compact-projection-v2-golden.json").trim_end();
@@ -566,17 +566,17 @@ fn compact_projection_accepts_admitted_small_batch_with_more_than_v1_count_and_n
         "fixture should fit Rust batch byte cap"
     );
     let deferred_events = compact_deferred_events(&oracle, &oracle.cases[1]);
-    let projection = CompactProjectionV2::new(
-        TerminalStatus::Failed,
+    let projection = CompactProjectionV2::new(CompactProjectionV2Input {
+        status: TerminalStatus::Failed,
         finished_at_ms,
-        "test/function".into(),
+        function_slug: "test/function".into(),
         parent_run_id,
         input_events,
-        TerminalOutputV1::Absent,
-        None,
+        output: TerminalOutputV1::Absent,
+        error_json: None,
         lifecycle,
         deferred_events,
-    )
+    })
     .unwrap();
     let mut event_count = 0_usize;
     let mut expanded_wire_bytes = 0_usize;
@@ -672,17 +672,17 @@ fn compact_projection_rejects_batch_above_current_admission_byte_cap() {
     }
     assert!(admitted_bytes > MAX_COMPACT_INPUT_BYTES);
     assert_eq!(
-        CompactProjectionV2::new(
-            TerminalStatus::Failed,
+        CompactProjectionV2::new(CompactProjectionV2Input {
+            status: TerminalStatus::Failed,
             finished_at_ms,
-            "test/function".into(),
+            function_slug: "test/function".into(),
             parent_run_id,
             input_events,
-            TerminalOutputV1::Absent,
-            None,
+            output: TerminalOutputV1::Absent,
+            error_json: None,
             lifecycle,
-            vec![],
-        )
+            deferred_events: vec![],
+        })
         .unwrap_err(),
         TerminalError::PayloadOversize
     );
@@ -713,17 +713,17 @@ fn compact_projection_preflights_near_event_limit_before_materializing_maps() {
     }];
 
     assert_eq!(
-        CompactProjectionV2::new(
-            TerminalStatus::Completed,
+        CompactProjectionV2::new(CompactProjectionV2Input {
+            status: TerminalStatus::Completed,
             finished_at_ms,
-            "test/function".into(),
+            function_slug: "test/function".into(),
             parent_run_id,
-            vec![input],
-            TerminalOutputV1::Absent,
-            None,
+            input_events: vec![input],
+            output: TerminalOutputV1::Absent,
+            error_json: None,
             lifecycle,
-            vec![],
-        )
+            deferred_events: vec![],
+        })
         .unwrap_err(),
         TerminalError::PayloadOversize
     );
@@ -772,17 +772,17 @@ fn compact_projection_caps_the_full_lifecycle_and_defer_sequence_at_2020() {
 
     let exactly_at_limit = vec![reference.clone(); MAX_COMPACT_FINALIZE_EVENTS];
     assert_eq!(
-        CompactProjectionV2::new(
-            TerminalStatus::Completed,
+        CompactProjectionV2::new(CompactProjectionV2Input {
+            status: TerminalStatus::Completed,
             finished_at_ms,
-            "test/function".into(),
-            parent_run_id.clone(),
-            vec![input.clone()],
-            TerminalOutputV1::Absent,
-            None,
-            exactly_at_limit,
-            vec![],
-        )
+            function_slug: "test/function".into(),
+            parent_run_id: parent_run_id.clone(),
+            input_events: vec![input.clone()],
+            output: TerminalOutputV1::Absent,
+            error_json: None,
+            lifecycle: exactly_at_limit,
+            deferred_events: vec![],
+        })
         .unwrap_err(),
         TerminalError::InvalidIdentity,
         "the 2020 count is admitted to lifecycle validation"
@@ -790,17 +790,17 @@ fn compact_projection_caps_the_full_lifecycle_and_defer_sequence_at_2020() {
 
     let above_limit = vec![reference; MAX_COMPACT_FINALIZE_EVENTS + 1];
     assert_eq!(
-        CompactProjectionV2::new(
-            TerminalStatus::Completed,
+        CompactProjectionV2::new(CompactProjectionV2Input {
+            status: TerminalStatus::Completed,
             finished_at_ms,
-            "test/function".into(),
+            function_slug: "test/function".into(),
             parent_run_id,
-            vec![input],
-            TerminalOutputV1::Absent,
-            None,
-            above_limit,
-            vec![],
-        )
+            input_events: vec![input],
+            output: TerminalOutputV1::Absent,
+            error_json: None,
+            lifecycle: above_limit,
+            deferred_events: vec![],
+        })
         .unwrap_err(),
         TerminalError::InvalidData
     );

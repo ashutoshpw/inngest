@@ -1445,8 +1445,10 @@ async fn completed_parent_persists_deferred_child_once_and_replays_receipt() {
                 "after-run-hash",
                 "defer-handler",
                 native_step_state::run_state::DeferStatus::AfterRun,
-                Some(br#"{"value":73}"#),
-                Some(br#"{"sessions":{"tenant":"session-1"}}"#),
+                native_step_state::run_state::SaveDeferPayload {
+                    input: Some(br#"{"value":73}"#),
+                    meta: Some(br#"{"sessions":{"tenant":"session-1"}}"#)
+                },
             )
             .await
             .unwrap(),
@@ -1460,8 +1462,10 @@ async fn completed_parent_persists_deferred_child_once_and_replays_receipt() {
                 "aborted-hash",
                 "defer-handler",
                 native_step_state::run_state::DeferStatus::AfterRun,
-                Some(br#"{"value":"must-not-run"}"#),
-                None,
+                native_step_state::run_state::SaveDeferPayload {
+                    input: Some(br#"{"value":"must-not-run"}"#),
+                    meta: None
+                },
             )
             .await
             .unwrap(),

@@ -1495,3 +1495,20 @@ projection bindings during catalog recovery. The service regression fixtures
 now assert Go-compatible integer JSON bytes, model the topology checks before a
 stalled startup probe, and include `is_deferred` in the pause test schema. These
 fixture updates do not change service routing or register a schema migration.
+
+## 2026-12-30: native step-state clippy cleanup
+
+Grouped compact projection constructor inputs in `CompactProjectionV2Input`
+and defer save inputs in `SaveDeferPayload`, and boxed the V3 rerun source
+variant. Updated service and test call sites, including the compact terminal
+matcher test helper. These changes do not activate V32 routing or register a
+migration.
+
+Validation used an alternate-index export rooted at `8c24b0a9b3d5804636cdc178bbaa3b00d95eb50f`,
+including the compact SQL fixture indentation correction. `git diff --cached
+--check` and `cargo +1.94.0 fmt --all -- --check` passed. The full workspace
+check with all targets and features passed with two existing `inngest-service`
+warnings: unused `TerminalProvenanceV2` / `VersionedScheduleSource` imports and
+dead `valid_batch_started_and_held`. Strict Clippy passed for
+`native-step-state` with all targets/features and `-D warnings`. The full
+`native-step-state` test run passed all 224 tests with one test thread.

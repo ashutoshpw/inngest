@@ -491,17 +491,17 @@ fn v32_large_parent_source_fixture(
             .to_string(),
         });
     }
-    let projection = CompactProjectionV2::new(
-        TerminalStatus::Failed,
+    let projection = CompactProjectionV2::new(CompactProjectionV2Input {
+        status: TerminalStatus::Failed,
         finished_at_ms,
-        schedule.function.slug.clone(),
-        schedule.identity.run_id.clone(),
+        function_slug: schedule.function.slug.clone(),
+        parent_run_id: schedule.identity.run_id.clone(),
         input_events,
-        TerminalOutputV1::Text("failed output".into()),
-        None,
+        output: TerminalOutputV1::Text("failed output".into()),
+        error_json: None,
         lifecycle,
-        vec![],
-    )
+        deferred_events: vec![],
+    })
     .unwrap();
     assert_eq!(projection.generated_count(), input_count * 2);
     (

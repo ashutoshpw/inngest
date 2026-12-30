@@ -250,7 +250,7 @@ pub struct ScheduleBatchEvent {
 pub enum ScheduleSource {
     PublicV1(ScheduleSourceV1),
     InternalV2(crate::terminal::InternalSourceV2),
-    RerunV3(ScheduleSourceRerunV3),
+    RerunV3(Box<ScheduleSourceRerunV3>),
     InternalBatchV4(crate::terminal::InternalScheduleBatchV4),
 }
 impl ScheduleSource {
@@ -264,7 +264,9 @@ impl ScheduleSource {
             Some(2) => crate::terminal::InternalSourceV2::from_bytes(bytes, &sha(bytes))
                 .map(Self::InternalV2)
                 .map_err(invalid),
-            Some(3) => ScheduleSourceRerunV3::from_bytes(bytes).map(Self::RerunV3),
+            Some(3) => ScheduleSourceRerunV3::from_bytes(bytes)
+                .map(Box::new)
+                .map(Self::RerunV3),
             Some(4) => crate::terminal::InternalScheduleBatchV4::from_bytes(bytes, &sha(bytes))
                 .map(Self::InternalBatchV4)
                 .map_err(invalid),
@@ -479,7 +481,7 @@ impl ScheduleSource {
 enum VersionedScheduleSourceWire {
     PublicV1(ScheduleSourceV1),
     InternalV2(crate::terminal::InternalSourceVersionedV2),
-    RerunV3(ScheduleSourceRerunV3),
+    RerunV3(Box<ScheduleSourceRerunV3>),
     InternalBatchV4(crate::terminal::InternalScheduleBatchVersionedV4),
 }
 
@@ -507,9 +509,9 @@ impl VersionedScheduleSource {
                 crate::terminal::InternalSourceVersionedV2::from_bytes(bytes, &sha(bytes))
                     .map_err(invalid)?,
             ),
-            Some(3) => {
-                VersionedScheduleSourceWire::RerunV3(ScheduleSourceRerunV3::from_bytes(bytes)?)
-            }
+            Some(3) => VersionedScheduleSourceWire::RerunV3(Box::new(
+                ScheduleSourceRerunV3::from_bytes(bytes)?,
+            )),
             Some(4) => VersionedScheduleSourceWire::InternalBatchV4(
                 crate::terminal::InternalScheduleBatchVersionedV4::from_bytes(bytes, &sha(bytes))
                     .map_err(invalid)?,
@@ -2134,7 +2136,7 @@ mod batch_event_id_tests {
             batch: None,
         };
         let parent_bytes = parent.to_bytes().unwrap();
-        let rerun = ScheduleSource::RerunV3(ScheduleSourceRerunV3 {
+        let rerun = ScheduleSource::RerunV3(Box::new(ScheduleSourceRerunV3 {
             v: 3,
             schedule: ScheduleSourceV1 {
                 identity: RunIdentity {
@@ -2153,7 +2155,7 @@ mod batch_event_id_tests {
             from_step: None,
             debug_session_id: None,
             debug_run_id: None,
-        });
+        }));
         let bytes = rerun.to_bytes().unwrap();
         assert!(
             serde_json::from_slice::<Value>(&bytes)

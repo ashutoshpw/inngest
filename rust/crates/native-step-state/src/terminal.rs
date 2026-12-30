@@ -12,7 +12,8 @@ use crate::{
 };
 pub use compact_projection::{
     CompactDeferredEventV2, CompactGeneratedEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
-    CompactProjectionV2, MAX_COMPACT_FINALIZE_EVENTS, MAX_COMPACT_INPUT_BYTES,
+    CompactProjectionV2, CompactProjectionV2Input, MAX_COMPACT_FINALIZE_EVENTS,
+    MAX_COMPACT_INPUT_BYTES,
 };
 pub use error_data::{
     ErrorDataError, GoDriverOutputDataV1, GoErrorFieldDataV1, StandardErrorFieldsV1,

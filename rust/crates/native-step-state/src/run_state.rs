@@ -393,6 +393,13 @@ pub enum SavedDefer {
     AggregateRejected,
 }
 
+/// Raw bytes persisted with a newly scheduled defer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SaveDeferPayload<'a> {
+    pub input: Option<&'a [u8]>,
+    pub meta: Option<&'a [u8]>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct StoredDeferMeta {
@@ -937,8 +944,7 @@ where
         hashed_id: &str,
         fn_slug: &str,
         status: DeferStatus,
-        input: Option<&[u8]>,
-        meta: Option<&[u8]>,
+        defer_payload: SaveDeferPayload<'_>,
     ) -> Result<SavedDefer, RunStateError> {
         if hashed_id.is_empty() {
             return Err(RunStateError::Invalid("defer hashed ID is empty".into()));
@@ -948,8 +954,8 @@ where
                 "new defer status must be AfterRun or Rejected".into(),
             ));
         }
-        let input = input.unwrap_or_default();
-        let meta = meta.unwrap_or_default();
+        let input = defer_payload.input.unwrap_or_default();
+        let meta = defer_payload.meta.unwrap_or_default();
         if input.len() > MAX_DEFER_INPUT_SIZE {
             return Err(RunStateError::Invalid("defer input exceeds limit".into()));
         }

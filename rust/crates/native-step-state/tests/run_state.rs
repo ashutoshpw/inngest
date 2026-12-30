@@ -266,8 +266,10 @@ async fn defer_save_is_insert_only_abortable_and_releases_input_budget() {
                 "defer-hash",
                 "app-child",
                 DeferStatus::AfterRun,
-                Some(input),
-                Some(meta),
+                native_step_state::run_state::SaveDeferPayload {
+                    input: Some(input),
+                    meta: Some(meta)
+                },
             )
             .await
             .unwrap(),
@@ -281,8 +283,10 @@ async fn defer_save_is_insert_only_abortable_and_releases_input_budget() {
                 "defer-hash",
                 "different-slug",
                 DeferStatus::AfterRun,
-                Some(br#"{"replacement":true}"#),
-                None,
+                native_step_state::run_state::SaveDeferPayload {
+                    input: Some(br#"{"replacement":true}"#),
+                    meta: None
+                },
             )
             .await
             .unwrap(),
@@ -319,8 +323,10 @@ async fn defer_save_is_insert_only_abortable_and_releases_input_budget() {
                 "defer-hash",
                 "app-child",
                 DeferStatus::AfterRun,
-                Some(input),
-                None,
+                native_step_state::run_state::SaveDeferPayload {
+                    input: Some(input),
+                    meta: None
+                },
             )
             .await
             .unwrap(),
@@ -365,8 +371,10 @@ async fn defer_aggregate_overflow_writes_rejected_sentinel() {
                 "large",
                 "app-large",
                 DeferStatus::AfterRun,
-                Some(&large),
-                None,
+                native_step_state::run_state::SaveDeferPayload {
+                    input: Some(&large),
+                    meta: None
+                },
             )
             .await
             .unwrap(),
@@ -380,8 +388,10 @@ async fn defer_aggregate_overflow_writes_rejected_sentinel() {
                 "over-limit",
                 "app-overflow",
                 DeferStatus::AfterRun,
-                Some(br#"{"x":true}"#),
-                None,
+                native_step_state::run_state::SaveDeferPayload {
+                    input: Some(br#"{"x":true}"#),
+                    meta: None
+                },
             )
             .await
             .unwrap(),
@@ -413,8 +423,10 @@ async fn direct_defer_mutations_are_blocked_after_run_fence() {
                 "defer-hash",
                 "app-child",
                 DeferStatus::AfterRun,
-                Some(br#"{}"#),
-                None,
+                native_step_state::run_state::SaveDeferPayload {
+                    input: Some(br#"{}"#),
+                    meta: None
+                },
             )
             .await,
         Err(RunStateError::Fenced)

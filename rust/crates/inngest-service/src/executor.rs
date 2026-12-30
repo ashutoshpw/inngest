@@ -507,8 +507,10 @@ where
                 &op.id,
                 &options.fn_slug,
                 DeferStatus::AfterRun,
-                Some(input),
-                meta,
+                native_step_state::run_state::SaveDeferPayload {
+                    input: Some(input),
+                    meta,
+                },
             )
             .await
             .map_err(LazyOperationError::from)?;
