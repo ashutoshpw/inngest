@@ -1086,6 +1086,30 @@ fn selected(
 }
 
 #[cfg(test)]
+pub(crate) fn select_postgres_generated_child_for_test(
+    id: String,
+    app: Option<String>,
+    method: Option<String>,
+    raw: Vec<u8>,
+    event: &str,
+    event_map: &Value,
+) -> Result<Option<(intake::FunctionSchedule, Vec<u32>)>, &'static str> {
+    let registration = Registration {
+        id,
+        app,
+        method,
+        raw,
+    };
+    let (_, matching_indices, selection) = selected(&registration, event, event_map);
+    match selection {
+        Ok(schedule) if !matching_indices.is_empty() => Ok(Some((schedule, matching_indices))),
+        Err("no_matching_trigger") if matching_indices.is_empty() => Ok(None),
+        Err(reason) => Err(reason),
+        Ok(_) => Err("unsupported_trigger"),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn require_no_matching_trigger(
     id: String,
     app: Option<String>,

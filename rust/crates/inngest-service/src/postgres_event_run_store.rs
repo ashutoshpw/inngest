@@ -13,6 +13,10 @@ use crate::event_run_store::{
     EventBatchRow, EventRow, EventRunRepositoryError, EventRunSchedulingRepository,
     FunctionEventReservation, ScheduledRunRow,
 };
+#[cfg(test)]
+use crate::internal_child::PreparedVersionedInternalChild;
+#[cfg(test)]
+use native_step_state::terminal::{InternalSourceVersionedV2, TerminalProvenanceWire};
 
 type EventRunColumnRow = (String, String, String, Option<i32>, String, String);
 type EventRunIndexRow = (
@@ -232,6 +236,97 @@ async fn persist_postgres_run(
         ));
     }
     Ok(())
+}
+
+/// Test-only PostgreSQL writer for an already prepared versioned internal child.
+/// Production intake remains on the existing V1/V4 validation path.
+#[cfg(test)]
+pub(crate) async fn persist_postgres_versioned_child_for_test(
+    connection: &mut PgConnection,
+    source: &InternalSourceVersionedV2,
+    prepared: &PreparedVersionedInternalChild,
+    available_at_ms: i64,
+) -> Result<(), EventRunRepositoryError> {
+    let source_bytes = source.to_bytes().map_err(|_| {
+        EventRunRepositoryError::InvalidSource("versioned child source does not validate")
+    })?;
+    if source.v != 2 || !matches!(&source.provenance, TerminalProvenanceWire::V2(_)) {
+        return Err(EventRunRepositoryError::InvalidSource(
+            "versioned child source requires outer V2 and terminal provenance V2",
+        ));
+    }
+    let source_payload = std::str::from_utf8(&source_bytes).map_err(|_| {
+        EventRunRepositoryError::InvalidSource("versioned child source is not UTF-8")
+    })?;
+    if prepared.source_payload() != source_payload
+        || prepared.source_sha256() != format!("{:x}", Sha256::digest(&source_bytes))
+    {
+        return Err(EventRunRepositoryError::InvalidSource(
+            "prepared child does not retain exact source bytes",
+        ));
+    }
+    let versioned = native_step_state::schedule::VersionedScheduleSource::from_bytes(&source_bytes)
+        .map_err(|_| {
+            EventRunRepositoryError::InvalidSource("versioned child source is not canonical")
+        })?;
+    let witness = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+        prepared.witness().as_bytes(),
+        prepared.witness().digest(),
+    )
+    .map_err(|_| {
+        EventRunRepositoryError::InvalidSource("versioned child witness does not validate")
+    })?;
+    let run_id = ulid::Ulid::from_string(&source.identity.run_id).map_err(|_| {
+        EventRunRepositoryError::InvalidSource("versioned child run ID is not a ULID")
+    })?;
+    let event_id = ulid::Ulid::from_string(&source.internal_event_id).map_err(|_| {
+        EventRunRepositoryError::InvalidSource("versioned child event ID is not a ULID")
+    })?;
+    if versioned.to_bytes().map_err(|_| {
+        EventRunRepositoryError::InvalidSource("versioned child source cannot be serialized")
+    })? != source_bytes
+        || versioned.identity().run_id != source.identity.run_id
+        || versioned.identity().function_id != source.identity.function_id
+        || versioned.identity().app_id != source.identity.app_id
+        || versioned.identity().account_id != source.identity.account_id
+        || versioned.identity().env_id != source.identity.env_id
+        || versioned.internal_event_id() != source.internal_event_id
+        || versioned.function().version != source.function.version
+        || witness.source_digest()
+            != versioned.source_digest().map_err(|_| {
+                EventRunRepositoryError::InvalidSource("versioned child source digest is invalid")
+            })?
+        || witness.run_id() != source.identity.run_id
+    {
+        return Err(EventRunRepositoryError::InvalidSource(
+            "versioned child witness does not bind exact source identity",
+        ));
+    }
+
+    let run = ScheduledRunRow {
+        account_id: source.identity.account_id.clone(),
+        workspace_id: source.identity.env_id.clone(),
+        app_id: source.identity.app_id.clone(),
+        function_id: source.identity.function_id.clone(),
+        function_version: i64::from(source.function.version),
+        run_id: run_id.to_bytes(),
+        event_internal_id: event_id.to_bytes(),
+        batch_id: None,
+        original_run_id: None,
+        cron: None,
+        available_at_ms,
+        source_payload: source_payload.to_owned(),
+        prepared_payload: Some(
+            std::str::from_utf8(witness.as_bytes())
+                .map_err(|_| {
+                    EventRunRepositoryError::InvalidSource("versioned child witness is not UTF-8")
+                })?
+                .to_owned(),
+        ),
+        prepared_sha256: Some(witness.digest().to_owned()),
+        batch: None,
+    };
+    persist_postgres_run(connection, &run).await
 }
 
 async fn persist_postgres_batch(

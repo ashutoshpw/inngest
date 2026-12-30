@@ -4,11 +4,19 @@
 //! rejects generated-event fanout until all consumers share a runtime writer.
 
 use super::*;
-use crate::postgres_event_delivery::{
-    EnqueueOutcome, GeneratedEventDeliveryError, GeneratedEventDeliveryReceipt,
-    PostgresGeneratedEventDeliveryRepository,
+use crate::{
+    event_run_store::{EventRunSchedulingRepository, FunctionEventReservation},
+    postgres_event_delivery::{
+        EnqueueOutcome, GeneratedEventDeliveryError, GeneratedEventDeliveryReceipt,
+        PostgresGeneratedEventDeliveryRepository,
+    },
+    postgres_event_run_store::{
+        PostgresEventRunRepository, persist_postgres_versioned_child_for_test,
+    },
 };
-use native_step_state::terminal::ProjectionEventV1;
+use native_step_state::terminal::{
+    InternalSourceVersionedV2, ProjectionEventV1, TerminalProvenanceV2, TerminalProvenanceWire,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, postgres::PgRow};
@@ -54,6 +62,71 @@ struct GeneratedNoMatchEvidenceV1 {
     generated_events: Vec<GeneratedDeliveryEvidenceV1>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct GeneratedChildDecisionV1 {
+    generated_index: u16,
+    function_id: String,
+    disposition: String,
+    matching_trigger_indices: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct GeneratedChildReceiptV1 {
+    generated_index: u16,
+    function_id: String,
+    event_row_id: i64,
+    event_internal_id: String,
+    event_external_id: String,
+    run_id: String,
+    function_run_row_id: i64,
+    source_outbox_id: i64,
+    source_sha256: String,
+    schedule_sha256: String,
+    queue_item_sha256: String,
+    reservation_created_at_ms: i64,
+    reservation_expires_at_ms: i64,
+    available_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct GeneratedSingleChildEvidenceV1 {
+    v: u32,
+    terminal: TerminalProjectionEvidenceV1,
+    registration_count: usize,
+    inventory_sha256: String,
+    decisions: Vec<GeneratedChildDecisionV1>,
+    generated_events: Vec<GeneratedDeliveryEvidenceV1>,
+    child: GeneratedChildReceiptV1,
+}
+
+struct GeneratedChildCandidate {
+    generated_index: usize,
+    registration: Registration,
+    schedule: crate::intake::FunctionSchedule,
+    matching_trigger_indices: Vec<u32>,
+}
+
+struct GeneratedChildProjectionPlan {
+    registration_count: usize,
+    inventory_sha256: String,
+    decisions: Vec<GeneratedChildDecisionV1>,
+    delivery_receipts: Vec<GeneratedEventDeliveryReceipt>,
+    child: GeneratedChildReceiptV1,
+}
+
+struct GeneratedChildSealValidation<'a> {
+    terminal: &'a TerminalPayload,
+    parent: &'a RetainedParent,
+    receipt_id: i64,
+    evidence: &'a GeneratedSingleChildEvidenceV1,
+    evidence_bytes: &'a [u8],
+    binding: &'a TerminalReceiptBinding,
+    links: &'a [Link],
+}
+
 struct NoMatchProjectionPlan {
     registration_count: usize,
     inventory_sha256: String,
@@ -82,6 +155,40 @@ pub(crate) async fn project_no_matching_generated_for_test_in(
         .await?;
     let result = project_no_matching_generated_inner(connection, terminal).await;
     finish_savepoint(connection, result).await
+}
+
+pub(crate) async fn project_single_generated_child_for_test_in(
+    connection: &mut PgConnection,
+    terminal: &TerminalPayload,
+) -> Result<PostgresConfirmedTerminal, PostgresTerminalError> {
+    sqlx::query("SAVEPOINT native_single_generated_child_terminal_v1")
+        .execute(&mut *connection)
+        .await?;
+    let result = project_single_generated_child_inner(connection, terminal).await;
+    finish_child_savepoint(connection, result).await
+}
+
+async fn finish_child_savepoint(
+    connection: &mut PgConnection,
+    result: Result<PostgresConfirmedTerminal, PostgresTerminalError>,
+) -> Result<PostgresConfirmedTerminal, PostgresTerminalError> {
+    match result {
+        Ok(confirmed) => {
+            sqlx::query("RELEASE SAVEPOINT native_single_generated_child_terminal_v1")
+                .execute(&mut *connection)
+                .await?;
+            Ok(confirmed)
+        }
+        Err(error) => {
+            sqlx::query("ROLLBACK TO SAVEPOINT native_single_generated_child_terminal_v1")
+                .execute(&mut *connection)
+                .await?;
+            sqlx::query("RELEASE SAVEPOINT native_single_generated_child_terminal_v1")
+                .execute(&mut *connection)
+                .await?;
+            Err(error)
+        }
+    }
 }
 
 async fn finish_savepoint(
@@ -189,6 +296,386 @@ async fn project_no_matching_generated_inner(
         },
     )
     .await
+}
+
+async fn project_single_generated_child_inner(
+    connection: &mut PgConnection,
+    terminal: &TerminalPayload,
+) -> Result<PostgresConfirmedTerminal, PostgresTerminalError> {
+    let parent = load_parent(connection, terminal).await?;
+    let pauses = consumed_cancel_rows(connection, &parent).await?;
+    let run_status: String =
+        sqlx::query_scalar("SELECT status FROM native_run_status WHERE run_id=$1 FOR UPDATE")
+            .bind(parent.facts.run_id.as_slice())
+            .fetch_one(&mut *connection)
+            .await?;
+    let existing = sqlx::query(
+        "SELECT receipt_id,payload,payload_sha256,match_evidence,match_evidence_sha256,
+                receipt_binding,receipt_binding_sha256
+         FROM native_finalizations WHERE run_id=$1 FOR UPDATE",
+    )
+    .bind(parent.facts.run_id.as_slice())
+    .fetch_optional(&mut *connection)
+    .await?;
+    if let Some(row) = existing {
+        return verify_generated_child_replay(
+            connection,
+            terminal,
+            &parent,
+            &pauses,
+            &run_status,
+            row,
+        )
+        .await;
+    }
+
+    if terminal.payload().status == TerminalStatus::Cancelled
+        || terminal.payload().finished_at_ms > MAX_EXACT_MS
+        || terminal.payload().all_generated_events().next().is_none()
+        || !pauses.is_empty()
+        || !matches!(run_status.as_str(), "queued" | "running")
+    {
+        return Err(PostgresTerminalError::UnsupportedTerminal);
+    }
+    let finish_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM function_finishes WHERE run_id=$1")
+            .bind(parent.facts.run_id.as_slice())
+            .fetch_one(&mut *connection)
+            .await?;
+    if finish_count != 0 {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    let generated_count = terminal.payload().all_generated_events().count();
+    lock_registration_inventory(connection).await?;
+    let registrations = load_complete_registration_inventory(connection, generated_count).await?;
+    let inventory_sha256 = registration_inventory_digest(&registrations);
+    let (decisions, candidate) = select_single_generated_child(terminal, &registrations)?;
+    let generated = terminal
+        .payload()
+        .all_generated_events()
+        .nth(candidate.generated_index)
+        .ok_or(PostgresTerminalError::Conflict)?;
+    let now = terminal.payload().finished_at_ms;
+    let child_run_id = ulid::Ulid::new();
+    let source = versioned_child_source(
+        terminal,
+        &parent,
+        &candidate,
+        generated,
+        1,
+        child_run_id.to_string(),
+        now,
+    )?;
+    let preflight = crate::internal_child::prepare_internal_child_versioned(&source, now)
+        .map_err(|_| PostgresTerminalError::UnsupportedTerminal)?;
+    let size_bound = serde_json::to_vec(&decisions)
+        .map_err(|_| PostgresTerminalError::UnsupportedTerminal)?
+        .len()
+        .checked_add(preflight.source_bytes().len())
+        .and_then(|size| size.checked_add(preflight.witness().as_bytes().len()))
+        .and_then(|size| size.checked_add(generated_count.checked_mul(256)?))
+        .and_then(|size| size.checked_add(2048))
+        .ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+    if size_bound > crate::internal_source::MAX_MATCH_EVIDENCE_BYTES {
+        return Err(PostgresTerminalError::UnsupportedTerminal);
+    }
+
+    // Event rows and their complete delivery set are transaction-scoped with
+    // the child reservation, run, source, links, and final seal.
+    let enqueue =
+        PostgresGeneratedEventDeliveryRepository::enqueue_terminal_in(connection, terminal)
+            .await
+            .map_err(map_delivery_error)?;
+    if enqueue != EnqueueOutcome::Inserted {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let delivery_receipts =
+        PostgresGeneratedEventDeliveryRepository::verify_terminal_in(connection, terminal)
+            .await
+            .map_err(map_delivery_error)?;
+    if delivery_receipts.len() != generated_count {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let selected_delivery = delivery_receipts
+        .get(candidate.generated_index)
+        .filter(|receipt| {
+            usize::try_from(receipt.generated_index).ok() == Some(candidate.generated_index)
+                && receipt.event_internal_id.to_vec()
+                    == ulid::Ulid::from_string(&generated.internal_id)
+                        .map(|id| id.to_bytes().to_vec())
+                        .unwrap_or_default()
+                && receipt.event_external_id == generated.external_id
+        })
+        .ok_or(PostgresTerminalError::Conflict)?;
+    let source = versioned_child_source(
+        terminal,
+        &parent,
+        &candidate,
+        generated,
+        selected_delivery.event_row_id,
+        child_run_id.to_string(),
+        now,
+    )?;
+    let prepared = crate::internal_child::prepare_internal_child_versioned(&source, now)
+        .map_err(|_| PostgresTerminalError::UnsupportedTerminal)?;
+
+    let repository = PostgresEventRunRepository;
+    repository
+        .prune_expired_function_events(connection, now)
+        .await
+        .map_err(map_event_run_error)?;
+    let identity = parent.source.identity();
+    let reservation_key = (
+        identity.account_id.as_str(),
+        identity.env_id.as_str(),
+        candidate.registration.function_id.as_str(),
+        generated.external_id.as_str(),
+    );
+    if read_function_event_reservation(connection, reservation_key)
+        .await?
+        .is_some_and(|existing| existing.expires_at_ms >= now)
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let expires_at_ms = now
+        .checked_add(86_400_000)
+        .ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+    let reservation = FunctionEventReservation {
+        account_id: identity.account_id.clone(),
+        workspace_id: identity.env_id.clone(),
+        function_id: candidate.registration.function_id.clone(),
+        event_id: generated.external_id.clone(),
+        run_id: child_run_id.to_bytes(),
+        created_at_ms: now,
+        expires_at_ms,
+    };
+    if !repository
+        .reserve_function_event(connection, &reservation)
+        .await
+        .map_err(map_event_run_error)?
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let readback = read_function_event_reservation(connection, reservation_key)
+        .await?
+        .ok_or(PostgresTerminalError::Conflict)?;
+    if readback.account_id != reservation.account_id
+        || readback.workspace_id != reservation.workspace_id
+        || readback.function_id != reservation.function_id
+        || readback.event_id != reservation.event_id
+        || readback.run_id != reservation.run_id
+        || readback.created_at_ms != reservation.created_at_ms
+        || readback.expires_at_ms != reservation.expires_at_ms
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    persist_postgres_versioned_child_for_test(connection, &source, &prepared, now)
+        .await
+        .map_err(map_event_run_error)?;
+    let child = capture_generated_child_receipt(
+        connection,
+        &candidate,
+        generated,
+        selected_delivery.event_row_id,
+        &source,
+        &prepared,
+        &reservation,
+    )
+    .await?;
+    project_terminal_and_seal_single_child(
+        connection,
+        terminal,
+        &parent,
+        &pauses,
+        &run_status,
+        GeneratedChildProjectionPlan {
+            registration_count: registrations.len(),
+            inventory_sha256,
+            decisions,
+            delivery_receipts,
+            child,
+        },
+    )
+    .await
+}
+
+fn select_single_generated_child(
+    terminal: &TerminalPayload,
+    registrations: &[Registration],
+) -> Result<(Vec<GeneratedChildDecisionV1>, GeneratedChildCandidate), PostgresTerminalError> {
+    let generated_count = terminal.payload().all_generated_events().count();
+    let pair_count = generated_count
+        .checked_mul(registrations.len())
+        .filter(|pairs| {
+            *pairs <= crate::operation_store::terminal_store::matcher::MAX_TERMINAL_MATCH_PAIRS_V2
+        })
+        .ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+    let mut decisions = Vec::with_capacity(pair_count);
+    let mut candidate = None;
+    for (index, generated) in terminal.payload().all_generated_events().enumerate() {
+        let generated_index =
+            u16::try_from(index).map_err(|_| PostgresTerminalError::UnsupportedTerminal)?;
+        if usize::from(generated.generated_index) != index {
+            return Err(PostgresTerminalError::InvalidSource);
+        }
+        let event = ProjectionEventV1::from_json(&generated.delivery_event_json)
+            .map_err(|_| PostgresTerminalError::UnsupportedTerminal)?;
+        let event_map: serde_json::Value = event
+            .map_json()
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+        for registration in registrations {
+            let selection = crate::operation_store::terminal_store::matcher::select_postgres_generated_child_for_test(
+                registration.function_id.clone(),
+                registration.app_id.clone(),
+                registration.app_method.clone(),
+                registration.config.clone(),
+                &event.name,
+                &event_map,
+            )
+            .map_err(|_| PostgresTerminalError::UnsupportedTerminal)?;
+            match selection {
+                Some((schedule, matching_trigger_indices)) => {
+                    if candidate.is_some() {
+                        return Err(PostgresTerminalError::UnsupportedTerminal);
+                    }
+                    candidate = Some(GeneratedChildCandidate {
+                        generated_index: index,
+                        registration: registration.clone(),
+                        schedule,
+                        matching_trigger_indices: matching_trigger_indices.clone(),
+                    });
+                    decisions.push(GeneratedChildDecisionV1 {
+                        generated_index,
+                        function_id: registration.function_id.clone(),
+                        disposition: "scheduled_child".into(),
+                        matching_trigger_indices,
+                    });
+                }
+                None => decisions.push(GeneratedChildDecisionV1 {
+                    generated_index,
+                    function_id: registration.function_id.clone(),
+                    disposition: "no_matching_trigger".into(),
+                    matching_trigger_indices: Vec::new(),
+                }),
+            }
+        }
+    }
+    let candidate = candidate.ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+    validate_single_child_decisions(&decisions, generated_count, registrations.len(), &candidate)?;
+    Ok((decisions, candidate))
+}
+
+fn versioned_child_source(
+    terminal: &TerminalPayload,
+    parent: &RetainedParent,
+    candidate: &GeneratedChildCandidate,
+    generated: &native_step_state::terminal::GeneratedEventV1,
+    event_row_id: i64,
+    child_run_id: String,
+    now: i64,
+) -> Result<InternalSourceVersionedV2, PostgresTerminalError> {
+    let version = u32::try_from(candidate.schedule.function_version)
+        .map_err(|_| PostgresTerminalError::UnsupportedTerminal)?;
+    let internal_id = ulid::Ulid::from_string(&generated.internal_id)
+        .map_err(|_| PostgresTerminalError::InvalidSource)?;
+    let event: ProjectionEventV1 = ProjectionEventV1::from_json(&generated.delivery_event_json)
+        .map_err(|_| PostgresTerminalError::UnsupportedTerminal)?;
+    let event_map: serde_json::Value = event
+        .map_json()
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+    let function = &candidate.schedule;
+    Ok(InternalSourceVersionedV2 {
+        v: 2,
+        identity: native_step_state::RunIdentity {
+            run_id: child_run_id,
+            function_id: candidate.registration.function_id.clone(),
+            app_id: function.app_id.clone(),
+            account_id: parent.source.identity().account_id.clone(),
+            env_id: parent.source.identity().env_id.clone(),
+        },
+        internal_event_id: generated.internal_id.clone(),
+        function: native_step_state::schedule::ScheduleFunction {
+            version,
+            name: function.name.clone(),
+            slug: function.slug.clone(),
+            step_id: function.step_id.clone(),
+            step_name: function.step_name.clone(),
+            step_uri: function.step_uri.clone(),
+            retries: u32::try_from(function.retries)
+                .map_err(|_| PostgresTerminalError::UnsupportedTerminal)?,
+            priority_factor: Some(function.priority_factor(&event_map))
+                .filter(|factor| *factor != 0),
+        },
+        event_json: generated.delivery_event_json.clone(),
+        received_at_ms: now,
+        scheduled_at_ms: now.max(event.ts),
+        provenance: TerminalProvenanceWire::V2(TerminalProvenanceV2 {
+            v: 2,
+            parent_run_id: parent.source.identity().run_id.clone(),
+            parent_outbox_id: source_outbox_id(&parent.facts)?,
+            parent_source_sha256: parent.facts.source_sha256.clone(),
+            parent_schedule_sha256: parent.facts.schedule_sha256.clone(),
+            terminal_sha256: terminal.digest().to_owned(),
+            status: terminal.payload().status,
+            generated_index: u16::from(generated.generated_index),
+            event_rowid: event_row_id,
+            external_event_id: generated.external_id.clone(),
+            internal_event_id: internal_id.to_string(),
+        }),
+    })
+}
+
+async fn read_function_event_reservation(
+    connection: &mut PgConnection,
+    key: (&str, &str, &str, &str),
+) -> Result<Option<FunctionEventReservation>, PostgresTerminalError> {
+    let row = sqlx::query(
+        "SELECT account_id,workspace_id,function_id,event_id,run_id,created_at_ms,expires_at_ms
+         FROM native_function_event_dedupe
+         WHERE account_id=$1 AND workspace_id=$2 AND function_id=$3 AND event_id=$4",
+    )
+    .bind(key.0)
+    .bind(key.1)
+    .bind(key.2)
+    .bind(key.3)
+    .fetch_optional(&mut *connection)
+    .await?;
+    row.map(|row| {
+        let run_id: Vec<u8> = row.try_get("run_id")?;
+        let run_id: [u8; 16] = run_id
+            .try_into()
+            .map_err(|_| sqlx::Error::Protocol("reservation run ID is not 16 bytes".into()))?;
+        Ok(FunctionEventReservation {
+            account_id: row.try_get("account_id")?,
+            workspace_id: row.try_get("workspace_id")?,
+            function_id: row.try_get("function_id")?,
+            event_id: row.try_get("event_id")?,
+            run_id,
+            created_at_ms: row.try_get("created_at_ms")?,
+            expires_at_ms: row.try_get("expires_at_ms")?,
+        })
+    })
+    .transpose()
+    .map_err(PostgresTerminalError::Sql)
+}
+
+fn map_event_run_error(
+    error: crate::event_run_store::EventRunRepositoryError,
+) -> PostgresTerminalError {
+    match error {
+        crate::event_run_store::EventRunRepositoryError::Sql { source, .. } => {
+            PostgresTerminalError::Sql(source)
+        }
+        crate::event_run_store::EventRunRepositoryError::InvalidSource(_) => {
+            PostgresTerminalError::Conflict
+        }
+    }
 }
 
 async fn lock_registration_inventory(
@@ -413,6 +900,486 @@ fn no_match_decisions(
         }
     }
     Ok(decisions)
+}
+
+async fn capture_generated_child_receipt(
+    connection: &mut PgConnection,
+    candidate: &GeneratedChildCandidate,
+    generated: &native_step_state::terminal::GeneratedEventV1,
+    event_row_id: i64,
+    source: &InternalSourceVersionedV2,
+    prepared: &crate::internal_child::PreparedVersionedInternalChild,
+    reservation: &FunctionEventReservation,
+) -> Result<GeneratedChildReceiptV1, PostgresTerminalError> {
+    let run_id = source.identity.run_id.as_str();
+    let run_row = sqlx::query(
+        "SELECT rust_row_id,run_id,function_id,function_version::bigint AS function_version,
+                trigger_type,event_id,workspace_id::text AS workspace_id
+         FROM function_runs WHERE run_id=$1",
+    )
+    .bind(
+        source
+            .identity
+            .run_id
+            .parse::<ulid::Ulid>()
+            .map_err(|_| PostgresTerminalError::InvalidSource)?
+            .to_bytes()
+            .as_slice(),
+    )
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let function_run_row_id: i64 = run_row.try_get("rust_row_id")?;
+    let stored_run_id: Vec<u8> = run_row.try_get("run_id")?;
+    let stored_event_id: Vec<u8> = run_row.try_get("event_id")?;
+    let workspace_id: String = run_row.try_get("workspace_id")?;
+    let internal_id = ulid::Ulid::from_string(&generated.internal_id)
+        .map_err(|_| PostgresTerminalError::InvalidSource)?;
+    if function_run_row_id <= 0
+        || stored_run_id.as_slice() != reservation.run_id
+        || run_row.try_get::<String, _>("function_id")? != candidate.registration.function_id
+        || run_row.try_get::<i64, _>("function_version")? != i64::from(source.function.version)
+        || run_row.try_get::<String, _>("trigger_type")? != "event"
+        || stored_event_id.as_slice() != internal_id.to_bytes()
+        || workspace_id != source.identity.env_id
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    let source_outbox_id: i64 =
+        sqlx::query_scalar("SELECT id FROM native_outbox WHERE dedupe_key=$1")
+            .bind(format!("schedule:{run_id}"))
+            .fetch_optional(&mut *connection)
+            .await?
+            .ok_or(PostgresTerminalError::Conflict)?;
+    if source_outbox_id <= 0 || source_outbox_id > MAX_EXACT_MS {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let outbox = sqlx::query(
+        "SELECT id,account_id::text AS account_id,workspace_id::text AS workspace_id,
+                dedupe_key,kind,payload,prepared_payload,prepared_sha256,
+                round(EXTRACT(EPOCH FROM available_at)*1000)::bigint AS available_at_ms,
+                (outcome IS NULL AND attempts=0 AND claim_token IS NULL
+                 AND claim_until_ms IS NULL) AS pending
+         FROM native_outbox WHERE id=$1",
+    )
+    .bind(source_outbox_id)
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let owner = sqlx::query("SELECT run_id,owner FROM native_run_owners WHERE outbox_id=$1")
+        .bind(source_outbox_id)
+        .fetch_optional(&mut *connection)
+        .await?;
+    let expected_run_id = source.identity.run_id.clone();
+    let prepared_payload = std::str::from_utf8(prepared.witness().as_bytes())
+        .map_err(|_| PostgresTerminalError::InvalidSource)?;
+    let source_sha256 = prepared.source_sha256().to_owned();
+    let schedule_sha256 = prepared.witness().digest().to_owned();
+    let expected_dedupe_key = format!("schedule:{run_id}");
+    let available_at_ms: i64 = outbox.try_get("available_at_ms")?;
+    let status = sqlx::query(
+        "SELECT function_id,event_internal_id,status FROM native_run_status WHERE run_id=$1",
+    )
+    .bind(reservation.run_id.as_slice())
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let status_event_id: Vec<u8> = status.try_get("event_internal_id")?;
+    if outbox.try_get::<i64, _>("id")? != source_outbox_id
+        || outbox.try_get::<String, _>("account_id")? != source.identity.account_id
+        || outbox.try_get::<String, _>("workspace_id")? != source.identity.env_id
+        || outbox.try_get::<String, _>("dedupe_key")? != expected_dedupe_key
+        || outbox.try_get::<String, _>("kind")? != "schedule_run"
+        || outbox.try_get::<String, _>("payload")? != prepared.source_payload()
+        || outbox
+            .try_get::<Option<String>, _>("prepared_payload")?
+            .as_deref()
+            != Some(prepared_payload)
+        || outbox
+            .try_get::<Option<String>, _>("prepared_sha256")?
+            .as_deref()
+            != Some(schedule_sha256.as_str())
+        || available_at_ms != reservation.created_at_ms
+        || !outbox.try_get::<bool, _>("pending")?
+        || !owner.is_some_and(|row| {
+            row.try_get::<String, _>("run_id").ok().as_deref() == Some(expected_run_id.as_str())
+                && row.try_get::<String, _>("owner").ok().as_deref() == Some("legacy")
+        })
+        || status.try_get::<String, _>("function_id")? != candidate.registration.function_id
+        || status_event_id.as_slice() != internal_id.to_bytes()
+        || status.try_get::<String, _>("status")? != "queued"
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    Ok(GeneratedChildReceiptV1 {
+        generated_index: u16::try_from(candidate.generated_index)
+            .map_err(|_| PostgresTerminalError::InvalidSource)?,
+        function_id: candidate.registration.function_id.clone(),
+        event_row_id,
+        event_internal_id: generated.internal_id.clone(),
+        event_external_id: generated.external_id.clone(),
+        run_id: expected_run_id,
+        function_run_row_id,
+        source_outbox_id,
+        source_sha256,
+        schedule_sha256,
+        queue_item_sha256: digest(prepared.witness().queue_item().as_bytes()),
+        reservation_created_at_ms: reservation.created_at_ms,
+        reservation_expires_at_ms: reservation.expires_at_ms,
+        available_at_ms,
+    })
+}
+
+fn validate_single_child_decisions(
+    decisions: &[GeneratedChildDecisionV1],
+    generated_count: usize,
+    registration_count: usize,
+    candidate: &GeneratedChildCandidate,
+) -> Result<(), PostgresTerminalError> {
+    let expected_count = generated_count
+        .checked_mul(registration_count)
+        .filter(|count| {
+            *count <= crate::operation_store::terminal_store::matcher::MAX_TERMINAL_MATCH_PAIRS_V2
+        })
+        .ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+    if registration_count == 0 || decisions.len() != expected_count {
+        return Err(PostgresTerminalError::UnsupportedTerminal);
+    }
+    let mut selected = 0;
+    for index in 0..generated_count {
+        let generated_index =
+            u16::try_from(index).map_err(|_| PostgresTerminalError::UnsupportedTerminal)?;
+        let start = index
+            .checked_mul(registration_count)
+            .ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+        let end = start
+            .checked_add(registration_count)
+            .ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+        let block = decisions
+            .get(start..end)
+            .ok_or(PostgresTerminalError::UnsupportedTerminal)?;
+        if block.iter().any(|decision| {
+            decision.generated_index != generated_index || decision.function_id.is_empty()
+        }) || block
+            .windows(2)
+            .any(|pair| pair[0].function_id.as_bytes() >= pair[1].function_id.as_bytes())
+        {
+            return Err(PostgresTerminalError::UnsupportedTerminal);
+        }
+        for decision in block {
+            match decision.disposition.as_str() {
+                "no_matching_trigger" if decision.matching_trigger_indices.is_empty() => {}
+                "scheduled_child" if !decision.matching_trigger_indices.is_empty() => {
+                    selected += 1;
+                    if index != candidate.generated_index
+                        || decision.function_id != candidate.registration.function_id
+                        || decision.matching_trigger_indices != candidate.matching_trigger_indices
+                    {
+                        return Err(PostgresTerminalError::UnsupportedTerminal);
+                    }
+                }
+                _ => return Err(PostgresTerminalError::UnsupportedTerminal),
+            }
+            if decision
+                .matching_trigger_indices
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+            {
+                return Err(PostgresTerminalError::UnsupportedTerminal);
+            }
+        }
+    }
+    if selected != 1 {
+        return Err(PostgresTerminalError::UnsupportedTerminal);
+    }
+    Ok(())
+}
+
+fn validate_generated_child_evidence_shape(
+    evidence: &GeneratedSingleChildEvidenceV1,
+    generated_count: usize,
+) -> Result<(), PostgresTerminalError> {
+    if evidence.v != 1
+        || generated_count == 0
+        || evidence.generated_events.len() != generated_count
+        || evidence.registration_count == 0
+        || evidence.registration_count > usize::try_from(MAX_INVENTORY_COUNT).unwrap_or(0)
+        || !is_sha256(&evidence.inventory_sha256)
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let expected_pair_count = generated_count
+        .checked_mul(evidence.registration_count)
+        .filter(|count| {
+            *count <= crate::operation_store::terminal_store::matcher::MAX_TERMINAL_MATCH_PAIRS_V2
+        })
+        .ok_or(PostgresTerminalError::Conflict)?;
+    if evidence.decisions.len() != expected_pair_count {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let mut selected = 0;
+    for index in 0..generated_count {
+        let expected_index = u16::try_from(index).map_err(|_| PostgresTerminalError::Conflict)?;
+        let start = index
+            .checked_mul(evidence.registration_count)
+            .ok_or(PostgresTerminalError::Conflict)?;
+        let end = start
+            .checked_add(evidence.registration_count)
+            .ok_or(PostgresTerminalError::Conflict)?;
+        let block = evidence
+            .decisions
+            .get(start..end)
+            .ok_or(PostgresTerminalError::Conflict)?;
+        if block.iter().any(|decision| {
+            decision.generated_index != expected_index || decision.function_id.is_empty()
+        }) || block
+            .windows(2)
+            .any(|pair| pair[0].function_id.as_bytes() >= pair[1].function_id.as_bytes())
+        {
+            return Err(PostgresTerminalError::Conflict);
+        }
+        for decision in block {
+            match decision.disposition.as_str() {
+                "no_matching_trigger" if decision.matching_trigger_indices.is_empty() => {}
+                "scheduled_child" if !decision.matching_trigger_indices.is_empty() => {
+                    selected += 1;
+                    if expected_index != evidence.child.generated_index
+                        || decision.function_id != evidence.child.function_id
+                    {
+                        return Err(PostgresTerminalError::Conflict);
+                    }
+                }
+                _ => return Err(PostgresTerminalError::Conflict),
+            }
+            if decision
+                .matching_trigger_indices
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+            {
+                return Err(PostgresTerminalError::Conflict);
+            }
+        }
+        let delivery = evidence
+            .generated_events
+            .get(index)
+            .ok_or(PostgresTerminalError::Conflict)?;
+        if delivery.generated_index != expected_index
+            || delivery.event_row_id <= 0
+            || !is_sha256(&delivery.delivery_sha256)
+            || !is_canonical_ulid(&delivery.event_internal_id)
+            || !is_canonical_ulid(&delivery.event_external_id)
+        {
+            return Err(PostgresTerminalError::Conflict);
+        }
+    }
+    let child = &evidence.child;
+    if selected != 1
+        || usize::from(child.generated_index) >= generated_count
+        || child.function_id.is_empty()
+        || child.event_row_id <= 0
+        || child.function_run_row_id <= 0
+        || child.source_outbox_id <= 0
+        || !is_canonical_ulid(&child.event_internal_id)
+        || !is_canonical_ulid(&child.event_external_id)
+        || !is_canonical_ulid(&child.run_id)
+        || !is_sha256(&child.source_sha256)
+        || !is_sha256(&child.schedule_sha256)
+        || !is_sha256(&child.queue_item_sha256)
+        || child.reservation_created_at_ms < 0
+        || child.reservation_expires_at_ms <= child.reservation_created_at_ms
+        || child.available_at_ms != child.reservation_created_at_ms
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let delivery = evidence
+        .generated_events
+        .get(usize::from(child.generated_index))
+        .ok_or(PostgresTerminalError::Conflict)?;
+    if delivery.event_row_id != child.event_row_id
+        || delivery.event_internal_id != child.event_internal_id
+        || delivery.event_external_id != child.event_external_id
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    Ok(())
+}
+
+async fn project_terminal_and_seal_single_child(
+    connection: &mut PgConnection,
+    terminal: &TerminalPayload,
+    parent: &RetainedParent,
+    pauses: &[CancelPauseEvidence],
+    run_status: &str,
+    plan: GeneratedChildProjectionPlan,
+) -> Result<PostgresConfirmedTerminal, PostgresTerminalError> {
+    let GeneratedChildProjectionPlan {
+        registration_count,
+        inventory_sha256,
+        decisions,
+        delivery_receipts,
+        child,
+    } = plan;
+    let payload_bytes = terminal.as_bytes();
+    let payload_sha256 = digest(payload_bytes);
+    let receipt_id: i64 = sqlx::query_scalar(
+        "INSERT INTO native_finalizations(run_id,payload,payload_sha256,created_at_ms)
+         VALUES ($1,$2,$3,$4) RETURNING receipt_id",
+    )
+    .bind(parent.facts.run_id.as_slice())
+    .bind(payload_bytes)
+    .bind(&payload_sha256)
+    .bind(terminal.payload().finished_at_ms)
+    .fetch_one(&mut *connection)
+    .await?;
+
+    let write = terminal_write(&parent.source, &parent.witness, terminal)?;
+    PostgresHistoryTerminalRepository
+        .write_terminal(connection, &write)
+        .await?;
+    let finish_row_id: i64 = sqlx::query_scalar(
+        "SELECT rust_row_id FROM function_finishes WHERE run_id=$1 AND status=$2",
+    )
+    .bind(parent.facts.run_id.as_slice())
+    .bind(terminal.payload().status.as_str())
+    .fetch_one(&mut *connection)
+    .await?;
+    let updated = sqlx::query(
+        "UPDATE native_run_status SET status=$1,blocked_reason=NULL,updated_at=CURRENT_TIMESTAMP
+         WHERE run_id=$2 AND status=$3",
+    )
+    .bind(terminal.payload().status.native_status())
+    .bind(parent.facts.run_id.as_slice())
+    .bind(run_status)
+    .execute(&mut *connection)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    let trace = project_finished_trace(connection, parent, terminal).await?;
+    sqlx::query("DELETE FROM native_pauses WHERE run_id=$1")
+        .bind(&parent.source.identity().run_id)
+        .execute(&mut *connection)
+        .await?;
+
+    let projection = TerminalProjectionEvidenceV1 {
+        v: 1,
+        terminal_sha256: payload_sha256.clone(),
+        source_sha256: parent.facts.source_sha256.clone(),
+        schedule_sha256: parent.facts.schedule_sha256.clone(),
+        outbox_id: source_outbox_id(&parent.facts)?,
+        run_id: parent.source.identity().run_id.clone(),
+        function_run_row_id: parent.run_row_id,
+        event_row_id: parent.event_row_id,
+        finish_row_id,
+        cancel_pauses: pauses.to_vec(),
+        trace_id: trace.trace_id.clone(),
+        root_span_id: trace.root_span_id.clone(),
+        trace_output_span_id: trace.output_span_id.clone(),
+    };
+    let generated_events = delivery_evidence(&delivery_receipts)?;
+    let evidence = GeneratedSingleChildEvidenceV1 {
+        v: 1,
+        terminal: projection,
+        registration_count,
+        inventory_sha256,
+        decisions,
+        generated_events,
+        child,
+    };
+    validate_generated_child_evidence_shape(
+        &evidence,
+        terminal.payload().all_generated_events().count(),
+    )?;
+    let evidence_bytes =
+        serde_json::to_vec(&evidence).map_err(|_| PostgresTerminalError::InvalidSource)?;
+    if evidence_bytes.len() > crate::internal_source::MAX_MATCH_EVIDENCE_BYTES {
+        return Err(PostgresTerminalError::UnsupportedTerminal);
+    }
+    let evidence_sha256 = digest(&evidence_bytes);
+    let binding = TerminalReceiptBinding::from_data(TerminalReceiptBindingV1 {
+        v: 1,
+        parent_run_id: evidence.terminal.run_id.clone(),
+        parent_outbox_id: evidence.terminal.outbox_id,
+        source_sha256: evidence.terminal.source_sha256.clone(),
+        schedule_sha256: evidence.terminal.schedule_sha256.clone(),
+        terminal_sha256: payload_sha256.clone(),
+        finished_at_ms: terminal.payload().finished_at_ms,
+        receipt_rowid: receipt_id,
+        evidence_sha256: evidence_sha256.clone(),
+    })
+    .map_err(|_| PostgresTerminalError::InvalidSource)?;
+
+    // Delivery and child rows precede the immutable links; sealing the anchor
+    // is the final write in the caller's transaction.
+    sqlx::query(
+        "INSERT INTO native_terminal_anchors
+         (run_id,receipt_id,source_outbox_id,source_sha256,schedule_sha256,terminal_sha256,evidence_sha256)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(parent.facts.run_id.as_slice())
+    .bind(receipt_id)
+    .bind(evidence.terminal.outbox_id)
+    .bind(&evidence.terminal.source_sha256)
+    .bind(&evidence.terminal.schedule_sha256)
+    .bind(&payload_sha256)
+    .bind(&evidence_sha256)
+    .execute(&mut *connection)
+    .await?;
+    let links = expected_generated_child_links(
+        parent,
+        finish_row_id,
+        pauses,
+        &trace,
+        &delivery_receipts,
+        &evidence.child,
+    )?;
+    insert_links(connection, &parent.facts.run_id, &links).await?;
+    let recorded = sqlx::query(
+        "UPDATE native_finalizations
+         SET match_evidence=$1,match_evidence_sha256=$2,receipt_binding=$3,receipt_binding_sha256=$4
+         WHERE receipt_id=$5 AND match_evidence IS NULL",
+    )
+    .bind(&evidence_bytes)
+    .bind(&evidence_sha256)
+    .bind(binding.as_bytes())
+    .bind(binding.digest())
+    .bind(receipt_id)
+    .execute(&mut *connection)
+    .await?;
+    if recorded.rows_affected() != 1 {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let sealed = sqlx::query(
+        "UPDATE native_terminal_anchors SET sealed=TRUE WHERE run_id=$1 AND sealed=FALSE",
+    )
+    .bind(parent.facts.run_id.as_slice())
+    .execute(&mut *connection)
+    .await?;
+    if sealed.rows_affected() != 1 {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    validate_generated_child_seal(
+        connection,
+        &GeneratedChildSealValidation {
+            terminal,
+            parent,
+            receipt_id,
+            evidence: &evidence,
+            evidence_bytes: &evidence_bytes,
+            binding: &binding,
+            links: &links,
+        },
+    )
+    .await?;
+    Ok(PostgresConfirmedTerminal {
+        terminal: terminal.clone(),
+        receipt_id,
+        binding,
+        replayed: false,
+    })
 }
 
 async fn project_terminal_and_seal(
@@ -717,6 +1684,66 @@ fn expected_generated_links(
     Ok(links)
 }
 
+fn expected_generated_child_links(
+    parent: &RetainedParent,
+    finish_row_id: i64,
+    pauses: &[CancelPauseEvidence],
+    trace: &TraceRef,
+    receipts: &[GeneratedEventDeliveryReceipt],
+    child: &GeneratedChildReceiptV1,
+) -> Result<Vec<Link>, PostgresTerminalError> {
+    let mut links = expected_generated_links(parent, finish_row_id, pauses, trace, receipts)?;
+    let child_run_id =
+        ulid::Ulid::from_string(&child.run_id).map_err(|_| PostgresTerminalError::Conflict)?;
+    let role = format!("child:{}:{}", child.generated_index, child.function_id);
+    links.extend([
+        Link {
+            kind: "source".into(),
+            role: role.clone(),
+            source_outbox_id: Some(child.source_outbox_id),
+            status_run_id: None,
+            run_row_id: None,
+            event_row_id: None,
+            finish_row_id: None,
+            pause_run_id: None,
+            pause_step_id: None,
+            trace_run_id: None,
+            trace_id: None,
+            span_id: None,
+        },
+        Link {
+            kind: "run".into(),
+            role: role.clone(),
+            source_outbox_id: None,
+            status_run_id: None,
+            run_row_id: Some(child.function_run_row_id),
+            event_row_id: None,
+            finish_row_id: None,
+            pause_run_id: None,
+            pause_step_id: None,
+            trace_run_id: None,
+            trace_id: None,
+            span_id: None,
+        },
+        Link {
+            kind: "status".into(),
+            role,
+            source_outbox_id: None,
+            status_run_id: Some(child_run_id.to_bytes().to_vec()),
+            run_row_id: None,
+            event_row_id: None,
+            finish_row_id: None,
+            pause_run_id: None,
+            pause_step_id: None,
+            trace_run_id: None,
+            trace_id: None,
+            span_id: None,
+        },
+    ]);
+    links.sort_by(|left, right| (&left.kind, &left.role).cmp(&(&right.kind, &right.role)));
+    Ok(links)
+}
+
 async fn verify_generated_replay(
     connection: &mut PgConnection,
     terminal: &TerminalPayload,
@@ -827,6 +1854,335 @@ async fn verify_generated_replay(
         binding,
         replayed: true,
     })
+}
+
+async fn verify_generated_child_replay(
+    connection: &mut PgConnection,
+    terminal: &TerminalPayload,
+    parent: &RetainedParent,
+    pauses: &[CancelPauseEvidence],
+    run_status: &str,
+    row: PgRow,
+) -> Result<PostgresConfirmedTerminal, PostgresTerminalError> {
+    if terminal.payload().status == TerminalStatus::Cancelled
+        || !pauses.is_empty()
+        || run_status != terminal.payload().status.native_status()
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let receipt_id: i64 = row.try_get("receipt_id")?;
+    let payload: Vec<u8> = row.try_get("payload")?;
+    let payload_sha256: String = row.try_get("payload_sha256")?;
+    let stored_evidence: Option<Vec<u8>> = row.try_get("match_evidence")?;
+    let evidence_sha256: Option<String> = row.try_get("match_evidence_sha256")?;
+    let stored_binding: Option<Vec<u8>> = row.try_get("receipt_binding")?;
+    let binding_sha256: Option<String> = row.try_get("receipt_binding_sha256")?;
+    let evidence_bytes = stored_evidence.ok_or(PostgresTerminalError::Conflict)?;
+    let evidence_sha256 = evidence_sha256.ok_or(PostgresTerminalError::Conflict)?;
+    let binding_bytes = stored_binding.ok_or(PostgresTerminalError::Conflict)?;
+    let binding_sha256 = binding_sha256.ok_or(PostgresTerminalError::Conflict)?;
+    if payload != terminal.as_bytes()
+        || payload_sha256 != terminal.digest()
+        || digest(&evidence_bytes) != evidence_sha256
+        || digest(&binding_bytes) != binding_sha256
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let evidence: GeneratedSingleChildEvidenceV1 =
+        serde_json::from_slice(&evidence_bytes).map_err(|_| PostgresTerminalError::Conflict)?;
+    if serde_json::to_vec(&evidence).map_err(|_| PostgresTerminalError::Conflict)? != evidence_bytes
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    validate_generated_child_evidence_shape(
+        &evidence,
+        terminal.payload().all_generated_events().count(),
+    )?;
+    let projection = &evidence.terminal;
+    if projection.v != 1
+        || projection.terminal_sha256 != terminal.digest()
+        || projection.source_sha256 != parent.facts.source_sha256
+        || projection.schedule_sha256 != parent.facts.schedule_sha256
+        || projection.run_id != parent.source.identity().run_id
+        || projection.outbox_id != source_outbox_id(&parent.facts)?
+        || projection.function_run_row_id != parent.run_row_id
+        || projection.event_row_id != parent.event_row_id
+        || projection.cancel_pauses != pauses
+        || projection.trace_id != crate::run_trace::trace_id(&projection.run_id)
+        || projection.root_span_id != crate::run_trace::root_span_id(&projection.run_id)
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let binding = TerminalReceiptBinding::from_bytes(&binding_bytes, &binding_sha256)
+        .map_err(|_| PostgresTerminalError::Conflict)?;
+    if binding.data().receipt_rowid != receipt_id
+        || binding.data().parent_run_id != projection.run_id
+        || binding.data().parent_outbox_id != projection.outbox_id
+        || binding.data().source_sha256 != projection.source_sha256
+        || binding.data().schedule_sha256 != projection.schedule_sha256
+        || binding.data().terminal_sha256 != terminal.digest()
+        || binding.data().finished_at_ms != terminal.payload().finished_at_ms
+        || binding.data().evidence_sha256 != evidence_sha256
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    // Replay follows only immutable delivery, terminal, and child snapshots.
+    // It neither reads current registrations nor depends on the live dedupe row.
+    let delivery_receipts =
+        PostgresGeneratedEventDeliveryRepository::verify_terminal_in(connection, terminal)
+            .await
+            .map_err(map_delivery_error)?;
+    if delivery_evidence(&delivery_receipts)? != evidence.generated_events {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    verify_finished_trace(
+        connection,
+        parent,
+        terminal,
+        &TraceRef {
+            trace_id: projection.trace_id.clone(),
+            root_span_id: projection.root_span_id.clone(),
+            output_span_id: projection.trace_output_span_id.clone(),
+        },
+    )
+    .await?;
+    verify_terminal_rows(connection, terminal, parent, projection).await?;
+    verify_generated_child_rows(connection, terminal, parent, &evidence.child).await?;
+    let trace = TraceRef {
+        trace_id: projection.trace_id.clone(),
+        root_span_id: projection.root_span_id.clone(),
+        output_span_id: projection.trace_output_span_id.clone(),
+    };
+    let links = expected_generated_child_links(
+        parent,
+        projection.finish_row_id,
+        pauses,
+        &trace,
+        &delivery_receipts,
+        &evidence.child,
+    )?;
+    validate_generated_child_seal(
+        connection,
+        &GeneratedChildSealValidation {
+            terminal,
+            parent,
+            receipt_id,
+            evidence: &evidence,
+            evidence_bytes: &evidence_bytes,
+            binding: &binding,
+            links: &links,
+        },
+    )
+    .await?;
+    Ok(PostgresConfirmedTerminal {
+        terminal: terminal.clone(),
+        receipt_id,
+        binding,
+        replayed: true,
+    })
+}
+
+async fn verify_generated_child_rows(
+    connection: &mut PgConnection,
+    terminal: &TerminalPayload,
+    parent: &RetainedParent,
+    child: &GeneratedChildReceiptV1,
+) -> Result<(), PostgresTerminalError> {
+    let run_id =
+        ulid::Ulid::from_string(&child.run_id).map_err(|_| PostgresTerminalError::Conflict)?;
+    let outbox = sqlx::query(
+        "SELECT id,account_id::text AS account_id,workspace_id::text AS workspace_id,
+                dedupe_key,kind,payload,prepared_payload,prepared_sha256,
+                round(EXTRACT(EPOCH FROM available_at)*1000)::bigint AS available_at_ms,
+                (outcome IS NULL AND attempts=0 AND claim_token IS NULL
+                 AND claim_until_ms IS NULL) AS pending
+         FROM native_outbox WHERE id=$1",
+    )
+    .bind(child.source_outbox_id)
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let source_payload: String = outbox.try_get("payload")?;
+    let prepared_payload: Option<String> = outbox.try_get("prepared_payload")?;
+    let prepared_sha256: Option<String> = outbox.try_get("prepared_sha256")?;
+    let prepared_payload = prepared_payload.ok_or(PostgresTerminalError::Conflict)?;
+    let prepared_sha256 = prepared_sha256.ok_or(PostgresTerminalError::Conflict)?;
+    if digest(source_payload.as_bytes()) != child.source_sha256
+        || prepared_sha256 != child.schedule_sha256
+        || digest(prepared_payload.as_bytes()) != child.schedule_sha256
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let source =
+        InternalSourceVersionedV2::from_bytes(source_payload.as_bytes(), &child.source_sha256)
+            .map_err(|_| PostgresTerminalError::Conflict)?;
+    if source.v != 2 {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let generated = terminal
+        .payload()
+        .all_generated_events()
+        .nth(usize::from(child.generated_index))
+        .ok_or(PostgresTerminalError::Conflict)?;
+    let generated_event_row_id = child.event_row_id;
+    let expected_parent_outbox_id = source_outbox_id(&parent.facts)?;
+    let TerminalProvenanceWire::V2(provenance) = &source.provenance else {
+        return Err(PostgresTerminalError::Conflict);
+    };
+    if source.identity.run_id != child.run_id
+        || source.identity.function_id != child.function_id
+        || source.identity.account_id != parent.source.identity().account_id
+        || source.identity.env_id != parent.source.identity().env_id
+        || source.internal_event_id != generated.internal_id
+        || source.event_json != generated.delivery_event_json
+        || source.received_at_ms != child.reservation_created_at_ms
+        || source.scheduled_at_ms < source.received_at_ms
+        || provenance.v != 2
+        || provenance.parent_run_id != parent.source.identity().run_id
+        || provenance.parent_outbox_id != expected_parent_outbox_id
+        || provenance.parent_source_sha256 != parent.facts.source_sha256
+        || provenance.parent_schedule_sha256 != parent.facts.schedule_sha256
+        || provenance.terminal_sha256 != terminal.digest()
+        || provenance.status != terminal.payload().status
+        || provenance.generated_index != child.generated_index
+        || provenance.event_rowid != generated_event_row_id
+        || provenance.external_event_id != generated.external_id
+        || provenance.internal_event_id != generated.internal_id
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let witness = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+        prepared_payload.as_bytes(),
+        &prepared_sha256,
+    )
+    .map_err(|_| PostgresTerminalError::Conflict)?;
+    let versioned =
+        native_step_state::schedule::VersionedScheduleSource::from_bytes(source_payload.as_bytes())
+            .map_err(|_| PostgresTerminalError::Conflict)?;
+    if witness.source_digest() != child.source_sha256
+        || witness.run_id() != child.run_id
+        || witness.queue_item() == ""
+        || digest(witness.queue_item().as_bytes()) != child.queue_item_sha256
+        || versioned
+            .to_bytes()
+            .map_err(|_| PostgresTerminalError::Conflict)?
+            != source_payload.as_bytes()
+        || outbox.try_get::<i64, _>("id")? != child.source_outbox_id
+        || outbox.try_get::<String, _>("account_id")? != source.identity.account_id
+        || outbox.try_get::<String, _>("workspace_id")? != source.identity.env_id
+        || outbox.try_get::<String, _>("dedupe_key")? != format!("schedule:{}", child.run_id)
+        || outbox.try_get::<String, _>("kind")? != "schedule_run"
+        || outbox.try_get::<i64, _>("available_at_ms")? != child.available_at_ms
+        || !outbox.try_get::<bool, _>("pending")?
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    let run_row = sqlx::query(
+        "SELECT rust_row_id,run_id,function_id,function_version::bigint AS function_version,
+                trigger_type,event_id,workspace_id::text AS workspace_id
+         FROM function_runs WHERE rust_row_id=$1",
+    )
+    .bind(child.function_run_row_id)
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let stored_run_id: Vec<u8> = run_row.try_get("run_id")?;
+    let stored_event_id: Vec<u8> = run_row.try_get("event_id")?;
+    if stored_run_id.as_slice() != run_id.to_bytes()
+        || run_row.try_get::<String, _>("function_id")? != child.function_id
+        || run_row.try_get::<i64, _>("function_version")? != i64::from(source.function.version)
+        || run_row.try_get::<String, _>("trigger_type")? != "event"
+        || stored_event_id.as_slice()
+            != ulid::Ulid::from_string(&child.event_internal_id)
+                .map_err(|_| PostgresTerminalError::Conflict)?
+                .to_bytes()
+        || run_row.try_get::<String, _>("workspace_id")? != source.identity.env_id
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let status = sqlx::query(
+        "SELECT function_id,event_internal_id,status FROM native_run_status WHERE run_id=$1",
+    )
+    .bind(run_id.to_bytes().as_slice())
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let status_event_id: Vec<u8> = status.try_get("event_internal_id")?;
+    if status.try_get::<String, _>("function_id")? != child.function_id
+        || status_event_id.as_slice()
+            != ulid::Ulid::from_string(&child.event_internal_id)
+                .map_err(|_| PostgresTerminalError::Conflict)?
+                .to_bytes()
+        || status.try_get::<String, _>("status")? != "queued"
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let owner = sqlx::query("SELECT run_id,owner FROM native_run_owners WHERE outbox_id=$1")
+        .bind(child.source_outbox_id)
+        .fetch_optional(&mut *connection)
+        .await?;
+    if !owner.is_some_and(|row| {
+        row.try_get::<String, _>("run_id").ok().as_deref() == Some(child.run_id.as_str())
+            && row.try_get::<String, _>("owner").ok().as_deref() == Some("legacy")
+    }) {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    Ok(())
+}
+
+async fn validate_generated_child_seal(
+    connection: &mut PgConnection,
+    validation: &GeneratedChildSealValidation<'_>,
+) -> Result<(), PostgresTerminalError> {
+    let GeneratedChildSealValidation {
+        terminal,
+        parent,
+        receipt_id,
+        evidence,
+        evidence_bytes,
+        binding,
+        links,
+    } = validation;
+    let row = sqlx::query(
+        "SELECT f.receipt_id,f.payload,f.payload_sha256,f.match_evidence,f.match_evidence_sha256,
+                f.receipt_binding,f.receipt_binding_sha256,a.sealed,a.legacy_unknown,
+                a.source_outbox_id,a.source_sha256,a.schedule_sha256,a.terminal_sha256,a.evidence_sha256
+         FROM native_finalizations f JOIN native_terminal_anchors a
+           ON a.run_id=f.run_id AND a.receipt_id=f.receipt_id WHERE f.run_id=$1",
+    )
+    .bind(parent.facts.run_id.as_slice())
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let payload: Vec<u8> = row.try_get("payload")?;
+    let stored_evidence: Option<Vec<u8>> = row.try_get("match_evidence")?;
+    let stored_binding: Option<Vec<u8>> = row.try_get("receipt_binding")?;
+    let stored_binding_sha256: Option<String> = row.try_get("receipt_binding_sha256")?;
+    let expected_evidence_sha256 = digest(evidence_bytes);
+    if row.try_get::<i64, _>("receipt_id")? != *receipt_id
+        || payload != terminal.as_bytes()
+        || row.try_get::<String, _>("payload_sha256")? != terminal.digest()
+        || stored_evidence.as_deref() != Some(evidence_bytes)
+        || row
+            .try_get::<Option<String>, _>("match_evidence_sha256")?
+            .as_deref()
+            != Some(expected_evidence_sha256.as_str())
+        || stored_binding.as_deref() != Some(binding.as_bytes())
+        || stored_binding_sha256.as_deref() != Some(binding.digest())
+        || !row.try_get::<bool, _>("sealed")?
+        || row.try_get::<bool, _>("legacy_unknown")?
+        || row.try_get::<i64, _>("source_outbox_id")? != evidence.terminal.outbox_id
+        || row.try_get::<String, _>("source_sha256")? != parent.facts.source_sha256
+        || row.try_get::<String, _>("schedule_sha256")? != parent.facts.schedule_sha256
+        || row.try_get::<String, _>("terminal_sha256")? != terminal.digest()
+        || row.try_get::<String, _>("evidence_sha256")? != expected_evidence_sha256
+        || read_links(connection, &parent.facts.run_id).await? != *links
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    Ok(())
 }
 
 async fn verify_terminal_rows(
@@ -977,6 +2333,63 @@ mod tests {
         .unwrap();
         seed_running_trace(&pool, &parent).await;
         (pool, terminal, parent)
+    }
+
+    async fn single_child_fixture() -> (PgPool, TerminalPayload, ScheduleSource) {
+        let Some(uri) = env::var("RUST_TERMINAL_TEST_FRESH_URI").ok() else {
+            panic!("run rust/scripts/test-postgres-history.sh for PostgreSQL 17 tests");
+        };
+        let pool = database(&uri).await;
+        require_pg17(&pool).await;
+        let store = crate::postgres_terminal_store::PostgresTerminalStore::new(pool.clone());
+        store.migrate().await.unwrap();
+        PostgresGeneratedEventDeliveryRepository::migrate(&pool)
+            .await
+            .unwrap();
+        let terminal =
+            crate::postgres_terminal_store::tests::generated_single_event_terminal_fixture(&pool)
+                .await;
+        assert_eq!(terminal.payload().all_generated_events().count(), 1);
+        let parent =
+            ScheduleSource::from_bytes(terminal.payload().source.source_payload.as_bytes())
+                .unwrap();
+        sqlx::query(
+            "UPDATE functions SET archived_at=CURRENT_TIMESTAMP
+             WHERE id<>$1 AND archived_at IS NULL",
+        )
+        .bind(&parent.identity().function_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_running_trace(&pool, &parent).await;
+        (pool, terminal, parent)
+    }
+
+    async fn add_matching_registration(
+        pool: &PgPool,
+        parent: &ScheduleSource,
+        event_name: &str,
+        name_suffix: &str,
+    ) -> String {
+        let function_id = Uuid::new_v4().to_string();
+        let function_name = format!("selected-{name_suffix}");
+        let config = serde_json::json!({
+            "fv":1,"name":function_name,"slug":function_name,
+            "triggers":[{"event":event_name}],
+            "steps":[{"id":"step","name":"step","uri":"http://127.0.0.1:9999/step","retries":0}]
+        });
+        sqlx::query(
+            "INSERT INTO functions(id,app_id,name,slug,config)
+             VALUES($1,$2,$3,$3,$4)",
+        )
+        .bind(&function_id)
+        .bind(&parent.identity().app_id)
+        .bind(&function_name)
+        .bind(config.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+        function_id
     }
 
     async fn backend_waits_on_registry_lock(observer: &mut PgConnection, pid: i32) -> bool {
@@ -1570,6 +2983,605 @@ mod tests {
             replay_transaction.commit().await.unwrap();
             writer_transaction.commit().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_seals_and_replays_after_registry_and_dedupe_changes() {
+        let (pool, terminal, parent) = single_child_fixture().await;
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let generated = terminal.payload().all_generated_events().next().unwrap();
+        let event_name = ProjectionEventV1::from_json(&generated.delivery_event_json)
+            .unwrap()
+            .name;
+        let function_id =
+            add_matching_registration(&pool, &parent, &event_name, "single-child").await;
+        let now = terminal.payload().finished_at_ms;
+        let stale_run_id = Ulid::new().to_bytes();
+        sqlx::query(
+            "INSERT INTO native_function_event_dedupe
+             (account_id,workspace_id,function_id,event_id,run_id,created_at_ms,expires_at_ms)
+             VALUES($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .bind(&function_id)
+        .bind(&generated.external_id)
+        .bind(stale_run_id.as_slice())
+        .bind(now - 60_000)
+        .bind(now - 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let unrelated_expired_event = Ulid::new().to_string();
+        sqlx::query(
+            "INSERT INTO native_function_event_dedupe
+             (account_id,workspace_id,function_id,event_id,run_id,created_at_ms,expires_at_ms)
+             VALUES($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .bind(&function_id)
+        .bind(&unrelated_expired_event)
+        .bind(Ulid::new().to_bytes().as_slice())
+        .bind(now - 60_000)
+        .bind(now - 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let first = project_single_generated_child_for_test_in(&mut transaction, &terminal)
+            .await
+            .unwrap();
+        assert!(!first.replayed);
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        let evidence_bytes: Vec<u8> =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=$1")
+                .bind(terminal.payload().source.run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let evidence: GeneratedSingleChildEvidenceV1 =
+            serde_json::from_slice(&evidence_bytes).unwrap();
+        assert_eq!(
+            evidence.child.generated_index,
+            u16::from(generated.generated_index)
+        );
+        assert_eq!(evidence.child.function_id, function_id);
+        assert_eq!(evidence.child.reservation_created_at_ms, now);
+        assert_eq!(evidence.child.reservation_expires_at_ms, now + 86_400_000);
+        assert_eq!(evidence.child.available_at_ms, now);
+        assert!(evidence.decisions.iter().any(|decision| {
+            decision.disposition == "scheduled_child"
+                && decision.generated_index == u16::from(generated.generated_index)
+                && decision.function_id == evidence.child.function_id
+        }));
+        let reservation = read_function_event_reservation(
+            &mut pool.acquire().await.unwrap(),
+            (
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                &function_id,
+                &generated.external_id,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            reservation.run_id,
+            Ulid::from_string(&evidence.child.run_id)
+                .unwrap()
+                .to_bytes()
+        );
+        assert_eq!(reservation.created_at_ms, now);
+        assert_eq!(reservation.expires_at_ms, now + 86_400_000);
+        let unrelated_expired_count: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_function_event_dedupe
+             WHERE account_id=$1 AND workspace_id=$2 AND function_id=$3 AND event_id=$4",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .bind(&function_id)
+        .bind(&unrelated_expired_event)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(unrelated_expired_count, 0);
+
+        let updated_config = serde_json::json!({
+            "fv":1,"name":"registry changed","slug":"registry-changed",
+            "triggers":[{"event":"unrelated/after-seal"}],
+            "steps":[{"id":"step","name":"step","uri":"http://127.0.0.1:9999/step","retries":0}]
+        });
+        sqlx::query("UPDATE functions SET config=$1 WHERE id=$2")
+            .bind(updated_config.to_string())
+            .bind(&function_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM native_function_event_dedupe
+             WHERE account_id=$1 AND workspace_id=$2 AND function_id=$3 AND event_id=$4",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .bind(&function_id)
+        .bind(&generated.external_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let replay = project_single_generated_child_for_test_in(&mut transaction, &terminal)
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.receipt_id, first.receipt_id);
+        transaction.commit().await.unwrap();
+
+        let (source_links, run_links, status_links): (i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                count(*) FILTER(WHERE kind='source' AND role=$2),
+                count(*) FILTER(WHERE kind='run' AND role=$2),
+                count(*) FILTER(WHERE kind='status' AND role=$2)
+             FROM native_terminal_links WHERE receipt_run_id=$1",
+        )
+        .bind(terminal.payload().source.run_id.as_slice())
+        .bind(format!(
+            "child:{}:{}",
+            generated.generated_index, function_id
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((source_links, run_links, status_links), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_rejects_live_dedup_without_writes() {
+        let (pool, terminal, parent) = single_child_fixture().await;
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let generated = terminal.payload().all_generated_events().next().unwrap();
+        let event_name = ProjectionEventV1::from_json(&generated.delivery_event_json)
+            .unwrap()
+            .name;
+        let function_id =
+            add_matching_registration(&pool, &parent, &event_name, "live-dedup").await;
+        let now = terminal.payload().finished_at_ms;
+        let existing_run_id = Ulid::new().to_bytes();
+        sqlx::query(
+            "INSERT INTO native_function_event_dedupe
+             (account_id,workspace_id,function_id,event_id,run_id,created_at_ms,expires_at_ms)
+             VALUES($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .bind(&function_id)
+        .bind(&generated.external_id)
+        .bind(existing_run_id.as_slice())
+        .bind(now)
+        .bind(now + 60_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(matches!(
+            project_single_generated_child_for_test_in(&mut transaction, &terminal).await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        transaction.commit().await.unwrap();
+        drop(connection);
+        let deliveries: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_generated_event_deliveries WHERE parent_run_id=$1",
+        )
+        .bind(terminal.payload().source.run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let finalizations: i64 =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM native_finalizations WHERE run_id=$1")
+                .bind(terminal.payload().source.run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let child_statuses: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_run_status
+             WHERE function_id=$1 AND event_internal_id=$2",
+        )
+        .bind(&function_id)
+        .bind(
+            Ulid::from_string(&generated.internal_id)
+                .unwrap()
+                .to_bytes()
+                .as_slice(),
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let reservation = read_function_event_reservation(
+            &mut pool.acquire().await.unwrap(),
+            (
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                &function_id,
+                &generated.external_id,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(deliveries, 0);
+        assert_eq!(finalizations, 0);
+        assert_eq!(child_statuses, 0);
+        assert_eq!(reservation.run_id, existing_run_id);
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_rejects_ambiguous_and_unsupported_before_delivery() {
+        let (pool, terminal, parent) = single_child_fixture().await;
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let generated = terminal.payload().all_generated_events().next().unwrap();
+        let event_name = ProjectionEventV1::from_json(&generated.delivery_event_json)
+            .unwrap()
+            .name;
+        let invalid_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO functions(id,app_id,name,slug,config)
+             VALUES($1,$2,'unsupported','unsupported',$3)",
+        )
+        .bind(&invalid_id)
+        .bind(&parent.identity().app_id)
+        .bind(r#"{"fv":1,"triggers":[{"unknown":"shape"}]}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(matches!(
+            project_single_generated_child_for_test_in(&mut transaction, &terminal).await,
+            Err(PostgresTerminalError::UnsupportedTerminal)
+        ));
+        transaction.commit().await.unwrap();
+        drop(connection);
+        let deliveries: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_generated_event_deliveries WHERE parent_run_id=$1",
+        )
+        .bind(terminal.payload().source.run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(deliveries, 0);
+
+        sqlx::query("DELETE FROM functions WHERE id=$1")
+            .bind(invalid_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let first = add_matching_registration(&pool, &parent, &event_name, "ambiguous-a").await;
+        let second = add_matching_registration(&pool, &parent, &event_name, "ambiguous-b").await;
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(matches!(
+            project_single_generated_child_for_test_in(&mut transaction, &terminal).await,
+            Err(PostgresTerminalError::UnsupportedTerminal)
+        ));
+        transaction.commit().await.unwrap();
+        let deliveries: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_generated_event_deliveries WHERE parent_run_id=$1",
+        )
+        .bind(terminal.payload().source.run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let child_runs: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM function_runs WHERE function_id IN ($1,$2)",
+        )
+        .bind(first)
+        .bind(second)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(deliveries, 0);
+        assert_eq!(child_runs, 0);
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_rolls_back_late_failure_including_pruning() {
+        let (pool, terminal, parent) = single_child_fixture().await;
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let generated = terminal.payload().all_generated_events().next().unwrap();
+        let event_name = ProjectionEventV1::from_json(&generated.delivery_event_json)
+            .unwrap()
+            .name;
+        let function_id =
+            add_matching_registration(&pool, &parent, &event_name, "late-rollback").await;
+        let now = terminal.payload().finished_at_ms;
+        let stale_run_id = Ulid::new().to_bytes();
+        sqlx::query(
+            "INSERT INTO native_function_event_dedupe
+             (account_id,workspace_id,function_id,event_id,run_id,created_at_ms,expires_at_ms)
+             VALUES($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .bind(&function_id)
+        .bind(&generated.external_id)
+        .bind(stale_run_id.as_slice())
+        .bind(now - 60_000)
+        .bind(now - 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let outboxes_before: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_outbox WHERE account_id=$1 AND workspace_id=$2",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "CREATE FUNCTION reject_generated_child_terminal_seal_test() RETURNS trigger
+             LANGUAGE plpgsql AS $$ BEGIN
+                 IF NEW.sealed THEN RAISE EXCEPTION 'injected child terminal seal failure'; END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER reject_generated_child_terminal_seal_test
+             BEFORE UPDATE ON native_terminal_anchors
+             FOR EACH ROW EXECUTE FUNCTION reject_generated_child_terminal_seal_test();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(matches!(
+            project_single_generated_child_for_test_in(&mut transaction, &terminal).await,
+            Err(PostgresTerminalError::Sql(_))
+        ));
+        transaction.commit().await.unwrap();
+        drop(connection);
+        sqlx::raw_sql(
+            "DROP TRIGGER reject_generated_child_terminal_seal_test ON native_terminal_anchors;
+             DROP FUNCTION reject_generated_child_terminal_seal_test();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (deliveries, generated_events, finalizations, anchors, links, child_runs, child_statuses): (i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT count(*)::bigint FROM native_generated_event_deliveries WHERE parent_run_id=$1),
+                (SELECT count(*)::bigint FROM events WHERE event_id=$2),
+                (SELECT count(*)::bigint FROM native_finalizations WHERE run_id=$1),
+                (SELECT count(*)::bigint FROM native_terminal_anchors WHERE run_id=$1),
+                (SELECT count(*)::bigint FROM native_terminal_links WHERE receipt_run_id=$1),
+                (SELECT count(*)::bigint FROM function_runs WHERE function_id=$3 AND event_id=$4),
+                (SELECT count(*)::bigint FROM native_run_status WHERE function_id=$3 AND event_internal_id=$4)",
+        )
+        .bind(terminal.payload().source.run_id.as_slice())
+        .bind(&generated.external_id)
+        .bind(&function_id)
+        .bind(Ulid::from_string(&generated.internal_id).unwrap().to_bytes().as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let stale = read_function_event_reservation(
+            &mut pool.acquire().await.unwrap(),
+            (
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                &function_id,
+                &generated.external_id,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (
+                deliveries,
+                generated_events,
+                finalizations,
+                anchors,
+                links,
+                child_runs,
+                child_statuses
+            ),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+        let outboxes_after: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_outbox WHERE account_id=$1 AND workspace_id=$2",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(outboxes_after, outboxes_before);
+        assert_eq!(stale.run_id, stale_run_id);
+        assert_eq!(stale.expires_at_ms, now - 1);
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_waits_for_registry_update_before_deciding() {
+        let (pool, terminal, parent) = single_child_fixture().await;
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let generated = terminal.payload().all_generated_events().next().unwrap();
+        let event_name = ProjectionEventV1::from_json(&generated.delivery_event_json)
+            .unwrap()
+            .name;
+        add_matching_registration(&pool, &parent, &event_name, "registry-first").await;
+        let matching_config = serde_json::json!({
+            "fv":1,"name":"concurrent match","slug":"concurrent-match",
+            "triggers":[{"event":event_name}],
+            "steps":[{"id":"step","name":"step","uri":"http://127.0.0.1:9999/step","retries":0}]
+        })
+        .to_string();
+
+        let mut writer_connection = pool.acquire().await.unwrap();
+        let mut writer_transaction = writer_connection.begin().await.unwrap();
+        sqlx::query("UPDATE functions SET config=$1 WHERE id=$2")
+            .bind(matching_config)
+            .bind(&parent.identity().function_id)
+            .execute(&mut *writer_transaction)
+            .await
+            .unwrap();
+
+        let mut seal_connection = pool.acquire().await.unwrap();
+        let mut seal_transaction = seal_connection.begin().await.unwrap();
+        let seal_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *seal_transaction)
+            .await
+            .unwrap();
+        let mut projection = Box::pin(project_single_generated_child_for_test_in(
+            &mut seal_transaction,
+            &terminal,
+        ));
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut projection => {
+                    panic!("projection returned before registry commit (ok={})", result.is_ok());
+                }
+                _ = tokio::task::yield_now() => {}
+            }
+            if backend_waits_on_registry_lock(&mut writer_transaction, seal_pid).await {
+                break;
+            }
+        }
+        writer_transaction.commit().await.unwrap();
+        assert!(matches!(
+            projection.await,
+            Err(PostgresTerminalError::UnsupportedTerminal)
+        ));
+        let deliveries: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_generated_event_deliveries WHERE parent_run_id=$1",
+        )
+        .bind(terminal.payload().source.run_id.as_slice())
+        .fetch_one(&mut *seal_transaction)
+        .await
+        .unwrap();
+        assert_eq!(deliveries, 0);
+        seal_transaction.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_replay_rejects_tampered_witness() {
+        let (pool, terminal, parent) = single_child_fixture().await;
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let generated = terminal.payload().all_generated_events().next().unwrap();
+        let event_name = ProjectionEventV1::from_json(&generated.delivery_event_json)
+            .unwrap()
+            .name;
+        add_matching_registration(&pool, &parent, &event_name, "tampered-witness").await;
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        project_single_generated_child_for_test_in(&mut transaction, &terminal)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        drop(connection);
+        let evidence_bytes: Vec<u8> =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=$1")
+                .bind(terminal.payload().source.run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let evidence: GeneratedSingleChildEvidenceV1 =
+            serde_json::from_slice(&evidence_bytes).unwrap();
+        sqlx::query("ALTER TABLE native_outbox DISABLE TRIGGER native_outbox_source_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET prepared_sha256=$1 WHERE id=$2")
+            .bind("0".repeat(64))
+            .bind(evidence.child.source_outbox_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE native_outbox ENABLE TRIGGER native_outbox_source_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(matches!(
+            project_single_generated_child_for_test_in(&mut transaction, &terminal).await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        transaction.commit().await.unwrap();
+        let stored_digest: String =
+            sqlx::query_scalar("SELECT prepared_sha256 FROM native_outbox WHERE id=$1")
+                .bind(evidence.child.source_outbox_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_digest, "0".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_replay_rejects_missing_links_without_repair() {
+        let (pool, terminal, parent) = single_child_fixture().await;
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let generated = terminal.payload().all_generated_events().next().unwrap();
+        let event_name = ProjectionEventV1::from_json(&generated.delivery_event_json)
+            .unwrap()
+            .name;
+        let function_id =
+            add_matching_registration(&pool, &parent, &event_name, "missing-link").await;
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        project_single_generated_child_for_test_in(&mut transaction, &terminal)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        drop(connection);
+        let role = format!("child:{}:{function_id}", generated.generated_index);
+        sqlx::query(
+            "ALTER TABLE native_terminal_links DISABLE TRIGGER native_terminal_link_immutable",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM native_terminal_links
+             WHERE receipt_run_id=$1 AND kind='source' AND role=$2",
+        )
+        .bind(terminal.payload().source.run_id.as_slice())
+        .bind(&role)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "ALTER TABLE native_terminal_links ENABLE TRIGGER native_terminal_link_immutable",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(matches!(
+            project_single_generated_child_for_test_in(&mut transaction, &terminal).await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        transaction.commit().await.unwrap();
+        let missing: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_terminal_links
+             WHERE receipt_run_id=$1 AND kind='source' AND role=$2",
+        )
+        .bind(terminal.payload().source.run_id.as_slice())
+        .bind(&role)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(missing, 0);
     }
 
     #[tokio::test]

@@ -3148,6 +3148,24 @@ pub(crate) mod tests {
         .await
     }
 
+    pub(crate) async fn generated_single_event_terminal_fixture(pool: &PgPool) -> TerminalPayload {
+        let (source, run) = seed_run_with_event_name(pool, "sample/input").await;
+        let finished_at_ms = source.scheduled_at_ms() + 3_000;
+        let pins = vec![PinnedEventIdentityV1 {
+            external_id: Ulid::from_parts(finished_at_ms as u64, 101).to_string(),
+            internal_id: Ulid::from_parts(finished_at_ms as u64, 102).to_string(),
+        }];
+        settle_and_build_terminal_with_pins(
+            pool,
+            &source,
+            &run,
+            TerminalStatus::Completed,
+            false,
+            pins,
+        )
+        .await
+    }
+
     pub(crate) async fn seed_running_trace(pool: &PgPool, source: &ScheduleSource) {
         sqlx::query("UPDATE native_run_status SET status='running' WHERE run_id=$1")
             .bind(

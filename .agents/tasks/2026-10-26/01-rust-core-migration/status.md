@@ -1575,3 +1575,27 @@ the previously verified PostgreSQL 17 integration run passed 22/22 and applies
 to this identical Rust tree. Two older candidate runs had unexplained SDK
 overlap failures; the overlap did not reproduce in this serial run and remains
 unresolved.
+
+## 2026-12-30: test-only PostgreSQL generated single-child terminal seal
+
+Added a PostgreSQL test path for sealing a generated terminal event with one
+supported child. Coverage checks sealing and replay after registration and
+dedup-row changes, live-dedup rejection without writes, ambiguous or unsupported
+matches before delivery, rollback after late failures, registry-update locking,
+and replay rejection for a tampered witness or missing links. Production
+terminal routing remains inactive for generated-event fanout; this adds no
+migration or production activation.
+
+The b790d123607f468cd6bf96e3c3497c0b614b279b release validation record at
+/tmp/inngest-validation-b790d123.KlF0OJuA/VALIDATION-b790d123.md reports five
+first-run gates passing on that pinned commit: Rust service_dispatch (86/86),
+stamped x86_64 release build, strict Go SDK Auto (86 passed, one benchmark
+skip), TypeScript SDK Auto with retry, and TypeScript SDK direct-worker. The
+older intermittent SDK overlap failures remain unresolved; the later serial
+passes did not close that issue.
+
+The incremental candidate was exported from an alternate Git index rooted at
+05140cbae5c4e899e17e8c8eadc9ccf56e744130. Its PostgreSQL 17 validation uses
+rust/scripts/test-postgres-history.sh unchanged, which runs the PostgreSQL
+Rust tests serially with one test thread. Candidate logs and tree evidence are
+saved alongside the private export.
