@@ -3,7 +3,11 @@
 //! This module is compiled only with the PostgreSQL terminal tests. It has no
 //! runtime or consumer wiring.
 
-use super::{PostgresTerminalError, generated_event_delivery_receipt_for_test_in};
+use super::{
+    PostgresTerminalError, generated_event_delivery_receipt_for_test_in,
+    generated_multiple_children_delivery_receipt_for_test_in,
+    generated_single_child_delivery_receipt_for_test_in,
+};
 use crate::postgres_event_delivery::PostgresGeneratedEventDeliveryRepository;
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -61,6 +65,13 @@ pub(super) enum ClaimOutcome {
 pub(super) enum AckOutcome {
     Acknowledged,
     AlreadyAcknowledged,
+}
+
+#[derive(Clone, Copy)]
+enum ReceiptSealKind {
+    NoMatch,
+    SingleChild,
+    MultipleChildren,
 }
 
 struct AuthorizedReceipt {
@@ -429,12 +440,81 @@ pub(super) async fn claim_in(
     now_ms: impl FnOnce() -> i64,
     lease_duration_ms: i64,
 ) -> Result<ClaimOutcome, PostgresTerminalError> {
+    claim_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::NoMatch,
+        now_ms,
+        lease_duration_ms,
+    )
+    .await
+}
+
+pub(super) async fn claim_single_child_delivery_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    now_ms: impl FnOnce() -> i64,
+    lease_duration_ms: i64,
+) -> Result<ClaimOutcome, PostgresTerminalError> {
+    claim_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::SingleChild,
+        now_ms,
+        lease_duration_ms,
+    )
+    .await
+}
+
+pub(super) async fn claim_multiple_children_delivery_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    now_ms: impl FnOnce() -> i64,
+    lease_duration_ms: i64,
+) -> Result<ClaimOutcome, PostgresTerminalError> {
+    claim_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::MultipleChildren,
+        now_ms,
+        lease_duration_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Keep the exact tenant, seal, and lease inputs explicit.
+async fn claim_for_seal_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    seal_kind: ReceiptSealKind,
+    now_ms: impl FnOnce() -> i64,
+    lease_duration_ms: i64,
+) -> Result<ClaimOutcome, PostgresTerminalError> {
     let authorized = authenticate(
         connection,
         account_id,
         workspace_id,
         parent_run_id,
         generated_index,
+        seal_kind,
     )
     .await?;
     let run_id = parent_run_id.to_vec();
@@ -524,12 +604,89 @@ pub(super) async fn retry_in(
     generation: i64,
     now_ms: impl FnOnce() -> i64,
 ) -> Result<crate::postgres_event_delivery::GeneratedEventDeliveryReceipt, PostgresTerminalError> {
+    retry_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::NoMatch,
+        token,
+        generation,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Keep tenant and receipt identity explicit at this test boundary.
+pub(super) async fn retry_single_child_delivery_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<crate::postgres_event_delivery::GeneratedEventDeliveryReceipt, PostgresTerminalError> {
+    retry_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::SingleChild,
+        token,
+        generation,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Keep tenant and receipt identity explicit at this test boundary.
+pub(super) async fn retry_multiple_children_delivery_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<crate::postgres_event_delivery::GeneratedEventDeliveryReceipt, PostgresTerminalError> {
+    retry_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::MultipleChildren,
+        token,
+        generation,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Keep tenant and receipt identity explicit at this test boundary.
+async fn retry_for_seal_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    seal_kind: ReceiptSealKind,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<crate::postgres_event_delivery::GeneratedEventDeliveryReceipt, PostgresTerminalError> {
     let authorized = authenticate(
         connection,
         account_id,
         workspace_id,
         parent_run_id,
         generated_index,
+        seal_kind,
     )
     .await?;
     let state = select_state_for_update(
@@ -567,12 +724,89 @@ pub(super) async fn ack_in(
     generation: i64,
     now_ms: impl FnOnce() -> i64,
 ) -> Result<AckOutcome, PostgresTerminalError> {
+    ack_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::NoMatch,
+        token,
+        generation,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Keep tenant and receipt identity explicit at this test boundary.
+pub(super) async fn ack_single_child_delivery_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<AckOutcome, PostgresTerminalError> {
+    ack_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::SingleChild,
+        token,
+        generation,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Keep tenant and receipt identity explicit at this test boundary.
+pub(super) async fn ack_multiple_children_delivery_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<AckOutcome, PostgresTerminalError> {
+    ack_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::MultipleChildren,
+        token,
+        generation,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Keep tenant and receipt identity explicit at this test boundary.
+async fn ack_for_seal_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    seal_kind: ReceiptSealKind,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<AckOutcome, PostgresTerminalError> {
     let authorized = authenticate(
         connection,
         account_id,
         workspace_id,
         parent_run_id,
         generated_index,
+        seal_kind,
     )
     .await?;
     let run_id = parent_run_id.to_vec();
@@ -660,15 +894,40 @@ async fn authenticate(
     workspace_id: &str,
     parent_run_id: [u8; 16],
     generated_index: u16,
+    seal_kind: ReceiptSealKind,
 ) -> Result<AuthorizedReceipt, PostgresTerminalError> {
-    let receipt = generated_event_delivery_receipt_for_test_in(
-        connection,
-        account_id,
-        workspace_id,
-        parent_run_id,
-        generated_index,
-    )
-    .await?;
+    let receipt = match seal_kind {
+        ReceiptSealKind::NoMatch => {
+            generated_event_delivery_receipt_for_test_in(
+                connection,
+                account_id,
+                workspace_id,
+                parent_run_id,
+                generated_index,
+            )
+            .await?
+        }
+        ReceiptSealKind::SingleChild => {
+            generated_single_child_delivery_receipt_for_test_in(
+                connection,
+                account_id,
+                workspace_id,
+                parent_run_id,
+                generated_index,
+            )
+            .await?
+        }
+        ReceiptSealKind::MultipleChildren => {
+            generated_multiple_children_delivery_receipt_for_test_in(
+                connection,
+                account_id,
+                workspace_id,
+                parent_run_id,
+                generated_index,
+            )
+            .await?
+        }
+    };
     let row = sqlx::query(
         "SELECT id FROM native_generated_event_deliveries
          WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3

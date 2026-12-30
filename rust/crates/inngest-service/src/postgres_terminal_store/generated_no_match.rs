@@ -7609,6 +7609,38 @@ mod tests {
         (pool, terminal, parent)
     }
 
+    async fn sealed_single_child_lease_fixture() -> (
+        PgPool,
+        TerminalPayload,
+        ScheduleSource,
+        GeneratedChildReceiptV1,
+    ) {
+        let (pool, terminal, parent) = single_child_fixture().await;
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let generated = terminal.payload().all_generated_events().next().unwrap();
+        let event_name = ProjectionEventV1::from_json(&generated.delivery_event_json)
+            .unwrap()
+            .name;
+        add_matching_registration(&pool, &parent, &event_name, "event-lease").await;
+        super::lease::migrate(&pool).await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        project_single_generated_child_for_test_in(&mut transaction, &terminal)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        drop(connection);
+        let evidence_bytes: Vec<u8> =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=$1")
+                .bind(terminal.payload().source.run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let evidence: GeneratedSingleChildEvidenceV1 =
+            serde_json::from_slice(&evidence_bytes).unwrap();
+        (pool, terminal, parent, evidence.child)
+    }
+
     async fn lease_row_count(pool: &PgPool, parent_run_id: [u8; 16]) -> i64 {
         sqlx::query_scalar(
             "SELECT count(*)::bigint FROM native_no_match_delivery_lease_test
@@ -8597,6 +8629,786 @@ mod tests {
         assert_eq!(
             lease_row_count(&dedup_pool, dedup_terminal.payload().source.run_id).await,
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_event_lease_survives_child_lifecycle_and_reclaims_stale_generation()
+     {
+        use super::lease::{AckOutcome, ClaimOutcome};
+
+        let (pool, terminal, parent, child) = sealed_single_child_lease_fixture().await;
+        let identity = parent.identity();
+        let child_run_id = Ulid::from_string(&child.run_id).unwrap().to_bytes();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(first) = super::lease::claim_single_child_delivery_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            child.generated_index,
+            || 100,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("first claimant should own the child-sealed event receipt");
+        };
+        transaction.commit().await.unwrap();
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.lease_until_ms, 120);
+
+        let prepared_payload: String =
+            sqlx::query_scalar("SELECT prepared_payload FROM native_outbox WHERE id=$1")
+                .bind(child.source_outbox_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let witness = PreparedWitness::new(prepared_payload);
+        assert_eq!(witness.sha256(), child.schedule_sha256);
+        sqlx::query("ALTER TABLE native_outbox DISABLE TRIGGER native_outbox_source_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE native_outbox SET prepared_payload=NULL,prepared_sha256=NULL WHERE id=$1",
+        )
+        .bind(child.source_outbox_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ALTER TABLE native_outbox ENABLE TRIGGER native_outbox_source_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let schedule_store = PostgresScheduleStore::new(pool.clone());
+        schedule_store.migrate().await.unwrap();
+        let sampled_at_ms = child.available_at_ms;
+        let schedule_claim = schedule_store
+            .claim_next_direct(sampled_at_ms)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(schedule_claim.run_id, child.run_id);
+        assert_eq!(schedule_claim.attempts, 1);
+        assert!(schedule_claim.prepared.is_none());
+        let prepared = schedule_store
+            .persist_prepared(&schedule_claim, sampled_at_ms, &witness)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored_witness = match prepared {
+            PersistedScheduleWitness::Inserted(witness)
+            | PersistedScheduleWitness::Existing(witness) => witness,
+        };
+        assert_eq!(stored_witness.sha256(), child.schedule_sha256);
+        assert_eq!(
+            schedule_store
+                .record_outcome(
+                    &schedule_claim,
+                    sampled_at_ms + 1,
+                    ScheduleOutcomeEvidence::AppliedReceipt {
+                        prepared_sha256: stored_witness.sha256(),
+                    },
+                )
+                .await
+                .unwrap(),
+            ScheduleCasResult::Written
+        );
+        let changed = sqlx::query(
+            "UPDATE native_run_status SET status='running'
+             WHERE run_id=$1 AND status='queued'",
+        )
+        .bind(child_run_id.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(
+            changed, 1,
+            "the real direct scheduler should advance the sealed child to running"
+        );
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            super::lease::retry_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                child.generated_index,
+                first.token,
+                first.generation,
+                || 119,
+            )
+            .await
+            .unwrap(),
+            first.receipt
+        );
+        assert!(matches!(
+            super::lease::retry_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                child.generated_index,
+                first.token,
+                first.generation,
+                || 120,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::ack_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                child.generated_index,
+                first.token,
+                first.generation,
+                || 120,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        let ClaimOutcome::Claimed(second) = super::lease::claim_single_child_delivery_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            child.generated_index,
+            || first.lease_until_ms,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("expired child event lease should be reclaimed");
+        };
+        assert_eq!(second.generation, 2);
+        assert_eq!(second.lease_until_ms, 140);
+        assert_ne!(first.token, second.token);
+        assert!(matches!(
+            super::lease::retry_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                child.generated_index,
+                first.token,
+                first.generation,
+                || 121,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::ack_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                child.generated_index,
+                first.token,
+                first.generation,
+                || 121,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        transaction.commit().await.unwrap();
+
+        sqlx::query("INSERT INTO function_finishes(run_id,status) VALUES($1,'Completed')")
+            .bind(child_run_id.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let changed = sqlx::query(
+            "UPDATE native_run_status SET status='completed'
+             WHERE run_id=$1 AND status='running'",
+        )
+        .bind(child_run_id.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(
+            changed, 1,
+            "sealed child should advance from running to completed"
+        );
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            super::lease::retry_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                child.generated_index,
+                second.token,
+                second.generation,
+                || 139,
+            )
+            .await
+            .unwrap(),
+            second.receipt
+        );
+        assert_eq!(
+            super::lease::ack_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                child.generated_index,
+                second.token,
+                second.generation,
+                || 139,
+            )
+            .await
+            .unwrap(),
+            AckOutcome::Acknowledged
+        );
+        transaction.commit().await.unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            super::lease::ack_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                child.generated_index,
+                second.token,
+                second.generation,
+                || 200,
+            )
+            .await
+            .unwrap(),
+            AckOutcome::AlreadyAcknowledged,
+            "a retry after a lost ack response should observe the committed ack"
+        );
+        assert!(matches!(
+            super::lease::claim_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                child.generated_index,
+                || 200,
+                20,
+            )
+            .await
+            .unwrap(),
+            ClaimOutcome::Acknowledged { generation: 2 }
+        ));
+        transaction.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_event_lease_authenticates_family_tenant_and_tamper_before_writes()
+     {
+        let (pool, terminal, parent, child) = sealed_single_child_lease_fixture().await;
+        let identity = parent.identity();
+        let generated_index = child.generated_index;
+        let wrong_account_id = Uuid::new_v4().to_string();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(matches!(
+            super::lease::claim_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                generated_index,
+                || 100,
+                20,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::claim_multiple_children_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                generated_index,
+                || 100,
+                20,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        let wrong_family_token = Uuid::new_v4();
+        assert!(matches!(
+            super::lease::retry_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                generated_index,
+                wrong_family_token,
+                1,
+                || 100,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::ack_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                generated_index,
+                wrong_family_token,
+                1,
+                || 100,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::retry_multiple_children_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                generated_index,
+                wrong_family_token,
+                1,
+                || 100,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::ack_multiple_children_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                generated_index,
+                wrong_family_token,
+                1,
+                || 100,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::claim_single_child_delivery_in(
+                &mut transaction,
+                &wrong_account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                generated_index,
+                || 100,
+                20,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        transaction.commit().await.unwrap();
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            0,
+            "wrong family and tenant must not create lease state"
+        );
+
+        sqlx::query("ALTER TABLE native_outbox DISABLE TRIGGER native_outbox_source_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET prepared_sha256=$1 WHERE id=$2")
+            .bind("0".repeat(64))
+            .bind(child.source_outbox_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE native_outbox ENABLE TRIGGER native_outbox_source_immutable")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(matches!(
+            super::lease::claim_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                generated_index,
+                || 100,
+                20,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        transaction.commit().await.unwrap();
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            0,
+            "tampered seal must fail before lease state is inserted"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_single_child_event_lease_claims_skipped_event_index() {
+        use super::lease::ClaimOutcome;
+
+        let (pool, terminal, parent) = fixture().await;
+        let generated = terminal
+            .payload()
+            .all_generated_events()
+            .collect::<Vec<_>>();
+        assert_eq!(generated.len(), 2);
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let first_event_name = ProjectionEventV1::from_json(&generated[0].delivery_event_json)
+            .unwrap()
+            .name;
+        add_matching_registration(&pool, &parent, &first_event_name, "skipped-event-lease").await;
+        super::lease::migrate(&pool).await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        project_single_generated_child_for_test_in(&mut transaction, &terminal)
+            .await
+            .unwrap();
+        let receipt = generated_single_child_delivery_receipt_for_test_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.event_external_id, generated[1].external_id);
+        let ClaimOutcome::Claimed(lease) = super::lease::claim_single_child_delivery_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            1,
+            || 100,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("skipped generated index should still have its event receipt lease");
+        };
+        assert_eq!(lease.receipt, receipt);
+        transaction.commit().await.unwrap();
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_multiple_children_event_lease_delivers_all_deduplicated_events_without_child_effects()
+     {
+        use super::lease::{AckOutcome, ClaimOutcome};
+
+        let (pool, terminal, parent) = fixture().await;
+        let generated = terminal
+            .payload()
+            .all_generated_events()
+            .collect::<Vec<_>>();
+        assert_eq!(generated.len(), 2);
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let names = generated_event_names(&terminal);
+        let function_id =
+            add_matching_registration_for_events(&pool, &parent, &names, "lease-all-dedup").await;
+        for event in &generated {
+            insert_live_reservation(
+                &pool,
+                &parent,
+                &function_id,
+                &event.external_id,
+                terminal.payload().finished_at_ms,
+            )
+            .await;
+        }
+        super::lease::migrate(&pool).await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        project_multiple_generated_children_for_test_in(&mut transaction, &terminal)
+            .await
+            .unwrap();
+        let evidence_bytes: Vec<u8> =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=$1")
+                .bind(terminal.payload().source.run_id.as_slice())
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        let evidence: GeneratedMultipleChildrenEvidenceV2 =
+            serde_json::from_slice(&evidence_bytes).unwrap();
+        assert!(evidence.children.is_empty());
+        assert_eq!(
+            evidence
+                .decisions
+                .iter()
+                .filter(|decision| decision.disposition == "deduplicated")
+                .count(),
+            generated.len()
+        );
+        assert_eq!(
+            evidence
+                .decisions
+                .iter()
+                .filter(|decision| decision.disposition == "scheduled_child")
+                .count(),
+            0
+        );
+        assert!(matches!(
+            super::lease::claim_single_child_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                || 100,
+                20,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            0,
+            "wrong-family access must not create lease state"
+        );
+
+        let ClaimOutcome::Claimed(first) = super::lease::claim_multiple_children_delivery_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            0,
+            || 100,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("deduplicated event still has an authenticated delivery receipt");
+        };
+        assert_eq!(first.receipt.event_external_id, generated[0].external_id);
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.lease_until_ms, 120);
+        let ClaimOutcome::Claimed(other) = super::lease::claim_multiple_children_delivery_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            1,
+            || 200,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("second deduplicated event should have an independent lease");
+        };
+        assert_eq!(other.receipt.event_external_id, generated[1].external_id);
+        assert_eq!(other.generation, 1);
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(matches!(
+            super::lease::claim_single_child_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                || 110,
+                20,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::retry_single_child_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || 110,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::ack_single_child_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || 110,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert_eq!(
+            super::lease::retry_multiple_children_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || 119,
+            )
+            .await
+            .unwrap(),
+            first.receipt,
+            "matching multiple-child retry should still observe the live lease"
+        );
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(reclaimed) = super::lease::claim_multiple_children_delivery_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            0,
+            || first.lease_until_ms,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("expired multiple-child event lease should be reclaimed");
+        };
+        assert_eq!(reclaimed.generation, first.generation + 1);
+        assert_eq!(reclaimed.lease_until_ms, first.lease_until_ms + 20);
+        assert_ne!(reclaimed.token, first.token);
+        assert!(matches!(
+            super::lease::ack_multiple_children_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || first.lease_until_ms + 1,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert_eq!(
+            super::lease::retry_multiple_children_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                reclaimed.token,
+                reclaimed.generation,
+                || first.lease_until_ms + 1,
+            )
+            .await
+            .unwrap(),
+            reclaimed.receipt
+        );
+        assert_eq!(
+            super::lease::ack_multiple_children_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                reclaimed.token,
+                reclaimed.generation,
+                || first.lease_until_ms + 1,
+            )
+            .await
+            .unwrap(),
+            AckOutcome::Acknowledged
+        );
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            super::lease::ack_multiple_children_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                reclaimed.token,
+                reclaimed.generation,
+                || 200,
+            )
+            .await
+            .unwrap(),
+            AckOutcome::AlreadyAcknowledged,
+            "a retry after a lost ack response should observe the committed ack"
+        );
+        assert!(matches!(
+            super::lease::claim_multiple_children_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                0,
+                || 200,
+                20,
+            )
+            .await
+            .unwrap(),
+            ClaimOutcome::Acknowledged { generation: 2 }
+        ));
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        let child_links: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_terminal_links
+             WHERE receipt_run_id=$1 AND role LIKE 'child:%'",
+        )
+        .bind(terminal.payload().source.run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(child_links, 0);
+        for event in &generated {
+            let event_id = Ulid::from_string(&event.internal_id).unwrap().to_bytes();
+            let scheduled_runs: i64 =
+                sqlx::query_scalar("SELECT count(*)::bigint FROM function_runs WHERE event_id=$1")
+                    .bind(event_id.as_slice())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                scheduled_runs, 0,
+                "dedupe receipt must not schedule a child run"
+            );
+        }
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            2
         );
     }
 }
