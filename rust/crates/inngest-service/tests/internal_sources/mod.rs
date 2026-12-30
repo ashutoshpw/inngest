@@ -941,19 +941,30 @@ async fn conditional_recursive_child_seal(
         .unwrap();
     tx.commit().await.unwrap();
 }
-#[tokio::test]
-async fn parent_history_after_cleanup_and_internal_child_finalizing_readers_use_actual_native_results()
- {
+struct ChildFinalizingState {
+    child: InternalSourceV2,
+    t1: PreparedQueueOperation,
+    terminal: TerminalPayload,
+    data: ValidatedSource,
+    finalizing: FinalizingOwner,
+}
+
+async fn parent_cleanup_phase(
+    f: &Fixture,
+) -> (
+    QueueClient,
+    native_step_state::operation_inspect::OperationInspector,
+    InternalSourceV2,
+) {
     use native_step_state::operation_inspect::{OperationInspection, OperationInspector};
-    let f = Fixture::start("internal-source").await;
-    let children = sealed_children_unreconciled(&f, "valid").await;
+    let children = sealed_children_unreconciled(f, "valid").await;
     let mut queue = QueueClient::connect(&f.store.config).await.unwrap();
     let binding = actual_sql_cleanup_binding(&f.db, &children.terminal).await;
     let cleanup = queue
         .prepare_cleanup(&children.parent_owner, &binding)
         .await
         .unwrap();
-    let outcome = actual_component_cleanup(&f, &mut queue, &cleanup).await;
+    let outcome = actual_component_cleanup(f, &mut queue, &cleanup).await;
     assert!(matches!(outcome, QueueOutcome::Applied(_)), "{outcome:?}");
     let mut inspector = OperationInspector::connect(&f.store.config).await.unwrap();
     assert!(matches!(
@@ -974,6 +985,14 @@ async fn parent_history_after_cleanup_and_internal_child_finalizing_readers_use_
         .unwrap();
     assert_eq!(gone, 0);
     let child = children.sources[0].clone();
+    (queue, inspector, child)
+}
+
+async fn internal_child_data_phase(
+    f: &Fixture,
+    queue: &mut QueueClient,
+    child: InternalSourceV2,
+) -> ChildFinalizingState {
     let dispatcher = f.dispatcher().await;
     assert!(matches!(
         dispatcher.dispatch_next().await.unwrap(),
@@ -1084,10 +1103,32 @@ async fn parent_history_after_cleanup_and_internal_child_finalizing_readers_use_
     };
     conditional_recursive_child_seal(&f.db, &child, &t1, &terminal, &result).await;
     let data = ValidatedSource::new(t1.stored().envelope().source.clone(), &witness).unwrap();
-    // Stop the bounded SDK fixture before waiting for a genuine native expiry;
-    // no additional HTTP or completion proposal is consumed by this test.
-    drop(f.sdk);
-    wait_expiry(&f.store, finalizing.state().exp).await;
+    ChildFinalizingState {
+        child,
+        t1,
+        terminal,
+        data,
+        finalizing,
+    }
+}
+
+async fn internal_child_finalizing_phase(
+    store: &Store,
+    db: &Database,
+    app: AppState,
+    queue: &mut QueueClient,
+    inspector: &mut native_step_state::operation_inspect::OperationInspector,
+    state: ChildFinalizingState,
+) {
+    use native_step_state::operation_inspect::OperationInspection;
+    let ChildFinalizingState {
+        child,
+        t1,
+        terminal,
+        data,
+        finalizing,
+    } = state;
+    wait_expiry(store, finalizing.state().exp).await;
     let candidate = queue
         .scan_finalizing(ScanMode::Expired)
         .await
@@ -1118,7 +1159,7 @@ async fn parent_history_after_cleanup_and_internal_child_finalizing_readers_use_
     let renew = queue.prepare_finalizing_renew(&finalizing).await.unwrap();
     let outcome = queue.apply(&renew, &mut Policy).await;
     let finalizing = renew.finalizing_owner(&outcome).unwrap();
-    let binding = actual_sql_cleanup_binding(&f.db, &terminal).await;
+    let binding = actual_sql_cleanup_binding(db, &terminal).await;
     let cleanup = queue.prepare_cleanup(&finalizing, &binding).await.unwrap();
     let outcome = queue.apply(&cleanup, &mut Policy).await;
     assert!(matches!(outcome, QueueOutcome::Applied(_)), "{outcome:?}");
@@ -1126,8 +1167,7 @@ async fn parent_history_after_cleanup_and_internal_child_finalizing_readers_use_
         inspector.inspect_operation(t1.stored()).await.unwrap(),
         OperationInspection::Proven(_)
     ));
-    let response = f
-        .app
+    let response = app
         .router()
         .oneshot(
             Request::get(format!("/native/v1/runs/{}", child.identity.run_id))
@@ -1143,11 +1183,31 @@ async fn parent_history_after_cleanup_and_internal_child_finalizing_readers_use_
     assert_eq!(body["status"], "completed");
     assert_eq!(body["finalization_reconciled"], false);
     let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
-        .fetch_one(&f.db.pool)
+        .fetch_one(&db.pool)
         .await
         .unwrap();
     assert_eq!(events, 3, "recursive completion emits no events");
-    f.app.close().await;
+    app.close().await;
+}
+
+#[tokio::test]
+async fn parent_history_after_cleanup_and_internal_child_finalizing_readers_use_actual_native_results()
+ {
+    let f = Box::pin(Fixture::start("internal-source")).await;
+    let (mut queue, mut inspector, child) = Box::pin(parent_cleanup_phase(&f)).await;
+    let state = Box::pin(internal_child_data_phase(&f, &mut queue, child)).await;
+    // Stop the bounded SDK fixture before waiting for a genuine native expiry;
+    // no additional HTTP or completion proposal is consumed by this test.
+    drop(f.sdk);
+    Box::pin(internal_child_finalizing_phase(
+        &f.store,
+        &f.db,
+        f.app,
+        &mut queue,
+        &mut inspector,
+        state,
+    ))
+    .await;
 }
 
 #[tokio::test]
