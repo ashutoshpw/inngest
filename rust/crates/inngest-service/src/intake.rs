@@ -2,6 +2,8 @@ use base64::{
     Engine, alphabet,
     engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig},
 };
+#[cfg(test)]
+use native_step_state::schedule::{ScheduleBatch, ScheduleBatchEvent, VersionedScheduleSource};
 use native_step_state::{
     RunIdentity,
     schedule::{
@@ -618,6 +620,12 @@ enum RunOrigin<'a> {
     /// An EventBatch containing at least one terminal-generated deferred
     /// event. Its exact per-member provenance is retained in Internal V4.
     InternalBatch(&'a InternalBatchRun),
+    /// An inactive version-aware EventBatch. Its exact mixed V1/V2 member
+    /// provenance is retained in versioned Internal V4.
+    #[cfg(test)]
+    VersionedBatch(
+        &'a crate::batch::Started<native_step_state::terminal::InternalBatchMemberVersioned>,
+    ),
     /// An explicit rerun of an existing function run.
     Rerun(&'a RerunRun),
 }
@@ -653,26 +661,37 @@ pub(crate) struct ScheduledRun {
 impl RunOrigin<'_> {
     /// Go PreventRateLimit: the user explicitly asked to rerun this event.
     fn skips_rate_limit(&self) -> bool {
-        matches!(
-            self,
-            Self::Debounced | Self::Batch(_) | Self::InternalBatch(_) | Self::Rerun(_)
-        )
+        match self {
+            Self::Debounced | Self::Batch(_) | Self::InternalBatch(_) | Self::Rerun(_) => true,
+            #[cfg(test)]
+            Self::VersionedBatch(_) => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_versioned_batch(&self) -> bool {
+        matches!(self, Self::VersionedBatch(_))
     }
 
     /// Go PreventDebounce: only a previously-fired debounce and a started
     /// batch bypass the current debounce configuration.
     fn skips_debounce(&self) -> bool {
-        matches!(
-            self,
-            Self::Debounced | Self::Batch(_) | Self::InternalBatch(_)
-        )
+        match self {
+            Self::Debounced | Self::Batch(_) | Self::InternalBatch(_) => true,
+            #[cfg(test)]
+            Self::VersionedBatch(_) => true,
+            _ => false,
+        }
     }
 
     fn skips_event_dedupe(&self) -> bool {
-        matches!(
-            self,
-            Self::Batch(_) | Self::InternalBatch(_) | Self::Rerun(_)
-        )
+        match self {
+            Self::Batch(_) | Self::InternalBatch(_) | Self::Rerun(_) => true,
+            #[cfg(test)]
+            Self::VersionedBatch(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -719,6 +738,19 @@ fn schedule_payload(
     schedule_now_ms: i64,
     origin: RunOrigin<'_>,
 ) -> Result<String, IntakeError> {
+    #[cfg(test)]
+    if let RunOrigin::VersionedBatch(started) = origin {
+        let versioned =
+            versioned_internal_batch_source(schedule, started.clone(), run_id, received_at_ms)?
+                .ok_or_else(|| error(501, "versioned batch has no events"))?;
+        return String::from_utf8(versioned.to_bytes().map_err(|_| {
+            error(
+                501,
+                "event or registered function is outside the direct schedule profile",
+            )
+        })?)
+        .map_err(|_| error(500, "could not encode schedule source"));
+    }
     // Go executor.schedule: the factor is computed once from the trigger event.
     let priority_factor =
         Some(schedule.priority_factor(&event_map(event))).filter(|factor| *factor != 0);
@@ -814,6 +846,171 @@ fn schedule_payload(
     .map_err(|_| error(500, "could not encode schedule source"))
 }
 
+/// Build the V1 schedule facts for the inactive versioned batch source adapter.
+#[cfg(test)]
+fn versioned_schedule_source_v1(
+    schedule: &FunctionSchedule,
+    internal_id: &[u8; 16],
+    run_id: [u8; 16],
+    event: &EventInput,
+    received_at_ms: i64,
+    schedule_now_ms: i64,
+    batch: Option<ScheduleBatch>,
+) -> Result<ScheduleSourceV1, IntakeError> {
+    // Go executor.schedule: the factor is computed once from the trigger event.
+    let mapped_event = event_map(event);
+    let priority_factor =
+        Some(schedule.priority_factor(&mapped_event)).filter(|factor| *factor != 0);
+    let constraints = crate::flow::schedule_constraints(
+        &schedule.function_id,
+        ACCOUNT_ID,
+        WORKSPACE_ID,
+        schedule.concurrency.as_ref(),
+        schedule.throttle.as_ref(),
+        &mapped_event,
+    )
+    .map_err(|_| {
+        error(
+            501,
+            "registered flow constraints are outside the direct profile",
+        )
+    })?;
+    let scheduled_at_ms = batch
+        .as_ref()
+        .map(|batch| {
+            batch
+                .events
+                .iter()
+                .map(|extra| extra.event.ts)
+                .fold(event.timestamp_ms, i64::max)
+        })
+        .unwrap_or(event.timestamp_ms)
+        .max(schedule_now_ms);
+    Ok(ScheduleSourceV1 {
+        v: 1,
+        identity: RunIdentity {
+            run_id: ulid_string(&run_id),
+            function_id: schedule.function_id.clone(),
+            account_id: ACCOUNT_ID.to_owned(),
+            env_id: WORKSPACE_ID.to_owned(),
+            app_id: schedule.app_id.clone(),
+        },
+        internal_event_id: ulid_string(internal_id),
+        function: schedule_function(schedule, priority_factor)?,
+        event: ScheduleEvent {
+            id: event.external_id.clone(),
+            name: event.name.clone(),
+            data: event.data.clone(),
+            ts: event.timestamp_ms,
+            v: event.version.clone(),
+            user: event.user.clone(),
+            meta: session_meta(&event.sessions),
+        },
+        constraints,
+        received_at_ms,
+        scheduled_at_ms,
+        batch,
+    })
+}
+
+/// Source-only sibling of `schedule_internal_batch` for the opt-in versioned
+/// batch codec. It consumes the exact append-order `Started` snapshot and has
+/// no SQL writes, rematching, or dispatch authority.
+#[cfg(test)]
+pub(crate) fn versioned_internal_batch_source(
+    schedule: &FunctionSchedule,
+    started: crate::batch::Started<native_step_state::terminal::InternalBatchMemberVersioned>,
+    run_id: [u8; 16],
+    now_ms: i64,
+) -> Result<Option<VersionedScheduleSource>, IntakeError> {
+    let crate::batch::Started { id, items } = started;
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if items.len() > native_step_state::schedule::MAX_BATCH_EVENTS {
+        return Err(error(501, "batch exceeds the direct schedule profile"));
+    }
+
+    let mut items = items.into_iter();
+    let first = items.next().expect("nonempty batch checked above");
+    let first_event = event_from_map(&first.event, now_ms);
+    let mut members = Vec::with_capacity(1 + items.len());
+    members.push(first.internal_member.unwrap_or(
+        native_step_state::terminal::InternalBatchMemberVersioned {
+            event_json: None,
+            provenance: None,
+        },
+    ));
+    let mut rest = Vec::with_capacity(items.len());
+    for item in items {
+        let event = event_from_map(&item.event, now_ms);
+        rest.push(ScheduleBatchEvent {
+            internal_event_id: ulid_string(&item.internal_id),
+            event: ScheduleEvent {
+                id: event.external_id,
+                name: event.name,
+                data: event.data,
+                ts: event.timestamp_ms,
+                v: event.version,
+                user: event.user,
+                meta: session_meta(&event.sessions),
+            },
+        });
+        members.push(item.internal_member.unwrap_or(
+            native_step_state::terminal::InternalBatchMemberVersioned {
+                event_json: None,
+                provenance: None,
+            },
+        ));
+    }
+    let has_internal_member = members.iter().any(|member| member.provenance.is_some());
+    if members
+        .iter()
+        .any(|member| member.event_json.is_some() != member.provenance.is_some())
+    {
+        return Err(error(501, "batch member provenance is incomplete"));
+    }
+    let source = versioned_schedule_source_v1(
+        schedule,
+        &first.internal_id,
+        run_id,
+        &first_event,
+        now_ms,
+        now_ms,
+        Some(ScheduleBatch { id, events: rest }),
+    )?;
+    let bytes = if has_internal_member {
+        native_step_state::terminal::InternalScheduleBatchVersionedV4 {
+            v: 4,
+            schedule: source,
+            members,
+        }
+        .to_bytes()
+        .map_err(|_| {
+            error(
+                501,
+                "event or registered function is outside the direct schedule profile",
+            )
+        })?
+    } else {
+        // Keep public-only batches on their established V1 wire format.
+        source.to_bytes().map_err(|_| {
+            error(
+                501,
+                "event or registered function is outside the direct schedule profile",
+            )
+        })?
+    };
+    VersionedScheduleSource::from_bytes(&bytes)
+        .map(Some)
+        .map_err(|_| {
+            error(
+                501,
+                "event or registered function is outside the direct schedule profile",
+            )
+        })
+}
+
 /// Creates a run, its status and its schedule outbox row for each function,
 /// skipping a function that already ran for this event ID (Go: the
 /// function-scoped 24-hour event idempotency key).
@@ -868,6 +1065,24 @@ async fn schedule_runs(
             schedule_now_ms,
             origin,
         )?;
+        #[cfg(test)]
+        let (prepared_payload, prepared_sha256) = if origin.is_versioned_batch() {
+            let source = VersionedScheduleSource::from_bytes(payload.as_bytes())
+                .map_err(|_| error(500, "could not validate versioned batch source"))?;
+            let prepared = native_step_state::schedule::prepare_source_versioned(&source, now_ms)
+                .map_err(|_| error(501, "could not prepare versioned batch source"))?;
+            (
+                Some(
+                    String::from_utf8(prepared.as_bytes().to_vec())
+                        .map_err(|_| error(500, "could not encode versioned batch witness"))?,
+                ),
+                Some(prepared.digest().to_owned()),
+            )
+        } else {
+            (None, None)
+        };
+        #[cfg(not(test))]
+        let (prepared_payload, prepared_sha256) = (None, None);
         // Go executor.schedule: a debounced function's event only creates or
         // updates its debounce (after the rate limit, which judges every
         // event). The run is scheduled when the debounce fires (`debounced`:
@@ -992,6 +1207,12 @@ async fn schedule_runs(
                     .expect("batch IDs are generated as ULIDs")
                     .to_bytes(),
             ),
+            #[cfg(test)]
+            RunOrigin::VersionedBatch(batch) => Some(
+                ulid::Ulid::from_string(&batch.id)
+                    .expect("batch IDs are generated as ULIDs")
+                    .to_bytes(),
+            ),
             _ => None,
         };
         let original_run_id = match origin {
@@ -1052,6 +1273,32 @@ async fn schedule_runs(
                     event_ids: event_ids.into_bytes(),
                 })
             }
+            #[cfg(test)]
+            RunOrigin::VersionedBatch(batch) => {
+                let batch_ulid =
+                    ulid::Ulid::from_string(&batch.id).expect("batch IDs are generated as ULIDs");
+                let event_ids = std::iter::once(ulid_string(internal_id))
+                    .chain(
+                        batch
+                            .items
+                            .iter()
+                            .skip(1)
+                            .map(|item| ulid_string(&item.internal_id)),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Some(EventBatchRow {
+                    id: batch_ulid.to_string(),
+                    account_id: ACCOUNT_ID.to_owned(),
+                    workspace_id: WORKSPACE_ID.to_owned(),
+                    app_id: schedule.app_id.clone(),
+                    function_id: schedule.function_id.clone(),
+                    run_id: run_id_text.clone(),
+                    started_at_ms: batch_ulid.timestamp_ms() as i64,
+                    executed_at_ms: ulid::Ulid::from_bytes(run_id).timestamp_ms() as i64,
+                    event_ids: event_ids.into_bytes(),
+                })
+            }
             _ => None,
         };
         let retained_payload = payload.clone();
@@ -1074,6 +1321,8 @@ async fn schedule_runs(
                     },
                     available_at_ms: now_ms,
                     source_payload: payload,
+                    prepared_payload,
+                    prepared_sha256,
                     batch: batch_row,
                 },
             )
@@ -1532,6 +1781,78 @@ pub(crate) async fn schedule_started_batch_with_receipt(
         }
         Err(failed) => Err(format!("{label}: {}", failed.message)),
     }
+}
+
+/// Inactive version-aware sibling for a due batch. It resolves the currently
+/// registered function inside the caller's transaction and does not rematch
+/// the batch's events. Public-only batches retain the established V1 path.
+#[cfg(test)]
+pub(crate) async fn schedule_started_batch_with_receipt_versioned(
+    transaction: &mut SqliteConnection,
+    function_id: &str,
+    started: crate::batch::Started<native_step_state::terminal::InternalBatchMemberVersioned>,
+    now_ms: i64,
+) -> Result<Option<ScheduledRun>, String> {
+    let label = format!("versioned batch {} of {function_id}", started.id);
+    let sql = |error: sqlx::Error| format!("{label}: {error}");
+    let schedule = match current_schedule(&mut *transaction, function_id)
+        .await
+        .map_err(sql)?
+    {
+        None => return Ok(None),
+        Some(Ok(schedule)) => schedule,
+        Some(Err(failed)) => {
+            eprintln!("inngest-service: {label} skipped: {}", failed.message);
+            return Ok(None);
+        }
+    };
+    let has_internal_member = started.items.iter().any(|item| {
+        item.internal_member
+            .as_ref()
+            .is_some_and(|member| member.event_json.is_some() || member.provenance.is_some())
+    });
+    if !has_internal_member {
+        let legacy_started = crate::batch::Started {
+            id: started.id,
+            items: started
+                .items
+                .into_iter()
+                .map(|item| crate::batch::Item {
+                    internal_id: item.internal_id,
+                    event: item.event,
+                    internal_member: None,
+                })
+                .collect(),
+        };
+        return schedule_batch(transaction, schedule, legacy_started, now_ms, now_ms)
+            .await
+            .map_err(|failed| format!("{label}: {}", failed.message));
+    }
+
+    let Some(first) = started.items.first() else {
+        return Ok(None);
+    };
+    let event = event_from_map(&first.event, now_ms);
+    let outcome = schedule_runs(
+        transaction,
+        vec![schedule],
+        &first.internal_id,
+        &event,
+        ScheduleRunTiming {
+            now_ms,
+            schedule_now_ms: now_ms,
+            idempotency_now_ms: now_ms,
+            origin: RunOrigin::VersionedBatch(&started),
+        },
+    )
+    .await
+    .map_err(|failed| format!("{label}: {}", failed.message))?;
+    if outcome.scheduled.len() > 1 {
+        return Err(format!(
+            "{label}: versioned batch scheduled more than one run"
+        ));
+    }
+    Ok(outcome.scheduled.into_iter().next())
 }
 
 /// The registered function `function_id` as it is now, for work that fires
@@ -2937,12 +3258,17 @@ pub(crate) fn error(status: u16, message: impl Into<Cow<'static, str>>) -> Intak
 #[cfg(test)]
 mod tests {
     use super::{
-        EventInput, IntakeError, RunIdentity, RunOrigin, ScheduleClock, ScheduleEvent,
-        ScheduleFunction, ScheduleSource, ScheduleSourceV1, error, match_function,
-        matching_patterns, normalize_go_numbers, publish_direct_step_invoke,
+        BatchRun, EventInput, FunctionSchedule, IntakeError, RunIdentity, RunOrigin, ScheduleClock,
+        ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceV1, error, event_from_map,
+        match_function, matching_patterns, normalize_go_numbers, publish_direct_step_invoke,
         schedule_clock_after_event, schedule_payload, seeded_ulid, sqlite_timestamp, ulid_string,
+        versioned_internal_batch_source,
     };
     use crate::executor::invoke_direct::{InvokePublication, InvokePublishOutcome};
+    use native_step_state::terminal::{
+        InternalBatchMemberVersioned, TerminalProvenanceV1, TerminalProvenanceV2,
+        TerminalProvenanceWire, TerminalStatus,
+    };
     use serde_json::{Value, json};
     use sqlx::SqlitePool;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -2998,6 +3324,503 @@ mod tests {
         async fn wait_one_millisecond(&self) {
             self.waits.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    struct BatchFixtureItem {
+        event: Value,
+        internal_id: [u8; 16],
+        member: Option<InternalBatchMemberVersioned>,
+    }
+
+    fn fixture_ulid(timestamp_ms: u64, entropy: u128) -> ([u8; 16], String) {
+        let id = ulid::Ulid::from_parts(timestamp_ms, entropy);
+        (id.to_bytes(), id.to_string())
+    }
+
+    fn function_schedule(max_size: i64) -> FunctionSchedule {
+        FunctionSchedule {
+            app_id: "00000000-0000-4000-a000-000000000001".into(),
+            function_id: "00000000-0000-4000-a000-000000000002".into(),
+            function_version: 3,
+            name: "batch test".into(),
+            slug: "batch-test".into(),
+            step_id: "step".into(),
+            step_name: "Step".into(),
+            step_uri: "https://example.test/run".into(),
+            retries: 0,
+            concurrency: None,
+            throttle: None,
+            cancel: Vec::new(),
+            rate_limit: None,
+            priority: None,
+            timeouts: None,
+            singleton: None,
+            debounce: None,
+            batch: Some(
+                crate::batch::Batch::from_config(&json!({
+                    "maxSize": max_size,
+                    "timeout": "10s"
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    fn public_batch_item(
+        external_id: String,
+        internal_id: [u8; 16],
+        timestamp_ms: i64,
+        payload_bytes: usize,
+    ) -> BatchFixtureItem {
+        BatchFixtureItem {
+            event: json!({
+                "id": external_id,
+                "name": "batch/public",
+                "data": {"payload": "p".repeat(payload_bytes)},
+                "user": {},
+                "ts": timestamp_ms,
+            }),
+            internal_id,
+            member: None,
+        }
+    }
+
+    fn deferred_batch_item(
+        version: u32,
+        generated_index: u16,
+        entropy: u128,
+        timestamp_ms: i64,
+        payload_bytes: usize,
+    ) -> BatchFixtureItem {
+        let (internal_id, internal_event_id) = fixture_ulid(timestamp_ms as u64, entropy + 1);
+        let (_, external_event_id) = fixture_ulid(timestamp_ms as u64, entropy + 2);
+        let (_, parent_run_id) = fixture_ulid(timestamp_ms as u64 - 10_000, 90_000 + entropy);
+        let function_id = "00000000-0000-4000-a000-000000000002";
+        let app_id = "00000000-0000-4000-a000-000000000001";
+        let data = json!({
+            "_inngest": {
+                "fn_slug": "parent-function",
+                "parent_app_id": app_id,
+                "parent_defer_span": {
+                    "tp": "00-11111111111111111111111111111111-2222222222222222-00",
+                    "dstp": "00-11111111111111111111111111111111-3333333333333333-00",
+                    "dsid": "2222222222222222",
+                },
+                "parent_fn_id": function_id,
+                "parent_fn_slug": "parent-function",
+                "parent_run_id": parent_run_id,
+            },
+            "payload": "d".repeat(payload_bytes),
+        });
+        let event_json = format!(
+            "{{\"id\":{},\"name\":{},\"data\":{},\"ts\":{}}}",
+            serde_json::to_string(&external_event_id).unwrap(),
+            serde_json::to_string("inngest/deferred.schedule").unwrap(),
+            serde_json::to_string(&data).unwrap(),
+            timestamp_ms,
+        );
+        let provenance = match version {
+            1 => TerminalProvenanceWire::V1(TerminalProvenanceV1 {
+                v: 1,
+                parent_run_id,
+                parent_outbox_id: 7,
+                parent_source_sha256: "a".repeat(64),
+                parent_schedule_sha256: "b".repeat(64),
+                terminal_sha256: "c".repeat(64),
+                status: TerminalStatus::Completed,
+                generated_index: u8::try_from(generated_index).unwrap(),
+                event_rowid: 11,
+                external_event_id: external_event_id.clone(),
+                internal_event_id: internal_event_id.clone(),
+            }),
+            2 => TerminalProvenanceWire::V2(TerminalProvenanceV2 {
+                v: 2,
+                parent_run_id,
+                parent_outbox_id: 7,
+                parent_source_sha256: "a".repeat(64),
+                parent_schedule_sha256: "b".repeat(64),
+                terminal_sha256: "c".repeat(64),
+                status: TerminalStatus::Completed,
+                generated_index,
+                event_rowid: 11,
+                external_event_id: external_event_id.clone(),
+                internal_event_id: internal_event_id.clone(),
+            }),
+            _ => panic!("unsupported test provenance version {version}"),
+        };
+        BatchFixtureItem {
+            event: json!({
+                "id": external_event_id,
+                "name": "inngest/deferred.schedule",
+                "data": data,
+                "user": {},
+                "ts": timestamp_ms,
+            }),
+            internal_id,
+            member: Some(InternalBatchMemberVersioned {
+                event_json: Some(event_json),
+                provenance: Some(provenance),
+            }),
+        }
+    }
+
+    async fn append_versioned_fixture(
+        pool: &SqlitePool,
+        schedule: &FunctionSchedule,
+        now_ms: i64,
+        item: &BatchFixtureItem,
+    ) -> crate::batch::AppendedWithMember<InternalBatchMemberVersioned> {
+        let mut connection = pool.acquire().await.unwrap();
+        crate::batch::append_with_member_versioned(
+            &mut connection,
+            &schedule.function_id,
+            schedule.batch.as_ref().unwrap(),
+            &item.event,
+            &item.internal_id,
+            now_ms,
+            item.member.as_ref(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn schedule_event_from_map(event: &Value, now_ms: i64) -> ScheduleEvent {
+        let event = event_from_map(event, now_ms);
+        ScheduleEvent {
+            id: event.external_id,
+            name: event.name,
+            data: event.data,
+            ts: event.timestamp_ms,
+            v: event.version,
+            user: event.user,
+            meta: super::session_meta(&event.sessions),
+        }
+    }
+
+    #[tokio::test]
+    async fn versioned_started_batch_builds_ordered_mixed_v4_source_and_witness() {
+        const NOW: i64 = 1_700_000_000_700;
+        for order_index in 0..3 {
+            let (_directory, pool) = migrated_pool().await;
+            let schedule = function_schedule(3);
+            let run_id = fixture_ulid(NOW as u64, 500).0;
+            let v1 = deferred_batch_item(1, 17, 100, NOW - 600, 0);
+            let v2 = deferred_batch_item(2, 256, 200, NOW - 500, 0);
+            let (public_internal_id, public_external_id) = fixture_ulid(NOW as u64 - 400, 302);
+            let public = public_batch_item(public_external_id, public_internal_id, NOW - 400, 0);
+            let ordered = match order_index {
+                0 => vec![v1, v2, public],
+                1 => vec![public, v2, v1],
+                2 => vec![v2, public, v1],
+                _ => unreachable!(),
+            };
+
+            let mut started = None;
+            for (index, item) in ordered.iter().enumerate() {
+                let result = append_versioned_fixture(&pool, &schedule, NOW - 200, item).await;
+                if index + 1 == ordered.len() {
+                    let crate::batch::AppendedWithMember::Started {
+                        started: value,
+                        incoming_item_started,
+                        held_batch_id,
+                    } = result
+                    else {
+                        panic!("the final append should take the full versioned batch");
+                    };
+                    assert!(incoming_item_started);
+                    assert_eq!(held_batch_id, None);
+                    started = Some(value);
+                } else {
+                    assert!(matches!(
+                        result,
+                        crate::batch::AppendedWithMember::Held { .. }
+                    ));
+                }
+            }
+            let started = started.unwrap();
+            let started_batch_id = started.id.clone();
+            assert_eq!(started.items.len(), 3);
+            let source = versioned_internal_batch_source(&schedule, started, run_id, NOW)
+                .unwrap()
+                .expect("a started batch yields a source");
+            let source_bytes = source.to_bytes().unwrap();
+            let decoded =
+                native_step_state::schedule::VersionedScheduleSource::from_bytes(&source_bytes)
+                    .unwrap();
+            assert_eq!(decoded.to_bytes().unwrap(), source_bytes);
+
+            let payload: Value = serde_json::from_slice(&source_bytes).unwrap();
+            assert_eq!(payload["v"], 4);
+            assert_eq!(
+                payload["schedule"]["identity"]["runId"],
+                ulid_string(&run_id)
+            );
+            assert_eq!(
+                payload["schedule"]["identity"]["functionId"],
+                schedule.function_id
+            );
+            assert_eq!(
+                payload["schedule"]["identity"]["accountId"],
+                super::ACCOUNT_ID
+            );
+            assert_eq!(
+                payload["schedule"]["identity"]["envId"],
+                super::WORKSPACE_ID
+            );
+            assert_eq!(payload["schedule"]["identity"]["appId"], schedule.app_id);
+            assert_eq!(
+                payload["schedule"]["internal_event_id"],
+                ulid_string(&ordered[0].internal_id)
+            );
+            assert_eq!(payload["schedule"]["event"]["id"], ordered[0].event["id"]);
+            assert_eq!(payload["schedule"]["batch"]["id"], started_batch_id);
+            assert_eq!(
+                payload["schedule"]["batch"]["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|event| event["event"]["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ordered[1..]
+                    .iter()
+                    .map(|item| item.event["id"].as_str().unwrap())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                payload["schedule"]["batch"]["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|event| event["internal_event_id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ordered[1..]
+                    .iter()
+                    .map(|item| ulid_string(&item.internal_id))
+                    .collect::<Vec<_>>()
+            );
+            let expected_members = ordered
+                .iter()
+                .map(|item| {
+                    item.member
+                        .as_ref()
+                        .map(serde_json::to_value)
+                        .transpose()
+                        .unwrap()
+                        .unwrap_or_else(|| json!({}))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(payload["members"], json!(expected_members));
+            assert_eq!(source.identity().run_id, ulid_string(&run_id));
+            assert_eq!(source.identity().account_id, super::ACCOUNT_ID);
+            assert_eq!(source.identity().env_id, super::WORKSPACE_ID);
+
+            for (index, item) in ordered.iter().enumerate() {
+                if let Some(member) = &item.member {
+                    let provenance = member.provenance.as_ref().unwrap();
+                    let provenance_value = &payload["members"][index]["provenance"];
+                    assert_eq!(provenance_value["v"], provenance.version());
+                    match provenance {
+                        TerminalProvenanceWire::V1(value) => {
+                            assert_eq!(provenance_value["generated_index"], value.generated_index);
+                        }
+                        TerminalProvenanceWire::V2(value) => {
+                            assert_eq!(value.generated_index, 256);
+                            assert_eq!(provenance_value["generated_index"], 256);
+                        }
+                    }
+                }
+            }
+
+            let prepared =
+                native_step_state::schedule::prepare_source_versioned(&source, NOW + 1).unwrap();
+            let prepared_bytes = prepared.as_bytes().to_vec();
+            let prepared_digest = prepared.digest().to_owned();
+            let loaded = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+                &prepared_bytes,
+                &prepared_digest,
+            )
+            .unwrap();
+            assert_eq!(loaded.as_bytes(), prepared_bytes);
+            assert_eq!(loaded.digest(), prepared_digest);
+            assert_eq!(loaded.source_digest(), source.source_digest().unwrap());
+            assert_eq!(loaded.identity().run_id, source.identity().run_id);
+            assert_eq!(loaded.identity().account_id, source.identity().account_id);
+            assert_eq!(loaded.identity().env_id, source.identity().env_id);
+            pool.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn public_only_versioned_started_batch_keeps_the_legacy_public_v1_bytes() {
+        const NOW: i64 = 1_700_000_000_700;
+        let (_directory, pool) = migrated_pool().await;
+        let schedule = function_schedule(3);
+        let run_id = fixture_ulid(NOW as u64, 700).0;
+        let mut items = Vec::new();
+        for index in 0..3 {
+            let (internal_id, external_id) =
+                fixture_ulid(NOW as u64 - 300 + index, 800 + u128::from(index));
+            items.push(public_batch_item(
+                external_id,
+                internal_id,
+                NOW - 300 + index as i64,
+                0,
+            ));
+        }
+        let mut started = None;
+        for item in &items {
+            match append_versioned_fixture(&pool, &schedule, NOW - 100, item).await {
+                crate::batch::AppendedWithMember::Held { .. } if started.is_none() => {}
+                crate::batch::AppendedWithMember::Started {
+                    started: value,
+                    incoming_item_started,
+                    held_batch_id,
+                } => {
+                    assert!(incoming_item_started);
+                    assert_eq!(held_batch_id, None);
+                    started = Some(value);
+                }
+                other => panic!("unexpected append result: {}", append_result_name(&other)),
+            }
+        }
+        let started = started.expect("the third append should take the full batch");
+        let legacy_batch = BatchRun {
+            id: started.id.clone(),
+            rest: started.items[1..]
+                .iter()
+                .map(|item| native_step_state::schedule::ScheduleBatchEvent {
+                    internal_event_id: ulid_string(&item.internal_id),
+                    event: schedule_event_from_map(&item.event, NOW),
+                })
+                .collect(),
+        };
+        let primary = &started.items[0];
+        let primary_event = event_from_map(&primary.event, NOW);
+        let legacy_bytes = schedule_payload(
+            &schedule,
+            &primary.internal_id,
+            run_id,
+            &primary_event,
+            NOW,
+            NOW,
+            RunOrigin::Batch(&legacy_batch),
+        )
+        .unwrap();
+        let source = versioned_internal_batch_source(&schedule, started, run_id, NOW)
+            .unwrap()
+            .unwrap();
+        let source_bytes = source.to_bytes().unwrap();
+        assert_eq!(source_bytes, legacy_bytes.as_bytes());
+        let payload: Value = serde_json::from_slice(&source_bytes).unwrap();
+        assert_eq!(payload["v"], 1);
+        assert!(payload.get("members").is_none());
+        let prepared =
+            native_step_state::schedule::prepare_source_versioned(&source, NOW + 1).unwrap();
+        let loaded = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+            prepared.as_bytes(),
+            prepared.digest(),
+        )
+        .unwrap();
+        assert_eq!(loaded.as_bytes(), prepared.as_bytes());
+        assert_eq!(loaded.source_digest(), source.source_digest().unwrap());
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn versioned_overflow_source_uses_the_old_started_batch_and_leaves_incoming_held() {
+        const NOW: i64 = 1_700_000_000_700;
+        let (_directory, pool) = migrated_pool().await;
+        let schedule = function_schedule(50);
+        let run_id = fixture_ulid(NOW as u64, 900).0;
+        let old = deferred_batch_item(2, 256, 1_000, NOW - 100, 24_000);
+        let (incoming_internal_id, incoming_external_id) = fixture_ulid(NOW as u64 - 50, 1_100);
+        let incoming =
+            public_batch_item(incoming_external_id, incoming_internal_id, NOW - 50, 75_000);
+        let crate::batch::AppendedWithMember::Held {
+            batch_id: old_batch_id,
+        } = append_versioned_fixture(&pool, &schedule, NOW - 100, &old).await
+        else {
+            panic!("the first item should remain in the open batch");
+        };
+        let crate::batch::AppendedWithMember::Started {
+            started,
+            incoming_item_started,
+            held_batch_id,
+        } = append_versioned_fixture(&pool, &schedule, NOW - 50, &incoming).await
+        else {
+            panic!("the incoming item should overflow and take the prior batch");
+        };
+        assert_eq!(started.id, old_batch_id);
+        assert!(!incoming_item_started);
+        let held_batch_id = held_batch_id.expect("overflow must leave the incoming item held");
+        assert_ne!(held_batch_id, old_batch_id);
+        assert_eq!(started.items.len(), 1);
+
+        let source = versioned_internal_batch_source(&schedule, started, run_id, NOW)
+            .unwrap()
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&source.to_bytes().unwrap()).unwrap();
+        assert_eq!(payload["v"], 4);
+        assert_eq!(payload["schedule"]["batch"]["id"], old_batch_id);
+        assert_eq!(payload["schedule"]["event"]["id"], old.event["id"]);
+        assert_eq!(payload["schedule"]["batch"]["events"], json!([]));
+        assert_eq!(payload["members"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["members"][0]["provenance"]["generated_index"], 256);
+        assert_ne!(payload["schedule"]["event"]["id"], incoming.event["id"]);
+
+        let open_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT batch_id, event_id FROM native_batch_items ORDER BY batch_id, seq",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            open_rows,
+            [(held_batch_id, incoming.event["id"].as_str().unwrap().into())]
+        );
+        pool.close().await;
+    }
+
+    fn append_result_name(
+        result: &crate::batch::AppendedWithMember<InternalBatchMemberVersioned>,
+    ) -> &'static str {
+        match result {
+            crate::batch::AppendedWithMember::Unbatched => "Unbatched",
+            crate::batch::AppendedWithMember::Held { .. } => "Held",
+            crate::batch::AppendedWithMember::Started { .. } => "Started",
+        }
+    }
+
+    #[test]
+    fn versioned_internal_batch_source_rejects_empty_and_over_limit_started_batches() {
+        let schedule = function_schedule(3);
+        let run_id = fixture_ulid(1_700_000_000_000, 1_200).0;
+        let empty = crate::batch::Started {
+            id: "unused".into(),
+            items: Vec::new(),
+        };
+        assert!(
+            versioned_internal_batch_source(&schedule, empty, run_id, 1_700_000_000_000)
+                .unwrap()
+                .is_none()
+        );
+
+        let too_many = crate::batch::Started {
+            id: "unused".into(),
+            items: (0..=native_step_state::schedule::MAX_BATCH_EVENTS)
+                .map(|_| crate::batch::Item {
+                    internal_id: [0; 16],
+                    event: Value::Null,
+                    internal_member: None,
+                })
+                .collect(),
+        };
+        let Err(error) =
+            versioned_internal_batch_source(&schedule, too_many, run_id, 1_700_000_000_000)
+        else {
+            panic!("the source builder must enforce its batch bound before mapping members");
+        };
+        assert_eq!(error.status, 501);
     }
 
     #[tokio::test]

@@ -36,6 +36,12 @@ pub(crate) fn one(rows: u64) -> Result<(), StoreError> {
     }
 }
 
+enum TerminalMatchMode {
+    Legacy,
+    #[cfg(test)]
+    CompactV2,
+}
+
 /// A first-write source proof. The mutable connection borrow keeps this token
 /// inside the transaction that validated the source and parent event. Replay
 /// paths never construct it and continue to reload those facts from SQLite.
@@ -543,7 +549,75 @@ async fn project_terminal_in<'tx, 'db>(
     transaction_now_ms: i64,
     allow_blocked_cancel: bool,
 ) -> Result<ProjectedFirstWrite<'tx, 'db>, StoreError> {
+    #[cfg(test)]
+    {
+        project_terminal_in_with_matcher(
+            tx,
+            terminal,
+            transaction_now_ms,
+            allow_blocked_cancel,
+            TerminalMatchMode::Legacy,
+            None,
+        )
+        .await
+    }
+    #[cfg(not(test))]
+    {
+        project_terminal_in_with_matcher(
+            tx,
+            terminal,
+            transaction_now_ms,
+            allow_blocked_cancel,
+            TerminalMatchMode::Legacy,
+        )
+        .await
+    }
+}
+
+/// Test-only entry point for the inactive V32 writer. It runs the same first
+/// write projection and SQL transaction as production, selecting only the
+/// matcher behind a test-only enum variant.
+#[cfg(test)]
+pub(crate) async fn project_terminal_v2_for_test_in<'tx, 'db>(
+    tx: &'tx mut sqlx::Transaction<'db, sqlx::Sqlite>,
+    terminal: &TerminalPayload,
+    terminal_view: &native_step_state::terminal::TerminalPayloadView,
+    transaction_now_ms: i64,
+    allow_blocked_cancel: bool,
+) -> Result<(), StoreError> {
+    let mut projection = project_terminal_in_with_matcher(
+        tx,
+        terminal,
+        transaction_now_ms,
+        allow_blocked_cancel,
+        TerminalMatchMode::CompactV2,
+        Some(terminal_view),
+    )
+    .await?;
+    projection.validate_storage().await?;
+    drop(projection);
+    Ok(())
+}
+
+async fn project_terminal_in_with_matcher<'tx, 'db>(
+    tx: &'tx mut sqlx::Transaction<'db, sqlx::Sqlite>,
+    terminal: &TerminalPayload,
+    transaction_now_ms: i64,
+    allow_blocked_cancel: bool,
+    matcher_mode: TerminalMatchMode,
+    #[cfg(test)] terminal_view: Option<&native_step_state::terminal::TerminalPayloadView>,
+) -> Result<ProjectedFirstWrite<'tx, 'db>, StoreError> {
     let t = terminal.payload();
+    #[cfg(test)]
+    let (terminal_bytes, terminal_digest) = if matches!(&matcher_mode, TerminalMatchMode::CompactV2)
+    {
+        let view = terminal_view.ok_or(StoreError::InvalidSource)?;
+        (view.as_bytes(), view.digest())
+    } else {
+        (terminal.as_bytes(), terminal.digest())
+    };
+    #[cfg(not(test))]
+    let (terminal_bytes, terminal_digest) = (terminal.as_bytes(), terminal.digest());
     let run = t.source.run_id;
     let retained = retained_source_in(&mut **tx, run).await?;
     if retained.facts != t.source {
@@ -569,7 +643,7 @@ async fn project_terminal_in<'tx, 'db>(
     one(
         sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
             .bind(run.as_slice())
-            .bind(std::str::from_utf8(terminal.as_bytes()).map_err(|_| StoreError::InvalidSource)?)
+            .bind(std::str::from_utf8(terminal_bytes).map_err(|_| StoreError::InvalidSource)?)
             .execute(&mut **tx)
             .await?
             .rows_affected(),
@@ -779,9 +853,70 @@ async fn project_terminal_in<'tx, 'db>(
     ] {
         link(&mut **tx, &run, kind, role, row, target.as_ref()).await?;
     }
-    let (generated_events, matches) =
-        matcher::match_generated(&mut **tx, terminal, transaction_now_ms).await?;
     let projected_parent_event = (parent_event.rowid, parent_event.internal_id);
+    match matcher_mode {
+        TerminalMatchMode::Legacy => {
+            write_legacy_match_evidence(
+                &mut **tx,
+                terminal,
+                transaction_now_ms,
+                parent_run,
+                parent_event,
+                finish,
+            )
+            .await?;
+        }
+        #[cfg(test)]
+        TerminalMatchMode::CompactV2 => {
+            let view = terminal_view.ok_or(StoreError::InvalidSource)?;
+            if view.version() != 2
+                || view.source() != &t.source
+                || view.status() != t.status
+                || view.completed_step_count() != t.completed_step_count
+                || view.finished_at_ms() != t.finished_at_ms
+                || view.finished_at() != t.finished_at
+                || view.output() != &t.output
+                || view.error_json() != t.error_json.as_deref()
+                || view.finish_output() != t.finish_output
+                || view.attempt() != t.attempt
+                || view.group_id() != t.group_id.as_deref()
+                || view.history_result() != t.history_result.as_ref()
+                || view.generated_count() != t.all_generated_events().count()
+            {
+                return Err(StoreError::InvalidSource);
+            }
+            let parent_event_facts =
+                crate::compact_terminal_evidence::EventRowFactsV2::from_snapshot(&parent_event);
+            matcher::match_terminal_v2(
+                &mut **tx,
+                view,
+                transaction_now_ms,
+                &parent_run,
+                &parent_event_facts,
+                &finish,
+            )
+            .await?;
+        }
+    }
+    Ok(ProjectedFirstWrite {
+        tx,
+        run_id: run,
+        terminal_sha256: terminal_digest.into(),
+        retained,
+        parent_event: projected_parent_event,
+    })
+}
+
+async fn write_legacy_match_evidence(
+    connection: &mut SqliteConnection,
+    terminal: &TerminalPayload,
+    transaction_now_ms: i64,
+    parent_run: crate::internal_source::RunSnapshot,
+    parent_event: crate::internal_source::EventSnapshot,
+    finish: FinishSnapshot,
+) -> Result<(), StoreError> {
+    let (generated_events, matches) =
+        matcher::match_generated(connection, terminal, transaction_now_ms).await?;
     let evidence = MatchEvidenceV1 {
         v: 1,
         terminal_sha256: terminal.digest().into(),
@@ -793,14 +928,16 @@ async fn project_terminal_in<'tx, 'db>(
     };
     let bytes = evidence.bounded_bytes()?;
     let text = std::str::from_utf8(&bytes).map_err(|_| StoreError::InvalidSource)?;
-    one(sqlx::query("UPDATE native_finalizations SET match_evidence=? WHERE run_id=? AND match_evidence IS NULL AND reconciled_at IS NULL").bind(text).bind(run.as_slice()).execute(&mut **tx).await?.rows_affected())?;
-    Ok(ProjectedFirstWrite {
-        tx,
-        run_id: run,
-        terminal_sha256: terminal.digest().into(),
-        retained,
-        parent_event: projected_parent_event,
-    })
+    one(sqlx::query(
+        "UPDATE native_finalizations SET match_evidence=?
+             WHERE run_id=? AND match_evidence IS NULL AND reconciled_at IS NULL",
+    )
+    .bind(text)
+    .bind(terminal.payload().source.run_id.as_slice())
+    .execute(connection)
+    .await?
+    .rows_affected())?;
+    Ok(())
 }
 
 pub(crate) async fn arm_finalizing(

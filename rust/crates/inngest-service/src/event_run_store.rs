@@ -6,7 +6,8 @@
 
 use std::{error::Error, fmt};
 
-use native_step_state::schedule::ScheduleSource;
+use native_step_state::schedule::{ScheduleSource, VersionedScheduleSource};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
 pub(crate) enum EventRunRepositoryError {
@@ -92,6 +93,9 @@ pub(crate) struct ScheduledRunRow {
     pub available_at_ms: i64,
     /// Exact canonical source bytes; repository code must not regenerate them.
     pub source_payload: String,
+    /// Optional versioned witness prepared with an inactive V4 source.
+    pub prepared_payload: Option<String>,
+    pub prepared_sha256: Option<String>,
     pub batch: Option<EventBatchRow>,
 }
 
@@ -335,14 +339,17 @@ async fn persist_sqlite_run(
     let run_id = ulid::Ulid::from_bytes(run.run_id).to_string();
     let inserted = sqlx::query(
         "INSERT INTO native_outbox
-         (account_id, workspace_id, dedupe_key, kind, payload, available_at)
-         VALUES (?, ?, ?, 'schedule_run', ?, ?)",
+         (account_id, workspace_id, dedupe_key, kind, payload, available_at,
+          prepared_payload, prepared_sha256)
+         VALUES (?, ?, ?, 'schedule_run', ?, ?, ?, ?)",
     )
     .bind(&run.account_id)
     .bind(&run.workspace_id)
     .bind(format!("schedule:{run_id}"))
     .bind(&run.source_payload)
     .bind(crate::intake::sqlite_timestamp(run.available_at_ms))
+    .bind(&run.prepared_payload)
+    .bind(&run.prepared_sha256)
     .execute(&mut *connection)
     .await
     .map_err(|error| EventRunRepositoryError::sql("insert native schedule source", error))?;
@@ -372,8 +379,10 @@ pub(crate) fn validate_scheduled_run(run: &ScheduledRunRow) -> Result<(), EventR
             "function version is not positive",
         ));
     }
-    let source = ScheduleSource::from_bytes(run.source_payload.as_bytes())
-        .map_err(|_| EventRunRepositoryError::InvalidSource("source does not validate"))?;
+    let source = match ScheduleSource::from_bytes(run.source_payload.as_bytes()) {
+        Ok(source) => source,
+        Err(_) => return validate_versioned_batch_scheduled_run(run),
+    };
     let canonical = source
         .to_bytes()
         .map_err(|_| EventRunRepositoryError::InvalidSource("source cannot be serialized"))?;
@@ -442,6 +451,129 @@ pub(crate) fn validate_scheduled_run(run: &ScheduledRunRow) -> Result<(), EventR
             ));
         }
     }
+    validate_prepared_witness(run, false)?;
+    Ok(())
+}
+
+fn validate_versioned_batch_scheduled_run(
+    run: &ScheduledRunRow,
+) -> Result<(), EventRunRepositoryError> {
+    let source_sha256 = format!("{:x}", Sha256::digest(run.source_payload.as_bytes()));
+    let source = native_step_state::terminal::InternalScheduleBatchVersionedV4::from_bytes(
+        run.source_payload.as_bytes(),
+        &source_sha256,
+    )
+    .map_err(|_| {
+        EventRunRepositoryError::InvalidSource("versioned batch source does not validate")
+    })?;
+    let canonical = source.to_bytes().map_err(|_| {
+        EventRunRepositoryError::InvalidSource("versioned batch source cannot be serialized")
+    })?;
+    if canonical.as_slice() != run.source_payload.as_bytes() {
+        return Err(EventRunRepositoryError::InvalidSource(
+            "versioned batch source is not canonical",
+        ));
+    }
+    let identity = &source.schedule.identity;
+    let batch = source
+        .schedule
+        .batch
+        .as_ref()
+        .ok_or(EventRunRepositoryError::InvalidSource(
+            "versioned batch source has no batch",
+        ))?;
+    let run_id = ulid::Ulid::from_bytes(run.run_id).to_string();
+    let event_id = ulid::Ulid::from_bytes(run.event_internal_id).to_string();
+    if identity.run_id != run_id
+        || identity.function_id != run.function_id
+        || identity.account_id != run.account_id
+        || identity.env_id != run.workspace_id
+        || identity.app_id != run.app_id
+        || source.schedule.internal_event_id != event_id
+        || i64::from(source.schedule.function.version) != run.function_version
+        || run.original_run_id.is_some()
+    {
+        return Err(EventRunRepositoryError::InvalidSource(
+            "versioned batch columns do not match exact source identity",
+        ));
+    }
+
+    let stored_batch = run
+        .batch
+        .as_ref()
+        .ok_or(EventRunRepositoryError::InvalidSource(
+            "versioned batch association is missing",
+        ))?;
+    let batch_ulid = ulid::Ulid::from_string(&batch.id)
+        .map_err(|_| EventRunRepositoryError::InvalidSource("batch ID is not a ULID"))?;
+    let expected_event_ids = std::iter::once(source.schedule.internal_event_id.as_str())
+        .chain(
+            batch
+                .events
+                .iter()
+                .map(|event| event.internal_event_id.as_str()),
+        )
+        .collect::<Vec<_>>()
+        .join(",");
+    if run.batch_id != Some(batch_ulid.to_bytes())
+        || stored_batch.id != batch.id
+        || stored_batch.run_id != run_id
+        || stored_batch.app_id != run.app_id
+        || stored_batch.function_id != run.function_id
+        || stored_batch.account_id != run.account_id
+        || stored_batch.workspace_id != run.workspace_id
+        || stored_batch.started_at_ms != batch_ulid.timestamp_ms() as i64
+        || stored_batch.executed_at_ms != ulid::Ulid::from_bytes(run.run_id).timestamp_ms() as i64
+        || stored_batch.event_ids.as_slice() != expected_event_ids.as_bytes()
+    {
+        return Err(EventRunRepositoryError::InvalidSource(
+            "versioned batch columns do not match source batch",
+        ));
+    }
+    validate_prepared_witness(run, true)
+}
+
+fn validate_prepared_witness(
+    run: &ScheduledRunRow,
+    required: bool,
+) -> Result<(), EventRunRepositoryError> {
+    let (Some(payload), Some(digest)) = (&run.prepared_payload, &run.prepared_sha256) else {
+        if run.prepared_payload.is_some() || run.prepared_sha256.is_some() {
+            return Err(EventRunRepositoryError::InvalidSource(
+                "prepared schedule witness is incomplete",
+            ));
+        }
+        if required {
+            return Err(EventRunRepositoryError::InvalidSource(
+                "versioned batch source requires a prepared schedule witness",
+            ));
+        }
+        return Ok(());
+    };
+    let source =
+        VersionedScheduleSource::from_bytes(run.source_payload.as_bytes()).map_err(|_| {
+            EventRunRepositoryError::InvalidSource("prepared schedule source does not validate")
+        })?;
+    let witness = native_step_state::schedule::PreparedScheduleV1::from_bytes_versioned(
+        payload.as_bytes(),
+        digest,
+    )
+    .map_err(|_| {
+        EventRunRepositoryError::InvalidSource("prepared schedule witness does not validate")
+    })?;
+    if source.to_bytes().map_err(|_| {
+        EventRunRepositoryError::InvalidSource("prepared schedule source cannot be serialized")
+    })? != run.source_payload.as_bytes()
+        || witness.source_digest()
+            != source.source_digest().map_err(|_| {
+                EventRunRepositoryError::InvalidSource("prepared schedule source digest is invalid")
+            })?
+        || witness.run_id() != source.run_id()
+    {
+        return Err(EventRunRepositoryError::InvalidSource(
+            "prepared schedule witness does not bind exact source",
+        ));
+    }
     Ok(())
 }
 
@@ -450,7 +582,14 @@ pub(crate) mod tests {
     use super::*;
     use native_step_state::{
         RunIdentity,
-        schedule::{ScheduleEvent, ScheduleFunction, ScheduleSource, ScheduleSourceV1},
+        schedule::{
+            ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleFunction, ScheduleSource,
+            ScheduleSourceV1,
+        },
+        terminal::{
+            InternalBatchMemberVersioned, InternalScheduleBatchVersionedV4, TerminalProvenanceV2,
+            TerminalProvenanceWire, TerminalStatus,
+        },
     };
     use serde_json::json;
     use sqlx::{
@@ -558,9 +697,165 @@ pub(crate) mod tests {
             cron: None,
             available_at_ms: received_at_ms,
             source_payload,
+            prepared_payload: None,
+            prepared_sha256: None,
             batch: None,
         };
         (event, reservation, run)
+    }
+
+    fn versioned_batch_run(mut run: ScheduledRunRow) -> ScheduledRunRow {
+        let ScheduleSource::PublicV1(mut schedule) =
+            ScheduleSource::from_bytes(run.source_payload.as_bytes()).unwrap()
+        else {
+            panic!("the base fixture uses a public V1 source")
+        };
+        let batch_id = ulid::Ulid::new();
+        let batch_event_id = ulid::Ulid::new();
+        let batch_internal_id = ulid::Ulid::new();
+        let parent_run_id = ulid::Ulid::new();
+
+        let data = json!({
+            "_inngest": {
+                "fn_slug": &schedule.function.slug,
+                "parent_app_id": &schedule.identity.app_id,
+                "parent_defer_span": {
+                    "tp": format!("00-{}-{}-00", "1".repeat(32), "2".repeat(16)),
+                    "dstp": format!("00-{}-{}-00", "1".repeat(32), "3".repeat(16)),
+                    "dsid": "2".repeat(16)
+                },
+                "parent_fn_id": &schedule.identity.function_id,
+                "parent_fn_slug": &schedule.function.slug,
+                "parent_run_id": parent_run_id.to_string()
+            }
+        });
+        let data_json = native_step_state::go_json::go_json(&data).unwrap();
+        let event_json = format!(
+            "{{\"id\":{},\"name\":\"inngest/deferred.schedule\",\"data\":{data_json},\"ts\":{}}}",
+            serde_json::to_string(&batch_event_id.to_string()).unwrap(),
+            schedule.event.ts,
+        );
+        let projected =
+            native_step_state::terminal::ProjectionEventV1::from_json(&event_json).unwrap();
+        let event: ScheduleEvent = serde_json::from_str(&projected.map_json().unwrap()).unwrap();
+        schedule.batch = Some(ScheduleBatch {
+            id: batch_id.to_string(),
+            events: vec![ScheduleBatchEvent {
+                internal_event_id: batch_internal_id.to_string(),
+                event,
+            }],
+        });
+        let source = InternalScheduleBatchVersionedV4 {
+            v: 4,
+            schedule,
+            members: vec![
+                InternalBatchMemberVersioned {
+                    event_json: None,
+                    provenance: None,
+                },
+                InternalBatchMemberVersioned {
+                    event_json: Some(event_json),
+                    provenance: Some(TerminalProvenanceWire::V2(TerminalProvenanceV2 {
+                        v: 2,
+                        parent_run_id: parent_run_id.to_string(),
+                        parent_outbox_id: 1,
+                        parent_source_sha256: "1".repeat(64),
+                        parent_schedule_sha256: "2".repeat(64),
+                        terminal_sha256: "3".repeat(64),
+                        status: TerminalStatus::Completed,
+                        generated_index: 256,
+                        event_rowid: 1,
+                        external_event_id: batch_event_id.to_string(),
+                        internal_event_id: batch_internal_id.to_string(),
+                    })),
+                },
+            ],
+        };
+        run.source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+        run.batch_id = Some(batch_id.to_bytes());
+        run.batch = Some(EventBatchRow {
+            id: batch_id.to_string(),
+            account_id: run.account_id.clone(),
+            workspace_id: run.workspace_id.clone(),
+            app_id: run.app_id.clone(),
+            function_id: run.function_id.clone(),
+            run_id: ulid::Ulid::from_bytes(run.run_id).to_string(),
+            started_at_ms: batch_id.timestamp_ms() as i64,
+            executed_at_ms: ulid::Ulid::from_bytes(run.run_id).timestamp_ms() as i64,
+            event_ids: format!(
+                "{},{}",
+                ulid::Ulid::from_bytes(run.event_internal_id),
+                batch_internal_id,
+            )
+            .into_bytes(),
+        });
+        run
+    }
+
+    #[tokio::test]
+    async fn sqlite_repository_rejects_versioned_batch_without_complete_witness_before_writes() {
+        let (_directory, pool) = database().await;
+        let (_, _, base_run) = fixture();
+        let base_run = versioned_batch_run(base_run);
+        let store = SqliteEventRunRepository;
+        let mut connection = pool.acquire().await.unwrap();
+        let versioned_source =
+            VersionedScheduleSource::from_bytes(base_run.source_payload.as_bytes())
+                .expect("the fixture should produce a valid versioned batch source");
+        let prepared = native_step_state::schedule::prepare_source_versioned(
+            &versioned_source,
+            base_run.available_at_ms,
+        )
+        .unwrap();
+        let mut valid_run = base_run.clone();
+        valid_run.prepared_payload = Some(String::from_utf8(prepared.as_bytes().to_vec()).unwrap());
+        valid_run.prepared_sha256 = Some(prepared.digest().to_owned());
+        validate_scheduled_run(&valid_run).unwrap();
+
+        let invalid_witnesses = [
+            (
+                None,
+                None,
+                "versioned batch source requires a prepared schedule witness",
+            ),
+            (
+                Some("prepared bytes".to_owned()),
+                None,
+                "prepared schedule witness is incomplete",
+            ),
+            (
+                None,
+                Some("a".repeat(64)),
+                "prepared schedule witness is incomplete",
+            ),
+        ];
+
+        for (prepared_payload, prepared_sha256, expected_error) in invalid_witnesses {
+            let mut run = base_run.clone();
+            run.prepared_payload = prepared_payload;
+            run.prepared_sha256 = prepared_sha256;
+            let error = store
+                .persist_scheduled_run(&mut connection, &run)
+                .await
+                .expect_err("incomplete V4 witness must be rejected");
+            assert_eq!(
+                error.to_string(),
+                format!("invalid scheduled source: {expected_error}")
+            );
+
+            let durable_rows: (i64, i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT
+                   (SELECT count(*) FROM function_runs),
+                   (SELECT count(*) FROM event_batches),
+                   (SELECT count(*) FROM native_run_status),
+                   (SELECT count(*) FROM native_outbox),
+                   (SELECT count(*) FROM native_run_owners)",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(durable_rows, (0, 0, 0, 0, 0));
+        }
     }
 
     #[tokio::test]

@@ -1,11 +1,11 @@
 //! Inactive compact V2 evidence codec for terminal fanout.
 //!
-//! A future SQL seal can enforce the envelope version, bounded ordered indices,
-//! row/link identities, and equality with a commitment manifest carried by the
-//! terminal payload. This inactive codec does not add that SQL manifest or
-//! trigger. Rust replay must reopen the canonical terminal payload, expand each
-//! event by index, read the linked row, validate its semantic fields, and
-//! recompute the commitment below. A stored digest alone grants no authority.
+//! The V32 test-only SQL migration enforces the envelope, bounded decision
+//! indices, row/link identities, and equality with the terminal payload's
+//! commitment manifest. Rust replay still reopens the canonical terminal
+//! payload, expands each event by index, reads the linked row, validates its
+//! semantic fields, and recomputes each commitment. A stored digest alone
+//! grants no authority.
 #![allow(dead_code)]
 
 use crate::internal_source::{
@@ -30,6 +30,61 @@ use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 use std::io::{self, Write};
 use ulid::Ulid;
+
+/// Apply the V32 SQL contract in tests without registering it as a production
+/// migration. The matcher and retained-reader tests share this exact setup.
+#[cfg(test)]
+pub(crate) async fn apply_v32_test_migration(pool: &sqlx::SqlitePool) {
+    const V32_SQL: &str =
+        include_str!("../native_migrations/000032_terminal_compact_v2_matches.sql");
+    let markers = [
+        "CREATE VIEW native_terminal_v2_matches(",
+        "CREATE VIEW native_terminal_v2_expected_links AS",
+        "DROP VIEW native_terminal_evidence_v2_invalid;",
+        "CREATE VIEW native_terminal_evidence_v2_invalid AS",
+        "DROP TRIGGER native_terminal_evidence_v2_insert;",
+        "CREATE TRIGGER native_terminal_evidence_v2_insert",
+    ];
+    let mut starts = Vec::with_capacity(markers.len());
+    let mut search_from = 0;
+    for marker in markers {
+        let relative = V32_SQL[search_from..]
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing V32 migration marker: {marker}"));
+        let start = search_from + relative;
+        starts.push(start);
+        search_from = start + marker.len();
+    }
+    let mut connection = pool
+        .acquire()
+        .await
+        .expect("acquire V32 migration test connection");
+    for (index, start) in starts.iter().copied().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(V32_SQL.len());
+        if V32_SQL[start..].starts_with("DROP TRIGGER native_terminal_evidence_v2_insert;") {
+            sqlx::query("DROP TRIGGER IF EXISTS native_terminal_evidence_v2_insert")
+                .execute(&mut *connection)
+                .await
+                .expect("drop V31 terminal evidence insert trigger for V32 test migration");
+            let trigger_exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type='trigger' AND name='native_terminal_evidence_v2_insert')",
+            )
+            .fetch_one(&mut *connection)
+            .await
+            .expect("inspect V32 terminal evidence insert trigger replacement");
+            assert_eq!(
+                trigger_exists, 0,
+                "V31 insert trigger must be absent before V32"
+            );
+            continue;
+        }
+        sqlx::raw_sql(&V32_SQL[start..end])
+            .execute(&mut *connection)
+            .await
+            .unwrap_or_else(|error| panic!("V32 statement {index} failed: {error}"));
+    }
+}
 
 pub(crate) const MAX_COMPACT_MATCH_EVIDENCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_COMPACT_DECISIONS: usize = MAX_COMPACT_MATCH_EVIDENCE_BYTES / 128;
@@ -4947,6 +5002,267 @@ mod tests {
         (pool, terminal, source, run.run_id, batch_id)
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum RegisteredDueBatchMode {
+        V2Only,
+        V2PublicV2,
+        V1V2,
+    }
+
+    async fn seed_registered_due_versioned_batch(
+        mode: RegisteredDueBatchMode,
+    ) -> (
+        sqlx::SqlitePool,
+        TerminalPayloadView,
+        String,
+        i64,
+        Vec<u16>,
+        Option<(String, String, String)>,
+    ) {
+        const OPENED_AT_MS: i64 = 1_700_000_000_000;
+        const FIRE_AT_MS: i64 = 1_700_000_002_000;
+        let (pool, terminal) =
+            seed_v31_reader_fixture_with_input_count(V31FixtureMutation::None, 129).await;
+        let parent =
+            ScheduleSource::from_bytes(terminal.source().source_payload.as_bytes()).unwrap();
+        let function_id = parent.identity().function_id.clone();
+        let app_id = parent.identity().app_id.clone();
+        let v1_parent = if mode == RegisteredDueBatchMode::V1V2 {
+            Some(seed_legacy_parent_for_mixed_batch(&pool).await)
+        } else {
+            None
+        };
+        if let Some(v1_parent) = &v1_parent {
+            let v1_source =
+                ScheduleSource::from_bytes(v1_parent.terminal.source().source_payload.as_bytes())
+                    .unwrap();
+            assert_eq!(v1_source.identity().function_id, function_id);
+            assert_eq!(v1_source.identity().app_id, app_id);
+        }
+        let config = json!({
+            "fv": 1,
+            "name": "registered-batch-child",
+            "slug": "registered-batch-child",
+            "steps": [{
+                "id": "step",
+                "name": "step",
+                "uri": "http://localhost:3000/serve",
+                "retries": 1
+            }],
+            "batchEvents": {"maxSize": 5, "timeout": "1s"}
+        });
+        sqlx::query(
+            "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url,method)
+             VALUES(?, 'registered-batch-app', 'ts', '1.0.0', 'ready', 'fixture',
+                    'http://localhost', 'serve')
+             ON CONFLICT(id) DO UPDATE SET method=excluded.method, archived_at=NULL",
+        )
+        .bind(&app_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO functions(id,app_id,name,slug,config)
+             VALUES(?, ?, 'registered-batch-child', 'registered-batch-child', ?)
+             ON CONFLICT(id) DO UPDATE SET app_id=excluded.app_id, config=excluded.config,
+                                           archived_at=NULL",
+        )
+        .bind(&function_id)
+        .bind(&app_id)
+        .bind(config.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let registration = crate::intake::current_schedule(&mut connection, &function_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(connection);
+        let batch_config = registration.batch.as_ref().unwrap();
+        let evidence_bytes: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(terminal.source().run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut evidence = read_compact_fixture_evidence(&evidence_bytes);
+        let generated_indices: Vec<u16> = if mode == RegisteredDueBatchMode::V2PublicV2 {
+            vec![258, 259]
+        } else {
+            vec![258]
+        };
+        let generated = generated_indices
+            .iter()
+            .map(|index| terminal.generated_at(*index).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        let mut batch_id = None;
+        let mut connection = pool.acquire().await.unwrap();
+        for (position, event) in generated.iter().enumerate() {
+            let member = InternalBatchMemberVersioned {
+                event_json: Some(event.delivery_event_json.clone()),
+                provenance: Some(TerminalProvenanceWire::V2(test_terminal_provenance(
+                    &terminal, &evidence, event,
+                ))),
+            };
+            let event_map = generated_event_map(event).unwrap();
+            let internal_id = canonical_ulid(&event.internal_id).unwrap();
+            let appended = crate::batch::append_with_member_versioned(
+                &mut connection,
+                &function_id,
+                batch_config,
+                &event_map,
+                &internal_id,
+                OPENED_AT_MS,
+                Some(&member),
+            )
+            .await
+            .unwrap();
+            let crate::batch::AppendedWithMember::Held {
+                batch_id: appended_id,
+            } = appended
+            else {
+                panic!("the registered due fixture should leave its batch open")
+            };
+            if let Some(expected) = &batch_id {
+                assert_eq!(expected, &appended_id);
+            } else {
+                batch_id = Some(appended_id.clone());
+            }
+            evidence.matches.push(CompactMatchDecisionV2 {
+                generated_index: event.generated_index,
+                function_id: function_id.clone(),
+                app_id: Some(app_id.clone()),
+                function_version: Some(registration.function_version as u32),
+                configuration_sha256: sha256(config.to_string().as_bytes()),
+                matching_trigger_indices: vec![0],
+                disposition: CompactMatchDispositionV2::BatchHeld {
+                    batch_id: appended_id,
+                },
+            });
+
+            if mode == RegisteredDueBatchMode::V2PublicV2 && position == 0 {
+                let public_internal_id = Ulid::from_parts(OPENED_AT_MS as u64, 790).to_bytes();
+                let public_event = json!({
+                    "id": "registered-public-batch-member",
+                    "name": "svc/public-batch-member",
+                    "data": {"kind": "public"},
+                    "user": {},
+                    "ts": OPENED_AT_MS - 1,
+                });
+                let appended = crate::batch::append_with_member_versioned(
+                    &mut connection,
+                    &function_id,
+                    batch_config,
+                    &public_event,
+                    &public_internal_id,
+                    OPENED_AT_MS,
+                    None,
+                )
+                .await
+                .unwrap();
+                let crate::batch::AppendedWithMember::Held {
+                    batch_id: appended_id,
+                } = appended
+                else {
+                    panic!("the public event should join the generated batch")
+                };
+                assert_eq!(batch_id.as_deref(), Some(appended_id.as_str()));
+            }
+        }
+
+        let v1_parent = if let Some(mut v1_parent) = v1_parent {
+            let v1_generated = v1_parent.terminal.generated_at(1).unwrap().unwrap();
+            let v1_member = InternalBatchMemberVersioned {
+                event_json: Some(v1_generated.delivery_event_json.clone()),
+                provenance: Some(TerminalProvenanceWire::V1(
+                    native_step_state::terminal::TerminalProvenanceV1 {
+                        v: 1,
+                        parent_run_id: crate::intake::ulid_string(
+                            &v1_parent.terminal.source().run_id,
+                        ),
+                        parent_outbox_id: 3,
+                        parent_source_sha256: v1_parent.terminal.source().source_sha256.clone(),
+                        parent_schedule_sha256: v1_parent.terminal.source().schedule_sha256.clone(),
+                        terminal_sha256: v1_parent.terminal.digest().to_owned(),
+                        status: v1_parent.terminal.status(),
+                        generated_index: u8::try_from(v1_generated.generated_index).unwrap(),
+                        event_rowid: v1_parent.evidence.generated_events
+                            [usize::from(v1_generated.generated_index)]
+                        .rowid,
+                        external_event_id: v1_generated.external_id.clone(),
+                        internal_event_id: v1_generated.internal_id.clone(),
+                    },
+                )),
+            };
+            let event_map = generated_event_map(&v1_generated).unwrap();
+            let internal_id = canonical_ulid(&v1_generated.internal_id).unwrap();
+            let appended = crate::batch::append_with_member_versioned(
+                &mut connection,
+                &function_id,
+                batch_config,
+                &event_map,
+                &internal_id,
+                OPENED_AT_MS,
+                Some(&v1_member),
+            )
+            .await
+            .unwrap();
+            let crate::batch::AppendedWithMember::Held {
+                batch_id: appended_id,
+            } = appended
+            else {
+                panic!("the V1 sibling should join the registered due batch")
+            };
+            assert_eq!(batch_id.as_deref(), Some(appended_id.as_str()));
+            v1_parent.evidence.matches.push(MatchDecision {
+                generated_index: u8::try_from(v1_generated.generated_index).unwrap(),
+                function_id: function_id.clone(),
+                app_id: Some(app_id.clone()),
+                function_version: Some(registration.function_version as u32),
+                configuration_sha256: sha256(config.to_string().as_bytes()),
+                matching_trigger_indices: vec![0],
+                disposition: MatchDisposition::BatchHeld {
+                    batch_id: appended_id,
+                },
+            });
+            let evidence = String::from_utf8(v1_parent.evidence.bounded_bytes().unwrap()).unwrap();
+            sqlx::query("UPDATE native_finalizations SET match_evidence=? WHERE run_id=?")
+                .bind(evidence)
+                .bind(v1_parent.terminal.source().run_id.as_slice())
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+            Some((
+                crate::intake::ulid_string(&v1_parent.terminal.source().run_id),
+                v1_generated.external_id.clone(),
+                v1_generated.internal_id.clone(),
+            ))
+        } else {
+            None
+        };
+        drop(connection);
+        let batch_id = batch_id.unwrap();
+        save_v32_evidence(&pool, &terminal, &evidence).await;
+        let due_at: i64 =
+            sqlx::query_scalar("SELECT fire_at_ms FROM native_batches WHERE batch_id=?")
+                .bind(&batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(due_at <= FIRE_AT_MS);
+        (
+            pool,
+            terminal,
+            batch_id,
+            FIRE_AT_MS,
+            generated_indices,
+            v1_parent,
+        )
+    }
+
     async fn replace_v32_child_source_payload(
         pool: &sqlx::SqlitePool,
         payload: &str,
@@ -6996,6 +7312,225 @@ mod tests {
 
         source.batch.as_mut().unwrap().events[0].event.data = json!({"order_id":"wrong"});
         assert!(!public_batch_contains_generated(&source, &generated).unwrap());
+    }
+
+    async fn assert_registered_versioned_due_batch(mode: RegisteredDueBatchMode) {
+        let (pool, terminal, batch_id, now_ms, generated_indices, v1_parent) =
+            seed_registered_due_versioned_batch(mode).await;
+        set_v32_parent_direct_owner(&pool, &terminal).await;
+        if let Some((v1_parent_run_id, _, _)) = &v1_parent {
+            sqlx::query(
+                "UPDATE native_run_owners SET owner='direct' WHERE run_id=? AND outbox_id=3",
+            )
+            .bind(v1_parent_run_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let mut connection = pool.acquire().await.unwrap();
+        verify_v32_receipt_in(&mut connection, &terminal)
+            .await
+            .expect("the registered held-batch evidence should be valid before take");
+        drop(connection);
+
+        assert_eq!(
+            crate::batch::fire_due_versioned(&pool, now_ms)
+                .await
+                .expect("a registered versioned batch should schedule"),
+            1
+        );
+        let (batch_rows, member_rows): (i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT count(*) FROM native_batches WHERE batch_id=?),
+                (SELECT count(*) FROM native_batch_items WHERE batch_id=?)",
+        )
+        .bind(&batch_id)
+        .bind(&batch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((batch_rows, member_rows), (0, 0), "take must be durable");
+
+        let (outbox_id, payload, prepared_payload, prepared_sha256): (i64, String, String, String) =
+            sqlx::query_as(
+                "SELECT id,payload,prepared_payload,prepared_sha256 FROM native_outbox
+                 WHERE kind='schedule_run' AND id > 1 ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let source = InternalScheduleBatchVersionedV4::from_bytes(
+            payload.as_bytes(),
+            &sha256(payload.as_bytes()),
+        )
+        .expect("the retained outbox source should be canonical versioned V4");
+        assert_eq!(source.to_bytes().unwrap().as_slice(), payload.as_bytes());
+        assert_eq!(source.schedule.function.version, 1);
+        assert_eq!(source.schedule.batch.as_ref().unwrap().id, batch_id);
+        let expected_member_count = match mode {
+            RegisteredDueBatchMode::V2Only => 1,
+            RegisteredDueBatchMode::V2PublicV2 => 3,
+            RegisteredDueBatchMode::V1V2 => 2,
+        };
+        let expected_batch_event_count = match mode {
+            RegisteredDueBatchMode::V2Only => 0,
+            RegisteredDueBatchMode::V2PublicV2 => 2,
+            RegisteredDueBatchMode::V1V2 => 1,
+        };
+        assert_eq!(source.members.len(), expected_member_count);
+        assert_eq!(
+            source.schedule.batch.as_ref().unwrap().events.len(),
+            expected_batch_event_count
+        );
+        assert!(source.members[0].provenance.is_some());
+        if mode == RegisteredDueBatchMode::V2PublicV2 {
+            assert!(source.members[1].event_json.is_none());
+            assert!(source.members[1].provenance.is_none());
+            assert!(source.members[2].provenance.is_some());
+        }
+        if let Some((v1_parent_run_id, v1_external_id, v1_internal_id)) = &v1_parent {
+            let Some(TerminalProvenanceWire::V2(v2_provenance)) =
+                source.members[0].provenance.as_ref()
+            else {
+                panic!("the V2 sibling should be the primary member")
+            };
+            assert_eq!(
+                v2_provenance.parent_run_id,
+                crate::intake::ulid_string(&terminal.source().run_id)
+            );
+            assert_eq!(
+                source.schedule.internal_event_id,
+                v2_provenance.internal_event_id
+            );
+            let primary_delivery: Value =
+                serde_json::from_str(source.members[0].event_json.as_deref().unwrap()).unwrap();
+            assert_eq!(primary_delivery["id"], source.schedule.event.id);
+            let Some(TerminalProvenanceWire::V1(v1_provenance)) =
+                source.members[1].provenance.as_ref()
+            else {
+                panic!("the V1 sibling should follow the V2 primary")
+            };
+            assert_eq!(v1_provenance.parent_run_id, *v1_parent_run_id);
+            let sibling_delivery: Value =
+                serde_json::from_str(source.members[1].event_json.as_deref().unwrap()).unwrap();
+            assert_eq!(sibling_delivery["id"], *v1_external_id);
+            let batch_event = &source.schedule.batch.as_ref().unwrap().events[0];
+            assert_eq!(batch_event.event.id, *v1_external_id);
+            assert_eq!(batch_event.internal_event_id, *v1_internal_id);
+            assert_eq!(v1_provenance.external_event_id, *v1_external_id);
+            assert_eq!(v1_provenance.internal_event_id, *v1_internal_id);
+        }
+        assert_eq!(
+            source
+                .members
+                .iter()
+                .filter(|member| matches!(member.provenance, Some(TerminalProvenanceWire::V2(_))))
+                .count(),
+            generated_indices.len()
+        );
+        let witness =
+            PreparedScheduleV1::from_bytes_versioned(prepared_payload.as_bytes(), &prepared_sha256)
+                .expect("the exact V4 witness should be retained with the source");
+        assert_eq!(witness.source_digest(), sha256(payload.as_bytes()));
+        assert_eq!(witness.run_id(), source.schedule.identity.run_id);
+
+        let run: (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64) = sqlx::query_as(
+            "SELECT run_id,event_id,batch_id,function_version FROM function_runs
+             WHERE batch_id=?",
+        )
+        .bind(Ulid::from_string(&batch_id).unwrap().to_bytes().as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            run.0.as_slice(),
+            canonical_ulid(&source.schedule.identity.run_id).unwrap()
+        );
+        assert_eq!(
+            run.1.as_slice(),
+            canonical_ulid(&source.schedule.internal_event_id).unwrap()
+        );
+        assert_eq!(
+            run.2.as_deref(),
+            Some(Ulid::from_string(&batch_id).unwrap().to_bytes().as_slice())
+        );
+        assert_eq!(run.3, i64::from(source.schedule.function.version));
+
+        sqlx::query("DELETE FROM functions WHERE id=?")
+            .bind(&source.schedule.identity.function_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT id FROM functions WHERE id=? AND archived_at IS NULL")
+                .bind(&source.schedule.identity.function_id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert!(
+            current.is_none(),
+            "the registration fixture should be removed"
+        );
+
+        let mut connection = pool.acquire().await.unwrap();
+        crate::internal_source::load_source_versioned(&mut connection, &payload, outbox_id)
+            .await
+            .expect("the retained source should replay its parents after take and deregistration");
+        verify_v32_receipt_in(&mut connection, &terminal)
+            .await
+            .expect("the V2 parent evidence should replay after take and deregistration");
+    }
+
+    #[tokio::test]
+    async fn inactive_registered_due_v2_batch_persists_source_witness_and_parent() {
+        assert_registered_versioned_due_batch(RegisteredDueBatchMode::V2Only).await;
+    }
+
+    #[tokio::test]
+    async fn inactive_registered_due_mixed_v4_batch_persists_source_witness_and_parent() {
+        assert_registered_versioned_due_batch(RegisteredDueBatchMode::V2PublicV2).await;
+    }
+
+    #[tokio::test]
+    async fn inactive_registered_due_mixed_v1_v2_batch_persists_source_witness_and_parents() {
+        assert_registered_versioned_due_batch(RegisteredDueBatchMode::V1V2).await;
+    }
+
+    #[tokio::test]
+    async fn inactive_registered_due_versioned_batch_rolls_back_take_on_schedule_failure() {
+        let (pool, _terminal, batch_id, now_ms, _, _) =
+            seed_registered_due_versioned_batch(RegisteredDueBatchMode::V2Only).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_versioned_batch_run_insert BEFORE INSERT ON function_runs
+             BEGIN SELECT RAISE(ABORT, 'fixture schedule failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            crate::batch::fire_due_versioned(&pool, now_ms)
+                .await
+                .is_err(),
+            "the failed scheduled-run insert should abort the due batch transaction"
+        );
+        let (batch_rows, member_rows, child_runs, child_outboxes): (i64, i64, i64, i64) =
+            sqlx::query_as(
+                "SELECT
+                    (SELECT count(*) FROM native_batches WHERE batch_id=?),
+                    (SELECT count(*) FROM native_batch_items WHERE batch_id=?),
+                    (SELECT count(*) FROM function_runs WHERE batch_id=?),
+                    (SELECT count(*) FROM native_outbox WHERE id > 1 AND kind='schedule_run')",
+            )
+            .bind(&batch_id)
+            .bind(&batch_id)
+            .bind(Ulid::from_string(&batch_id).unwrap().to_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            (batch_rows, member_rows, child_runs, child_outboxes),
+            (1, 1, 0, 0)
+        );
     }
 
     #[cfg(test)]

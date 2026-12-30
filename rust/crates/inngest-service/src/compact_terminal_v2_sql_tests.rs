@@ -1,7 +1,5 @@
 use super::*;
 
-const V32_SQL: &str = include_str!("../native_migrations/000032_terminal_compact_v2_matches.sql");
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ParentOutboxMismatch {
     Account,
@@ -10,29 +8,7 @@ enum ParentOutboxMismatch {
 }
 
 async fn apply_v32(pool: &sqlx::SqlitePool) {
-    let markers = [
-        "CREATE VIEW native_terminal_v2_matches(",
-        "CREATE VIEW native_terminal_v2_expected_links AS",
-        "DROP VIEW native_terminal_evidence_v2_invalid;",
-        "CREATE VIEW native_terminal_evidence_v2_invalid AS",
-        "DROP TRIGGER native_terminal_evidence_v2_insert;",
-        "CREATE TRIGGER native_terminal_evidence_v2_insert",
-    ];
-    let mut starts = Vec::with_capacity(markers.len());
-    let mut search_from = 0;
-    for marker in markers {
-        let relative = V32_SQL[search_from..].find(marker).unwrap();
-        let start = search_from + relative;
-        starts.push(start);
-        search_from = start + marker.len();
-    }
-    for (index, start) in starts.iter().copied().enumerate() {
-        let end = starts.get(index + 1).copied().unwrap_or(V32_SQL.len());
-        sqlx::raw_sql(&V32_SQL[start..end])
-            .execute(pool)
-            .await
-            .unwrap_or_else(|error| panic!("V32 statement {index} failed: {error}"));
-    }
+    crate::compact_terminal_evidence::apply_v32_test_migration(pool).await;
 }
 
 async fn seed_v32_insertable_fixture() -> (

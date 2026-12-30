@@ -174,15 +174,18 @@ async fn persist_postgres_run(
     let run_id = ulid::Ulid::from_bytes(run.run_id).to_string();
     let outbox_id: i64 = sqlx::query_scalar(
         "INSERT INTO native_outbox
-         (account_id, workspace_id, dedupe_key, kind, payload, available_at)
-         VALUES ($1, $2, $3, 'schedule_run', $4,
-                 TIMESTAMP 'epoch' + ($5::double precision * INTERVAL '1 millisecond'))
+         (account_id, workspace_id, dedupe_key, kind, payload,
+          prepared_payload, prepared_sha256, available_at)
+         VALUES ($1, $2, $3, 'schedule_run', $4, $5, $6,
+                 TIMESTAMP 'epoch' + ($7::double precision * INTERVAL '1 millisecond'))
          RETURNING id",
     )
     .bind(&run.account_id)
     .bind(&run.workspace_id)
     .bind(format!("schedule:{run_id}"))
     .bind(&run.source_payload)
+    .bind(&run.prepared_payload)
+    .bind(&run.prepared_sha256)
     .bind(run.available_at_ms)
     .fetch_one(&mut *connection)
     .await

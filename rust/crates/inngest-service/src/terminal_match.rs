@@ -5,11 +5,10 @@ use crate::{
     internal_child::prepare_internal_child,
     internal_source::{MatchDecision, MatchDisposition, Outbox, Reservation},
 };
-use native_step_state::{
-    RunIdentity,
-    schedule::ScheduleFunction,
-    terminal::{InternalSourceV2, TerminalPayloadView, TerminalProvenanceV1},
-};
+#[cfg(test)]
+use native_step_state::terminal::TerminalPayloadView;
+use native_step_state::terminal::TerminalProvenanceV1;
+use native_step_state::{RunIdentity, schedule::ScheduleFunction, terminal::InternalSourceV2};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -20,8 +19,10 @@ struct Registration {
     raw: Vec<u8>,
 }
 
+#[cfg(test)]
 const MAX_TERMINAL_MATCH_PAIRS_V2: usize = 32_768;
 
+#[cfg(test)]
 async fn load_registration_inventory(
     c: &mut SqliteConnection,
 ) -> Result<Vec<Registration>, StoreError> {
@@ -59,6 +60,7 @@ async fn load_registration_inventory(
     Ok(registrations)
 }
 
+#[cfg(test)]
 fn validate_registration_inventory_size(count: i64, bytes: i64) -> Result<(), StoreError> {
     if count < 0
         || bytes < 0
@@ -70,6 +72,7 @@ fn validate_registration_inventory_size(count: i64, bytes: i64) -> Result<(), St
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_v2_match_matrix(
     generated_count: usize,
     registration_count: usize,
@@ -83,7 +86,7 @@ fn validate_v2_match_matrix(
     Ok(pair_count)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 struct TerminalMatchV2Handoff {
     terminal_sha256: String,
     registrations: Vec<Registration>,
@@ -92,7 +95,7 @@ struct TerminalMatchV2Handoff {
     pair_count: usize,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 async fn prepare_terminal_match_v2(
     c: &mut SqliteConnection,
     terminal: &TerminalPayloadView,
@@ -118,6 +121,7 @@ async fn prepare_terminal_match_v2(
     })
 }
 
+#[cfg(test)]
 fn compact_store_error(
     error: crate::compact_terminal_evidence::CompactEvidenceError,
 ) -> StoreError {
@@ -132,6 +136,7 @@ fn compact_store_error(
     }
 }
 
+#[cfg(test)]
 async fn rollback_terminal_match_v2(c: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::query("ROLLBACK TO SAVEPOINT terminal_match_v2")
         .execute(&mut *c)
@@ -146,15 +151,15 @@ async fn rollback_terminal_match_v2(c: &mut SqliteConnection) -> Result<(), Stor
 /// and committed with its ordered decisions before the next terminal event is
 /// requested. Outcomes that need child or batch writers fail closed inside a
 /// savepoint, so callers never seal partial SQL or fabricated dispositions.
-#[allow(dead_code)]
-async fn match_terminal_v2(
+#[cfg(test)]
+pub(super) async fn match_terminal_v2(
     c: &mut SqliteConnection,
     terminal: &TerminalPayloadView,
     now: i64,
     parent_run: &crate::internal_source::RunSnapshot,
     parent_event: &crate::compact_terminal_evidence::EventRowFactsV2,
     finish: &crate::internal_source::FinishSnapshot,
-) -> Result<Vec<u8>, StoreError> {
+) -> Result<(), StoreError> {
     sqlx::query("SAVEPOINT terminal_match_v2")
         .execute(&mut *c)
         .await?;
@@ -171,11 +176,11 @@ async fn match_terminal_v2(
     }
     .await;
     match result {
-        Ok(result) => match sqlx::query("RELEASE SAVEPOINT terminal_match_v2")
+        Ok(()) => match sqlx::query("RELEASE SAVEPOINT terminal_match_v2")
             .execute(&mut *c)
             .await
         {
-            Ok(_) => Ok(result),
+            Ok(_) => Ok(()),
             Err(error) => {
                 rollback_terminal_match_v2(c).await?;
                 Err(StoreError::Sqlite(error))
@@ -188,13 +193,14 @@ async fn match_terminal_v2(
     }
 }
 
+#[cfg(test)]
 async fn match_terminal_v2_in_savepoint(
     c: &mut SqliteConnection,
     terminal: &TerminalPayloadView,
     now: i64,
     handoff: TerminalMatchV2Handoff,
     mut builder: crate::compact_terminal_evidence::CompactMatchEvidenceV2Builder<'_>,
-) -> Result<Vec<u8>, StoreError> {
+) -> Result<(), StoreError> {
     if handoff.terminal_sha256 != terminal.digest()
         || handoff.parent_outbox_id <= 0
         || handoff.parent.identity().run_id != intake::ulid_string(&terminal.source().run_id)
@@ -342,7 +348,17 @@ async fn match_terminal_v2_in_savepoint(
             .map_err(compact_store_error)?;
     }
     let evidence = builder.finish_bounded().map_err(compact_store_error)?;
-    Ok(evidence)
+    let evidence_text = std::str::from_utf8(&evidence).map_err(|_| StoreError::InvalidSource)?;
+    // V32 validates the links and seals the anchor here; leave no later writes.
+    one(
+        sqlx::query("INSERT INTO native_terminal_evidence_v2(run_id,evidence) VALUES(?,?)")
+            .bind(terminal.source().run_id.as_slice())
+            .bind(evidence_text)
+            .execute(&mut *c)
+            .await?
+            .rows_affected(),
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1237,12 +1253,7 @@ pub(super) async fn match_generated(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        compact_terminal_evidence::{
-            CompactMatchDispositionV2, CompactMatchEvidenceV2, EventRowFactsV2,
-        },
-        internal_source::{FinishSnapshot, RunSnapshot},
-    };
+    use crate::compact_terminal_evidence::{CompactMatchDispositionV2, CompactMatchEvidenceV2};
 
     /// Go `runner.functions` matches the published `inngest/function.*` events
     /// against wildcard triggers too.
@@ -1753,6 +1764,113 @@ mod tests {
         (terminal, external_ids)
     }
 
+    #[derive(serde::Serialize)]
+    struct CompactTerminalPayloadTestV2 {
+        v: u32,
+        source: native_step_state::operation::SourceFacts,
+        metadata_identifier: String,
+        status: native_step_state::terminal::TerminalStatus,
+        completed_step_count: u32,
+        finished_at_ms: i64,
+        finished_at: String,
+        output: native_step_state::terminal::TerminalOutputV1,
+        error_json: Option<String>,
+        finish_output: String,
+        compact_projection: native_step_state::terminal::CompactProjectionV2,
+        #[serde(default, skip_serializing_if = "is_zero_i64")]
+        attempt: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_result: Option<native_step_state::terminal::TerminalHistoryResultV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_encoding: Option<native_step_state::terminal::TerminalErrorEncodingV1>,
+    }
+
+    fn is_zero_i64(value: &i64) -> bool {
+        *value == 0
+    }
+
+    fn compact_view_for_terminal_v2_test(
+        terminal: &TerminalPayload,
+        binding: &TerminalBinding,
+    ) -> TerminalPayloadView {
+        use native_step_state::terminal::{
+            CompactDeferredEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
+            CompactProjectionV2, ProjectionEventV1,
+        };
+
+        let payload = terminal.payload();
+        let source = ScheduleSource::from_bytes(payload.source.source_payload.as_bytes()).unwrap();
+        let input_event = source.event().unwrap();
+        let input_events = vec![
+            ProjectionEventV1::from_json(&serde_json::to_string(&input_event).unwrap()).unwrap(),
+        ];
+        let lifecycle = payload
+            .generated_events
+            .iter()
+            .map(|event| {
+                let delivery: Value = serde_json::from_str(&event.delivery_event_json).unwrap();
+                let kind = match delivery["name"].as_str().unwrap() {
+                    "inngest/function.finished" => CompactLifecycleKindV2::Finished,
+                    "inngest/function.failed" => CompactLifecycleKindV2::Failed,
+                    "inngest/function.cancelled" => CompactLifecycleKindV2::Cancelled,
+                    other => panic!("unexpected terminal lifecycle event {other}"),
+                };
+                CompactGeneratedRefV2 {
+                    input_index: 0,
+                    kind,
+                    external_id: event.external_id.clone(),
+                    internal_id: event.internal_id.clone(),
+                }
+            })
+            .collect();
+        let deferred_events = payload
+            .deferred_events
+            .iter()
+            .map(|event| CompactDeferredEventV2 {
+                external_id: event.external_id.clone(),
+                internal_id: event.internal_id.clone(),
+                publication_json: event.publication_json.clone(),
+                delivery_event_json: event.delivery_event_json.clone(),
+                sql_data_json: event.sql_data_json.clone(),
+                sql_user_json: event.sql_user_json.clone(),
+            })
+            .collect();
+        let compact_projection = CompactProjectionV2::new(
+            payload.status,
+            payload.finished_at_ms,
+            source.function().slug.clone(),
+            source.identity().run_id.clone(),
+            input_events,
+            payload.output.clone(),
+            payload.error_json.clone(),
+            lifecycle,
+            deferred_events,
+        )
+        .unwrap();
+        let wire = CompactTerminalPayloadTestV2 {
+            v: 2,
+            source: payload.source.clone(),
+            metadata_identifier: payload.metadata_identifier.clone(),
+            status: payload.status,
+            completed_step_count: payload.completed_step_count,
+            finished_at_ms: payload.finished_at_ms,
+            finished_at: payload.finished_at.clone(),
+            output: payload.output.clone(),
+            error_json: payload.error_json.clone(),
+            finish_output: payload.finish_output.clone(),
+            compact_projection,
+            attempt: payload.attempt,
+            group_id: payload.group_id.clone(),
+            history_result: payload.history_result.clone(),
+            error_encoding: payload.error_encoding.clone(),
+        };
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let digest = crate::operation_store::terminal_store::digest(&bytes);
+        TerminalPayloadView::from_bytes(&bytes, &digest, binding).unwrap()
+    }
+
     async fn insert_v2_test_function(
         pool: &sqlx::SqlitePool,
         app_id: &str,
@@ -1760,6 +1878,7 @@ mod tests {
         method: &str,
         trigger: &str,
         function_name: &str,
+        batch_events: Option<Value>,
     ) {
         sqlx::query(
             "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url,method)
@@ -1771,7 +1890,7 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        let config = json!({
+        let mut config = json!({
             "fv": 1,
             "name": function_name,
             "slug": function_name,
@@ -1783,6 +1902,12 @@ mod tests {
                 "retries": 0
             }]
         });
+        if let Some(batch_events) = batch_events {
+            config
+                .as_object_mut()
+                .expect("test config object")
+                .insert("batchEvents".into(), batch_events);
+        }
         sqlx::query("INSERT INTO functions(id,app_id,name,slug,config) VALUES(?,?,?,?,?)")
             .bind(function_id)
             .bind(app_id)
@@ -1794,72 +1919,134 @@ mod tests {
             .unwrap();
     }
 
-    async fn insert_parent_event_and_terminal_row(
-        connection: &mut SqliteConnection,
-        source: &native_step_state::operation::SourceFacts,
-        terminal: &TerminalPayload,
+    async fn terminal_v2_test_input(
+        pool: &sqlx::SqlitePool,
         now: i64,
-    ) -> (RunSnapshot, EventRowFactsV2, FinishSnapshot) {
-        let parent_run = run_snapshot(connection, &source.run_id).await.unwrap();
-        sqlx::query(
-            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_ts,received_at)
-             VALUES(?, 'parent-event', 'test/operation', '{}', '{}', ?, ?)",
-        )
-        .bind(parent_run.event_id.as_slice())
-        .bind(intake::sqlite_timestamp(now))
-        .bind(intake::sqlite_timestamp(now))
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-        let parent_event = event_snapshot(connection, &parent_run.event_id)
-            .await
-            .unwrap();
-        let finish_rowid =
-            sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
-                .bind(source.run_id.as_slice())
-                .bind(std::str::from_utf8(terminal.as_bytes()).unwrap())
-                .execute(&mut *connection)
-                .await
-                .unwrap()
-                .last_insert_rowid();
-        let finish = FinishSnapshot {
-            rowid: finish_rowid,
-            run_id: source.run_id,
-            status: terminal.payload().status.as_str().to_owned(),
-            completed_step_count: terminal.payload().completed_step_count,
-            created_at: terminal.payload().finished_at.clone(),
-            output: terminal.payload().finish_output.clone(),
-        };
-        (
-            parent_run,
-            EventRowFactsV2::from_snapshot(&parent_event),
-            finish,
-        )
-    }
-
-    #[tokio::test]
-    async fn single_pass_terminal_match_persists_ordered_skip_and_dedup_decisions() {
-        let (_dir, pool) = super::super::super::tests::database().await;
-        let op = super::super::super::tests::fixture(&pool, 1, true).await;
-        let facts = op.envelope().source.clone();
+        tokens: &[&str],
+    ) -> (TerminalPayload, TerminalPayloadView, Vec<String>) {
+        let op = super::super::super::tests::fixture(pool, 1, true).await;
+        let mut facts = op.envelope().source.clone();
         let prepared_json: String =
             sqlx::query_scalar("SELECT prepared_payload FROM native_outbox WHERE id=?")
                 .bind(sql_schedule_id(&facts.authority).unwrap())
-                .fetch_one(&pool)
+                .fetch_one(pool)
                 .await
                 .unwrap();
         let witness =
             PreparedScheduleV1::from_bytes(prepared_json.as_bytes(), &facts.schedule_sha256)
                 .unwrap();
+        let parent = ScheduleSource::from_bytes(facts.source_payload.as_bytes()).unwrap();
+        let schedule_outbox_id = sqlx::query(
+            "INSERT INTO native_outbox
+               (account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256,
+                outcome,completed_at)
+             VALUES(?,?,?,'schedule_run',?,?,?,'applied','2027-01-15 08:00:00')",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .bind(format!("schedule:{}", intake::ulid_string(&facts.run_id)))
+        .bind(&facts.source_payload)
+        .bind(&prepared_json)
+        .bind(&facts.schedule_sha256)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        facts.authority = native_step_state::operation::SourceAuthority::Schedule {
+            outbox_id: schedule_outbox_id,
+        };
+        let parent_event = parent.event().unwrap();
+        let parent_internal_id = crate::run_status::ulid_bytes(parent.internal_event_id()).unwrap();
+        sqlx::query(
+            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts,received_at)
+             VALUES(?,?,?,?,?,?,?,?)",
+        )
+        .bind(parent_internal_id.as_slice())
+        .bind(&parent_event.id)
+        .bind(&parent_event.name)
+        .bind(native_step_state::go_json::go_json(&parent_event.data).unwrap())
+        .bind(native_step_state::go_json::go_json(&parent_event.user).unwrap())
+        .bind(&parent_event.v)
+        .bind(intake::sqlite_timestamp(parent_event.ts))
+        .bind(intake::sqlite_timestamp(parent.received_at_ms()))
+        .execute(pool)
+        .await
+        .unwrap();
         let binding =
             TerminalBinding::from_data(facts.clone(), witness.metadata()["id"].clone()).unwrap();
-        let now = 1_800_000_000_000;
-        let (terminal, external_ids) =
-            deferred_terminal_for_test(&facts, &binding, now, &["skip-dedup-0", "skip-dedup-1"]);
-        let terminal_view =
-            TerminalPayloadView::from_bytes(terminal.as_bytes(), terminal.digest(), &binding)
+        let (terminal, _) = deferred_terminal_for_test(&facts, &binding, now, tokens);
+        let terminal_view = compact_view_for_terminal_v2_test(&terminal, &binding);
+        let generated_ids: Vec<String> = terminal
+            .payload()
+            .all_generated_events()
+            .map(|event| event.external_id.clone())
+            .collect();
+        (terminal, terminal_view, generated_ids)
+    }
+
+    async fn generated_event_row_count(connection: &mut SqliteConnection, ids: &[String]) -> i64 {
+        let mut count = 0;
+        for id in ids {
+            count += sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events WHERE event_id=?")
+                .bind(id)
+                .fetch_one(&mut *connection)
+                .await
                 .unwrap();
+        }
+        count
+    }
+
+    async fn assert_no_v2_terminal_projection(
+        pool: &sqlx::SqlitePool,
+        run_id: &[u8; 16],
+        generated_ids: &[String],
+    ) {
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_finalizations WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let anchors: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_terminal_anchors WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let sidecars: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let generated_links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links
+             WHERE receipt_run_id=? AND role LIKE 'generated:%'",
+        )
+        .bind(run_id.as_slice())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        assert_eq!(
+            generated_event_row_count(&mut *connection, generated_ids).await,
+            0
+        );
+        assert_eq!(generated_links, 0);
+        assert_eq!(sidecars, 0);
+        assert_eq!(anchors, 0);
+        assert_eq!(receipts, 0);
+    }
+
+    #[tokio::test]
+    async fn single_pass_terminal_match_persists_ordered_skip_and_dedup_decisions() {
+        let (_dir, pool) = super::super::super::tests::database().await;
+        let now = 1_800_000_000_000;
+        let (terminal, terminal_view, generated_ids) =
+            terminal_v2_test_input(&pool, now, &["skip-dedup-0", "skip-dedup-1"]).await;
+        let run_id = terminal.payload().source.run_id;
         assert_eq!(terminal_view.generated_count(), 4);
+        crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
         let handler_app = "00000000-0000-4000-c000-000000000011";
         let handler_function = "11111111-1111-4111-a111-111111111111";
         let connect_app = "00000000-0000-4000-c000-000000000012";
@@ -1871,6 +2058,7 @@ mod tests {
             "serve",
             "inngest/deferred.schedule",
             "handler",
+            None,
         )
         .await;
         insert_v2_test_function(
@@ -1880,12 +2068,21 @@ mod tests {
             "connect",
             "inngest/deferred.schedule",
             "connect-handler",
+            None,
         )
         .await;
         let existing_run = [9; 16];
-        let parent = ScheduleSource::from_bytes(facts.source_payload.as_bytes()).unwrap();
+        let parent =
+            ScheduleSource::from_bytes(terminal.payload().source.source_payload.as_bytes())
+                .unwrap();
         let identity = parent.identity();
-        for external_id in &external_ids {
+        let deferred_ids = terminal
+            .payload()
+            .deferred_events
+            .iter()
+            .map(|event| event.external_id.as_str())
+            .collect::<Vec<_>>();
+        for external_id in &deferred_ids {
             sqlx::query(
                 "INSERT INTO native_function_event_dedupe
                  (account_id,workspace_id,function_id,event_id,run_id,created_at_ms,expires_at_ms)
@@ -1905,19 +2102,23 @@ mod tests {
 
         let mut connection = pool.acquire().await.unwrap();
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let (parent_run, parent_event, finish) =
-            insert_parent_event_and_terminal_row(&mut tx, &facts, &terminal, now).await;
-        let evidence_bytes = match_terminal_v2(
+        crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
             &mut tx,
+            &terminal,
             &terminal_view,
             now,
-            &parent_run,
-            &parent_event,
-            &finish,
+            false,
         )
         .await
         .unwrap();
-        let evidence = CompactMatchEvidenceV2::from_bounded_bytes(&evidence_bytes).unwrap();
+        let evidence_bytes: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let evidence =
+            CompactMatchEvidenceV2::from_bounded_bytes(evidence_bytes.as_bytes()).unwrap();
         assert_eq!(evidence.generated_events.len(), 4);
         assert_eq!(evidence.matches.len(), 8);
         for decision in &evidence.matches[..4] {
@@ -1945,49 +2146,135 @@ mod tests {
                 CompactMatchDispositionV2::Skipped { reason } if reason == "unsupported_connect"
             ));
         }
-        let event_rows: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM events WHERE event_id IN (?,?)")
-                .bind(&external_ids[0])
-                .bind(&external_ids[1])
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap();
-        assert_eq!(event_rows, 2);
+        assert_eq!(generated_event_row_count(&mut *tx, &generated_ids).await, 4);
         let linked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM native_terminal_links
              WHERE receipt_run_id=? AND kind='event'
                AND role IN ('generated:0','generated:1','generated:2','generated:3')",
         )
-        .bind(facts.run_id.as_slice())
+        .bind(run_id.as_slice())
         .fetch_one(&mut *tx)
         .await
         .unwrap();
         assert_eq!(linked, 4);
+        let match_evidence: Option<String> =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let sealed: i64 =
+            sqlx::query_scalar("SELECT sealed FROM native_terminal_anchors WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let invalid: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_evidence_v2_invalid WHERE run_id=?",
+        )
+        .bind(run_id.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(match_evidence.is_none());
+        assert_eq!(
+            sealed, 1,
+            "sidecar insert seals the existing terminal anchor"
+        );
+        assert_eq!(
+            invalid, 0,
+            "the test-only V32 view accepts the real receipt"
+        );
+        tx.commit().await.unwrap();
+
+        sqlx::query("UPDATE functions SET config='{}',archived_at=1 WHERE id IN (?,?)")
+            .bind(handler_function)
+            .bind(connect_function)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM native_function_event_dedupe WHERE function_id=?")
+            .bind(handler_function)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        crate::compact_terminal_evidence::verify_v32_receipt_in(&mut connection, &terminal_view)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn single_pass_terminal_match_rolls_back_sidecar_rejection() {
+        let (_dir, pool) = super::super::super::tests::database().await;
+        let now = 1_800_000_000_000;
+        let (terminal, terminal_view, generated_ids) =
+            terminal_v2_test_input(&pool, now, &["reject-sidecar"]).await;
+        let run_id = terminal.payload().source.run_id;
+        crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        sqlx::query(
+            "CREATE TRIGGER reject_terminal_v2_test BEFORE INSERT ON native_terminal_evidence_v2
+             BEGIN SELECT RAISE(ABORT,'injected V32 seal rejection'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert!(matches!(
+            crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
+                &mut tx,
+                &terminal,
+                &terminal_view,
+                now,
+                false,
+            )
+            .await,
+            Err(StoreError::Sqlite(_))
+        ));
+        let event_rows = generated_event_row_count(&mut *tx, &generated_ids).await;
+        let generated_links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links
+             WHERE receipt_run_id=? AND role LIKE 'generated:%'",
+        )
+        .bind(run_id.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let sidecars: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let sealed: i64 =
+            sqlx::query_scalar("SELECT sealed FROM native_terminal_anchors WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            event_rows, 0,
+            "the savepoint rolls generated rows back after seal rejection"
+        );
+        assert_eq!(
+            generated_links, 0,
+            "the savepoint rolls generated links back after seal rejection"
+        );
+        assert_eq!(sidecars, 0);
+        assert_eq!(sealed, 0, "a rejected insert leaves its anchor unsealed");
         tx.rollback().await.unwrap();
+        assert_no_v2_terminal_projection(&pool, &run_id, &generated_ids).await;
     }
 
     #[tokio::test]
     async fn single_pass_terminal_match_rolls_back_unsupported_child_outcome() {
         let (_dir, pool) = super::super::super::tests::database().await;
-        let op = super::super::super::tests::fixture(&pool, 1, true).await;
-        let facts = op.envelope().source.clone();
-        let prepared_json: String =
-            sqlx::query_scalar("SELECT prepared_payload FROM native_outbox WHERE id=?")
-                .bind(sql_schedule_id(&facts.authority).unwrap())
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        let witness =
-            PreparedScheduleV1::from_bytes(prepared_json.as_bytes(), &facts.schedule_sha256)
-                .unwrap();
-        let binding =
-            TerminalBinding::from_data(facts.clone(), witness.metadata()["id"].clone()).unwrap();
         let now = 1_800_000_000_000;
-        let (terminal, external_ids) =
-            deferred_terminal_for_test(&facts, &binding, now, &["rollback-child"]);
-        let terminal_view =
-            TerminalPayloadView::from_bytes(terminal.as_bytes(), terminal.digest(), &binding)
-                .unwrap();
+        let (terminal, terminal_view, generated_ids) =
+            terminal_v2_test_input(&pool, now, &["rollback-child"]).await;
+        let run_id = terminal.payload().source.run_id;
+        crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
         insert_v2_test_function(
             &pool,
             "00000000-0000-4000-c000-000000000021",
@@ -1995,40 +2282,34 @@ mod tests {
             "serve",
             "inngest/deferred.schedule",
             "needs-child",
+            None,
         )
         .await;
 
         let mut connection = pool.acquire().await.unwrap();
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let (parent_run, parent_event, finish) =
-            insert_parent_event_and_terminal_row(&mut tx, &facts, &terminal, now).await;
         let outbox_before: i64 =
             sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
         assert!(matches!(
-            match_terminal_v2(
+            crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
                 &mut tx,
+                &terminal,
                 &terminal_view,
                 now,
-                &parent_run,
-                &parent_event,
-                &finish,
+                false,
             )
             .await,
             Err(StoreError::UnsupportedSource)
         ));
-        let event_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE event_id=?")
-            .bind(&external_ids[0])
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
+        assert_eq!(generated_event_row_count(&mut *tx, &generated_ids).await, 0);
         let generated_links: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM native_terminal_links
-             WHERE receipt_run_id=? AND kind='event' AND role='generated:0'",
+             WHERE receipt_run_id=? AND role LIKE 'generated:%'",
         )
-        .bind(facts.run_id.as_slice())
+        .bind(run_id.as_slice())
         .fetch_one(&mut *tx)
         .await
         .unwrap();
@@ -2037,18 +2318,86 @@ mod tests {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
-        assert_eq!(
-            event_rows, 0,
-            "unsupported child outcome rolls back the event"
-        );
-        assert_eq!(
-            generated_links, 0,
-            "unsupported child outcome rolls back the link"
-        );
+        let sealed: i64 =
+            sqlx::query_scalar("SELECT sealed FROM native_terminal_anchors WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(generated_links, 0);
         assert_eq!(
             outbox_after, outbox_before,
             "the V2 slice writes no child outbox"
         );
+        assert_eq!(sealed, 0, "unsupported child leaves the anchor unsealed");
         tx.rollback().await.unwrap();
+        assert_no_v2_terminal_projection(&pool, &run_id, &generated_ids).await;
+    }
+
+    #[tokio::test]
+    async fn single_pass_terminal_match_rolls_back_unsupported_batch_outcome() {
+        let (_dir, pool) = super::super::super::tests::database().await;
+        let now = 1_800_000_000_000;
+        let (terminal, terminal_view, generated_ids) =
+            terminal_v2_test_input(&pool, now, &["rollback-batch"]).await;
+        let run_id = terminal.payload().source.run_id;
+        crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        insert_v2_test_function(
+            &pool,
+            "00000000-0000-4000-c000-000000000021",
+            "33333333-3333-4333-a333-333333333333",
+            "serve",
+            "inngest/deferred.schedule",
+            "needs-batch",
+            Some(json!({"maxSize": 5, "timeout": "10s"})),
+        )
+        .await;
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let outbox_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert!(matches!(
+            crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
+                &mut tx,
+                &terminal,
+                &terminal_view,
+                now,
+                false,
+            )
+            .await,
+            Err(StoreError::UnsupportedSource)
+        ));
+        assert_eq!(generated_event_row_count(&mut *tx, &generated_ids).await, 0);
+        let generated_links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links
+             WHERE receipt_run_id=? AND role LIKE 'generated:%'",
+        )
+        .bind(run_id.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let outbox_after: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let sealed: i64 =
+            sqlx::query_scalar("SELECT sealed FROM native_terminal_anchors WHERE run_id=?")
+                .bind(run_id.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(generated_links, 0);
+        assert_eq!(
+            outbox_after, outbox_before,
+            "the V2 slice writes no child outbox"
+        );
+        assert_eq!(sealed, 0, "unsupported batch leaves the anchor unsealed");
+        tx.rollback().await.unwrap();
+        assert_no_v2_terminal_projection(&pool, &run_id, &generated_ids).await;
     }
 }

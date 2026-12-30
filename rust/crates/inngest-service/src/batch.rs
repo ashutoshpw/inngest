@@ -136,6 +136,7 @@ impl Batch {
 }
 
 /// An event of a batch.
+#[derive(Clone)]
 pub(crate) struct Item<M = native_step_state::terminal::InternalBatchMemberV1> {
     pub(crate) internal_id: [u8; 16],
     /// Go `Event.Map()`.
@@ -146,6 +147,7 @@ pub(crate) struct Item<M = native_step_state::terminal::InternalBatchMemberV1> {
 }
 
 /// A batch that started.
+#[derive(Clone)]
 pub(crate) struct Started<M = native_step_state::terminal::InternalBatchMemberV1> {
     pub(crate) id: String,
     pub(crate) items: Vec<Item<M>>,
@@ -226,8 +228,8 @@ pub(crate) async fn append_with_member(
 
 /// Private, explicit selection point for storing version-aware batch member
 /// provenance. Its typed result cannot be passed to the legacy batch scheduler.
-#[allow(dead_code)]
-async fn append_with_member_versioned(
+#[cfg(test)]
+pub(crate) async fn append_with_member_versioned(
     connection: &mut SqliteConnection,
     function_id: &str,
     batch: &Batch,
@@ -452,6 +454,27 @@ pub(crate) async fn fire_due(db: &SqlitePool, now_ms: i64) -> Result<usize, Stri
     Ok(fired)
 }
 
+/// Inactive version-aware sibling of `fire_due`. It is deliberately not
+/// selected by the service loop; callers must opt into the V4 member codec.
+#[cfg(test)]
+pub(crate) async fn fire_due_versioned(db: &SqlitePool, now_ms: i64) -> Result<usize, String> {
+    let due: Vec<String> = sqlx::query_scalar(
+        "SELECT batch_id FROM native_batches WHERE fire_at_ms <= ? ORDER BY fire_at_ms LIMIT ?",
+    )
+    .bind(now_ms)
+    .bind(MAX_FIRES_PER_PASS as i64)
+    .fetch_all(db)
+    .await
+    .map_err(|error| format!("could not read due batches: {error}"))?;
+    let mut fired = 0;
+    for batch_id in due {
+        if fire_one_versioned(db, &batch_id, now_ms).await? {
+            fired += 1;
+        }
+    }
+    Ok(fired)
+}
+
 async fn fire_one(db: &SqlitePool, batch_id: &str, now_ms: i64) -> Result<bool, String> {
     let sql = |error: sqlx::Error| format!("batch {batch_id}: {error}");
     let mut connection = db.acquire().await.map_err(sql)?;
@@ -479,6 +502,45 @@ async fn fire_one(db: &SqlitePool, batch_id: &str, now_ms: i64) -> Result<bool, 
     let fired =
         crate::intake::schedule_started_batch(&mut transaction, &function_id, started, now_ms)
             .await?;
+    transaction.commit().await.map_err(sql)?;
+    Ok(fired)
+}
+
+#[cfg(test)]
+async fn fire_one_versioned(db: &SqlitePool, batch_id: &str, now_ms: i64) -> Result<bool, String> {
+    let sql = |error: sqlx::Error| format!("batch {batch_id}: {error}");
+    let mut connection = db.acquire().await.map_err(sql)?;
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(sql)?;
+    let function_id: Option<String> = sqlx::query_scalar(
+        "SELECT function_id FROM native_batches WHERE batch_id = ? AND fire_at_ms <= ?",
+    )
+    .bind(batch_id)
+    .bind(now_ms)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(sql)?;
+    let Some(function_id) = function_id else {
+        transaction.rollback().await.map_err(sql)?;
+        return Ok(false);
+    };
+    let started = take::<native_step_state::terminal::InternalBatchMemberVersioned>(
+        &mut transaction,
+        batch_id,
+    )
+    .await
+    .map_err(sql)?;
+    let fired = crate::intake::schedule_started_batch_with_receipt_versioned(
+        &mut transaction,
+        &function_id,
+        started,
+        now_ms,
+    )
+    .await
+    .map_err(|error| format!("batch {batch_id}: {error}"))?
+    .is_some();
     transaction.commit().await.map_err(sql)?;
     Ok(fired)
 }

@@ -7,6 +7,9 @@
 
 ## Notes
 
+- **Inactive V32 skip/dedup and versioned due batches, 2026-12-30.** V32 remains unregistered in the production migration table; its test-only setup skips the V31 terminal evidence insert trigger before applying the V32 checks, and replay coverage includes skipped and deduplicated decisions. Version-aware batch append and due-fire helpers remain test-only, while the service loop continues to use the legacy due-fire path. The production versioned batch writer remains outstanding.
+
+
 - **Versioned internal-child preflight, 2026-12-29.** Added an opt-in preflight that preserves canonical versioned source bytes and provenance, prepares the stored witness, checks source identity and request-size limits, and uses a version-aware native queue envelope bound. The legacy path remains the default; dispatch is not enabled.
 
 - **Direct worker stale lease regression, 2026-12-29.** Added integration coverage that removes a leased queue item before adapter handling, then asserts the stale lease is skipped without an SDK call, response or history writes, or run and queue recovery blocks.
