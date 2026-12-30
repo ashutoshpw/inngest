@@ -25,6 +25,16 @@ pub(crate) enum EnqueueOutcome {
     Replayed,
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GeneratedEventDeliveryReceipt {
+    pub(crate) generated_index: i32,
+    pub(crate) event_row_id: i64,
+    pub(crate) event_internal_id: [u8; 16],
+    pub(crate) event_external_id: String,
+    pub(crate) delivery_sha256: String,
+}
+
 #[derive(Debug)]
 pub(crate) enum GeneratedEventDeliveryError {
     Sql(sqlx::Error),
@@ -215,6 +225,22 @@ impl PostgresGeneratedEventDeliveryRepository {
         let result = enqueue_terminal_set(connection, terminal).await;
         finish_enqueue_savepoint(connection, result).await
     }
+
+    /// Verifies an existing complete delivery set without inserting or repairing rows.
+    #[cfg(test)]
+    pub(crate) async fn verify_terminal_in(
+        connection: &mut PgConnection,
+        terminal: &TerminalPayload,
+    ) -> Result<Vec<GeneratedEventDeliveryReceipt>, GeneratedEventDeliveryError> {
+        let parent =
+            crate::postgres_terminal_store::load_generated_event_parent(connection, terminal)
+                .await
+                .map_err(|error| {
+                    GeneratedEventDeliveryError::ParentValidation(error.to_string())
+                })?;
+        let intents = derive_intents(terminal, &parent)?;
+        verify_delivery_intents(connection, &intents).await
+    }
 }
 
 async fn finish_enqueue_savepoint(
@@ -290,15 +316,7 @@ async fn enqueue_delivery_intents(
     .await?;
 
     if !existing.is_empty() {
-        if existing.len() != intents.len() {
-            return Err(GeneratedEventDeliveryError::ReplayMismatch);
-        }
-        for (row, intent) in existing.iter().zip(intents) {
-            if !delivery_row_matches(row, intent)? {
-                return Err(GeneratedEventDeliveryError::ReplayMismatch);
-            }
-            verify_event_row(connection, row.try_get("event_row_id")?, intent).await?;
-        }
+        verify_loaded_delivery_intents(connection, &existing, intents).await?;
         return Ok(EnqueueOutcome::Replayed);
     }
 
@@ -385,6 +403,61 @@ async fn enqueue_delivery_intents(
     }
 
     Ok(EnqueueOutcome::Inserted)
+}
+
+#[cfg(test)]
+async fn verify_delivery_intents(
+    connection: &mut PgConnection,
+    intents: &[DeliveryIntent],
+) -> Result<Vec<GeneratedEventDeliveryReceipt>, GeneratedEventDeliveryError> {
+    if intents.is_empty() {
+        return Err(GeneratedEventDeliveryError::ReplayMismatch);
+    }
+    let existing = sqlx::query(
+        "SELECT account_id::text AS account_id, workspace_id::text AS workspace_id,
+                parent_run_id, parent_outbox_id, parent_event_internal_id, terminal_sha256,
+                terminal_finished_at_ms, generated_index, event_row_id, event_internal_id,
+                event_external_id, event_ts_ms, delivery_payload, delivery_sha256
+         FROM native_generated_event_deliveries
+         WHERE parent_run_id = $1
+         ORDER BY generated_index
+         FOR UPDATE",
+    )
+    .bind(intents[0].parent_run_id.as_slice())
+    .fetch_all(&mut *connection)
+    .await?;
+    let event_row_ids = verify_loaded_delivery_intents(connection, &existing, intents).await?;
+    Ok(intents
+        .iter()
+        .zip(event_row_ids)
+        .map(|(intent, event_row_id)| GeneratedEventDeliveryReceipt {
+            generated_index: intent.generated_index,
+            event_row_id,
+            event_internal_id: intent.event_internal_id,
+            event_external_id: intent.event_external_id.clone(),
+            delivery_sha256: intent.delivery_sha256.clone(),
+        })
+        .collect())
+}
+
+async fn verify_loaded_delivery_intents(
+    connection: &mut PgConnection,
+    existing: &[sqlx::postgres::PgRow],
+    intents: &[DeliveryIntent],
+) -> Result<Vec<i64>, GeneratedEventDeliveryError> {
+    if existing.len() != intents.len() {
+        return Err(GeneratedEventDeliveryError::ReplayMismatch);
+    }
+    let mut event_row_ids = Vec::with_capacity(intents.len());
+    for (row, intent) in existing.iter().zip(intents) {
+        if !delivery_row_matches(row, intent)? {
+            return Err(GeneratedEventDeliveryError::ReplayMismatch);
+        }
+        let event_row_id: i64 = row.try_get("event_row_id")?;
+        verify_event_row(connection, event_row_id, intent).await?;
+        event_row_ids.push(event_row_id);
+    }
+    Ok(event_row_ids)
 }
 
 fn derive_intents(

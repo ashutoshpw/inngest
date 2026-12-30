@@ -26,7 +26,7 @@ struct Registration {
 }
 
 #[cfg(test)]
-const MAX_TERMINAL_MATCH_PAIRS_V2: usize = 32_768;
+pub(crate) const MAX_TERMINAL_MATCH_PAIRS_V2: usize = 32_768;
 
 #[cfg(test)]
 #[path = "terminal_match/batch_v2.rs"]
@@ -1084,6 +1084,30 @@ fn selected(
     };
     (version, indices, schedule)
 }
+
+#[cfg(test)]
+pub(crate) fn require_no_matching_trigger(
+    id: String,
+    app: Option<String>,
+    method: Option<String>,
+    raw: Vec<u8>,
+    event: &str,
+    event_map: &Value,
+) -> Result<(), &'static str> {
+    let registration = Registration {
+        id,
+        app,
+        method,
+        raw,
+    };
+    let (_, matching_indices, selection) = selected(&registration, event, event_map);
+    match selection {
+        Err("no_matching_trigger") if matching_indices.is_empty() => Ok(()),
+        Err(reason) => Err(reason),
+        Ok(_) => Err("selected"),
+    }
+}
+
 async fn reservation(
     c: &mut SqliteConnection,
     account: &str,

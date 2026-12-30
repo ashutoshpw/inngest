@@ -105,6 +105,10 @@ const TERMINAL_CONSTRAINT_SIGNATURE_V4: &str =
 const TERMINAL_CONSTRAINT_SIGNATURE_SIGNAL_REPLACEMENT_V2: &str =
     "e131fc2a7a17847d132d7f1730e01555ab6f5f6e9f33c9cb0ef4a0ddb20c97cf";
 
+#[cfg(test)]
+#[path = "postgres_terminal_store/generated_no_match.rs"]
+pub(crate) mod generated_no_match;
+
 #[derive(Debug)]
 pub(crate) enum PostgresTerminalError {
     Sql(sqlx::Error),
@@ -2882,7 +2886,7 @@ pub(crate) mod tests {
     };
     use std::{collections::BTreeMap, env, time::Duration};
 
-    async fn database(uri: &str) -> PgPool {
+    pub(crate) async fn database(uri: &str) -> PgPool {
         PgPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(Duration::from_secs(5))
@@ -2891,7 +2895,7 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    async fn require_pg17(pool: &PgPool) {
+    pub(crate) async fn require_pg17(pool: &PgPool) {
         let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
             .fetch_one(pool)
             .await
@@ -3144,7 +3148,7 @@ pub(crate) mod tests {
         .await
     }
 
-    async fn seed_running_trace(pool: &PgPool, source: &ScheduleSource) {
+    pub(crate) async fn seed_running_trace(pool: &PgPool, source: &ScheduleSource) {
         sqlx::query("UPDATE native_run_status SET status='running' WHERE run_id=$1")
             .bind(
                 Ulid::from_string(&source.identity().run_id)
