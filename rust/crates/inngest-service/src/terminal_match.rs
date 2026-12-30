@@ -559,9 +559,6 @@ async fn schedule_internal_child_v2(
     .await?
     .rows_affected())?;
 
-    let prepared_payload = String::from_utf8(prepared.witness().as_bytes().to_vec())
-        .map_err(|_| StoreError::InvalidSource)?;
-    let prepared_sha256 = prepared.witness().digest().to_owned();
     let source_payload = prepared.source_payload().to_owned();
     let source_sha256 = prepared.source_sha256().to_owned();
     let dedupe_key = format!("schedule:{run_id}");
@@ -582,9 +579,8 @@ async fn schedule_internal_child_v2(
     if !(1..=(1_i64 << 53) - 1).contains(&outbox_id) {
         return Err(StoreError::UnsupportedSource);
     }
-    // The test-only compact matcher creates direct-owned V2 children. Select
-    // that owner while the new schedule row is still untouched, as the real
-    // owner guard requires, then seal its prepared witness.
+    // Select direct ownership while the schedule row is still untouched, as
+    // the owner guard requires, then seal its prepared witness.
     one(
         sqlx::query("UPDATE native_run_owners SET owner='direct' WHERE run_id=? AND outbox_id=?")
             .bind(&run_id)
@@ -593,6 +589,9 @@ async fn schedule_internal_child_v2(
             .await?
             .rows_affected(),
     )?;
+    let prepared_payload = String::from_utf8(prepared.witness().as_bytes().to_vec())
+        .map_err(|_| StoreError::InvalidSource)?;
+    let prepared_sha256 = prepared.witness().digest().to_owned();
     one(sqlx::query(
         "UPDATE native_outbox SET prepared_payload=?,prepared_sha256=?
              WHERE id=? AND prepared_payload IS NULL AND prepared_sha256 IS NULL",
@@ -3510,6 +3509,26 @@ mod tests {
     async fn nested_v2_lineage_streams_lifecycle_and_deferred_events_without_rematching() {
         let (_dir, pool) = super::super::super::tests::database().await;
         crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        let dispatch_valkey = TerminalJournalValkey::start().await;
+        let dispatch_connection = redis::Client::open(format!(
+            "redis://:{}@{}/",
+            dispatch_valkey.config.password, dispatch_valkey.config.address
+        ))
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+        let dispatch_state_keys = native_step_state::run_state::RunStateKeys::default();
+        let dispatch_queue_keys = native_step_state::queue_store::QueueKeys {
+            prefix: "r008-versioned-dispatch".into(),
+        };
+        let dispatch_consumer =
+            crate::schedule_dispatch::direct::DirectScheduleConsumer::new_with_keys(
+                pool.clone(),
+                dispatch_connection.clone(),
+                dispatch_state_keys.clone(),
+                dispatch_queue_keys.clone(),
+            );
         let root_now = 1_800_000_000_000;
         let (_root_terminal, root_view) = wide_terminal_v2_fixture(&pool, 129, root_now).await;
         let root_run = root_view.source().run_id;
@@ -3587,6 +3606,7 @@ mod tests {
             panic!("the root terminal schedules one V2 child");
         };
         let child_run = root_schedule.run.run_id;
+        let child_run_id = intake::ulid_string(&child_run);
         let child_outbox_id = root_schedule.outbox.id;
         tx.commit().await.unwrap();
 
@@ -3605,6 +3625,376 @@ mod tests {
             .execute(&mut *connection)
             .await
             .unwrap();
+        let mut dispatch_clock = dispatch_connection.clone();
+        let (dispatch_seconds, dispatch_micros): (i64, i64) = redis::cmd("TIME")
+            .query_async(&mut dispatch_clock)
+            .await
+            .unwrap();
+        let dispatch_now = dispatch_seconds * 1_000 + dispatch_micros / 1_000;
+        let not_due = intake::sqlite_timestamp(dispatch_now + 60_000);
+        let due_now = intake::sqlite_timestamp(dispatch_now - 5_000);
+        sqlx::query("UPDATE native_outbox SET available_at=? WHERE kind='schedule_run'")
+            .bind(&not_due)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+
+        // A public V1 row starts in the untouched legacy owner state. The
+        // active consumer proves the real direct owner adoption and queues it
+        // before this same consumer dispatches the sealed V2 child below.
+        let root_source =
+            VersionedScheduleSource::from_bytes(root_view.source().source_payload.as_bytes())
+                .unwrap();
+        let legacy_run = intake::random_ulid(dispatch_now).unwrap();
+        let legacy_event_internal = intake::random_ulid(dispatch_now + 1).unwrap();
+        let legacy_run_id = intake::ulid_string(&legacy_run);
+        let legacy_event_internal_id = intake::ulid_string(&legacy_event_internal);
+        let legacy_source = ScheduleSourceV1 {
+            v: 1,
+            identity: RunIdentity {
+                run_id: legacy_run_id.clone(),
+                function_id: "33333333-3333-4333-a333-333333333343".into(),
+                account_id: root_source.identity().account_id.clone(),
+                env_id: root_source.identity().env_id.clone(),
+                app_id: "00000000-0000-4000-c000-000000000044".into(),
+            },
+            internal_event_id: legacy_event_internal_id,
+            function: ScheduleFunction {
+                version: 3,
+                name: "legacy owner adoption".into(),
+                slug: "legacy/owner-adoption".into(),
+                step_id: "step".into(),
+                step_name: "step".into(),
+                step_uri: "http://127.0.0.1:9999/legacy-owner-adoption".into(),
+                retries: 0,
+                priority_factor: None,
+            },
+            event: ScheduleEvent {
+                id: "legacy-owner-adoption-event".into(),
+                name: "test/legacy-owner-adoption".into(),
+                data: json!({"from": "legacy"}),
+                ts: dispatch_now,
+                v: None,
+                user: json!({}),
+                meta: None,
+            },
+            constraints: None,
+            received_at_ms: dispatch_now,
+            scheduled_at_ms: dispatch_now + 1_000,
+            batch: None,
+        };
+        let legacy_payload = String::from_utf8(
+            native_step_state::schedule::ScheduleSource::PublicV1(legacy_source.clone())
+                .to_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        let legacy_outbox_id = sqlx::query(
+            "INSERT INTO native_outbox
+             (account_id,workspace_id,dedupe_key,kind,payload,available_at)
+             VALUES(?,?,?,'schedule_run',?,?)",
+        )
+        .bind(&legacy_source.identity.account_id)
+        .bind(&legacy_source.identity.env_id)
+        .bind(format!("schedule:{legacy_run_id}"))
+        .bind(&legacy_payload)
+        .bind(&due_now)
+        .execute(&mut *connection)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        assert_eq!(
+            dispatch_consumer.dispatch_next().await.unwrap(),
+            crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
+                outbox_id: legacy_outbox_id,
+            }
+        );
+        let legacy_owner: String = sqlx::query_scalar(
+            "SELECT owner FROM native_run_owners WHERE run_id=? AND outbox_id=?",
+        )
+        .bind(&legacy_run_id)
+        .bind(legacy_outbox_id)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(legacy_owner, "direct");
+        let legacy_attempts: i64 =
+            sqlx::query_scalar("SELECT attempts FROM native_outbox WHERE id=?")
+                .bind(legacy_outbox_id)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        assert_eq!(legacy_attempts, 1);
+
+        sqlx::query("UPDATE native_outbox SET available_at=? WHERE kind='schedule_run'")
+            .bind(&not_due)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET available_at=? WHERE id=?")
+            .bind(&due_now)
+            .bind(child_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let child_claim = crate::schedule_store::claim_next_direct(&pool, dispatch_now)
+            .await
+            .unwrap()
+            .expect("the real direct claim adopts the generated V2 child");
+        assert_eq!(child_claim.id, child_outbox_id);
+        assert!(child_claim.prepared.is_some());
+        let child_source_for_dispatch =
+            VersionedScheduleSource::from_bytes(child_claim.source_payload.as_bytes()).unwrap();
+        let child_owner_after_adoption: String = sqlx::query_scalar(
+            "SELECT owner FROM native_run_owners WHERE run_id=? AND outbox_id=?",
+        )
+        .bind(&child_run_id)
+        .bind(child_outbox_id)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(child_owner_after_adoption, "direct");
+
+        let mut queue_count_connection = dispatch_connection.clone();
+        let queue_items_before_dispatch: i64 = redis::cmd("HLEN")
+            .arg(dispatch_queue_keys.queue_item())
+            .query_async(&mut queue_count_connection)
+            .await
+            .unwrap();
+        assert_eq!(queue_items_before_dispatch, 1);
+        macro_rules! assert_no_native_writes {
+            ($identity:expr, $queue_items_before:expr) => {{
+                let mut state_key_connection = dispatch_connection.clone();
+                let state_key_count: i64 = redis::cmd("EXISTS")
+                    .arg(dispatch_state_keys.metadata(&$identity.run_id))
+                    .arg(dispatch_state_keys.events(&$identity.function_id, &$identity.run_id))
+                    .arg(dispatch_state_keys.actions(&$identity.function_id, &$identity.run_id))
+                    .arg(dispatch_state_keys.inputs(&$identity.function_id, &$identity.run_id))
+                    .arg(dispatch_state_keys.pending(&$identity.function_id, &$identity.run_id))
+                    .arg(dispatch_state_keys.stack(&$identity.run_id))
+                    .arg(dispatch_state_keys.run_fence(&$identity.run_id))
+                    .query_async(&mut state_key_connection)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    state_key_count, 0,
+                    "rejected source wrote no run-state keys"
+                );
+                let mut queue_check_connection = dispatch_connection.clone();
+                let queue_items: i64 = redis::cmd("HLEN")
+                    .arg(dispatch_queue_keys.queue_item())
+                    .query_async(&mut queue_check_connection)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    queue_items, $queue_items_before,
+                    "rejected source wrote no queue item"
+                );
+            }};
+        }
+
+        let mut tenant_tampered = child_claim.clone();
+        tenant_tampered.account_id = "99999999-9999-4999-8999-999999999991".into();
+        assert!(matches!(
+            dispatch_consumer
+                .dispatch_claim_versioned_for_test(tenant_tampered, false)
+                .await,
+            Err(crate::schedule_dispatch::direct::DirectScheduleError::InvalidSource)
+        ));
+        assert_no_native_writes!(
+            child_source_for_dispatch.identity(),
+            queue_items_before_dispatch
+        );
+
+        let mut source_tampered = child_claim.clone();
+        source_tampered.source_payload.push(' ');
+        assert!(matches!(
+            dispatch_consumer
+                .dispatch_claim_versioned_for_test(source_tampered, false)
+                .await,
+            Err(crate::schedule_dispatch::direct::DirectScheduleError::InvalidSource)
+        ));
+        assert_no_native_writes!(
+            child_source_for_dispatch.identity(),
+            queue_items_before_dispatch
+        );
+
+        let mut provenance_tampered = child_claim.clone();
+        let mut changed_source = InternalSourceVersionedV2::from_bytes(
+            child_claim.source_payload.as_bytes(),
+            &digest(child_claim.source_payload.as_bytes()),
+        )
+        .unwrap();
+        let TerminalProvenanceWire::V2(provenance) = &mut changed_source.provenance else {
+            panic!("the generated child carries V2 provenance");
+        };
+        provenance.terminal_sha256 = "0".repeat(64);
+        provenance_tampered.source_payload =
+            String::from_utf8(changed_source.to_bytes().unwrap()).unwrap();
+        assert!(matches!(
+            dispatch_consumer
+                .dispatch_claim_versioned_for_test(provenance_tampered, false)
+                .await,
+            Err(crate::schedule_dispatch::direct::DirectScheduleError::InvalidSource)
+        ));
+        assert_no_native_writes!(
+            child_source_for_dispatch.identity(),
+            queue_items_before_dispatch
+        );
+
+        let stored_witness_payload = child_claim.prepared.as_ref().unwrap().payload();
+        let stored_witness_value: Value = serde_json::from_str(stored_witness_payload).unwrap();
+        let alternate_prepared_at = stored_witness_value["generated"]["prepared_at_ms"]
+            .as_i64()
+            .unwrap()
+            + 1;
+        let alternate_witness = native_step_state::schedule::prepare_source_versioned(
+            &child_source_for_dispatch,
+            alternate_prepared_at,
+        )
+        .unwrap();
+        let mut retained_witness_tampered = child_claim.clone();
+        retained_witness_tampered.prepared = Some(crate::schedule_store::PreparedWitness::new(
+            String::from_utf8(alternate_witness.as_bytes().to_vec()).unwrap(),
+        ));
+        assert!(matches!(
+            dispatch_consumer
+                .dispatch_claim_versioned_for_test(retained_witness_tampered, false)
+                .await,
+            Err(crate::schedule_dispatch::direct::DirectScheduleError::InvalidWitness)
+        ));
+        assert_no_native_writes!(
+            child_source_for_dispatch.identity(),
+            queue_items_before_dispatch
+        );
+        let witness_before_dispatch: Option<String> =
+            sqlx::query_scalar("SELECT prepared_payload FROM native_outbox WHERE id=?")
+                .bind(child_outbox_id)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        assert!(
+            witness_before_dispatch.is_some(),
+            "the rejected claim cannot replace the sealed witness"
+        );
+
+        sqlx::query("UPDATE native_outbox SET claim_until_ms=0 WHERE id=?")
+            .bind(child_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(matches!(
+            dispatch_consumer
+                .with_versioned_test_source_mode(true)
+                .dispatch_next()
+                .await,
+            Err(crate::schedule_dispatch::direct::DirectScheduleError::InjectedCrashAfterState)
+        ));
+        let prepared_after_crash: (String, String) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=?")
+                .bind(child_outbox_id)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let adopted_witness = PreparedScheduleV1::from_bytes_versioned(
+            prepared_after_crash.0.as_bytes(),
+            &prepared_after_crash.1,
+        )
+        .unwrap();
+        let adopted_item_id = adopted_witness.item_id().to_owned();
+        let dispatch_state = native_step_state::run_state::RunStateStore::new_direct(
+            dispatch_connection.clone(),
+            dispatch_state_keys.clone(),
+        );
+        assert!(
+            dispatch_state
+                .load_state(&intake::ulid_string(&child_run))
+                .await
+                .is_ok()
+        );
+        let dispatch_queue = native_step_state::queue_store::QueueStore::new_direct(
+            dispatch_connection.clone(),
+            dispatch_queue_keys.clone(),
+        );
+        assert!(dispatch_queue.load(&adopted_item_id).await.is_err());
+        sqlx::query("UPDATE native_outbox SET claim_until_ms=0 WHERE id=?")
+            .bind(child_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let restarted_consumer =
+            crate::schedule_dispatch::direct::DirectScheduleConsumer::new_with_keys(
+                pool.clone(),
+                dispatch_connection.clone(),
+                dispatch_state_keys.clone(),
+                dispatch_queue_keys.clone(),
+            );
+        assert_eq!(
+            restarted_consumer
+                .with_versioned_test_source_mode(false)
+                .dispatch_next()
+                .await
+                .unwrap(),
+            crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
+                outbox_id: child_outbox_id,
+            }
+        );
+        let queue_receipt = dispatch_queue.load(&adopted_item_id).await.unwrap();
+        assert_eq!(queue_receipt.id, adopted_item_id);
+        let (expected_state, expected_item, expected_job_id) =
+            crate::schedule_dispatch::direct::build_direct_inputs_versioned_for_test(
+                child_claim.source_payload.as_bytes(),
+                prepared_after_crash.0.as_bytes(),
+                &prepared_after_crash.1,
+            )
+            .unwrap();
+        let mut expected_data = expected_item;
+        expected_data.job_id = Some(adopted_item_id.clone());
+        expected_data.attempt = queue_receipt.data.attempt;
+        assert_eq!(
+            serde_json::to_value(&expected_data).unwrap(),
+            serde_json::to_value(&queue_receipt.data).unwrap()
+        );
+        let mut raw_queue_connection = dispatch_connection.clone();
+        let raw_queue_item: String = redis::cmd("HGET")
+            .arg(dispatch_queue_keys.queue_item())
+            .arg(&adopted_item_id)
+            .query_async(&mut raw_queue_connection)
+            .await
+            .unwrap();
+        let mut expected_queue_receipt = queue_receipt.clone();
+        expected_queue_receipt.data = expected_data;
+        assert_eq!(
+            raw_queue_item,
+            serde_json::to_string(&expected_queue_receipt).unwrap(),
+            "the queue stores the exact witnessed start item bytes"
+        );
+        assert_eq!(
+            adopted_item_id,
+            native_step_state::queue_item::hash_id(&expected_job_id)
+        );
+        assert_eq!(
+            expected_state.identifier.run_id,
+            child_source_for_dispatch.identity().run_id
+        );
+        assert_eq!(
+            dispatch_queue
+                .run_jobs(&child_run_id, &child_source_for_dispatch.identity().env_id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "retry after the state-to-queue crash enqueues one item"
+        );
+        assert_eq!(
+            restarted_consumer
+                .with_versioned_test_source_mode(false)
+                .dispatch_next()
+                .await
+                .unwrap(),
+            crate::schedule_dispatch::direct::DirectScheduleOutcome::Idle
+        );
+
         let grandchild_app = "00000000-0000-4000-c000-000000000042";
         let grandchild_function = "22222222-2222-4222-a222-222222222242";
         insert_v2_test_function(
@@ -3736,6 +4126,119 @@ mod tests {
                 .fetch_one(&mut *connection)
                 .await
                 .unwrap();
+        let mut grandchild_dispatch_clock = dispatch_connection.clone();
+        let (grandchild_dispatch_seconds, grandchild_dispatch_micros): (i64, i64) =
+            redis::cmd("TIME")
+                .query_async(&mut grandchild_dispatch_clock)
+                .await
+                .unwrap();
+        let grandchild_dispatch_now =
+            grandchild_dispatch_seconds * 1_000 + grandchild_dispatch_micros / 1_000;
+        let grandchild_not_due = intake::sqlite_timestamp(grandchild_dispatch_now + 60_000);
+        let grandchild_due_now = intake::sqlite_timestamp(grandchild_dispatch_now - 5_000);
+        sqlx::query("UPDATE native_outbox SET available_at=? WHERE kind='schedule_run'")
+            .bind(&grandchild_not_due)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET available_at=? WHERE id=?")
+            .bind(&grandchild_due_now)
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE functions SET config='{}',archived_at=1 WHERE id=?")
+            .bind(grandchild_function)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let grandchild_source_for_dispatch =
+            VersionedScheduleSource::from_bytes(grandchild_payload.as_bytes()).unwrap();
+        let mut queue_count_connection = dispatch_connection.clone();
+        let queue_items_before_grandchild: i64 = redis::cmd("HLEN")
+            .arg(dispatch_queue_keys.queue_item())
+            .query_async(&mut queue_count_connection)
+            .await
+            .unwrap();
+        let root_terminal_payload: String =
+            sqlx::query_scalar("SELECT payload FROM native_finalizations WHERE run_id=?")
+                .bind(root_run.as_slice())
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let finalizations_guard: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='native_finalizations_receipt_immutable'",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        let terminal_update_guard: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='native_terminal_receipt_update'",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        sqlx::query("DROP TRIGGER native_finalizations_receipt_immutable")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER native_terminal_receipt_update")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_finalizations SET payload=? WHERE run_id=?")
+            .bind(format!("{root_terminal_payload} "))
+            .bind(root_run.as_slice())
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let retained_grandchild_source: String =
+            sqlx::query_scalar("SELECT payload FROM native_outbox WHERE id=?")
+                .bind(grandchild_outbox_id)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        assert_eq!(retained_grandchild_source, grandchild_payload);
+        assert!(matches!(
+            dispatch_consumer
+                .with_versioned_test_source_mode(false)
+                .dispatch_next()
+                .await,
+            Err(crate::schedule_dispatch::direct::DirectScheduleError::InvalidSource)
+        ));
+        assert_no_native_writes!(
+            grandchild_source_for_dispatch.identity(),
+            queue_items_before_grandchild
+        );
+        sqlx::query("UPDATE native_finalizations SET payload=? WHERE run_id=?")
+            .bind(&root_terminal_payload)
+            .bind(root_run.as_slice())
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(finalizations_guard.clone()))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(terminal_update_guard.clone()))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET claim_until_ms=0 WHERE id=?")
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted_consumer
+                .with_versioned_test_source_mode(false)
+                .dispatch_next()
+                .await
+                .unwrap(),
+            crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
+                outbox_id: grandchild_outbox_id,
+            }
+        );
         let lineage = crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
             &mut connection,
             &grandchild_payload,

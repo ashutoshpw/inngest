@@ -1271,9 +1271,14 @@ pub(crate) async fn load_source_versioned_nested_for_test(
         TerminalProvenanceWire::V2(provenance) if provenance.v == 2 => provenance,
         _ => return Err(bad()),
     };
-    // This adapter builds the one-hop child projection fixture. Only the
-    // iterative ancestry verifier opts into nested V2 parent receipts.
-    let parent = Box::pin(load_compact_parent_v2(c, &source.identity, provenance)).await?;
+    // This test-only adapter follows the same bounded nested V2 path as the
+    // iterative ancestry verifier; production loading still rejects V2 parents.
+    let parent = Box::pin(load_compact_parent_v2_nested_for_test(
+        c,
+        &source.identity,
+        provenance,
+    ))
+    .await?;
     Box::pin(load_member_versioned(
         c,
         &source,

@@ -1644,3 +1644,33 @@ per-command logs are recorded in `/tmp/inngest-r008-candidate.txvvpP/VALIDATION.
 Integrated approved patch `4d52f572ee0e6a13d2e7aa69ad46868cba82120a076f34d35b90d86236e28260` in `generated_no_match.rs`. It adds a PostgreSQL test-only path that selects the generated-event/registration decision matrix, reserves function-event deduplication keys in sorted order before child creation, seals the decisions and child receipts, and verifies replay from retained evidence.
 
 Coverage includes selected and all-deduplicated sets, expired-key replacement and pruning, repeated reservation keys and duplicate terminal IDs rejected before writes, overlapping reservations in sorted order, evidence bounds, rollback after late seal failures, and replay checks for missing or tampered child rows. The path remains under `#[cfg(test)]`; production generated-event fanout remains inactive, and no migration or runtime activation is added.
+
+## 2026-12-30: test-only V2 direct-schedule recovery through dispatch_next
+
+Integrated approved patch be23521ac43b3ee6ff577a04421786ef159c92675363ec0d274791ad975a02a0.
+The shared direct-schedule effect pipeline now has a test-only V2 source mode
+that exercises dispatch_next through source, witness, and bounded ancestry
+validation, native state creation, queue insertion, and outbox settlement.
+Coverage recovers the generated child at V2 index 256 after an injected
+state-to-queue crash, checks that one start item is enqueued, and rejects
+tampered source, tenant, provenance, witness, and parent evidence before native
+writes. A synthetic compact terminal receipt completes the child to exercise a
+nested grandchild; this does not execute an SDK child completion. The ancestry
+walk stays bounded to eight edges, with coverage for a two-edge chain and
+rejection when only one edge is allowed.
+
+The versioned consumer mode and crash injection are cfg(test). Production
+dispatch_next keeps the legacy source mode. V32 remains unregistered; this
+patch adds no runtime activation or migration.
+
+The separate five-gate base validation in
+/tmp/inngest-validation-5c7c409-7YieoFV3/VALIDATION-5c7c409.md is pinned to
+5c7c409, so it is context rather than evidence for this candidate. Its
+completed Rust service-dispatch run passed 86/86 after an earlier invocation
+ended during compilation without a result. The stamped x86_64 release passed.
+The first strict Go SDK harness attempt stopped in its private Docker wrapper
+before tests; the corrected run passed 86 tests with one benchmark-only skip.
+Both TypeScript SDK Auto-with-retry and direct-worker gates passed, including
+the recorded concurrent-step overlap windows of 2003 ms and 2001 ms. The record
+reports no test failures or timeouts; npm emitted peer-dependency, deprecation,
+and install-script notices.
