@@ -1675,3 +1675,5 @@ Both TypeScript SDK Auto-with-retry and direct-worker gates passed, including
 the recorded concurrent-step overlap windows of 2003 ms and 2001 ms. The record
 reports no test failures or timeouts; npm emitted peer-dependency, deprecation,
 and install-script notices.
+
+- **Test-only PostgreSQL generated no-match WaitForEvent replay, 2026-12-30.** Added test coverage that delivers a sealed no-match generated event to a real Valkey WaitForEvent pause, replays the same resume after a PostgreSQL acknowledgment is lost, rejects the stale acknowledgment, and confirms the replay is idempotent before acknowledging it. The delivery module is included only under `#[cfg(test)]`; runtime delivery and startup migration activation remain inactive.

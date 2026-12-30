@@ -3951,6 +3951,10 @@ mod tests {
     use std::env;
     use uuid::Uuid;
 
+    #[cfg(test)]
+    #[path = "generated_no_match_delivery.rs"]
+    mod delivery;
+
     #[test]
     fn generated_child_lifecycle_accepts_only_consistent_durable_states() {
         let pending = validate_generated_child_lifecycle(
