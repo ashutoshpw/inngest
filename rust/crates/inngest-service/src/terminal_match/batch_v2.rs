@@ -26,7 +26,7 @@ pub(crate) enum BatchDecision {
 pub(crate) struct AppendAndScheduleContext<'a> {
     pub(crate) connection: &'a mut SqliteConnection,
     pub(crate) terminal: &'a TerminalPayloadView,
-    pub(crate) parent: &'a ScheduleSource,
+    pub(crate) parent: &'a VersionedScheduleSource,
     pub(crate) parent_outbox_id: i64,
     pub(crate) generated: &'a native_step_state::terminal::TerminalGeneratedEventView,
     pub(crate) event_map: &'a Value,
@@ -504,7 +504,7 @@ async fn link_deferred_batch_spans_for_matcher(
     connection: &mut SqliteConnection,
     source_payload: &str,
     terminal: &TerminalPayloadView,
-    current_parent: &ScheduleSource,
+    current_parent: &VersionedScheduleSource,
     child_run_id: &str,
 ) -> Result<(), crate::operation_store::StoreError> {
     let source = InternalScheduleBatchVersionedV4::from_bytes(
@@ -512,13 +512,15 @@ async fn link_deferred_batch_spans_for_matcher(
         &digest(source_payload.as_bytes()),
     );
     let Ok(source) = source else {
-        return super::link_deferred_batch_spans_if_present(
-            connection,
-            source_payload,
-            current_parent,
-            child_run_id,
-        )
-        .await;
+        let wire: Value = serde_json::from_slice(source_payload.as_bytes())
+            .map_err(|_| crate::operation_store::StoreError::InvalidSource)?;
+        return if wire.get("v").and_then(Value::as_u64) == Some(1)
+            && VersionedScheduleSource::from_bytes(source_payload.as_bytes()).is_ok()
+        {
+            Ok(())
+        } else {
+            Err(crate::operation_store::StoreError::UnsupportedSource)
+        };
     };
     link_versioned_batch_deferred_spans(
         connection,
@@ -555,7 +557,7 @@ pub(crate) async fn link_deferred_spans_after_take(
 async fn link_versioned_batch_deferred_spans(
     connection: &mut SqliteConnection,
     source: &InternalScheduleBatchVersionedV4,
-    current: Option<(&TerminalPayloadView, &ScheduleSource)>,
+    current: Option<(&TerminalPayloadView, &VersionedScheduleSource)>,
     child_run_id: &str,
 ) -> Result<(), crate::operation_store::StoreError> {
     use crate::operation_store::StoreError;
@@ -641,7 +643,7 @@ async fn link_versioned_batch_deferred_spans(
 async fn verify_current_v2_member(
     connection: &mut SqliteConnection,
     terminal: &TerminalPayloadView,
-    current_parent: &ScheduleSource,
+    current_parent: &VersionedScheduleSource,
     provenance: &TerminalProvenanceV2,
     event: &ScheduleEvent,
     event_json: &str,
@@ -682,7 +684,7 @@ async fn verify_current_v2_member(
 async fn load_parent_source_v1(
     connection: &mut SqliteConnection,
     provenance: &native_step_state::terminal::TerminalProvenanceV1,
-) -> Result<ScheduleSource, crate::operation_store::StoreError> {
+) -> Result<VersionedScheduleSource, crate::operation_store::StoreError> {
     use crate::operation_store::StoreError;
 
     let parent_run = crate::run_status::ulid_bytes(&provenance.parent_run_id)
@@ -717,7 +719,7 @@ async fn load_parent_source_v1(
     {
         return Err(StoreError::InvalidSource);
     }
-    let parent = ScheduleSource::from_bytes(source_payload.as_bytes())
+    let parent = VersionedScheduleSource::from_bytes(source_payload.as_bytes())
         .map_err(|_| StoreError::UnsupportedSource)?;
     if parent
         .to_bytes()
@@ -735,7 +737,7 @@ async fn load_parent_source_v2(
     connection: &mut SqliteConnection,
     provenance: &TerminalProvenanceV2,
     function_id: &str,
-) -> Result<ScheduleSource, crate::operation_store::StoreError> {
+) -> Result<VersionedScheduleSource, crate::operation_store::StoreError> {
     use crate::operation_store::StoreError;
 
     let parent_run = crate::run_status::ulid_bytes(&provenance.parent_run_id)
@@ -767,7 +769,7 @@ async fn load_parent_source_v2(
         function_id,
         &TerminalProvenanceWire::V2(provenance.clone()),
     )?;
-    ScheduleSource::from_bytes(parent_view.source().source_payload.as_bytes())
+    VersionedScheduleSource::from_bytes(parent_view.source().source_payload.as_bytes())
         .map_err(|_| StoreError::UnsupportedSource)
 }
 

@@ -1254,6 +1254,37 @@ pub(crate) async fn load_source_versioned(
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn load_source_versioned_nested_for_test(
+    c: &mut SqliteConnection,
+    payload: &str,
+    outbox_id: i64,
+) -> Result<InternalSourceSnapshot, StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let source =
+        InternalSourceVersionedV2::from_bytes(payload.as_bytes(), &sha(payload.as_bytes()))
+            .map_err(|_| bad())?;
+    if source.to_bytes().map_err(|_| bad())?.as_slice() != payload.as_bytes() {
+        return Err(bad());
+    }
+    let provenance = match &source.provenance {
+        TerminalProvenanceWire::V2(provenance) if provenance.v == 2 => provenance,
+        _ => return Err(bad()),
+    };
+    // This adapter builds the one-hop child projection fixture. Only the
+    // iterative ancestry verifier opts into nested V2 parent receipts.
+    let parent = Box::pin(load_compact_parent_v2(c, &source.identity, provenance)).await?;
+    Box::pin(load_member_versioned(
+        c,
+        &source,
+        payload,
+        outbox_id,
+        None,
+        Some(&parent),
+    ))
+    .await
+}
+
 async fn validate_versioned_schedule_outbox(
     c: &mut SqliteConnection,
     identity: &native_step_state::RunIdentity,
@@ -1460,6 +1491,30 @@ async fn load_compact_parent_v2(
     child_identity: &native_step_state::RunIdentity,
     provenance: &native_step_state::terminal::TerminalProvenanceV2,
 ) -> Result<ValidatedCompactParentV2, StoreError> {
+    load_compact_parent_v2_inner(c, child_identity, provenance, false).await
+}
+
+#[cfg(test)]
+async fn load_compact_parent_v2_nested_for_test(
+    c: &mut SqliteConnection,
+    child_identity: &native_step_state::RunIdentity,
+    provenance: &native_step_state::terminal::TerminalProvenanceV2,
+) -> Result<ValidatedCompactParentV2, StoreError> {
+    Box::pin(load_compact_parent_v2_inner(
+        c,
+        child_identity,
+        provenance,
+        true,
+    ))
+    .await
+}
+
+async fn load_compact_parent_v2_inner(
+    c: &mut SqliteConnection,
+    child_identity: &native_step_state::RunIdentity,
+    provenance: &native_step_state::terminal::TerminalProvenanceV2,
+    allow_nested_v2_for_test: bool,
+) -> Result<ValidatedCompactParentV2, StoreError> {
     let bad = || StoreError::InvalidSource;
     let parent_run = crate::run_status::ulid_bytes(&provenance.parent_run_id).ok_or_else(bad)?;
     let finals = sqlx::query(
@@ -1519,9 +1574,9 @@ async fn load_compact_parent_v2(
             .get("v")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(bad)?;
-    if matches!(parent_source_version, 2 | 4) {
-        // Lifecycle sources cannot parent another lifecycle child. This also
-        // keeps the compact reader from recursively invoking this loader.
+    if parent_source_version == 4 || (parent_source_version == 2 && !allow_nested_v2_for_test) {
+        // Production keeps one lifecycle level. The bounded cfg(test) walker
+        // opts into versioned V2 parents without changing active dispatch.
         return Err(bad());
     }
     let parent_witness_limit = if parent_source_version == 1 {
@@ -1611,6 +1666,16 @@ async fn load_compact_parent_v2(
     {
         return Err(bad());
     }
+    #[cfg(test)]
+    let receipt = if allow_nested_v2_for_test && parent_source_version == 2 {
+        crate::compact_terminal_evidence::validate_v32_compact_receipt_nested_for_test_in(
+            c, &terminal,
+        )
+        .await?
+    } else {
+        crate::compact_terminal_evidence::validate_v32_compact_receipt_in(c, &terminal).await?
+    };
+    #[cfg(not(test))]
     let receipt =
         crate::compact_terminal_evidence::validate_v32_compact_receipt_in(c, &terminal).await?;
     Ok(ValidatedCompactParentV2 {
@@ -1618,6 +1683,277 @@ async fn load_compact_parent_v2(
         terminal,
         receipt,
     })
+}
+
+#[cfg(test)]
+const MAX_COMPACT_PARENT_ANCESTRY_DEPTH_V2: usize = 8;
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct VerifiedCompactParentEdgeV2 {
+    pub child_run_id: String,
+    pub parent_run_id: String,
+    pub parent_terminal_sha256: String,
+    pub parent_status: String,
+    pub generated_index: u16,
+    pub event_rowid: i64,
+    pub external_event_id: String,
+    pub internal_event_id: String,
+    pub function_id: String,
+    pub selected_run_id: [u8; 16],
+    pub selected_outbox_id: i64,
+}
+
+#[cfg(test)]
+fn check_compact_ancestry_parent_step_v2_for_test(
+    seen_runs: &mut HashSet<[u8; 16]>,
+    parent_run: [u8; 16],
+    edge_count: usize,
+    edge_budget: usize,
+) -> Result<(), StoreError> {
+    if edge_budget == 0
+        || edge_budget > MAX_COMPACT_PARENT_ANCESTRY_DEPTH_V2
+        || edge_count >= edge_budget
+    {
+        return Err(StoreError::UnsupportedSource);
+    }
+    if !seen_runs.insert(parent_run) {
+        return Err(StoreError::InvalidSource);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn compact_parent_source_version_v2_for_test(version: u64) -> Result<bool, StoreError> {
+    match version {
+        1 => Ok(false),
+        2 => Ok(true),
+        _ => Err(StoreError::UnsupportedSource),
+    }
+}
+
+/// Nested V2 schedules are created by the direct matcher. Keep the starting
+/// source bound to its exact direct owner, and reject journal intents that could
+/// only belong to the legacy owner path.
+#[cfg(test)]
+async fn validate_compact_v2_child_owner(
+    c: &mut SqliteConnection,
+    identity: &native_step_state::RunIdentity,
+    outbox_id: i64,
+) -> Result<(), StoreError> {
+    let bad = || StoreError::InvalidSource;
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT owner FROM native_run_owners WHERE run_id = ? AND outbox_id = ?",
+    )
+    .bind(&identity.run_id)
+    .bind(outbox_id)
+    .fetch_optional(&mut *c)
+    .await?;
+    if owner.as_deref() != Some("direct") {
+        return Err(bad());
+    }
+    let run_id = crate::run_status::ulid_bytes(&identity.run_id).ok_or_else(bad)?;
+    let unexpected_intent: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM native_operation_intents WHERE run_id = ?)",
+    )
+    .bind(run_id.as_slice())
+    .fetch_one(&mut *c)
+    .await?;
+    if unexpected_intent != 0 {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// Test-only, iterative lineage verifier. Each edge uses the exact sealed V32
+/// receipt and selected decision, then checks the child's source, outbox,
+/// witness, account/workspace, run and generated event identities. Production
+/// continues to use `load_compact_parent_v2`, which rejects nested V2 parents.
+#[cfg(test)]
+pub(crate) async fn verify_compact_parent_ancestry_v2_for_test(
+    c: &mut SqliteConnection,
+    child_source_payload: &str,
+    child_outbox_id: i64,
+    edge_budget: usize,
+) -> Result<Vec<VerifiedCompactParentEdgeV2>, StoreError> {
+    Box::pin(verify_compact_parent_ancestry_v2_inner_for_test(
+        c,
+        child_source_payload,
+        child_outbox_id,
+        edge_budget,
+    ))
+    .await
+}
+
+#[cfg(test)]
+async fn verify_compact_parent_ancestry_v2_inner_for_test(
+    c: &mut SqliteConnection,
+    child_source_payload: &str,
+    child_outbox_id: i64,
+    edge_budget: usize,
+) -> Result<Vec<VerifiedCompactParentEdgeV2>, StoreError> {
+    use crate::compact_terminal_evidence::CompactMatchDispositionV2;
+    use native_step_state::schedule::VersionedScheduleSource;
+    use native_step_state::terminal::{InternalSourceVersionedV2, TerminalProvenanceWire};
+
+    let bad = || StoreError::InvalidSource;
+    if edge_budget == 0 || edge_budget > MAX_COMPACT_PARENT_ANCESTRY_DEPTH_V2 {
+        return Err(StoreError::UnsupportedSource);
+    }
+    let mut payload = child_source_payload.to_owned();
+    let initial = VersionedScheduleSource::from_bytes(payload.as_bytes()).map_err(|_| bad())?;
+    if initial.to_bytes().map_err(|_| bad())?.as_slice() != payload.as_bytes() {
+        return Err(bad());
+    }
+    let initial_version = serde_json::from_slice::<serde_json::Value>(payload.as_bytes())
+        .map_err(|_| bad())?
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(bad)?;
+    if initial_version != 2 {
+        return Err(StoreError::UnsupportedSource);
+    }
+    let mut source =
+        InternalSourceVersionedV2::from_bytes(payload.as_bytes(), &sha(payload.as_bytes()))
+            .map_err(|_| bad())?;
+    let mut outbox_id = child_outbox_id;
+    let mut seen_runs = HashSet::new();
+    let initial_run = crate::run_status::ulid_bytes(&source.identity.run_id).ok_or_else(bad)?;
+    seen_runs.insert(initial_run);
+    let mut edges = Vec::new();
+
+    loop {
+        if edges.len() >= edge_budget {
+            return Err(StoreError::UnsupportedSource);
+        }
+        let provenance = match &source.provenance {
+            TerminalProvenanceWire::V2(provenance) if provenance.v == 2 => provenance,
+            _ => return Err(bad()),
+        };
+        let parent_run =
+            crate::run_status::ulid_bytes(&provenance.parent_run_id).ok_or_else(bad)?;
+        check_compact_ancestry_parent_step_v2_for_test(
+            &mut seen_runs,
+            parent_run,
+            edges.len(),
+            edge_budget,
+        )?;
+        validate_versioned_schedule_outbox(c, &source.identity, &payload, outbox_id).await?;
+        if edges.is_empty() {
+            validate_compact_v2_child_owner(c, &source.identity, outbox_id).await?;
+        }
+        let parent = Box::pin(load_compact_parent_v2_nested_for_test(
+            c,
+            &source.identity,
+            provenance,
+        ))
+        .await?;
+        if parent.run_id != parent_run {
+            return Err(bad());
+        }
+        // Every parent must retain its authoritative terminal proof and the
+        // exact owner bound to its source outbox. Direct parents prove that no
+        // legacy intent exists; legacy parents prove the original T1 intent.
+        let _original_terminal_proof = load_original_terminal_proof(
+            c,
+            &parent.run_id,
+            parent.terminal.source(),
+            parent.terminal.as_bytes(),
+            parent.terminal.digest(),
+            parent.terminal.finished_at_ms(),
+        )
+        .await?;
+        crate::compact_terminal_evidence::verify_v32_selected_match_provenance(
+            &parent.terminal,
+            &parent.receipt,
+            provenance.generated_index,
+            &source.identity.function_id,
+            &source.provenance,
+        )?;
+        let selected = crate::compact_terminal_evidence::verify_v32_selected_match_in(
+            c,
+            &parent.terminal,
+            &parent.receipt,
+            provenance.generated_index,
+            &source.identity.function_id,
+        )
+        .await?;
+        let scheduled = match &selected.decision.disposition {
+            CompactMatchDispositionV2::Scheduled { scheduled } => scheduled,
+            _ => return Err(StoreError::UnsupportedSource),
+        };
+        let child_run = crate::run_status::ulid_bytes(&source.identity.run_id).ok_or_else(bad)?;
+        let child_event =
+            crate::run_status::ulid_bytes(&source.internal_event_id).ok_or_else(bad)?;
+        let reservation_matches = scheduled.reservation.as_ref().is_some_and(|reservation| {
+            reservation.account_id == source.identity.account_id
+                && reservation.workspace_id == source.identity.env_id
+                && reservation.function_id == source.identity.function_id
+                && reservation.event_id == provenance.external_event_id
+                && reservation.run_id == child_run
+        });
+        if selected.decision.app_id.as_deref() != Some(source.identity.app_id.as_str())
+            || selected.decision.function_version != Some(source.function.version)
+            || scheduled.run.run_id != child_run
+            || scheduled.internal_event_id != child_event
+            || scheduled.outbox.id != outbox_id
+            || scheduled.outbox.account_id != source.identity.account_id
+            || scheduled.outbox.workspace_id != source.identity.env_id
+            || scheduled.source_sha256 != sha(payload.as_bytes())
+            || !reservation_matches
+            || selected.generated.generated_index != provenance.generated_index
+            || selected.generated.internal_id != source.internal_event_id
+            || selected.generated.external_id != provenance.external_event_id
+            || selected.generated.delivery_event_json != source.event_json
+            || selected.commitment.generated_index != provenance.generated_index
+            || selected.commitment.rowid != provenance.event_rowid
+            || selected.commitment.internal_id != child_event
+            || selected.commitment.external_id != provenance.external_event_id
+        {
+            return Err(bad());
+        }
+        edges.push(VerifiedCompactParentEdgeV2 {
+            child_run_id: source.identity.run_id.clone(),
+            parent_run_id: provenance.parent_run_id.clone(),
+            parent_terminal_sha256: provenance.terminal_sha256.clone(),
+            parent_status: provenance.status.as_str().to_owned(),
+            generated_index: provenance.generated_index,
+            event_rowid: provenance.event_rowid,
+            external_event_id: provenance.external_event_id.clone(),
+            internal_event_id: provenance.internal_event_id.clone(),
+            function_id: source.identity.function_id.clone(),
+            selected_run_id: scheduled.run.run_id,
+            selected_outbox_id: scheduled.outbox.id,
+        });
+
+        let parent_payload = parent.terminal.source().source_payload.clone();
+        let parent_version = serde_json::from_slice::<serde_json::Value>(parent_payload.as_bytes())
+            .map_err(|_| bad())?
+            .get("v")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(bad)?;
+        if !compact_parent_source_version_v2_for_test(parent_version)? {
+            return Ok(edges);
+        }
+        let parent_source =
+            VersionedScheduleSource::from_bytes(parent_payload.as_bytes()).map_err(|_| bad())?;
+        if parent_source.to_bytes().map_err(|_| bad())?.as_slice() != parent_payload.as_bytes()
+            || parent_source.identity().run_id != provenance.parent_run_id
+        {
+            return Err(bad());
+        }
+        let parent_outbox_id = match &parent.terminal.source().authority {
+            operation::SourceAuthority::Schedule { outbox_id } if *outbox_id > 0 => *outbox_id,
+            _ => return Err(bad()),
+        };
+        source = InternalSourceVersionedV2::from_bytes(
+            parent_payload.as_bytes(),
+            &sha(parent_payload.as_bytes()),
+        )
+        .map_err(|_| bad())?;
+        payload = parent_payload;
+        outbox_id = parent_outbox_id;
+    }
 }
 
 pub(crate) async fn load_batch(
@@ -2665,4 +3001,55 @@ pub(crate) fn terminal_event(raw: &str) -> Result<ScheduleEvent, StoreError> {
     }
     object.insert("user".into(), serde_json::Value::Null);
     serde_json::from_value(value).map_err(|_| StoreError::InvalidSource)
+}
+
+#[cfg(test)]
+mod compact_ancestry_tests {
+    use super::{
+        MAX_COMPACT_PARENT_ANCESTRY_DEPTH_V2, StoreError,
+        check_compact_ancestry_parent_step_v2_for_test, compact_parent_source_version_v2_for_test,
+    };
+    use std::collections::HashSet;
+
+    #[test]
+    fn nested_compact_ancestry_bounds_cycles_and_supported_branches() {
+        let mut seen_runs = HashSet::from([[1_u8; 16]]);
+        assert!(
+            check_compact_ancestry_parent_step_v2_for_test(&mut seen_runs, [2_u8; 16], 0, 1,)
+                .is_ok()
+        );
+        assert!(matches!(
+            check_compact_ancestry_parent_step_v2_for_test(&mut seen_runs, [1_u8; 16], 1, 2,),
+            Err(StoreError::InvalidSource)
+        ));
+        assert!(matches!(
+            check_compact_ancestry_parent_step_v2_for_test(&mut seen_runs, [3_u8; 16], 1, 1,),
+            Err(StoreError::UnsupportedSource)
+        ));
+        assert!(matches!(
+            check_compact_ancestry_parent_step_v2_for_test(
+                &mut seen_runs,
+                [3_u8; 16],
+                0,
+                MAX_COMPACT_PARENT_ANCESTRY_DEPTH_V2 + 1,
+            ),
+            Err(StoreError::UnsupportedSource)
+        ));
+        assert!(matches!(
+            compact_parent_source_version_v2_for_test(1),
+            Ok(false)
+        ));
+        assert!(matches!(
+            compact_parent_source_version_v2_for_test(2),
+            Ok(true)
+        ));
+        assert!(matches!(
+            compact_parent_source_version_v2_for_test(3),
+            Err(StoreError::UnsupportedSource)
+        ));
+        assert!(matches!(
+            compact_parent_source_version_v2_for_test(4),
+            Err(StoreError::UnsupportedSource)
+        ));
+    }
 }

@@ -226,7 +226,7 @@ where
             .await
             .map_err(DirectTerminalError::Sql)?;
         verify_item_source(item, &retained.source)?;
-        let binding = terminal_binding(&retained.facts, &retained.witness)?;
+        let binding = terminal_binding(&retained.facts, retained.witness.metadata())?;
         require_direct_owner(&self.pool, &retained.facts).await?;
         let cancelled = matches!(&end, DirectTerminalEnd::Cancelled);
 
@@ -335,7 +335,7 @@ where
             .await
             .map_err(DirectTerminalError::Sql)?;
         verify_schedule_binding(claim, source, witness, &retained)?;
-        let binding = terminal_binding(&retained.facts, &retained.witness)?;
+        let binding = terminal_binding(&retained.facts, retained.witness.metadata())?;
         require_direct_owner(&self.pool, &retained.facts).await?;
 
         if let Some(terminal) = self.read_receipt(&run, &binding).await? {
@@ -791,7 +791,7 @@ where
         let retained = crate::operation_store::retained_source(&self.pool, run)
             .await
             .map_err(DirectTerminalError::Sql)?;
-        let binding = terminal_binding(&retained.facts, &retained.witness)?;
+        let binding = terminal_binding(&retained.facts, retained.witness.metadata())?;
         require_direct_owner(&self.pool, &retained.facts).await?;
         self.project_trace_receipts_best_effort(run_id).await;
         let Some(terminal) = self.read_receipt(&run, &binding).await? else {
@@ -1066,7 +1066,7 @@ where
             .await
             .map_err(DirectTerminalError::Sql)?;
         verify_item_source(item, &retained.source)?;
-        let binding = terminal_binding(&retained.facts, &retained.witness)?;
+        let binding = terminal_binding(&retained.facts, retained.witness.metadata())?;
         require_direct_owner(&self.pool, &retained.facts).await?;
         let (terminal, replayed) = self
             .persist_receipt_v2_for_test(info, item, proposed, &binding)
@@ -1084,7 +1084,7 @@ where
         let retained = crate::operation_store::retained_source(&self.pool, run)
             .await
             .map_err(DirectTerminalError::Sql)?;
-        let binding = terminal_binding(&retained.facts, &retained.witness)?;
+        let binding = terminal_binding(&retained.facts, retained.witness.metadata())?;
         require_direct_owner(&self.pool, &retained.facts).await?;
         let Some(terminal) = self.read_receipt_v2_for_test(&run, &binding).await? else {
             return Ok(None);
@@ -1336,10 +1336,9 @@ fn witness_identifier(witness: &PreparedScheduleV1) -> Result<Identifier, Direct
 
 fn terminal_binding(
     facts: &crate::operation_store::SourceFacts,
-    witness: &PreparedScheduleV1,
+    metadata: &std::collections::BTreeMap<String, String>,
 ) -> Result<TerminalBinding, DirectTerminalError> {
-    let metadata_identifier = witness
-        .metadata()
+    let metadata_identifier = metadata
         .get("id")
         .ok_or(DirectTerminalError::Invalid(
             "schedule witness has no identifier",
@@ -1813,7 +1812,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let binding = terminal_binding(&retained.facts, &retained.witness).unwrap();
+        let binding = terminal_binding(&retained.facts, retained.witness.metadata()).unwrap();
         let finished_at_ms = fixture.now_ms + 1;
         let finished_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(finished_at_ms)
             .unwrap()
@@ -2050,7 +2049,7 @@ mod tests {
         witness: &PreparedScheduleV1,
         template: &TerminalPayloadView,
     ) -> TerminalPayloadView {
-        let binding = terminal_binding(&facts, witness).unwrap();
+        let binding = terminal_binding(&facts, witness.metadata()).unwrap();
         let lifecycle_ids = (0..template.generated_count())
             .map(|index| {
                 let generated = template.generated_at(index as u16).unwrap().unwrap();

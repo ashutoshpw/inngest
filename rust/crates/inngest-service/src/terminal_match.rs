@@ -8,6 +8,8 @@ use crate::{
     internal_source::{MatchDecision, MatchDisposition, Outbox, Reservation},
 };
 #[cfg(test)]
+use native_step_state::schedule::VersionedScheduleSource;
+#[cfg(test)]
 use native_step_state::terminal::TerminalPayloadView;
 use native_step_state::terminal::TerminalProvenanceV1;
 #[cfg(test)]
@@ -100,7 +102,7 @@ fn validate_v2_match_matrix(
 struct TerminalMatchV2Handoff {
     terminal_sha256: String,
     registrations: Vec<Registration>,
-    parent: ScheduleSource,
+    parent: VersionedScheduleSource,
     parent_outbox_id: i64,
     pair_count: usize,
 }
@@ -113,7 +115,7 @@ async fn prepare_terminal_match_v2(
     // Capture and bound one complete ordered registry before streaming events.
     let registrations = load_registration_inventory(c).await?;
     let pair_count = validate_v2_match_matrix(terminal.generated_count(), registrations.len())?;
-    let parent = ScheduleSource::from_bytes(terminal.source().source_payload.as_bytes())
+    let parent = VersionedScheduleSource::from_bytes(terminal.source().source_payload.as_bytes())
         .map_err(|_| StoreError::InvalidSource)?;
     let SourceAuthority::Schedule { outbox_id } = terminal.source().authority else {
         return Err(StoreError::InvalidSource);
@@ -233,7 +235,7 @@ async fn match_terminal_v2_in_savepoint(
         }
         let event: native_step_state::schedule::ScheduleEvent =
             crate::internal_source::terminal_event(&generated.delivery_event_json)?;
-        let deferred_parent = deferred_parent_link(&event, &handoff.parent)?;
+        let deferred_parent = deferred_parent_link_versioned(&event, &handoff.parent)?;
         let internal = crate::run_status::ulid_bytes(&generated.internal_id)
             .ok_or(StoreError::InvalidSource)?;
         let received = intake::sqlite_timestamp(now);
@@ -393,7 +395,7 @@ async fn match_terminal_v2_in_savepoint(
 #[cfg(test)]
 struct ScheduleInternalChildV2Context<'a> {
     terminal: &'a TerminalPayloadView,
-    parent: &'a ScheduleSource,
+    parent: &'a VersionedScheduleSource,
     parent_outbox_id: i64,
     deferred_parent: Option<&'a DeferredParentLink>,
     generated: &'a native_step_state::terminal::TerminalGeneratedEventView,
@@ -565,15 +567,13 @@ async fn schedule_internal_child_v2(
     let dedupe_key = format!("schedule:{run_id}");
     let outbox_row = sqlx::query(
         "INSERT INTO native_outbox
-         (account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256,available_at)
-         VALUES(?,?,?,'schedule_run',?,?,?,?)",
+         (account_id,workspace_id,dedupe_key,kind,payload,available_at)
+         VALUES(?,?,?,'schedule_run',?,?)",
     )
     .bind(&identity.account_id)
     .bind(&identity.env_id)
     .bind(&dedupe_key)
     .bind(&source_payload)
-    .bind(&prepared_payload)
-    .bind(&prepared_sha256)
     .bind(intake::sqlite_timestamp(now))
     .execute(&mut *c)
     .await?;
@@ -582,6 +582,27 @@ async fn schedule_internal_child_v2(
     if !(1..=(1_i64 << 53) - 1).contains(&outbox_id) {
         return Err(StoreError::UnsupportedSource);
     }
+    // The test-only compact matcher creates direct-owned V2 children. Select
+    // that owner while the new schedule row is still untouched, as the real
+    // owner guard requires, then seal its prepared witness.
+    one(
+        sqlx::query("UPDATE native_run_owners SET owner='direct' WHERE run_id=? AND outbox_id=?")
+            .bind(&run_id)
+            .bind(outbox_id)
+            .execute(&mut *c)
+            .await?
+            .rows_affected(),
+    )?;
+    one(sqlx::query(
+        "UPDATE native_outbox SET prepared_payload=?,prepared_sha256=?
+             WHERE id=? AND prepared_payload IS NULL AND prepared_sha256 IS NULL",
+    )
+    .bind(&prepared_payload)
+    .bind(&prepared_sha256)
+    .bind(outbox_id)
+    .execute(&mut *c)
+    .await?
+    .rows_affected())?;
     let outbox = Outbox {
         id: outbox_id,
         account_id: identity.account_id.clone(),
@@ -641,8 +662,14 @@ async fn schedule_internal_child_v2(
     )
     .await?;
     if let Some(deferred_parent) = deferred_parent {
-        link_deferred_child_span(c, parent, deferred_parent, &generated.external_id, &run_id)
-            .await?;
+        link_deferred_child_span_versioned(
+            c,
+            parent,
+            deferred_parent,
+            &generated.external_id,
+            &run_id,
+        )
+        .await?;
     }
     Ok(MatchDisposition::Scheduled {
         reservation,
@@ -736,6 +763,55 @@ fn deferred_parent_link(
     }))
 }
 
+#[cfg(test)]
+fn deferred_parent_link_versioned(
+    event: &native_step_state::schedule::ScheduleEvent,
+    parent: &VersionedScheduleSource,
+) -> Result<Option<DeferredParentLink>, StoreError> {
+    if event.name != "inngest/deferred.schedule" {
+        return Ok(None);
+    }
+    let raw = event
+        .data
+        .get("_inngest")
+        .cloned()
+        .ok_or(StoreError::InvalidSource)?;
+    let metadata: DeferredScheduleMetadata =
+        serde_json::from_value(raw).map_err(|_| StoreError::InvalidSource)?;
+    let identity = parent.identity();
+    let parent_run = &identity.run_id;
+    let trace_id = crate::run_trace::trace_id(parent_run);
+    let root_span_id = crate::run_trace::root_span_id(parent_run);
+    let span_id = metadata
+        .parent_defer_span
+        .dsid
+        .as_deref()
+        .ok_or(StoreError::InvalidSource)?;
+    if metadata.fn_slug.is_empty()
+        || metadata.fn_slug.len() > 1024
+        || metadata.parent_app_id != identity.app_id
+        || metadata.parent_fn_id != identity.function_id
+        || metadata.parent_fn_slug != parent.function().slug
+        || metadata.parent_run_id != *parent_run
+        || span_id.len() != 16
+        || !span_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || metadata.parent_defer_span.tp != format!("00-{trace_id}-{span_id}-00")
+        || metadata.parent_defer_span.dstp.as_deref()
+            != Some(format!("00-{trace_id}-{root_span_id}-00").as_str())
+    {
+        return Err(StoreError::InvalidSource);
+    }
+    let _trace_state = (
+        &metadata.parent_defer_span.ts,
+        &metadata.parent_defer_span.dsts,
+    );
+    Ok(Some(DeferredParentLink {
+        fn_slug: metadata.fn_slug,
+        run_id: parent_run.clone(),
+        span_id: span_id.to_owned(),
+    }))
+}
+
 async fn link_deferred_child_span(
     c: &mut SqliteConnection,
     parent: &native_step_state::schedule::ScheduleSource,
@@ -743,7 +819,27 @@ async fn link_deferred_child_span(
     event_id: &str,
     child_run_id: &str,
 ) -> Result<(), StoreError> {
-    let identity = parent.identity();
+    link_deferred_child_span_for_identity(c, parent.identity(), link, event_id, child_run_id).await
+}
+
+#[cfg(test)]
+async fn link_deferred_child_span_versioned(
+    c: &mut SqliteConnection,
+    parent: &VersionedScheduleSource,
+    link: &DeferredParentLink,
+    event_id: &str,
+    child_run_id: &str,
+) -> Result<(), StoreError> {
+    link_deferred_child_span_for_identity(c, parent.identity(), link, event_id, child_run_id).await
+}
+
+async fn link_deferred_child_span_for_identity(
+    c: &mut SqliteConnection,
+    identity: &RunIdentity,
+    link: &DeferredParentLink,
+    event_id: &str,
+    child_run_id: &str,
+) -> Result<(), StoreError> {
     let trace_id = crate::run_trace::trace_id(&link.run_id);
     let root_span_id = crate::run_trace::root_span_id(&link.run_id);
     let Some(row) = sqlx::query(
@@ -1085,7 +1181,7 @@ fn selected(
     (version, indices, schedule)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres-repositories"))]
 pub(crate) fn select_postgres_generated_child_for_test(
     id: String,
     app: Option<String>,
@@ -1109,7 +1205,7 @@ pub(crate) fn select_postgres_generated_child_for_test(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres-repositories"))]
 pub(crate) fn require_no_matching_trigger(
     id: String,
     app: Option<String>,
@@ -1601,11 +1697,16 @@ mod tests {
     use crate::compact_terminal_evidence::{CompactMatchDispositionV2, CompactMatchEvidenceV2};
     use native_step_state::{
         operation::{SourceAuthority, SourceFacts},
-        schedule::{ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleSourceV1},
+        schedule::{
+            PreparedScheduleV1, ScheduleBatch, ScheduleBatchEvent, ScheduleEvent, ScheduleSourceV1,
+            VersionedScheduleSource,
+        },
         terminal::{
-            CompactGeneratedRefV2, CompactLifecycleKindV2, CompactProjectionV2,
-            CompactProjectionV2Input, PinnedEventIdentityV1, ProjectionEventV1, TerminalBinding,
-            TerminalInputV1, TerminalOutputV1, TerminalPayload, TerminalStatus,
+            CompactDeferredEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
+            CompactProjectionV2, CompactProjectionV2Input, CompactTerminalInputV2,
+            InternalSourceVersionedV2, PinnedEventIdentityV1, ProjectionEventV1, TerminalBinding,
+            TerminalInputV1, TerminalOutputV1, TerminalPayload, TerminalProvenanceWire,
+            TerminalStatus,
         },
     };
     use serde::Serialize;
@@ -2040,7 +2141,7 @@ mod tests {
         now: i64,
         tokens: &[&str],
     ) -> (TerminalPayload, Vec<String>) {
-        let parent = ScheduleSource::from_bytes(facts.source_payload.as_bytes()).unwrap();
+        let parent = VersionedScheduleSource::from_bytes(facts.source_payload.as_bytes()).unwrap();
         let identity = parent.identity();
         let mut external_ids = Vec::with_capacity(tokens.len());
         let deferred_events = tokens
@@ -2119,6 +2220,100 @@ mod tests {
         (terminal, external_ids)
     }
 
+    fn compact_terminal_v2_with_deferred_for_test(
+        facts: &SourceFacts,
+        binding: &TerminalBinding,
+        now: i64,
+        tokens: &[&str],
+    ) -> (TerminalPayloadView, Vec<String>) {
+        let source = VersionedScheduleSource::from_bytes(facts.source_payload.as_bytes()).unwrap();
+        let identity = source.identity();
+        let mut external_ids = Vec::with_capacity(tokens.len());
+        let deferred_events = tokens
+            .iter()
+            .map(|token| {
+                let deferred_hash = format!("nested-compact-{token}");
+                let external_id =
+                    crate::run_trace::defer_event_id(&identity.run_id, &deferred_hash).unwrap();
+                let internal_id = crate::run_trace::defer_internal_event_id(
+                    &identity.run_id,
+                    &deferred_hash,
+                )
+                .unwrap();
+                let span_id = crate::run_trace::defer_span_id(&identity.run_id, &deferred_hash);
+                let trace_id = crate::run_trace::trace_id(&identity.run_id);
+                let root_span_id = crate::run_trace::root_span_id(&identity.run_id);
+                let data = json!({
+                    "_inngest": {
+                        "fn_slug": "handler",
+                        "parent_app_id": identity.app_id,
+                        "parent_defer_span": {
+                            "tp": format!("00-{trace_id}-{span_id}-00"),
+                            "dsid": span_id,
+                            "dstp": format!("00-{trace_id}-{root_span_id}-00")
+                        },
+                        "parent_fn_id": identity.function_id,
+                        "parent_fn_slug": source.function().slug,
+                        "parent_run_id": identity.run_id
+                    }
+                });
+                let delivery_event_json = format!(
+                    "{{\"id\":\"{external_id}\",\"name\":\"inngest/deferred.schedule\",\"data\":{},\"ts\":{now}}}",
+                    serde_json::to_string(&data).unwrap()
+                );
+                let event = CompactDeferredEventV2 {
+                    external_id: external_id.clone(),
+                    internal_id: internal_id.clone(),
+                    publication_json: format!(
+                        "{{\"internal_id\":\"{internal_id}\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{delivery_event_json}}}"
+                    ),
+                    delivery_event_json,
+                    sql_data_json: native_step_state::go_json::go_json(&data).unwrap(),
+                    sql_user_json: "null".into(),
+                };
+                external_ids.push(external_id);
+                event
+            })
+            .collect::<Vec<_>>();
+        let lifecycle_ids = if matches!(
+            source.event().unwrap().name.as_str(),
+            "inngest/function.finished" | "inngest/function.failed"
+        ) {
+            Vec::new()
+        } else {
+            (0..2)
+                .map(|index| PinnedEventIdentityV1 {
+                    external_id: if index == 0 {
+                        ulid::Ulid::from_parts(now as u64, 700).to_string()
+                    } else {
+                        intake::ulid_string(&facts.run_id)
+                    },
+                    internal_id: ulid::Ulid::from_parts(now as u64, 701 + index * 2).to_string(),
+                })
+                .collect()
+        };
+        let finished_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let view = TerminalPayloadView::new_compact_v2(
+            binding,
+            CompactTerminalInputV2 {
+                status: TerminalStatus::Failed,
+                finished_at_ms: now,
+                finished_at,
+                output: TerminalOutputV1::RawJson("null".into()),
+                error_json: None,
+                lifecycle_ids,
+                deferred_events,
+                attempt: 0,
+                group_id: None,
+                history_result: None,
+            },
+        )
+        .unwrap();
+        (view, external_ids)
+    }
+
     #[derive(serde::Serialize)]
     struct CompactTerminalPayloadTestV2 {
         v: u32,
@@ -2156,7 +2351,8 @@ mod tests {
         };
 
         let payload = terminal.payload();
-        let source = ScheduleSource::from_bytes(payload.source.source_payload.as_bytes()).unwrap();
+        let source =
+            VersionedScheduleSource::from_bytes(payload.source.source_payload.as_bytes()).unwrap();
         let input_event = source.event().unwrap();
         let input_events = vec![
             ProjectionEventV1::from_json(&serde_json::to_string(&input_event).unwrap()).unwrap(),
@@ -2735,19 +2931,45 @@ mod tests {
         let prepared_payload = String::from_utf8(prepared.as_bytes().to_vec()).unwrap();
         let outbox_id = sqlx::query(
             "INSERT INTO native_outbox
-             (account_id,workspace_id,dedupe_key,kind,payload,prepared_payload,prepared_sha256)
-             VALUES(?,?,?,'schedule_run',?,?,?)",
+             (account_id,workspace_id,dedupe_key,kind,payload)
+             VALUES(?,?,?,'schedule_run',?)",
         )
         .bind(&identity.account_id)
         .bind(&identity.env_id)
         .bind(format!("schedule:{run_id}"))
         .bind(&source_payload)
-        .bind(&prepared_payload)
-        .bind(prepared.digest())
         .execute(pool)
         .await
         .unwrap()
         .last_insert_rowid();
+        let owner_rows = sqlx::query(
+            "UPDATE native_run_owners SET owner='direct' WHERE run_id=? AND outbox_id=?",
+        )
+        .bind(&run_id)
+        .bind(outbox_id)
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(
+            owner_rows, 1,
+            "the wide root takes its valid direct owner first"
+        );
+        let prepared_rows = sqlx::query(
+            "UPDATE native_outbox SET prepared_payload=?,prepared_sha256=?
+             WHERE id=? AND prepared_payload IS NULL AND prepared_sha256 IS NULL",
+        )
+        .bind(&prepared_payload)
+        .bind(prepared.digest())
+        .bind(outbox_id)
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(
+            prepared_rows, 1,
+            "the direct owner precedes witness sealing"
+        );
         let parent_batch_id = source
             .batch
             .as_ref()
@@ -3281,6 +3503,680 @@ mod tests {
         assert_eq!(
             sidecars_after_replay, 1,
             "replay does not duplicate sealed evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_v2_lineage_streams_lifecycle_and_deferred_events_without_rematching() {
+        let (_dir, pool) = super::super::super::tests::database().await;
+        crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
+        let root_now = 1_800_000_000_000;
+        let (_root_terminal, root_view) = wide_terminal_v2_fixture(&pool, 129, root_now).await;
+        let root_run = root_view.source().run_id;
+        assert_eq!(root_view.generated_count(), 258);
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                &root_view
+                    .generated_at(256)
+                    .unwrap()
+                    .unwrap()
+                    .delivery_event_json,
+            )
+            .unwrap()["name"],
+            "inngest/function.finished",
+        );
+        let root_outbox_id = match &root_view.source().authority {
+            SourceAuthority::Schedule { outbox_id } => *outbox_id,
+            _ => panic!("the root fixture is schedule-owned"),
+        };
+        let child_app = "00000000-0000-4000-c000-000000000041";
+        let child_function = "11111111-1111-4111-a111-111111111141";
+        insert_v2_test_function(
+            &pool,
+            child_app,
+            child_function,
+            "serve",
+            "inngest/function.finished",
+            "nested-child",
+            None,
+        )
+        .await;
+        let child_function_config: String =
+            sqlx::query_scalar("SELECT config FROM functions WHERE id=?")
+                .bind(child_function)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut child_function_config: Value =
+            serde_json::from_str(&child_function_config).unwrap();
+        child_function_config["triggers"][0]["expression"] =
+            json!("event.data.event.data.ordinal == 128");
+        sqlx::query("UPDATE functions SET config=? WHERE id=?")
+            .bind(child_function_config.to_string())
+            .bind(child_function)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
+            &mut tx, &root_view, root_now, false,
+        )
+        .await
+        .unwrap();
+        let root_evidence_bytes: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(root_run.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let root_evidence =
+            CompactMatchEvidenceV2::from_bounded_bytes(root_evidence_bytes.as_bytes()).unwrap();
+        let root_child = root_evidence
+            .matches
+            .iter()
+            .find(|decision| {
+                decision.function_id == child_function && decision.generated_index == 256
+            })
+            .expect("the full-width lifecycle event selected the nested child");
+        let CompactMatchDispositionV2::Scheduled {
+            scheduled: root_schedule,
+        } = &root_child.disposition
+        else {
+            panic!("the root terminal schedules one V2 child");
+        };
+        let child_run = root_schedule.run.run_id;
+        let child_outbox_id = root_schedule.outbox.id;
+        tx.commit().await.unwrap();
+
+        let root_owner: String = sqlx::query_scalar(
+            "SELECT owner FROM native_run_owners WHERE run_id=? AND outbox_id=?",
+        )
+        .bind(intake::ulid_string(&root_run))
+        .bind(root_outbox_id)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(root_owner, "direct");
+
+        sqlx::query("UPDATE functions SET config='{}',archived_at=1 WHERE id=?")
+            .bind(child_function)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let grandchild_app = "00000000-0000-4000-c000-000000000042";
+        let grandchild_function = "22222222-2222-4222-a222-222222222242";
+        insert_v2_test_function(
+            &pool,
+            grandchild_app,
+            grandchild_function,
+            "serve",
+            "inngest/deferred.schedule",
+            "nested-grandchild",
+            None,
+        )
+        .await;
+
+        let (child_payload, child_prepared_payload, child_prepared_sha256): (
+            String,
+            String,
+            String,
+        ) = sqlx::query_as(
+            "SELECT payload,prepared_payload,prepared_sha256 FROM native_outbox WHERE id=?",
+        )
+        .bind(child_outbox_id)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        let child_source = VersionedScheduleSource::from_bytes(child_payload.as_bytes()).unwrap();
+        let child_witness = PreparedScheduleV1::from_bytes_versioned(
+            child_prepared_payload.as_bytes(),
+            &child_prepared_sha256,
+        )
+        .unwrap();
+        let child_facts = SourceFacts {
+            authority: SourceAuthority::Schedule {
+                outbox_id: child_outbox_id,
+            },
+            run_id: crate::run_status::ulid_bytes(child_source.identity().run_id.as_str()).unwrap(),
+            source_payload: child_payload.clone(),
+            source_sha256: digest(child_payload.as_bytes()),
+            schedule_sha256: child_witness.digest().to_owned(),
+        };
+        let child_binding = TerminalBinding::from_data(
+            child_facts.clone(),
+            child_witness.metadata().get("id").unwrap().clone(),
+        )
+        .unwrap();
+        let child_finished_at = root_now + 1_000;
+        let (child_view, deferred_ids) = compact_terminal_v2_with_deferred_for_test(
+            &child_facts,
+            &child_binding,
+            child_finished_at,
+            &["nested-lineage-deferred"],
+        );
+        let generated_names = (0..child_view.generated_count())
+            .map(|index| {
+                let event = child_view
+                    .generated_at(u16::try_from(index).unwrap())
+                    .unwrap()
+                    .unwrap();
+                serde_json::from_str::<Value>(&event.delivery_event_json).unwrap()["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(generated_names, ["inngest/deferred.schedule"]);
+        let child_run_id = intake::ulid_string(&child_run);
+        assert_eq!(child_source.identity().run_id, child_run_id);
+        let retained_child_receipt =
+            crate::operation_store::retained_source_versioned_v2_receipt_for_test_in(
+                &mut connection,
+                &child_facts,
+            )
+            .await
+            .expect("the receipt adapter retains full-width V2 provenance");
+        assert!(retained_child_receipt.versioned.is_some());
+        let retained_child = crate::operation_store::retained_source_versioned_v2_for_test_in(
+            &mut connection,
+            &child_facts,
+        )
+        .await
+        .expect("full-width V2 provenance is retained without narrowing");
+        let retained_child_wire = InternalSourceVersionedV2::from_bytes(
+            child_payload.as_bytes(),
+            &digest(child_payload.as_bytes()),
+        )
+        .unwrap();
+        assert!(matches!(
+            retained_child_wire.provenance,
+            TerminalProvenanceWire::V2(ref provenance) if provenance.generated_index == 256
+        ));
+        assert!(retained_child.versioned.is_some());
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
+            &mut tx,
+            &child_view,
+            child_finished_at,
+            false,
+        )
+        .await
+        .unwrap();
+        let child_evidence_bytes: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(child_run.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let child_evidence =
+            CompactMatchEvidenceV2::from_bounded_bytes(child_evidence_bytes.as_bytes()).unwrap();
+        assert_eq!(child_evidence.generated_events.len(), 1);
+        let grandchild_decision = child_evidence
+            .matches
+            .iter()
+            .find(|decision| {
+                decision.function_id == grandchild_function && decision.generated_index == 0
+            })
+            .expect("the nested deferred event is retained at its exact index");
+        let CompactMatchDispositionV2::Scheduled {
+            scheduled: grandchild_schedule,
+        } = &grandchild_decision.disposition
+        else {
+            panic!("the deferred event schedules the grandchild");
+        };
+        let grandchild_outbox_id = grandchild_schedule.outbox.id;
+        let grandchild_run = grandchild_schedule.run.run_id;
+        tx.commit().await.unwrap();
+
+        let (grandchild_payload,): (String,) =
+            sqlx::query_as("SELECT payload FROM native_outbox WHERE id=?")
+                .bind(grandchild_outbox_id)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let lineage = crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+            &mut connection,
+            &grandchild_payload,
+            grandchild_outbox_id,
+            2,
+        )
+        .await
+        .expect("the verifier walks grandchild to child to the public root");
+        assert_eq!(lineage.len(), 2);
+        assert_eq!(
+            lineage[0].child_run_id,
+            intake::ulid_string(&grandchild_run)
+        );
+        assert_eq!(lineage[0].parent_run_id, child_run_id);
+        assert_eq!(lineage[0].generated_index, 0);
+        assert_eq!(
+            lineage[0].event_rowid,
+            child_evidence.generated_events[0].rowid
+        );
+        assert_eq!(lineage[0].external_event_id, deferred_ids[0]);
+        assert_eq!(
+            lineage[0].internal_event_id,
+            child_view.generated_at(0).unwrap().unwrap().internal_id
+        );
+        assert_eq!(lineage[0].function_id, grandchild_function);
+        assert_eq!(lineage[0].selected_run_id, grandchild_run);
+        assert_eq!(lineage[0].selected_outbox_id, grandchild_outbox_id);
+        assert_eq!(lineage[0].parent_terminal_sha256, child_view.digest());
+        assert_eq!(lineage[0].parent_status, child_view.status().as_str());
+        assert_eq!(lineage[1].child_run_id, child_run_id);
+        assert_eq!(lineage[1].parent_run_id, intake::ulid_string(&root_run));
+        assert_eq!(lineage[1].generated_index, 256);
+        assert_eq!(
+            lineage[1].event_rowid,
+            root_evidence.generated_events[256].rowid
+        );
+        assert_eq!(lineage[1].function_id, child_function);
+        assert_eq!(lineage[1].selected_run_id, child_run);
+        assert_eq!(lineage[1].selected_outbox_id, child_outbox_id);
+        assert_eq!(lineage[1].parent_terminal_sha256, root_view.digest());
+        assert_eq!(lineage[1].parent_status, root_view.status().as_str());
+        assert!(
+            crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                &mut connection,
+                &grandchild_payload,
+                grandchild_outbox_id,
+                1,
+            )
+            .await
+            .is_err(),
+            "one edge of budget cannot accept the two-edge chain"
+        );
+
+        let child_owner: String = sqlx::query_scalar(
+            "SELECT owner FROM native_run_owners WHERE run_id=? AND outbox_id=?",
+        )
+        .bind(&child_run_id)
+        .bind(child_outbox_id)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(child_owner, "direct");
+        let grandchild_run_id = intake::ulid_string(&grandchild_run);
+        let grandchild_owner: String = sqlx::query_scalar(
+            "SELECT owner FROM native_run_owners WHERE run_id=? AND outbox_id=?",
+        )
+        .bind(&grandchild_run_id)
+        .bind(grandchild_outbox_id)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(grandchild_owner, "direct");
+        let root_owner_run_id = intake::ulid_string(&root_run);
+        for (owner_run_id, owner_outbox_id) in [
+            (grandchild_run_id.as_str(), grandchild_outbox_id),
+            (child_run_id.as_str(), child_outbox_id),
+            (root_owner_run_id.as_str(), root_outbox_id),
+        ] {
+            let mut corrupted = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query("DROP TRIGGER native_run_owners_owner_guard")
+                .execute(&mut *corrupted)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE native_run_owners SET owner='legacy' WHERE run_id=? AND outbox_id=?",
+            )
+            .bind(owner_run_id)
+            .bind(owner_outbox_id)
+            .execute(&mut *corrupted)
+            .await
+            .unwrap();
+            assert!(
+                crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                    &mut corrupted,
+                    &grandchild_payload,
+                    grandchild_outbox_id,
+                    2,
+                )
+                .await
+                .is_err(),
+                "a changed owner without matching ownership evidence fails closed",
+            );
+            corrupted.rollback().await.unwrap();
+        }
+        for (owner_run_id, owner_outbox_id) in [
+            (grandchild_run_id.as_str(), grandchild_outbox_id),
+            (child_run_id.as_str(), child_outbox_id),
+        ] {
+            let mut missing_owner = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query("DROP TRIGGER native_run_owners_delete_guard")
+                .execute(&mut *missing_owner)
+                .await
+                .unwrap();
+            let deleted_owner =
+                sqlx::query("DELETE FROM native_run_owners WHERE run_id=? AND outbox_id=?")
+                    .bind(owner_run_id)
+                    .bind(owner_outbox_id)
+                    .execute(&mut *missing_owner)
+                    .await
+                    .unwrap()
+                    .rows_affected();
+            assert_eq!(deleted_owner, 1);
+            assert!(
+                crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                    &mut missing_owner,
+                    &grandchild_payload,
+                    grandchild_outbox_id,
+                    2,
+                )
+                .await
+                .is_err(),
+                "every visited run must retain its exact owner",
+            );
+            missing_owner.rollback().await.unwrap();
+        }
+
+        let (grandchild_prepared_payload, grandchild_prepared_sha256): (String, String) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=?")
+                .bind(grandchild_outbox_id)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let original_account = grandchild_schedule.outbox.account_id.clone();
+        let original_workspace = grandchild_schedule.outbox.workspace_id.clone();
+        // Simulate out of band storage corruption after sealing; the normal
+        // immutable triggers remain active in production.
+        sqlx::query("DROP TRIGGER native_terminal_source_update")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER native_outbox_source_immutable")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER native_outbox_prepared_immutable")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER native_finalizations_receipt_immutable")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER native_terminal_receipt_update")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET account_id=? WHERE id=?")
+            .bind("99999999-9999-4999-8999-999999999999")
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(
+            crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                &mut connection,
+                &grandchild_payload,
+                grandchild_outbox_id,
+                2,
+            )
+            .await
+            .is_err(),
+            "account mismatch fails closed"
+        );
+        sqlx::query("UPDATE native_outbox SET account_id=? WHERE id=?")
+            .bind(&original_account)
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET workspace_id=? WHERE id=?")
+            .bind("99999999-9999-4999-8999-999999999998")
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(
+            crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                &mut connection,
+                &grandchild_payload,
+                grandchild_outbox_id,
+                2,
+            )
+            .await
+            .is_err(),
+            "workspace mismatch fails closed"
+        );
+        sqlx::query("UPDATE native_outbox SET workspace_id=? WHERE id=?")
+            .bind(&original_workspace)
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_outbox SET prepared_sha256=? WHERE id=?")
+            .bind("0".repeat(64))
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(
+            crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                &mut connection,
+                &grandchild_payload,
+                grandchild_outbox_id,
+                2,
+            )
+            .await
+            .is_err(),
+            "schedule witness hash mismatch fails closed"
+        );
+        sqlx::query("UPDATE native_outbox SET prepared_payload=?,prepared_sha256=? WHERE id=?")
+            .bind(&grandchild_prepared_payload)
+            .bind(&grandchild_prepared_sha256)
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+
+        let original_grandchild_source = InternalSourceVersionedV2::from_bytes(
+            grandchild_payload.as_bytes(),
+            &digest(grandchild_payload.as_bytes()),
+        )
+        .unwrap();
+        let child_parent_terminal_payload: String =
+            sqlx::query_scalar("SELECT payload FROM native_finalizations WHERE run_id=?")
+                .bind(child_run.as_slice())
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE native_finalizations SET payload=? WHERE run_id=?")
+            .bind(format!("{child_parent_terminal_payload} "))
+            .bind(child_run.as_slice())
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(
+            crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                &mut connection,
+                &grandchild_payload,
+                grandchild_outbox_id,
+                2,
+            )
+            .await
+            .is_err(),
+            "terminal digest mismatch fails closed"
+        );
+        sqlx::query("UPDATE native_finalizations SET payload=? WHERE run_id=?")
+            .bind(&child_parent_terminal_payload)
+            .bind(child_run.as_slice())
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+
+        let provenance_cases = [
+            "parent_run_id",
+            "parent_outbox_id",
+            "parent_source_sha256",
+            "parent_schedule_sha256",
+            "terminal_sha256",
+            "status",
+            "generated_index",
+            "event_rowid",
+            "external_event_id",
+            "internal_event_id",
+            "child_run_id",
+            "child_function_id",
+            "child_app_id",
+            "child_account_id",
+            "child_workspace_id",
+        ];
+        for case in provenance_cases {
+            let mut changed = original_grandchild_source.clone();
+            let TerminalProvenanceWire::V2(provenance) = &mut changed.provenance else {
+                panic!("the nested child has V2 provenance");
+            };
+            match case {
+                "parent_run_id" => {
+                    let old_id = provenance.parent_run_id.clone();
+                    let new_id = intake::ulid_string(&root_run);
+                    provenance.parent_run_id = new_id.clone();
+                    changed.event_json = changed.event_json.replacen(
+                        &format!(r#""parent_run_id":"{old_id}""#),
+                        &format!(r#""parent_run_id":"{new_id}""#),
+                        1,
+                    );
+                }
+                "parent_outbox_id" => provenance.parent_outbox_id = root_outbox_id,
+                "parent_source_sha256" => provenance.parent_source_sha256 = "0".repeat(64),
+                "parent_schedule_sha256" => provenance.parent_schedule_sha256 = "0".repeat(64),
+                "terminal_sha256" => provenance.terminal_sha256 = "0".repeat(64),
+                "status" => provenance.status = TerminalStatus::Failed,
+                "generated_index" => provenance.generated_index = 1,
+                "event_rowid" => provenance.event_rowid += 1,
+                "external_event_id" => {
+                    let changed_id =
+                        intake::ulid_string(&intake::random_ulid(child_finished_at).unwrap());
+                    let old_id = provenance.external_event_id.clone();
+                    provenance.external_event_id = changed_id.clone();
+                    changed.event_json = changed.event_json.replacen(
+                        &format!("\"id\":\"{old_id}\""),
+                        &format!("\"id\":\"{changed_id}\""),
+                        1,
+                    );
+                }
+                "internal_event_id" => {
+                    let changed_id =
+                        intake::ulid_string(&intake::random_ulid(child_finished_at + 1).unwrap());
+                    provenance.internal_event_id = changed_id.clone();
+                    changed.internal_event_id = changed_id;
+                }
+                "child_run_id" => {
+                    changed.identity.run_id = intake::ulid_string(&root_run);
+                }
+                "child_function_id" => {
+                    changed.identity.function_id = "33333333-3333-4333-a333-333333333343".into()
+                }
+                "child_app_id" => {
+                    changed.identity.app_id = "00000000-0000-4000-c000-000000000043".into()
+                }
+                "child_account_id" => {
+                    changed.identity.account_id = "99999999-9999-4999-8999-999999999997".into()
+                }
+                "child_workspace_id" => {
+                    changed.identity.env_id = "99999999-9999-4999-8999-999999999996".into()
+                }
+                _ => unreachable!(),
+            }
+            let changed_prepared = prepare_internal_child_versioned(&changed, child_finished_at)
+                .unwrap_or_else(|error| panic!("tampered {case} cannot be prepared: {error:?}"));
+            let changed_payload = changed_prepared.source_payload().to_owned();
+            sqlx::query(
+                "UPDATE native_outbox SET payload=?,prepared_payload=?,prepared_sha256=? WHERE id=?",
+            )
+            .bind(&changed_payload)
+            .bind(changed_prepared.witness().as_bytes())
+            .bind(changed_prepared.witness().digest())
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+            assert!(
+                crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                    &mut connection,
+                    &changed_payload,
+                    grandchild_outbox_id,
+                    2,
+                )
+                .await
+                .is_err(),
+                "tampered {case} fails closed"
+            );
+            sqlx::query(
+                "UPDATE native_outbox SET payload=?,prepared_payload=?,prepared_sha256=? WHERE id=?",
+            )
+            .bind(&grandchild_payload)
+            .bind(&grandchild_prepared_payload)
+            .bind(&grandchild_prepared_sha256)
+            .bind(grandchild_outbox_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        }
+        assert!(
+            crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                &mut connection,
+                &grandchild_payload,
+                grandchild_outbox_id,
+                2,
+            )
+            .await
+            .is_ok(),
+            "restoring source, outbox, and witness restores the lineage proof"
+        );
+
+        let root_schedules_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let run_count_before: i64 = sqlx::query_scalar("SELECT count(*) FROM function_runs")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE functions SET config='{}',archived_at=1 WHERE id=?")
+            .bind(grandchild_function)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM native_function_event_dedupe WHERE function_id IN (?,?)")
+            .bind(child_function)
+            .bind(grandchild_function)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        crate::compact_terminal_evidence::verify_v32_receipt_in(&mut connection, &root_view)
+            .await
+            .expect("root replay verifies retained decisions after registration removal");
+        crate::compact_terminal_evidence::verify_v32_receipt_nested_for_test_in(
+            &mut connection,
+            &child_view,
+        )
+        .await
+        .expect("child replay verifies retained decisions after registration removal");
+        let schedules_after: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let runs_after: i64 = sqlx::query_scalar("SELECT count(*) FROM function_runs")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(schedules_after, root_schedules_before);
+        assert_eq!(runs_after, run_count_before);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM function_runs WHERE run_id=?")
+                .bind(grandchild_run.as_slice())
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap(),
+            1,
+            "receipt replay does not rematch or duplicate the grandchild",
         );
     }
 

@@ -807,6 +807,18 @@ pub(crate) async fn verify_v32_receipt_in(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) async fn verify_v32_receipt_nested_for_test_in(
+    connection: &mut SqliteConnection,
+    terminal: &TerminalPayloadView,
+) -> Result<(), crate::operation_store::StoreError> {
+    let receipt = validate_v32_compact_receipt_nested_for_test_in(connection, terminal).await?;
+    for decision in &receipt.evidence.matches {
+        verify_match_decision_in(connection, terminal, &receipt, decision).await?;
+    }
+    Ok(())
+}
+
 /// Validate the sealed V32 parent facts once, then let an inactive member
 /// lookup verify only its selected decision. Keeping this token opaque avoids
 /// giving callers an unchecked sidecar or encouraging recursive full replay.
@@ -990,13 +1002,66 @@ async fn verify_compact_receipt_in(
     terminal: &TerminalPayloadView,
     allow_matches: bool,
 ) -> Result<ValidatedCompactReceipt, crate::operation_store::StoreError> {
+    verify_compact_receipt_in_with_test_nested_source(connection, terminal, allow_matches, false)
+        .await
+}
+
+#[cfg(test)]
+pub(crate) async fn validate_v32_compact_receipt_nested_for_test_in(
+    connection: &mut SqliteConnection,
+    terminal: &TerminalPayloadView,
+) -> Result<ValidatedCompactReceipt, crate::operation_store::StoreError> {
+    Box::pin(verify_compact_receipt_in_with_test_nested_source(
+        connection, terminal, true, true,
+    ))
+    .await
+}
+
+async fn verify_compact_receipt_in_with_test_nested_source(
+    connection: &mut SqliteConnection,
+    terminal: &TerminalPayloadView,
+    allow_matches: bool,
+    allow_nested_v2_for_test: bool,
+) -> Result<ValidatedCompactReceipt, crate::operation_store::StoreError> {
     use crate::operation_store::{self, StoreError};
 
+    #[cfg(not(test))]
+    let _ = allow_nested_v2_for_test;
     let invalid = || StoreError::InvalidSnapshot;
     if terminal.version() != 2 || terminal.generated_count() > MAX_COMPACT_GENERATED_EVENTS {
         return Err(invalid());
     }
     let run_id = terminal.source().run_id;
+    #[cfg(test)]
+    let retained = {
+        let version = serde_json::from_slice::<serde_json::Value>(
+            terminal.source().source_payload.as_bytes(),
+        )
+        .ok()
+        .and_then(|value| value.get("v").and_then(serde_json::Value::as_u64));
+        let nested_v2 = allow_nested_v2_for_test
+            && version == Some(2)
+            && native_step_state::terminal::InternalSourceVersionedV2::from_bytes(
+                terminal.source().source_payload.as_bytes(),
+                &sha256(terminal.source().source_payload.as_bytes()),
+            )
+            .is_ok_and(|source| {
+                matches!(
+                    source.provenance,
+                    native_step_state::terminal::TerminalProvenanceWire::V2(_)
+                )
+            });
+        if nested_v2 {
+            operation_store::retained_source_versioned_v2_receipt_for_test_in(
+                connection,
+                terminal.source(),
+            )
+            .await?
+        } else {
+            operation_store::retained_source_in(connection, run_id).await?
+        }
+    };
+    #[cfg(not(test))]
     let retained = operation_store::retained_source_in(connection, run_id).await?;
     if retained.facts != *terminal.source() {
         return Err(StoreError::InvalidSource);
@@ -1145,6 +1210,16 @@ async fn verify_compact_receipt_in(
         publication_json: None,
         delivery_event_json: None,
     };
+    #[cfg(test)]
+    let parent_event_value = if let Some(source) = &retained.versioned {
+        source.event().map_err(|_| StoreError::InvalidSource)?
+    } else {
+        retained
+            .source
+            .event()
+            .map_err(|_| StoreError::InvalidSource)?
+    };
+    #[cfg(not(test))]
     let parent_event_value = retained
         .source
         .event()

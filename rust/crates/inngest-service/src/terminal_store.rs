@@ -157,6 +157,18 @@ impl ProjectedFirstWrite<'_, '_> {
     }
 }
 
+#[cfg(test)]
+async fn source_event_matches_versioned(
+    c: &mut SqliteConnection,
+    snapshot: &EventSnapshot,
+    source: &native_step_state::schedule::VersionedScheduleSource,
+) -> Result<bool, StoreError> {
+    let event = source.event().map_err(|_| StoreError::InvalidSource)?;
+    snapshot
+        .matches_event(c, source.internal_event_id(), &event)
+        .await
+}
+
 async fn source_event_matches(
     c: &mut SqliteConnection,
     snapshot: &EventSnapshot,
@@ -371,8 +383,19 @@ async fn receipt_in_with_retained(
         if e.parent_event.rowid != rowid || e.parent_event.internal_id != internal_id {
             return Err(StoreError::InvalidSource);
         }
-    } else if !source_event_matches(c, &e.parent_event, &retained.source).await? {
-        return Err(StoreError::InvalidSource);
+    } else {
+        #[cfg(test)]
+        let parent_event_matches = if let Some(source) = &retained.versioned {
+            source_event_matches_versioned(c, &e.parent_event, source).await?
+        } else {
+            source_event_matches(c, &e.parent_event, &retained.source).await?
+        };
+        #[cfg(not(test))]
+        let parent_event_matches =
+            source_event_matches(c, &e.parent_event, &retained.source).await?;
+        if !parent_event_matches {
+            return Err(StoreError::InvalidSource);
+        }
     }
     for (snapshot, g) in e.generated_events.iter().zip(&generated_events) {
         let ev = crate::internal_source::terminal_event(&g.delivery_event_json)?;
@@ -955,6 +978,31 @@ async fn project_terminal_data_in<'tx, 'db>(
 ) -> Result<ProjectedFirstWrite<'tx, 'db>, StoreError> {
     let t = terminal;
     let run = t.source.run_id;
+    #[cfg(test)]
+    let retained = {
+        let source_version =
+            serde_json::from_slice::<serde_json::Value>(t.source.source_payload.as_bytes())
+                .ok()
+                .and_then(|value| value.get("v").and_then(serde_json::Value::as_u64));
+        let nested_v2 = matches!(&matcher_mode, TerminalMatchMode::CompactV2)
+            && source_version == Some(2)
+            && native_step_state::terminal::InternalSourceVersionedV2::from_bytes(
+                t.source.source_payload.as_bytes(),
+                &digest(t.source.source_payload.as_bytes()),
+            )
+            .is_ok_and(|source| {
+                matches!(
+                    source.provenance,
+                    native_step_state::terminal::TerminalProvenanceWire::V2(_)
+                )
+            });
+        if nested_v2 {
+            crate::operation_store::retained_source_versioned_v2_for_test_in(tx, t.source).await?
+        } else {
+            retained_source_in(tx, run).await?
+        }
+    };
+    #[cfg(not(test))]
     let retained = retained_source_in(tx, run).await?;
     if retained.facts != *t.source {
         return Err(StoreError::InvalidSource);
@@ -973,7 +1021,15 @@ async fn project_terminal_data_in<'tx, 'db>(
     }
     let parent_run = run_snapshot(tx, &run).await?;
     let parent_event = event_snapshot(tx, &parent_run.event_id).await?;
-    if !source_event_matches(tx, &parent_event, &retained.source).await? {
+    #[cfg(test)]
+    let parent_event_matches = if let Some(versioned_source) = &retained.versioned {
+        source_event_matches_versioned(tx, &parent_event, versioned_source).await?
+    } else {
+        source_event_matches(tx, &parent_event, &retained.source).await?
+    };
+    #[cfg(not(test))]
+    let parent_event_matches = source_event_matches(tx, &parent_event, &retained.source).await?;
+    if !parent_event_matches {
         return Err(StoreError::InvalidSource);
     }
     one(
@@ -984,10 +1040,12 @@ async fn project_terminal_data_in<'tx, 'db>(
             .await?
             .rows_affected(),
     )?;
+    #[cfg(test)]
+    let history_metadata = retained.witness.metadata();
+    #[cfg(not(test))]
+    let history_metadata = retained.witness.metadata();
     let history_identifier: native_step_state::run_state::Identifier = serde_json::from_str(
-        retained
-            .witness
-            .metadata()
+        history_metadata
             .get("id")
             .ok_or(StoreError::InvalidSource)?,
     )
@@ -1003,6 +1061,26 @@ async fn project_terminal_data_in<'tx, 'db>(
             crate::history_store::HistoryType::FunctionCancelled
         }
     };
+    #[cfg(test)]
+    let fact = if let Some(versioned_source) = &retained.versioned {
+        crate::history_store::fact_from_versioned_source_item(
+            versioned_source,
+            &history_identifier,
+            t.attempt,
+            t.group_id,
+            history_type,
+        )
+    } else {
+        crate::history_store::fact_from_source_item(
+            &retained.source,
+            &history_identifier,
+            t.attempt,
+            t.group_id,
+            history_type,
+        )
+    }
+    .map_err(|_| StoreError::InvalidSource)?;
+    #[cfg(not(test))]
     let fact = crate::history_store::fact_from_source_item(
         &retained.source,
         &history_identifier,

@@ -66,10 +66,13 @@ impl TrustedRunFacts {
         retained: store::RetainedSource,
         internal: Option<crate::internal_source::TrustedInternalSource>,
     ) -> Result<Self, DispatchError> {
-        let native = ValidatedSource::new(retained.facts.clone(), &retained.witness)
+        #[cfg(test)]
+        let witness = retained.witness.legacy().ok_or(DispatchError::Invariant)?;
+        #[cfg(not(test))]
+        let witness = &retained.witness;
+        let native = ValidatedSource::new(retained.facts.clone(), witness)
             .map_err(|_| DispatchError::Invariant)?;
-        let identifier = retained
-            .witness
+        let identifier = witness
             .metadata()
             .get("id")
             .ok_or(DispatchError::Invariant)?;

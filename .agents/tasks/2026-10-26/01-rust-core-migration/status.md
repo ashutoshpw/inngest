@@ -1609,3 +1609,28 @@ generated-event receipt. Terminal bytes and registration evidence come from the
 sealed receipt. Missing, partial, unsealed, legacy-unknown, mismatched, or
 non-replayed state fails closed. Production terminal rejection and inactive
 generated-event fanout remain unchanged.
+
+## 2026-12-30: test-only nested compact V2 ancestry
+
+Added a bounded test-only ancestry verifier for nested compact V2 schedule
+receipts. Each edge is checked against the exact child and parent run/outbox,
+source and prepared-witness bindings, owner proof, sealed terminal receipt, and
+V32 selected-match evidence. Direct-owned parents must have no legacy terminal
+intent; legacy-owned parents must retain the exact original T1 intent. V2
+generated-event indices keep their full `u16` width, including index 256.
+
+The ancestry walk detects cycles and is limited to eight edges. It accepts the
+supported compact V1/V2 parent source versions and scheduled child disposition;
+V4 or other unsupported ancestry fails closed. Nested V2 receipt loading and
+projection remain `#[cfg(test)]`; production dispatch continues to reject
+nested V2 parents. V32 remains an unregistered migration draft, with V31 still
+the latest registered migration. No production routing or migration activation
+changed.
+
+Validation used the exact Rust tree exported from an alternate Git index rooted
+at `20b173bd8f97b65a1edb5e6e238119e3fe56ea12`. Rust 1.94.0 offline serial
+filters passed: `nested` 2/2, `terminal_match` 6/6, `internal_source` 5/5,
+`compact_terminal` 71/71, and `direct_worker` 17/17. `cargo fmt --all -- --check`,
+`git diff --cached --check`, and strict default-feature plus all-feature
+workspace/all-target Clippy with `-D warnings` passed. The private export and
+per-command logs are recorded in `/tmp/inngest-r008-candidate.txvvpP/VALIDATION.md`.
