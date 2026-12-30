@@ -1226,7 +1226,7 @@ async fn project_terminal_data_in<'tx, 'db>(
             let parent_event_facts =
                 crate::compact_terminal_evidence::EventRowFactsV2::from_snapshot(&parent_event);
             matcher::match_terminal_v2(
-                &mut **tx,
+                &mut *tx,
                 view,
                 transaction_now_ms,
                 &parent_run,

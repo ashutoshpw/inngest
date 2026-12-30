@@ -26,6 +26,8 @@ use crate::{
     tests::{SIGNING_KEY, TestValkey, VALKEY_PASSWORD},
 };
 
+type RedirectedRequest = (Method, String, Option<String>);
+
 struct Database {
     state: AppState,
     _valkey: TestValkey,
@@ -462,7 +464,7 @@ async fn pings_are_signed_and_follow_redirects_as_go() {
 
 #[tokio::test]
 async fn signed_ping_does_not_forward_signature_to_another_origin() {
-    let redirected: Arc<Mutex<Vec<(Method, String, Option<String>)>>> = Arc::default();
+    let redirected: Arc<Mutex<Vec<RedirectedRequest>>> = Arc::default();
     let destination = {
         let redirected = redirected.clone();
         serve(move |method, uri: Uri, headers, _| {

@@ -652,7 +652,7 @@ where
             for keys in &all_waiters {
                 script.key(&keys.cursor);
             }
-            script.key(&self.handoff_manifest_key(&plan.job_id));
+            script.key(self.handoff_manifest_key(&plan.job_id));
             script.key(self.handoff_protocol_key_for_test());
         }
         script.arg(encoded);
@@ -2783,7 +2783,7 @@ mod tests {
             .query_async(&mut connection)
             .await
             .unwrap();
-        assert!(waiter_rank >= WAITER_SCAN_LIMIT as i64 + 1);
+        assert!(waiter_rank > WAITER_SCAN_LIMIT as i64);
         assert!(admission.wake_waiters_for_usage(usage).await.unwrap());
         let ready: Vec<String> = redis::cmd("ZRANGE")
             .arg(admission.queue_keys.ready_queue("function-a"))

@@ -313,35 +313,37 @@ async fn match_terminal_v2_in_savepoint(
                     reason: reason.to_owned(),
                 },
                 Ok(schedule) => {
-                    match batch_v2::append_and_schedule(
-                        c,
+                    match batch_v2::append_and_schedule(batch_v2::AppendAndScheduleContext {
+                        connection: c,
                         terminal,
-                        &handoff.parent,
-                        handoff.parent_outbox_id,
-                        &generated,
-                        &event_value,
-                        snapshot.rowid,
-                        &registration.id,
-                        &schedule,
-                        now,
-                    )
+                        parent: &handoff.parent,
+                        parent_outbox_id: handoff.parent_outbox_id,
+                        generated,
+                        event_map: &event_value,
+                        event_rowid: snapshot.rowid,
+                        function_id: &registration.id,
+                        schedule: &schedule,
+                        now_ms: now,
+                    })
                     .await?
                     {
-                        batch_v2::BatchDecision::Disposition(disposition) => disposition,
+                        batch_v2::BatchDecision::Disposition(disposition) => *disposition,
                         batch_v2::BatchDecision::Unbatched => {
                             schedule_internal_child_v2(
                                 c,
-                                terminal,
-                                &handoff.parent,
-                                handoff.parent_outbox_id,
-                                deferred_parent.as_ref(),
-                                &generated,
-                                &event,
-                                &event_value,
-                                snapshot.rowid,
-                                registration,
-                                schedule,
-                                now,
+                                ScheduleInternalChildV2Context {
+                                    terminal,
+                                    parent: &handoff.parent,
+                                    parent_outbox_id: handoff.parent_outbox_id,
+                                    deferred_parent: deferred_parent.as_ref(),
+                                    generated,
+                                    event: &event,
+                                    event_value: &event_value,
+                                    event_rowid: snapshot.rowid,
+                                    registration,
+                                    schedule,
+                                    now,
+                                },
                             )
                             .await?
                         }
@@ -389,20 +391,38 @@ async fn match_terminal_v2_in_savepoint(
 }
 
 #[cfg(test)]
-async fn schedule_internal_child_v2(
-    c: &mut SqliteConnection,
-    terminal: &TerminalPayloadView,
-    parent: &ScheduleSource,
+struct ScheduleInternalChildV2Context<'a> {
+    terminal: &'a TerminalPayloadView,
+    parent: &'a ScheduleSource,
     parent_outbox_id: i64,
-    deferred_parent: Option<&DeferredParentLink>,
-    generated: &native_step_state::terminal::TerminalGeneratedEventView,
-    event: &native_step_state::schedule::ScheduleEvent,
-    event_value: &Value,
+    deferred_parent: Option<&'a DeferredParentLink>,
+    generated: &'a native_step_state::terminal::TerminalGeneratedEventView,
+    event: &'a native_step_state::schedule::ScheduleEvent,
+    event_value: &'a Value,
     event_rowid: i64,
-    registration: &Registration,
+    registration: &'a Registration,
     schedule: intake::FunctionSchedule,
     now: i64,
+}
+
+#[cfg(test)]
+async fn schedule_internal_child_v2(
+    c: &mut SqliteConnection,
+    context: ScheduleInternalChildV2Context<'_>,
 ) -> Result<MatchDisposition, StoreError> {
+    let ScheduleInternalChildV2Context {
+        terminal,
+        parent,
+        parent_outbox_id,
+        deferred_parent,
+        generated,
+        event,
+        event_value,
+        event_rowid,
+        registration,
+        schedule,
+        now,
+    } = context;
     let identity = parent.identity();
     if let Some(existing) = reservation(
         c,
@@ -2151,7 +2171,7 @@ mod tests {
             attempt: payload.attempt,
             group_id: payload.group_id.clone(),
             history_result: payload.history_result.clone(),
-            error_encoding: payload.error_encoding.clone(),
+            error_encoding: payload.error_encoding,
         };
         let bytes = serde_json::to_vec(&wire).unwrap();
         let digest = crate::operation_store::terminal_store::digest(&bytes);
@@ -2561,7 +2581,7 @@ mod tests {
         .unwrap();
         let mut connection = pool.acquire().await.unwrap();
         assert_eq!(
-            generated_event_row_count(&mut *connection, generated_ids).await,
+            generated_event_row_count(&mut connection, generated_ids).await,
             0
         );
         assert_eq!(generated_links, 0);
@@ -3329,7 +3349,7 @@ mod tests {
                 CompactMatchDispositionV2::Skipped { reason } if reason == "unsupported_connect"
             ));
         }
-        assert_eq!(generated_event_row_count(&mut *tx, &generated_ids).await, 4);
+        assert_eq!(generated_event_row_count(&mut tx, &generated_ids).await, 4);
         let linked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM native_terminal_links
              WHERE receipt_run_id=? AND kind='event'
@@ -3345,8 +3365,8 @@ mod tests {
              WHERE function_id=? AND event_id IN (?,?)",
         )
         .bind(handler_function)
-        .bind(&deferred_ids[0])
-        .bind(&deferred_ids[1])
+        .bind(deferred_ids[0])
+        .bind(deferred_ids[1])
         .fetch_one(&mut *tx)
         .await
         .unwrap();
@@ -3502,7 +3522,7 @@ mod tests {
                 .await
                 .unwrap();
         let generated_rows_before =
-            generated_event_row_count(&mut *connection, &generated_ids).await;
+            generated_event_row_count(&mut connection, &generated_ids).await;
         sqlx::query("DELETE FROM functions WHERE id IN (?,?)")
             .bind(child_function)
             .bind(batch_function)
@@ -3514,7 +3534,7 @@ mod tests {
             .execute(&mut *connection)
             .await
             .unwrap();
-        crate::compact_terminal_evidence::verify_v32_receipt_in(&mut *connection, &terminal_view)
+        crate::compact_terminal_evidence::verify_v32_receipt_in(&mut connection, &terminal_view)
             .await
             .expect("replay validates retained mixed decisions without registry matching");
         let children_after: i64 =
@@ -3529,8 +3549,7 @@ mod tests {
                 .fetch_one(&mut *connection)
                 .await
                 .unwrap();
-        let generated_rows_after =
-            generated_event_row_count(&mut *connection, &generated_ids).await;
+        let generated_rows_after = generated_event_row_count(&mut connection, &generated_ids).await;
         assert_eq!(children_after, children_before);
         assert_eq!(outboxes_after, outboxes_before);
         assert_eq!(generated_rows_after, generated_rows_before);
@@ -4132,7 +4151,7 @@ mod tests {
             .await,
             Err(StoreError::Sqlite(_))
         ));
-        let event_rows = generated_event_row_count(&mut *tx, &generated_ids).await;
+        let event_rows = generated_event_row_count(&mut tx, &generated_ids).await;
         let generated_links: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM native_terminal_links
              WHERE receipt_run_id=? AND role LIKE 'generated:%'",
@@ -4254,7 +4273,7 @@ mod tests {
             .await,
             Err(StoreError::Sqlite(_))
         ));
-        assert_eq!(generated_event_row_count(&mut *tx, &generated_ids).await, 0);
+        assert_eq!(generated_event_row_count(&mut tx, &generated_ids).await, 0);
         let generated_links: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM native_terminal_links
              WHERE receipt_run_id=? AND role LIKE 'generated:%'",
@@ -4347,7 +4366,7 @@ mod tests {
             .await,
             Err(StoreError::Sqlite(_))
         ));
-        assert_eq!(generated_event_row_count(&mut *tx, &generated_ids).await, 0);
+        assert_eq!(generated_event_row_count(&mut tx, &generated_ids).await, 0);
         let generated_links: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM native_terminal_links
              WHERE receipt_run_id=? AND role LIKE 'generated:%'",

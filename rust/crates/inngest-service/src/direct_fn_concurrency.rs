@@ -1366,6 +1366,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    type DirectRenewEvidence = Result<(String, String, String, Option<f64>, Option<f64>), String>;
+
     struct TestValkey {
         child: Child,
         _directory: tempfile::TempDir,
@@ -2341,132 +2343,124 @@ mod tests {
             let queue_keys = callback_queue_keys.clone();
             let evidence = evidence_tx.clone();
             async move {
-                let result: Result<(String, String, String, Option<f64>, Option<f64>), String> =
-                    async {
-                        let lease_id = info
-                            .current_lease_id()
-                            .await
-                            .ok_or_else(|| "queue claim has no current lease".to_owned())?;
-                        let lease_until_ms = Ulid::from_string(&lease_id)
-                            .map_err(|error| error.to_string())?
-                            .timestamp_ms() as i64;
-                        let holder = format!(
-                            "item:{:x}",
-                            Sha256::digest(
-                                format!("{}:{}", item.identifier.run_id, info.job_id).as_bytes()
-                            )
-                        );
-                        let bucket_digest =
-                            format!("{:x}", Sha256::digest(b"direct-renew-epoch-test-bucket"));
-                        let bucket_usage = format!("step-usage:{bucket_digest}");
-                        let bucket_key = admission.step_key(&bucket_digest);
-                        let hold = json!({
-                            "version": 1,
-                            "run_id": item.identifier.run_id,
-                            "job_id": info.job_id,
-                            "lease_id": lease_id,
-                            "lease_until_ms": lease_until_ms,
-                            "buckets": [{
-                                "digest": bucket_digest,
-                                "usage": bucket_usage,
-                                "weight": 1,
-                            }],
-                        })
-                        .to_string();
-                        let mut check_connection = connection.clone();
-                        let _: () = redis::cmd("ZADD")
-                            .arg(&bucket_key)
-                            .arg(lease_until_ms)
-                            .arg(format!("{holder}|1"))
-                            .query_async(&mut check_connection)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        let _: () = redis::cmd("HSET")
-                            .arg(admission.holds_key())
-                            .arg(&holder)
-                            .arg(hold)
-                            .query_async(&mut check_connection)
-                            .await
-                            .map_err(|error| error.to_string())?;
-
-                        if !admission
-                            .renew_claimed(&info, &item)
-                            .await
-                            .map_err(|error| error.to_string())?
-                        {
-                            return Err("positive-control renewal was not accepted".into());
-                        }
-
-                        let hold_before: String = redis::cmd("HGET")
-                            .arg(admission.holds_key())
-                            .arg(&holder)
-                            .query_async(&mut check_connection)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        let deadline_before: Option<f64> = redis::cmd("ZSCORE")
-                            .arg(&bucket_key)
-                            .arg(format!("{holder}|1"))
-                            .query_async(&mut check_connection)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        let _: String = redis::cmd("SET")
-                            .arg(admission.handoff_protocol_key_for_test())
-                            .arg(
-                                crate::direct_admission::priority_handoff_protocol_value_for_test(
-                                    2,
-                                ),
-                            )
-                            .query_async(&mut check_connection)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        let stale_error = match admission.renew_claimed(&info, &item).await {
-                            Err(crate::direct_admission::AdmissionError::Script(
-                                "priority handoff protocol epoch changed",
-                            )) => "EPOCH_MISMATCH".to_owned(),
-                            Err(error) => {
-                                return Err(format!(
-                                    "stale renewal returned the wrong error: {error}"
-                                ));
-                            }
-                            Ok(renewed) => {
-                                return Err(format!(
-                                    "stale epoch renewal unexpectedly returned {renewed}"
-                                ));
-                            }
-                        };
-                        let hold_after: String = redis::cmd("HGET")
-                            .arg(admission.holds_key())
-                            .arg(&holder)
-                            .query_async(&mut check_connection)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        let deadline_after: Option<f64> = redis::cmd("ZSCORE")
-                            .arg(&bucket_key)
-                            .arg(format!("{holder}|1"))
-                            .query_async(&mut check_connection)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        let current_admission = crate::direct_admission::DirectAdmission::new(
-                            pool, connection, queue_keys,
+                let result: DirectRenewEvidence = async {
+                    let lease_id = info
+                        .current_lease_id()
+                        .await
+                        .ok_or_else(|| "queue claim has no current lease".to_owned())?;
+                    let lease_until_ms = Ulid::from_string(&lease_id)
+                        .map_err(|error| error.to_string())?
+                        .timestamp_ms() as i64;
+                    let holder = format!(
+                        "item:{:x}",
+                        Sha256::digest(
+                            format!("{}:{}", item.identifier.run_id, info.job_id).as_bytes()
                         )
-                        .with_priority_handoff_epoch_for_test(2);
-                        if !current_admission
-                            .renew_claimed(&info, &item)
-                            .await
-                            .map_err(|error| error.to_string())?
-                        {
-                            return Err("current-epoch positive control was not accepted".into());
-                        }
+                    );
+                    let bucket_digest =
+                        format!("{:x}", Sha256::digest(b"direct-renew-epoch-test-bucket"));
+                    let bucket_usage = format!("step-usage:{bucket_digest}");
+                    let bucket_key = admission.step_key(&bucket_digest);
+                    let hold = json!({
+                        "version": 1,
+                        "run_id": item.identifier.run_id,
+                        "job_id": info.job_id,
+                        "lease_id": lease_id,
+                        "lease_until_ms": lease_until_ms,
+                        "buckets": [{
+                            "digest": bucket_digest,
+                            "usage": bucket_usage,
+                            "weight": 1,
+                        }],
+                    })
+                    .to_string();
+                    let mut check_connection = connection.clone();
+                    let _: () = redis::cmd("ZADD")
+                        .arg(&bucket_key)
+                        .arg(lease_until_ms)
+                        .arg(format!("{holder}|1"))
+                        .query_async(&mut check_connection)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let _: () = redis::cmd("HSET")
+                        .arg(admission.holds_key())
+                        .arg(&holder)
+                        .arg(hold)
+                        .query_async(&mut check_connection)
+                        .await
+                        .map_err(|error| error.to_string())?;
 
-                        Ok((
-                            stale_error,
-                            hold_before,
-                            hold_after,
-                            deadline_before,
-                            deadline_after,
-                        ))
+                    if !admission
+                        .renew_claimed(&info, &item)
+                        .await
+                        .map_err(|error| error.to_string())?
+                    {
+                        return Err("positive-control renewal was not accepted".into());
                     }
-                    .await;
+
+                    let hold_before: String = redis::cmd("HGET")
+                        .arg(admission.holds_key())
+                        .arg(&holder)
+                        .query_async(&mut check_connection)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let deadline_before: Option<f64> = redis::cmd("ZSCORE")
+                        .arg(&bucket_key)
+                        .arg(format!("{holder}|1"))
+                        .query_async(&mut check_connection)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let _: String = redis::cmd("SET")
+                        .arg(admission.handoff_protocol_key_for_test())
+                        .arg(crate::direct_admission::priority_handoff_protocol_value_for_test(2))
+                        .query_async(&mut check_connection)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let stale_error = match admission.renew_claimed(&info, &item).await {
+                        Err(crate::direct_admission::AdmissionError::Script(
+                            "priority handoff protocol epoch changed",
+                        )) => "EPOCH_MISMATCH".to_owned(),
+                        Err(error) => {
+                            return Err(format!("stale renewal returned the wrong error: {error}"));
+                        }
+                        Ok(renewed) => {
+                            return Err(format!(
+                                "stale epoch renewal unexpectedly returned {renewed}"
+                            ));
+                        }
+                    };
+                    let hold_after: String = redis::cmd("HGET")
+                        .arg(admission.holds_key())
+                        .arg(&holder)
+                        .query_async(&mut check_connection)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let deadline_after: Option<f64> = redis::cmd("ZSCORE")
+                        .arg(&bucket_key)
+                        .arg(format!("{holder}|1"))
+                        .query_async(&mut check_connection)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let current_admission =
+                        crate::direct_admission::DirectAdmission::new(pool, connection, queue_keys)
+                            .with_priority_handoff_epoch_for_test(2);
+                    if !current_admission
+                        .renew_claimed(&info, &item)
+                        .await
+                        .map_err(|error| error.to_string())?
+                    {
+                        return Err("current-epoch positive control was not accepted".into());
+                    }
+
+                    Ok((
+                        stale_error,
+                        hold_before,
+                        hold_after,
+                        deadline_before,
+                        deadline_after,
+                    ))
+                }
+                .await;
                 let _ = evidence.send(result);
                 Ok::<(), RunError>(())
             }

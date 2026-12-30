@@ -560,6 +560,8 @@ mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
+    type NativeBatchItemRow = (String, i64, String, Vec<u8>, String, Option<String>);
+
     #[test]
     fn registration_follows_go_event_batch_config() {
         assert_eq!(parse(None), Ok(None));
@@ -1042,14 +1044,13 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let original_items: Vec<(String, i64, String, Vec<u8>, String, Option<String>)> =
-            sqlx::query_as(
-                "SELECT batch_id, seq, event_id, event_internal_id, event, source_provenance
+        let original_items: Vec<NativeBatchItemRow> = sqlx::query_as(
+            "SELECT batch_id, seq, event_id, event_internal_id, event, source_provenance
                  FROM native_batch_items ORDER BY batch_id, seq",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         assert_eq!(original_items.len(), 1);
 
         let incoming = event("incoming", "u");
@@ -1114,14 +1115,13 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let restored_items: Vec<(String, i64, String, Vec<u8>, String, Option<String>)> =
-            sqlx::query_as(
-                "SELECT batch_id, seq, event_id, event_internal_id, event, source_provenance
+        let restored_items: Vec<NativeBatchItemRow> = sqlx::query_as(
+            "SELECT batch_id, seq, event_id, event_internal_id, event, source_provenance
                  FROM native_batch_items ORDER BY batch_id, seq",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         assert_eq!(restored_batch, original_batch);
         assert_eq!(restored_items, original_items);
         pool.close().await;

@@ -104,9 +104,12 @@ pub(crate) struct VersionedLoadedScheduleSource {
 }
 
 enum ValidatedScheduleSource {
+    #[cfg(not(test))]
     Legacy(LoadedScheduleSource),
     #[cfg(test)]
-    Versioned(VersionedLoadedScheduleSource),
+    Legacy(Box<LoadedScheduleSource>),
+    #[cfg(test)]
+    Versioned(Box<VersionedLoadedScheduleSource>),
 }
 
 impl ValidatedScheduleSource {
@@ -2003,6 +2006,7 @@ where
         })
     }
 
+    #[cfg(not(test))]
     async fn load_schedule_source(
         &self,
         item: &Item,
@@ -2013,10 +2017,24 @@ where
                 .load_source(item)
                 .await
                 .map(ValidatedScheduleSource::Legacy),
+        }
+    }
+
+    #[cfg(test)]
+    async fn load_schedule_source(
+        &self,
+        item: &Item,
+        lookup: SourceLookup,
+    ) -> Result<ValidatedScheduleSource, RunError> {
+        match lookup {
+            SourceLookup::Legacy => self
+                .load_source(item)
+                .await
+                .map(|loaded| ValidatedScheduleSource::Legacy(Box::new(loaded))),
             #[cfg(test)]
             SourceLookup::Versioned => lookup_source_versioned(&self.pool, item)
                 .await
-                .map(ValidatedScheduleSource::Versioned),
+                .map(|loaded| ValidatedScheduleSource::Versioned(Box::new(loaded))),
         }
     }
 

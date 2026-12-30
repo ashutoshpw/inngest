@@ -776,6 +776,19 @@ mod tests {
     use sqlx::{Acquire, postgres::PgPoolOptions};
     use std::{env, time::Duration};
 
+    type StoredEventRow = (
+        Vec<u8>,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+    );
+
     async fn database(uri: &str) -> PgPool {
         PgPoolOptions::new()
             .max_connections(8)
@@ -1078,18 +1091,7 @@ mod tests {
             );
         }
 
-        let event_rows: Vec<(
-            Vec<u8>,
-            Option<String>,
-            Option<String>,
-            i64,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            i64,
-        )> = sqlx::query_as(
+        let event_rows: Vec<StoredEventRow> = sqlx::query_as(
             "SELECT e.internal_id, e.account_id::text, e.workspace_id::text,
                         (EXTRACT(EPOCH FROM e.received_at)*1000000)::bigint,
                         e.event_id, e.event_name, e.event_data, e.event_user, e.event_v,

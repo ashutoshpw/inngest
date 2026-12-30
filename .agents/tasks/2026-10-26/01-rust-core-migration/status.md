@@ -1557,3 +1557,19 @@ registrations are removed. Rust validates canonical source, event, and batch
 ULIDs and the Go-compatible xxhash/base36 queue ID before sealing. Versioned
 append and due-fire helpers remain test-only, production dispatch stays on the
 legacy path, and V32 remains unregistered; no production activation is enabled.
+
+## 2026-12-30: incremental lint reconciliation and event delivery alias
+
+Integrated approved patch `d6fcc1df37f0ba721f1e0cf13f0dc3548e96ef23864d3d9b02ff471427af10ef`
+for incremental Rust lint fixes and approved patch
+`ddfe38515a4f6c15a29dbf774a4da9f15cc6ec611bc7e9a3a8a5a6dc10262087`
+for the `StoredEventRow` alias in PostgreSQL generated-event delivery tests.
+The alias only names the stored row tuple; it does not change runtime behavior.
+The candidate Rust tree matches reference tree
+`4d24ecacd45b40f2d565ba48fb8d4a0b069a3e93`, and every listed source hash matches
+the fresh serial test export. Formatting and strict workspace Clippy passed
+with all targets and features. Fresh serial `service_dispatch` passed 86/86;
+the previously verified PostgreSQL 17 integration run passed 22/22 and applies
+to this identical Rust tree. Two older candidate runs had unexplained SDK
+overlap failures; the overlap did not reproduce in this serial run and remains
+unresolved.

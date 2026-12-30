@@ -932,6 +932,15 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000_000;
 
+    struct BoundScheduleSource<'a> {
+        run_id: &'a str,
+        function_id: &'a str,
+        account_id: &'a str,
+        workspace_id: &'a str,
+        direct: bool,
+        cancelled: bool,
+    }
+
     async fn open(path: &Path) -> SqlitePool {
         SqlitePoolOptions::new()
             .max_connections(2)
@@ -973,34 +982,31 @@ mod tests {
     ) -> i64 {
         insert_bound_schedule_with_source_identity(
             pool,
-            run_id,
-            function_id,
             due,
-            "account",
-            "workspace",
-            direct,
-            cancelled,
+            BoundScheduleSource {
+                run_id,
+                function_id,
+                account_id: "account",
+                workspace_id: "workspace",
+                direct,
+                cancelled,
+            },
         )
         .await
     }
 
     async fn insert_bound_schedule_with_source_identity(
         pool: &SqlitePool,
-        run_id: &str,
-        function_id: &str,
         due: i64,
-        source_account: &str,
-        source_workspace: &str,
-        direct: bool,
-        cancelled: bool,
+        source: BoundScheduleSource<'_>,
     ) -> i64 {
         let payload = serde_json::json!({
             "v": 1,
             "identity": {
-                "runId": run_id,
-                "functionId": function_id,
-                "accountId": source_account,
-                "envId": source_workspace
+                "runId": source.run_id,
+                "functionId": source.function_id,
+                "accountId": source.account_id,
+                "envId": source.workspace_id
             }
         })
         .to_string();
@@ -1010,14 +1016,14 @@ mod tests {
              VALUES ('account', 'workspace', ?, 'schedule_run', ?,
                      strftime('%Y-%m-%d %H:%M:%f', ? / 1000.0, 'unixepoch'))",
         )
-        .bind(format!("schedule:{run_id}"))
+        .bind(format!("schedule:{}", source.run_id))
         .bind(payload)
         .bind(due)
         .execute(pool)
         .await
         .unwrap()
         .last_insert_rowid();
-        if direct {
+        if source.direct {
             let rows =
                 sqlx::query("UPDATE native_run_owners SET owner = 'direct' WHERE outbox_id = ?")
                     .bind(id)
@@ -1027,7 +1033,7 @@ mod tests {
                     .rows_affected();
             assert_eq!(rows, 1);
         }
-        if cancelled {
+        if source.cancelled {
             sqlx::query(
                 "INSERT INTO native_pauses
                    (run_id, step_id, function_id, account_id, event_name, trigger_event,
@@ -1035,8 +1041,8 @@ mod tests {
                  VALUES (?, 'cancel:0', ?, 'account', 'test/cancel', '{}',
                          ?, ?, 'consumed', 1)",
             )
-            .bind(run_id)
-            .bind(function_id)
+            .bind(source.run_id)
+            .bind(source.function_id)
             .bind(due)
             .bind(due + 60_000)
             .execute(pool)
@@ -1770,21 +1776,23 @@ mod tests {
             let mismatched_id = if mismatch == "account" || mismatch == "workspace" {
                 insert_bound_schedule_with_source_identity(
                     &pool,
-                    &run_id,
-                    &function_id,
                     NOW,
-                    if mismatch == "account" {
-                        "other-account"
-                    } else {
-                        "account"
+                    BoundScheduleSource {
+                        run_id: &run_id,
+                        function_id: &function_id,
+                        account_id: if mismatch == "account" {
+                            "other-account"
+                        } else {
+                            "account"
+                        },
+                        workspace_id: if mismatch == "workspace" {
+                            "other-workspace"
+                        } else {
+                            "workspace"
+                        },
+                        direct: true,
+                        cancelled: true,
                     },
-                    if mismatch == "workspace" {
-                        "other-workspace"
-                    } else {
-                        "workspace"
-                    },
-                    true,
-                    true,
                 )
                 .await
             } else {

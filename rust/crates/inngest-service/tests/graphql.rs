@@ -3184,23 +3184,24 @@ async fn create_app_signs_discovery_ping_and_returns_registered_app() {
         "created-by-create-app-function"
     );
 
-    let requests = observed.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    let ping = &requests[0];
-    assert_eq!(ping.method, "PUT");
-    assert_eq!(ping.uri, "/api/inngest");
-    assert_eq!(ping.server_kind.as_deref(), Some("cloud"));
-    let expected_ping_url = format!("http://localhost:{}/api/inngest", address.port());
-    assert_eq!(
-        serde_json::from_str::<Value>(&ping.body).unwrap()["url"],
-        expected_ping_url
-    );
-    let signature = ping.signature.as_deref().expect("signed discovery ping");
-    assert!(signature.starts_with("t="));
-    assert!(!signature.contains(SIGNING_KEY));
-    assert!(!ping.body.contains(SIGNING_KEY));
-    assert!(!ping.uri.contains(SIGNING_KEY));
-    drop(requests);
+    {
+        let requests = observed.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let ping = &requests[0];
+        assert_eq!(ping.method, "PUT");
+        assert_eq!(ping.uri, "/api/inngest");
+        assert_eq!(ping.server_kind.as_deref(), Some("cloud"));
+        let expected_ping_url = format!("http://localhost:{}/api/inngest", address.port());
+        assert_eq!(
+            serde_json::from_str::<Value>(&ping.body).unwrap()["url"],
+            expected_ping_url
+        );
+        let signature = ping.signature.as_deref().expect("signed discovery ping");
+        assert!(signature.starts_with("t="));
+        assert!(!signature.contains(SIGNING_KEY));
+        assert!(!ping.body.contains(SIGNING_KEY));
+        assert!(!ping.uri.contains(SIGNING_KEY));
+    }
 
     sdk_server.abort();
     state.close().await;

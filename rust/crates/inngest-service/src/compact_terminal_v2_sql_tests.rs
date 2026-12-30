@@ -658,18 +658,30 @@ fn versioned_child_source_fixture(
     child
 }
 
-async fn attach_scheduled_child(
-    pool: &sqlx::SqlitePool,
-    terminal: &TerminalPayloadView,
-    evidence: &mut CompactMatchEvidenceV2,
-    function_id: &str,
+struct ScheduledChildFixtureOptions {
     generated_index: u16,
     provenance_version: u32,
     provenance_generated_index: u16,
     parent_run_override: Option<String>,
     witness_run_salt: Option<u128>,
     altered_index: Option<u16>,
+}
+
+async fn attach_scheduled_child(
+    pool: &sqlx::SqlitePool,
+    terminal: &TerminalPayloadView,
+    evidence: &mut CompactMatchEvidenceV2,
+    function_id: &str,
+    options: ScheduledChildFixtureOptions,
 ) -> V32ChildSourceFixture {
+    let ScheduledChildFixtureOptions {
+        generated_index,
+        provenance_version,
+        provenance_generated_index,
+        parent_run_override,
+        witness_run_salt,
+        altered_index,
+    } = options;
     let mut child = versioned_child_source_fixture(
         terminal,
         generated_index,
@@ -1108,29 +1120,41 @@ struct BatchChildFixtureOptions {
     witness_run_salt: Option<u128>,
 }
 
+type BatchOutboxMemberSummary = (
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
 fn batch_child_source_for_sql(
     terminal: &TerminalPayloadView,
     evidence: &CompactMatchEvidenceV2,
-    generated_index: u16,
     function_id: &str,
     batch_id: &str,
-    child_run_salt: u128,
-    primary_only: bool,
-    include_v1_sibling: bool,
+    options: &BatchChildFixtureOptions,
 ) -> InternalScheduleBatchVersionedV4 {
-    let child_run_id = Ulid::from_parts(1_700_000_002_000, child_run_salt).to_string();
+    let child_run_id = Ulid::from_parts(1_700_000_002_000, options.child_run_salt).to_string();
     let mut source = internal_batch_source_for_test(
         terminal,
         evidence,
-        generated_index,
+        options.source_generated_index,
         &child_run_id,
         batch_id,
     );
     source.schedule.identity.function_id = function_id.to_owned();
 
-    if primary_only {
-        assert!(!include_v1_sibling, "primary-only fixtures have no siblings");
-        let generated = terminal.generated_at(generated_index).unwrap().unwrap();
+    if options.primary_only {
+        assert!(
+            !options.include_v1_sibling,
+            "primary-only fixtures have no siblings"
+        );
+        let generated = terminal
+            .generated_at(options.source_generated_index)
+            .unwrap()
+            .unwrap();
         let current_member = source.members.pop().unwrap();
         source.schedule.internal_event_id = generated.internal_id.clone();
         source.schedule.event = generated_schedule_event(&generated).unwrap();
@@ -1138,7 +1162,8 @@ fn batch_child_source_for_sql(
         source.members = vec![current_member];
     }
 
-    if include_v1_sibling {
+    if options.include_v1_sibling {
+        let child_run_salt = options.child_run_salt;
         let sibling_parent_run_id =
             Ulid::from_parts(1_700_000_000_000, child_run_salt + 1).to_string();
         let sibling_external_id =
@@ -1273,12 +1298,9 @@ async fn attach_batch_child(
     let source = batch_child_source_for_sql(
         terminal,
         evidence,
-        options.source_generated_index,
         function_id,
         batch_id,
-        options.child_run_salt,
-        options.primary_only,
-        options.include_v1_sibling,
+        &options,
     );
     let source_bytes = source.to_bytes().unwrap();
     let mut source_payload = String::from_utf8(source_bytes).unwrap();
@@ -1311,12 +1333,12 @@ async fn attach_batch_child(
         let witness_source = batch_child_source_for_sql(
             terminal,
             evidence,
-            options.source_generated_index,
             function_id,
             batch_id,
-            witness_run_salt,
-            options.primary_only,
-            options.include_v1_sibling,
+            &BatchChildFixtureOptions {
+                child_run_salt: witness_run_salt,
+                ..options
+            },
         );
         let witness_source = ScheduleSource::from_bytes_versioned(
             &witness_source.to_bytes().unwrap(),
@@ -2093,12 +2115,14 @@ async fn v32_scheduled_compact_parent_children_seal_at_single_and_u16_indices() 
             &terminal,
             &mut evidence,
             &function_id,
-            generated_index,
-            2,
-            generated_index,
-            None,
-            None,
-            None,
+            ScheduledChildFixtureOptions {
+                generated_index,
+                provenance_version: 2,
+                provenance_generated_index: generated_index,
+                parent_run_override: None,
+                witness_run_salt: None,
+                altered_index: None,
+            },
         )
         .await;
 
@@ -2140,12 +2164,14 @@ async fn v32_authentic_deferred_sessions_match_single_v4_and_held_paths() {
         &terminal,
         &mut evidence,
         &function_id,
-        generated_index,
-        2,
-        generated_index,
-        None,
-        None,
-        None,
+        ScheduledChildFixtureOptions {
+            generated_index,
+            provenance_version: 2,
+            provenance_generated_index: generated_index,
+            parent_run_override: None,
+            witness_run_salt: None,
+            altered_index: None,
+        },
     )
     .await;
     assert_accepted_and_sealed(
@@ -2629,14 +2655,14 @@ async fn v32_batch_scheduled_accepts_primary_event_v2_member() {
         },
     )
     .await;
-    let (primary_internal_id, primary_event_id, batch_event_count, member_count, member_v, member_index): (
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-    ) = sqlx::query_as(
+    let (
+        primary_internal_id,
+        primary_event_id,
+        batch_event_count,
+        member_count,
+        member_v,
+        member_index,
+    ): BatchOutboxMemberSummary = sqlx::query_as(
         "SELECT json_extract(payload,'$.schedule.internal_event_id'),
                 json_extract(payload,'$.schedule.event.id'),
                 json_array_length(payload,'$.schedule.batch.events'),
@@ -3172,12 +3198,14 @@ async fn v32_scheduled_compact_parent_children_reject_v1_index_parent_and_witnes
             &terminal,
             &mut evidence,
             &function_id,
-            0,
-            provenance_version,
-            provenance_index,
-            parent,
-            witness_salt,
-            altered_index,
+            ScheduledChildFixtureOptions {
+                generated_index: 0,
+                provenance_version,
+                provenance_generated_index: provenance_index,
+                parent_run_override: parent,
+                witness_run_salt: witness_salt,
+                altered_index,
+            },
         )
         .await;
         assert_rejected_and_unsealed(
@@ -3214,12 +3242,14 @@ async fn v32_single_child_source_tampering_rejects_and_rolls_back() {
             &terminal,
             &mut evidence,
             &function_id,
-            0,
-            2,
-            0,
-            None,
-            None,
-            None,
+            ScheduledChildFixtureOptions {
+                generated_index: 0,
+                provenance_version: 2,
+                provenance_generated_index: 0,
+                parent_run_override: None,
+                witness_run_salt: None,
+                altered_index: None,
+            },
         )
         .await;
         let mut source: Value = serde_json::from_str(&child.source_payload).unwrap();
@@ -3272,12 +3302,14 @@ async fn v32_altered_authentic_deferred_session_metadata_rejects_and_rolls_back(
         &terminal,
         &mut evidence,
         &function_id,
-        generated_index,
-        2,
-        generated_index,
-        None,
-        None,
-        None,
+        ScheduledChildFixtureOptions {
+            generated_index,
+            provenance_version: 2,
+            provenance_generated_index: generated_index,
+            parent_run_override: None,
+            witness_run_salt: None,
+            altered_index: None,
+        },
     )
     .await;
     let mut source: Value = serde_json::from_str(&child.source_payload).unwrap();

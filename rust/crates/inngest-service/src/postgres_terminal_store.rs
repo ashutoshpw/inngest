@@ -3101,7 +3101,7 @@ pub(crate) mod tests {
             .unwrap()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
-        let terminal = TerminalPayload::new(
+        TerminalPayload::new(
             &binding,
             TerminalInputV1 {
                 status,
@@ -3115,8 +3115,7 @@ pub(crate) mod tests {
                 history_result: None,
             },
         )
-        .unwrap();
-        terminal
+        .unwrap()
     }
 
     pub(crate) async fn generated_event_delivery_terminal_fixture(

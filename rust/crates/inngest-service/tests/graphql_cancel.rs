@@ -707,21 +707,22 @@ async fn rerun_from_step_replays_prior_output_and_input_without_partial_missing_
         json!([{"override":"from-step"}])
     );
 
-    let captured = requests.lock().unwrap();
-    assert_eq!(captured.len(), 4);
-    let rerun_request = &captured[3];
-    assert_eq!(rerun_request["ctx"]["run_id"], rerun_id);
-    assert_eq!(rerun_request["ctx"]["step_id"], "step-one");
-    assert_eq!(rerun_request["ctx"]["stack"]["stack"], json!(["step-one"]));
-    assert_eq!(
-        rerun_request["steps"]["step-one"],
-        json!({"data":{"value":"replayed"}})
-    );
-    assert_eq!(
-        rerun_request["steps"]["step-two"],
-        json!({"input":[{"override":"from-step"}]})
-    );
-    drop(captured);
+    {
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 4);
+        let rerun_request = &captured[3];
+        assert_eq!(rerun_request["ctx"]["run_id"], rerun_id);
+        assert_eq!(rerun_request["ctx"]["step_id"], "step-one");
+        assert_eq!(rerun_request["ctx"]["stack"]["stack"], json!(["step-one"]));
+        assert_eq!(
+            rerun_request["steps"]["step-one"],
+            json!({"data":{"value":"replayed"}})
+        );
+        assert_eq!(
+            rerun_request["steps"]["step-two"],
+            json!({"input":[{"override":"from-step"}]})
+        );
+    }
 
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), service)

@@ -20,21 +20,37 @@ use sqlx::{Row, SqliteConnection};
 pub(crate) enum BatchDecision {
     /// `append` said the event should use the existing single-child fallback.
     Unbatched,
-    Disposition(MatchDisposition),
+    Disposition(Box<MatchDisposition>),
+}
+
+pub(crate) struct AppendAndScheduleContext<'a> {
+    pub(crate) connection: &'a mut SqliteConnection,
+    pub(crate) terminal: &'a TerminalPayloadView,
+    pub(crate) parent: &'a ScheduleSource,
+    pub(crate) parent_outbox_id: i64,
+    pub(crate) generated: &'a native_step_state::terminal::TerminalGeneratedEventView,
+    pub(crate) event_map: &'a Value,
+    pub(crate) event_rowid: i64,
+    pub(crate) function_id: &'a str,
+    pub(crate) schedule: &'a crate::intake::FunctionSchedule,
+    pub(crate) now_ms: i64,
 }
 
 pub(crate) async fn append_and_schedule(
-    connection: &mut SqliteConnection,
-    terminal: &TerminalPayloadView,
-    parent: &ScheduleSource,
-    parent_outbox_id: i64,
-    generated: &native_step_state::terminal::TerminalGeneratedEventView,
-    event_map: &Value,
-    event_rowid: i64,
-    function_id: &str,
-    schedule: &crate::intake::FunctionSchedule,
-    now_ms: i64,
+    context: AppendAndScheduleContext<'_>,
 ) -> Result<BatchDecision, crate::operation_store::StoreError> {
+    let AppendAndScheduleContext {
+        connection,
+        terminal,
+        parent,
+        parent_outbox_id,
+        generated,
+        event_map,
+        event_rowid,
+        function_id,
+        schedule,
+        now_ms,
+    } = context;
     use crate::operation_store::StoreError;
 
     let Some(batch) = schedule.batch.as_ref() else {
@@ -71,11 +87,9 @@ pub(crate) async fn append_and_schedule(
     .await?;
     match appended {
         crate::batch::AppendedWithMember::Unbatched => Ok(BatchDecision::Unbatched),
-        crate::batch::AppendedWithMember::Held { batch_id } => {
-            Ok(BatchDecision::Disposition(MatchDisposition::BatchHeld {
-                batch_id,
-            }))
-        }
+        crate::batch::AppendedWithMember::Held { batch_id } => Ok(BatchDecision::Disposition(
+            Box::new(MatchDisposition::BatchHeld { batch_id }),
+        )),
         crate::batch::AppendedWithMember::Started {
             started,
             incoming_item_started,
@@ -105,22 +119,23 @@ pub(crate) async fn append_and_schedule(
             )
             .await
             .map_err(|_| StoreError::InvariantConflict)?;
+            let parent_identity = parent.identity();
             let receipt = match scheduled {
                 Some(scheduled) => Some(
-                    schedule_receipt(
+                    schedule_receipt(ScheduleReceiptContext {
                         connection,
                         function_id,
-                        u32::try_from(schedule.function_version)
+                        expected_function_version: u32::try_from(schedule.function_version)
                             .map_err(|_| StoreError::InvalidSource)?,
-                        &started_batch_id,
-                        &started_for_receipt,
-                        (!incoming_item_started)
+                        expected_batch_id: &started_batch_id,
+                        started: &started_for_receipt,
+                        overflow_held_batch_id: (!incoming_item_started)
                             .then_some(held_batch_id.as_deref())
                             .flatten(),
-                        &parent.identity().account_id,
-                        &parent.identity().env_id,
+                        expected_account_id: &parent_identity.account_id,
+                        expected_workspace_id: &parent_identity.env_id,
                         scheduled,
-                    )
+                    })
                     .await?,
                 ),
                 None => None,
@@ -147,14 +162,16 @@ pub(crate) async fn append_and_schedule(
 
             if incoming_item_started {
                 match receipt {
-                    Some(scheduled) => Ok(BatchDecision::Disposition(
+                    Some(scheduled) => Ok(BatchDecision::Disposition(Box::new(
                         MatchDisposition::BatchScheduled {
                             scheduled: Box::new(scheduled),
                         },
-                    )),
-                    None => Ok(BatchDecision::Disposition(MatchDisposition::Skipped {
-                        reason: "batch_schedule_skipped".into(),
-                    })),
+                    ))),
+                    None => Ok(BatchDecision::Disposition(Box::new(
+                        MatchDisposition::Skipped {
+                            reason: "batch_schedule_skipped".into(),
+                        },
+                    ))),
                 }
             } else {
                 let held_batch_id = held_batch_id.ok_or(StoreError::InvalidSource)?;
@@ -164,28 +181,43 @@ pub(crate) async fn append_and_schedule(
                 {
                     return Err(StoreError::InvalidSource);
                 }
-                Ok(BatchDecision::Disposition(
+                Ok(BatchDecision::Disposition(Box::new(
                     MatchDisposition::BatchStartedAndHeld {
                         held_batch_id,
                         scheduled: receipt.map(Box::new),
                     },
-                ))
+                )))
             }
         }
     }
 }
 
-async fn schedule_receipt(
-    connection: &mut SqliteConnection,
-    function_id: &str,
+struct ScheduleReceiptContext<'a> {
+    connection: &'a mut SqliteConnection,
+    function_id: &'a str,
     expected_function_version: u32,
-    expected_batch_id: &str,
-    started: &crate::batch::Started<InternalBatchMemberVersioned>,
-    overflow_held_batch_id: Option<&str>,
-    expected_account_id: &str,
-    expected_workspace_id: &str,
+    expected_batch_id: &'a str,
+    started: &'a crate::batch::Started<InternalBatchMemberVersioned>,
+    overflow_held_batch_id: Option<&'a str>,
+    expected_account_id: &'a str,
+    expected_workspace_id: &'a str,
     scheduled: crate::intake::ScheduledRun,
+}
+
+async fn schedule_receipt(
+    context: ScheduleReceiptContext<'_>,
 ) -> Result<BatchScheduleReceipt, crate::operation_store::StoreError> {
+    let ScheduleReceiptContext {
+        connection,
+        function_id,
+        expected_function_version,
+        expected_batch_id,
+        started,
+        overflow_held_batch_id,
+        expected_account_id,
+        expected_workspace_id,
+        scheduled,
+    } = context;
     use crate::operation_store::StoreError;
 
     let versioned = VersionedScheduleSource::from_bytes(scheduled.source_payload.as_bytes())
@@ -197,8 +229,7 @@ async fn schedule_receipt(
         != scheduled.source_payload.as_bytes()
         || versioned.identity().run_id != scheduled.run_id
         || versioned.identity().function_id != function_id
-        || versioned.internal_event_id()
-            != &crate::intake::ulid_string(&scheduled.event_internal_id)
+        || versioned.internal_event_id() != crate::intake::ulid_string(&scheduled.event_internal_id)
     {
         return Err(StoreError::InvalidSource);
     }

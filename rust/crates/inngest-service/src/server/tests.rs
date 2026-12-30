@@ -326,7 +326,7 @@ async fn built_ui_assets_are_served_through_the_dev_router() {
     }));
 
     for kind in [ServerKind::Dev, ServerKind::Cloud] {
-        let server = Server::start(kind.clone(), SIGNING_KEY, &[]).await;
+        let server = Server::start(kind, SIGNING_KEY, &[]).await;
         let (status, headers, body) = server
             .call(Method::GET, &format!("/{asset_path}"), &[], "")
             .await;

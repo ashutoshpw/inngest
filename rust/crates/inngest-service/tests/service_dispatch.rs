@@ -842,24 +842,29 @@ async fn defer_add_survives_replay_and_schedules_one_child_with_parent_link() {
     );
 
     assert_eq!(parent_calls.load(Ordering::SeqCst), 2);
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 3, "two parent calls and one deferred child");
-    let parent_replay = requests
-        .iter()
-        .find(|request| {
-            request["event"]["name"] == "svc/event" && request["defers"].get("defer-hash").is_some()
-        })
-        .expect("parent replay should carry the persisted defer map");
-    assert_eq!(parent_replay["defers"]["defer-hash"]["abortable"], true);
-    assert_eq!(
-        parent_replay["steps"]["parent-step"],
-        json!({"data":{"checkpoint":"saved"}})
-    );
-    assert!(requests.iter().any(|request| {
-        request["event"]["name"] == "inngest/deferred.schedule"
-            && request["event"]["data"]["value"] == 73
-    }));
-    drop(requests);
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "two parent calls and one deferred child");
+        let parent_replay = requests
+            .iter()
+            .find(|request| {
+                request["event"]["name"] == "svc/event"
+                    && request["defers"].get("defer-hash").is_some()
+            })
+            .expect("parent replay should carry the persisted defer map");
+        assert_eq!(
+            parent_replay["defers"]["defer-hash"]["abortable"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parent_replay["steps"]["parent-step"],
+            json!({"data":{"checkpoint":"saved"}})
+        );
+        assert!(requests.iter().any(|request| {
+            request["event"]["name"] == "inngest/deferred.schedule"
+                && request["event"]["data"]["value"] == 73
+        }));
+    }
     harness.shutdown().await;
 }
 

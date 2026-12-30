@@ -7,6 +7,9 @@ use sqlx::Connection;
 const APP_ID: &str = "00000000-0000-4000-c000-000000000031";
 const FUNCTION_ID: &str = "33333333-3333-4333-a333-333333333333";
 
+type BatchItemRow = (i64, String, Vec<u8>, String, Option<String>);
+type BatchItemRows = Vec<BatchItemRow>;
+
 async fn insert_batch_function(pool: &sqlx::SqlitePool, max_size: i64) {
     super::insert_v2_test_function(
         pool,
@@ -418,7 +421,7 @@ async fn matcher_v2_batch_schedule_seals_exact_v4_source_and_preserves_defer_lin
     let (_directory, pool) = super::super::super::super::tests::database().await;
     let now = 1_800_000_000_000;
     let tokens = ["batch-fill-0"];
-    let token_refs = tokens.iter().copied().collect::<Vec<_>>();
+    let token_refs = tokens.to_vec();
     let (_terminal, terminal_view, generated_ids) =
         super::terminal_v2_test_input(&pool, now, &token_refs).await;
     let span_ids = seed_deferred_spans(&pool, &terminal_view, &token_refs, now).await;
@@ -531,7 +534,7 @@ async fn matcher_v2_batch_timeout_takes_then_replays_without_registry() {
     let (_directory, pool) = super::super::super::super::tests::database().await;
     let now = 1_800_000_000_000;
     let tokens = ["batch-timeout-0", "batch-timeout-1"];
-    let token_refs = tokens.iter().copied().collect::<Vec<_>>();
+    let token_refs = tokens.to_vec();
     let (_terminal, terminal_view, generated_ids) =
         super::terminal_v2_test_input(&pool, now, &token_refs).await;
     let span_ids = seed_deferred_spans(&pool, &terminal_view, &token_refs, now).await;
@@ -942,7 +945,7 @@ async fn matcher_v2_public_overflow_seal_rejects_tampered_v1_source_and_rolls_ba
     crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
     insert_batch_function(&pool, 5).await;
     let (old_batch_id, _, _, _) = seed_near_limit_public_batch(&pool, &terminal_view, now).await;
-    let before_items: Vec<(i64, String, Vec<u8>, String, Option<String>)> = sqlx::query_as(
+    let before_items: BatchItemRows = sqlx::query_as(
         "SELECT seq,event_id,event_internal_id,event,source_provenance
          FROM native_batch_items WHERE batch_id=? ORDER BY seq",
     )
@@ -993,7 +996,7 @@ async fn matcher_v2_public_overflow_seal_rejects_tampered_v1_source_and_rolls_ba
         .await,
         Err(crate::operation_store::StoreError::Sqlite(_))
     ));
-    let after_items: Vec<(i64, String, Vec<u8>, String, Option<String>)> = sqlx::query_as(
+    let after_items: BatchItemRows = sqlx::query_as(
         "SELECT seq,event_id,event_internal_id,event,source_provenance
          FROM native_batch_items WHERE batch_id=? ORDER BY seq",
     )
@@ -1142,7 +1145,7 @@ async fn matcher_v2_rejected_overflow_seal_restores_original_batch() {
     crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
     insert_batch_function(&pool, 5).await;
     let (old_batch_id, _) = seed_near_limit_open_batch(&pool, &terminal_view, now).await;
-    let before_items: Vec<(i64, String, Vec<u8>, String, Option<String>)> = sqlx::query_as(
+    let before_items: BatchItemRows = sqlx::query_as(
         "SELECT seq,event_id,event_internal_id,event,source_provenance
          FROM native_batch_items WHERE batch_id=? ORDER BY seq",
     )
@@ -1186,7 +1189,7 @@ async fn matcher_v2_rejected_overflow_seal_restores_original_batch() {
         .await,
         Err(crate::operation_store::StoreError::Sqlite(_))
     ));
-    let after_items: Vec<(i64, String, Vec<u8>, String, Option<String>)> = sqlx::query_as(
+    let after_items: BatchItemRows = sqlx::query_as(
         "SELECT seq,event_id,event_internal_id,event,source_provenance
          FROM native_batch_items WHERE batch_id=? ORDER BY seq",
     )

@@ -1259,8 +1259,8 @@ mod tests {
         assert_eq!(create.identifier.app_id, source.identity.app_id);
         assert_eq!(create.identifier.event_id, source.internal_event_id);
         assert_eq!(
-            create.identifier.event_ids,
-            [source.internal_event_id.clone()]
+            create.identifier.event_ids.as_slice(),
+            std::slice::from_ref(&source.internal_event_id)
         );
         assert_eq!(
             decoded_events(&create)[0]["id"],
