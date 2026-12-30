@@ -25,6 +25,9 @@ const SAVEPOINT: &str = "native_no_match_generated_terminal_v1";
 const MAX_INVENTORY_BYTES: i64 = crate::internal_source::MAX_MATCH_EVIDENCE_BYTES as i64;
 const MAX_INVENTORY_COUNT: i64 = MAX_INVENTORY_BYTES / 128;
 
+#[path = "generated_no_match_lease.rs"]
+mod lease;
+
 #[derive(Clone, Debug)]
 struct Registration {
     function_id: String,
@@ -6375,5 +6378,1009 @@ mod tests {
                 assert_eq!(prepared_sha256, "0".repeat(64));
             }
         }
+    }
+    async fn sealed_lease_fixture() -> (PgPool, TerminalPayload, ScheduleSource) {
+        let (pool, terminal, parent) = fixture().await;
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        super::lease::migrate(&pool).await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let confirmed = project_no_matching_generated_for_test_in(&mut transaction, &terminal)
+            .await
+            .unwrap();
+        assert!(!confirmed.replayed);
+        transaction.commit().await.unwrap();
+        (pool, terminal, parent)
+    }
+
+    async fn lease_row_count(pool: &PgPool, parent_run_id: [u8; 16]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM native_no_match_delivery_lease_test
+             WHERE parent_run_id=$1",
+        )
+        .bind(parent_run_id.as_slice())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn reset_lease_migration(pool: &PgPool) {
+        sqlx::query("DROP TABLE IF EXISTS native_no_match_delivery_lease_test")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE IF EXISTS inngest_rust_no_match_delivery_lease_test_migrations")
+            .execute(pool)
+            .await
+            .unwrap();
+        super::lease::migrate(pool).await.unwrap();
+    }
+
+    async fn assert_lease_migration_ledger_intact(pool: &PgPool) {
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint
+             FROM inngest_rust_no_match_delivery_lease_test_migrations
+             WHERE version=1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            entries, 1,
+            "schema drift must leave the migration ledger intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_migration_rejects_dropped_table_with_ledger() {
+        let (pool, _, _) = sealed_lease_fixture().await;
+        sqlx::query("DROP TABLE native_no_match_delivery_lease_test")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = super::lease::migrate(&pool).await.unwrap_err();
+        assert!(
+            error.contains("schema does not match"),
+            "dropped table with an intact ledger must be rejected: {error}"
+        );
+        reset_lease_migration(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_migration_rejects_weakened_check_with_ledger() {
+        let (pool, _, _) = sealed_lease_fixture().await;
+        sqlx::query(
+            "ALTER TABLE native_no_match_delivery_lease_test
+             DROP CONSTRAINT native_no_match_delivery_lease_test_state_check",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "ALTER TABLE native_no_match_delivery_lease_test
+             ADD CONSTRAINT native_no_match_delivery_lease_test_state_check
+             CHECK (generation >= 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = super::lease::migrate(&pool).await.unwrap_err();
+        assert!(
+            error.contains("schema does not match"),
+            "weakened state check with an intact ledger must be rejected: {error}"
+        );
+        reset_lease_migration(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_migration_rejects_column_default_drift_with_ledger() {
+        let (pool, _, _) = sealed_lease_fixture().await;
+        for (statement, drift) in [
+            (
+                "ALTER TABLE native_no_match_delivery_lease_test
+                 ALTER COLUMN generation DROP DEFAULT",
+                "dropped generation default",
+            ),
+            (
+                "ALTER TABLE native_no_match_delivery_lease_test
+                 ALTER COLUMN generation SET DEFAULT 1",
+                "nonzero generation default",
+            ),
+            (
+                "ALTER TABLE native_no_match_delivery_lease_test
+                 ALTER COLUMN lease_until_ms SET DEFAULT 0",
+                "unexpected lease deadline default",
+            ),
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+            let error = super::lease::migrate(&pool).await.unwrap_err();
+            assert!(
+                error.contains("schema does not match"),
+                "{drift} with an intact ledger must be rejected: {error}"
+            );
+            assert_lease_migration_ledger_intact(&pool).await;
+            reset_lease_migration(&pool).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_migration_rejects_identity_column_with_ledger() {
+        let (pool, _, _) = sealed_lease_fixture().await;
+        sqlx::query(
+            "ALTER TABLE native_no_match_delivery_lease_test
+             ALTER COLUMN generation DROP DEFAULT",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "ALTER TABLE native_no_match_delivery_lease_test
+             ALTER COLUMN generation ADD GENERATED BY DEFAULT AS IDENTITY",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = super::lease::migrate(&pool).await.unwrap_err();
+        assert!(
+            error.contains("schema does not match"),
+            "identity column with an intact ledger must be rejected: {error}"
+        );
+        assert_lease_migration_ledger_intact(&pool).await;
+        reset_lease_migration(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_migration_rejects_changed_foreign_key_with_ledger() {
+        let (pool, _, _) = sealed_lease_fixture().await;
+        sqlx::query(
+            "ALTER TABLE native_no_match_delivery_lease_test
+             DROP CONSTRAINT native_no_match_delivery_lease_test_receipt_identity_fkey",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "ALTER TABLE native_no_match_delivery_lease_test
+             ADD CONSTRAINT native_no_match_delivery_lease_test_receipt_identity_fkey
+             FOREIGN KEY (account_id, workspace_id, parent_run_id, generated_index)
+             REFERENCES native_generated_event_deliveries
+                 (account_id, workspace_id, parent_run_id, generated_index)
+             ON DELETE CASCADE",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = super::lease::migrate(&pool).await.unwrap_err();
+        assert!(
+            error.contains("schema does not match"),
+            "changed foreign key with an intact ledger must be rejected: {error}"
+        );
+        assert_lease_migration_ledger_intact(&pool).await;
+        reset_lease_migration(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_migration_rejects_extra_index_with_ledger() {
+        let (pool, _, _) = sealed_lease_fixture().await;
+        sqlx::query(
+            "CREATE INDEX native_no_match_delivery_lease_test_unexpected_idx
+             ON native_no_match_delivery_lease_test (lease_until_ms)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = super::lease::migrate(&pool).await.unwrap_err();
+        assert!(
+            error.contains("schema does not match"),
+            "extra index with an intact ledger must be rejected: {error}"
+        );
+        assert_lease_migration_ledger_intact(&pool).await;
+        reset_lease_migration(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_claim_samples_clock_after_waiting_for_lease_lock() {
+        use super::lease::ClaimOutcome;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicI64, Ordering},
+        };
+
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(first) = super::lease::claim_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            || 100,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("initial claimant should own an unclaimed receipt");
+        };
+        transaction.commit().await.unwrap();
+        assert_eq!(first.lease_until_ms, 120);
+
+        for (initial_now_ms, sampled_now_ms, expected_generation) in [(119, 120, 2), (139, 141, 3)]
+        {
+            let mut blocker_connection = pool.acquire().await.unwrap();
+            let mut blocker_transaction = blocker_connection.begin().await.unwrap();
+            sqlx::query(
+                "SELECT receipt_id FROM native_no_match_delivery_lease_test
+                 WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3
+                   AND generated_index=0 FOR UPDATE",
+            )
+            .bind(&identity.account_id)
+            .bind(&identity.env_id)
+            .bind(terminal.payload().source.run_id.as_slice())
+            .fetch_one(&mut *blocker_transaction)
+            .await
+            .unwrap();
+
+            let mut claim_connection = pool.acquire().await.unwrap();
+            let mut claim_transaction = claim_connection.begin().await.unwrap();
+            let claim_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *claim_transaction)
+                .await
+                .unwrap();
+            let clock = Arc::new(AtomicI64::new(initial_now_ms));
+            let sampled_clock = Arc::clone(&clock);
+            let mut claim = Box::pin(super::lease::claim_in(
+                &mut claim_transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                move || sampled_clock.load(Ordering::SeqCst),
+                20,
+            ));
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut claim => {
+                        panic!("claim completed before its lease lock was released (ok={})", result.is_ok());
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if backend_waits_on_any_lock(&mut blocker_transaction, claim_pid).await {
+                    break;
+                }
+            }
+            clock.store(sampled_now_ms, Ordering::SeqCst);
+            blocker_transaction.commit().await.unwrap();
+            let ClaimOutcome::Claimed(claimed) = claim.await.unwrap() else {
+                panic!("claim at or beyond the old deadline should advance the generation");
+            };
+            assert_eq!(claimed.generation, expected_generation);
+            assert_eq!(claimed.lease_until_ms, sampled_now_ms + 20);
+            claim_transaction.commit().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_retry_samples_clock_after_waiting_for_lease_lock() {
+        use super::lease::ClaimOutcome;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicI64, Ordering},
+        };
+
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(claim) = super::lease::claim_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            || 100,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("initial claimant should own an unclaimed receipt");
+        };
+        transaction.commit().await.unwrap();
+
+        for sampled_now_ms in [claim.lease_until_ms, claim.lease_until_ms + 1] {
+            let mut blocker_connection = pool.acquire().await.unwrap();
+            let mut blocker_transaction = blocker_connection.begin().await.unwrap();
+            sqlx::query(
+                "SELECT receipt_id FROM native_no_match_delivery_lease_test
+                 WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3
+                   AND generated_index=0 FOR UPDATE",
+            )
+            .bind(&identity.account_id)
+            .bind(&identity.env_id)
+            .bind(terminal.payload().source.run_id.as_slice())
+            .fetch_one(&mut *blocker_transaction)
+            .await
+            .unwrap();
+
+            let mut retry_connection = pool.acquire().await.unwrap();
+            let mut retry_transaction = retry_connection.begin().await.unwrap();
+            let retry_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *retry_transaction)
+                .await
+                .unwrap();
+            let clock = Arc::new(AtomicI64::new(claim.lease_until_ms - 1));
+            let sampled_clock = Arc::clone(&clock);
+            let mut retry = Box::pin(super::lease::retry_in(
+                &mut retry_transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                claim.token,
+                claim.generation,
+                move || sampled_clock.load(Ordering::SeqCst),
+            ));
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut retry => {
+                        panic!("retry completed before its lease lock was released (ok={})", result.is_ok());
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if backend_waits_on_any_lock(&mut blocker_transaction, retry_pid).await {
+                    break;
+                }
+            }
+            clock.store(sampled_now_ms, Ordering::SeqCst);
+            blocker_transaction.commit().await.unwrap();
+            assert!(matches!(retry.await, Err(PostgresTerminalError::Conflict)));
+            retry_transaction.commit().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_ack_samples_clock_after_waiting_for_lease_lock() {
+        use super::lease::ClaimOutcome;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicI64, Ordering},
+        };
+
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(claim) = super::lease::claim_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            || 100,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("initial claimant should own an unclaimed receipt");
+        };
+        transaction.commit().await.unwrap();
+
+        for sampled_now_ms in [claim.lease_until_ms, claim.lease_until_ms + 1] {
+            let mut blocker_connection = pool.acquire().await.unwrap();
+            let mut blocker_transaction = blocker_connection.begin().await.unwrap();
+            sqlx::query(
+                "SELECT receipt_id FROM native_no_match_delivery_lease_test
+                 WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3
+                   AND generated_index=0 FOR UPDATE",
+            )
+            .bind(&identity.account_id)
+            .bind(&identity.env_id)
+            .bind(terminal.payload().source.run_id.as_slice())
+            .fetch_one(&mut *blocker_transaction)
+            .await
+            .unwrap();
+
+            let mut ack_connection = pool.acquire().await.unwrap();
+            let mut ack_transaction = ack_connection.begin().await.unwrap();
+            let ack_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *ack_transaction)
+                .await
+                .unwrap();
+            let clock = Arc::new(AtomicI64::new(claim.lease_until_ms - 1));
+            let sampled_clock = Arc::clone(&clock);
+            let mut ack = Box::pin(super::lease::ack_in(
+                &mut ack_transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                claim.token,
+                claim.generation,
+                move || sampled_clock.load(Ordering::SeqCst),
+            ));
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut ack => {
+                        panic!("ack completed before its lease lock was released (ok={})", result.is_ok());
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if backend_waits_on_any_lock(&mut blocker_transaction, ack_pid).await {
+                    break;
+                }
+            }
+            clock.store(sampled_now_ms, Ordering::SeqCst);
+            blocker_transaction.commit().await.unwrap();
+            assert!(matches!(ack.await, Err(PostgresTerminalError::Conflict)));
+            ack_transaction.commit().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_authenticates_before_lazily_creating_state() {
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            0
+        );
+        let identity = parent.identity();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+
+        assert!(matches!(
+            super::lease::claim_in(
+                &mut transaction,
+                &Uuid::new_v4().to_string(),
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                || 100,
+                20,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::claim_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                u16::MAX,
+                || 100,
+                20,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        transaction.commit().await.unwrap();
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            0
+        );
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        for (now_ms, duration_ms) in [(-1, 20), (0, 0), (9_007_199_254_740_991, 1)] {
+            assert!(matches!(
+                super::lease::claim_in(
+                    &mut transaction,
+                    &identity.account_id,
+                    &identity.env_id,
+                    terminal.payload().source.run_id,
+                    0,
+                    || now_ms,
+                    duration_ms,
+                )
+                .await,
+                Err(PostgresTerminalError::Conflict)
+            ));
+            assert_eq!(
+                lease_row_count(&pool, terminal.payload().source.run_id).await,
+                0
+            );
+        }
+        transaction.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_uses_strict_deadline_and_rejects_stale_generations() {
+        use super::lease::{AckOutcome, ClaimOutcome};
+
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(first) = super::lease::claim_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            || 100,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("first claimant should own an unclaimed receipt");
+        };
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.lease_until_ms, 120);
+        let wrong_account_id = Uuid::new_v4().to_string();
+        assert!(matches!(
+            super::lease::retry_in(
+                &mut transaction,
+                &wrong_account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || 119,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::ack_in(
+                &mut transaction,
+                &wrong_account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || 119,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert_eq!(
+            super::lease::retry_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || first.lease_until_ms - 1,
+            )
+            .await
+            .unwrap(),
+            first.receipt
+        );
+        assert!(matches!(
+            super::lease::retry_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || first.lease_until_ms,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::ack_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || first.lease_until_ms,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+
+        let ClaimOutcome::Claimed(second) = super::lease::claim_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            || first.lease_until_ms,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("lease must be reclaimable at the exact deadline");
+        };
+        assert_eq!(second.generation, 2);
+        assert_eq!(second.lease_until_ms, 140);
+        assert_ne!(first.token, second.token);
+        assert!(matches!(
+            super::lease::retry_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || 120,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert!(matches!(
+            super::lease::ack_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                first.token,
+                first.generation,
+                || 120,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert_eq!(
+            super::lease::retry_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                second.token,
+                second.generation,
+                || second.lease_until_ms - 1,
+            )
+            .await
+            .unwrap(),
+            second.receipt
+        );
+        assert_eq!(
+            super::lease::ack_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                second.token,
+                second.generation,
+                || second.lease_until_ms - 1,
+            )
+            .await
+            .unwrap(),
+            AckOutcome::Acknowledged
+        );
+        transaction.commit().await.unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            super::lease::ack_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                second.token,
+                second.generation,
+                || 200,
+            )
+            .await
+            .unwrap(),
+            AckOutcome::AlreadyAcknowledged,
+            "a retry after a lost ack response must observe the committed ack"
+        );
+        assert!(matches!(
+            super::lease::claim_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                || 200,
+                20,
+            )
+            .await
+            .unwrap(),
+            ClaimOutcome::Acknowledged { generation: 2 }
+        ));
+        transaction.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_claim_and_ack_obey_caller_rollback() {
+        use super::lease::{AckOutcome, ClaimOutcome};
+
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(rolled_back_claim) = super::lease::claim_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            || 300,
+            50,
+        )
+        .await
+        .unwrap() else {
+            panic!("first claim should succeed");
+        };
+        transaction.rollback().await.unwrap();
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            0
+        );
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(claim) = super::lease::claim_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            || 300,
+            50,
+        )
+        .await
+        .unwrap() else {
+            panic!("rolled back claim must not reserve the receipt");
+        };
+        assert_eq!(claim.generation, rolled_back_claim.generation);
+        assert_eq!(claim.generation, 1);
+        transaction.commit().await.unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            super::lease::ack_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                claim.token,
+                claim.generation,
+                || 320,
+            )
+            .await
+            .unwrap(),
+            AckOutcome::Acknowledged
+        );
+        transaction.rollback().await.unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            super::lease::retry_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                claim.token,
+                claim.generation,
+                || 320,
+            )
+            .await
+            .unwrap(),
+            claim.receipt
+        );
+        assert_eq!(
+            super::lease::ack_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                0,
+                claim.token,
+                claim.generation,
+                || 320,
+            )
+            .await
+            .unwrap(),
+            AckOutcome::Acknowledged
+        );
+        transaction.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_concurrent_claim_samples_clock_after_lazy_insert_race() {
+        use super::lease::ClaimOutcome;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicI64, Ordering},
+        };
+
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let mut first_connection = pool.acquire().await.unwrap();
+        let mut first_transaction = first_connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(first) = super::lease::claim_in(
+            &mut first_transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            || 500,
+            100,
+        )
+        .await
+        .unwrap() else {
+            panic!("first claimant should own an unclaimed receipt");
+        };
+
+        let mut second_connection = pool.acquire().await.unwrap();
+        let mut second_transaction = second_connection.begin().await.unwrap();
+        let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *second_transaction)
+            .await
+            .unwrap();
+        let clock = Arc::new(AtomicI64::new(599));
+        let sampled_clock = Arc::clone(&clock);
+        let mut second_claim = Box::pin(super::lease::claim_in(
+            &mut second_transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            move || sampled_clock.load(Ordering::SeqCst),
+            100,
+        ));
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut second_claim => {
+                    panic!("racing claim completed before the first transaction released its receipt (ok={})", result.is_ok());
+                }
+                _ = tokio::task::yield_now() => {}
+            }
+            if backend_waits_on_any_lock(&mut first_transaction, second_pid).await {
+                break;
+            }
+        }
+        clock.store(first.lease_until_ms, Ordering::SeqCst);
+        first_transaction.commit().await.unwrap();
+        let ClaimOutcome::Claimed(second) = second_claim.await.unwrap() else {
+            panic!("claim at the old deadline should advance the generation");
+        };
+        second_transaction.commit().await.unwrap();
+        assert_eq!(second.generation, first.generation + 1);
+        assert_eq!(second.lease_until_ms, first.lease_until_ms + 100);
+        assert_ne!(second.token, first.token);
+    }
+    #[tokio::test]
+    async fn postgres_no_match_lease_state_is_absent_for_mixed_and_all_deduplicated_seals() {
+        let (mixed_pool, mixed_terminal, mixed_parent) = fixture().await;
+        add_valid_unrelated_registrations(&mixed_pool, &mixed_parent).await;
+        super::lease::migrate(&mixed_pool).await.unwrap();
+        let mixed_generated = mixed_terminal
+            .payload()
+            .all_generated_events()
+            .collect::<Vec<_>>();
+        assert_eq!(mixed_generated.len(), 2);
+        let mixed_names = generated_event_names(&mixed_terminal);
+        let mixed_function = add_matching_registration_for_events(
+            &mixed_pool,
+            &mixed_parent,
+            &mixed_names,
+            "lease-mixed",
+        )
+        .await;
+        insert_live_reservation(
+            &mixed_pool,
+            &mixed_parent,
+            &mixed_function,
+            &mixed_generated[0].external_id,
+            mixed_terminal.payload().finished_at_ms,
+        )
+        .await;
+
+        let mut connection = mixed_pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        project_multiple_generated_children_for_test_in(&mut transaction, &mixed_terminal)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let mixed_evidence_bytes: Vec<u8> =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=$1")
+                .bind(mixed_terminal.payload().source.run_id.as_slice())
+                .fetch_one(&mixed_pool)
+                .await
+                .unwrap();
+        let mixed_evidence: GeneratedMultipleChildrenEvidenceV2 =
+            serde_json::from_slice(&mixed_evidence_bytes).unwrap();
+        assert_eq!(
+            mixed_evidence
+                .decisions
+                .iter()
+                .filter(|decision| decision.disposition == "scheduled_child")
+                .count(),
+            1
+        );
+        assert_eq!(
+            mixed_evidence
+                .decisions
+                .iter()
+                .filter(|decision| decision.disposition == "deduplicated")
+                .count(),
+            1
+        );
+        assert_eq!(
+            lease_row_count(&mixed_pool, mixed_terminal.payload().source.run_id).await,
+            0
+        );
+
+        let (dedup_pool, dedup_terminal, dedup_parent) = fixture().await;
+        add_valid_unrelated_registrations(&dedup_pool, &dedup_parent).await;
+        super::lease::migrate(&dedup_pool).await.unwrap();
+        let dedup_generated = dedup_terminal
+            .payload()
+            .all_generated_events()
+            .collect::<Vec<_>>();
+        assert_eq!(dedup_generated.len(), 2);
+        let dedup_names = generated_event_names(&dedup_terminal);
+        let dedup_function = add_matching_registration_for_events(
+            &dedup_pool,
+            &dedup_parent,
+            &dedup_names,
+            "lease-all-deduplicated",
+        )
+        .await;
+        for generated in &dedup_generated {
+            insert_live_reservation(
+                &dedup_pool,
+                &dedup_parent,
+                &dedup_function,
+                &generated.external_id,
+                dedup_terminal.payload().finished_at_ms,
+            )
+            .await;
+        }
+
+        let mut connection = dedup_pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        project_multiple_generated_children_for_test_in(&mut transaction, &dedup_terminal)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let dedup_evidence_bytes: Vec<u8> =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=$1")
+                .bind(dedup_terminal.payload().source.run_id.as_slice())
+                .fetch_one(&dedup_pool)
+                .await
+                .unwrap();
+        let dedup_evidence: GeneratedMultipleChildrenEvidenceV2 =
+            serde_json::from_slice(&dedup_evidence_bytes).unwrap();
+        assert_eq!(
+            dedup_evidence
+                .decisions
+                .iter()
+                .filter(|decision| decision.disposition == "scheduled_child")
+                .count(),
+            0
+        );
+        assert_eq!(
+            dedup_evidence
+                .decisions
+                .iter()
+                .filter(|decision| decision.disposition == "deduplicated")
+                .count(),
+            2
+        );
+        assert_eq!(
+            lease_row_count(&dedup_pool, dedup_terminal.payload().source.run_id).await,
+            0
+        );
     }
 }
