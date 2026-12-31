@@ -1156,7 +1156,7 @@ async fn assert_invoke_auth_locks_released(
         .unwrap()
         .to_bytes();
     sqlx::query(
-        "SELECT parent_run_id FROM native_no_match_delivery_lease_test
+        "SELECT parent_run_id FROM native_generated_event_delivery_leases
          WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3 AND generated_index=0
          FOR UPDATE NOWAIT",
     )
@@ -1269,7 +1269,7 @@ async fn assert_invoke_trace_status(
 
 async fn assert_invoke_unacknowledged(fixture: &super::super::invoke_caller_proof::Fixture) {
     let acknowledged: Option<i64> = sqlx::query_scalar(
-        "SELECT acknowledged_at_ms FROM native_no_match_delivery_lease_test
+        "SELECT acknowledged_at_ms FROM native_generated_event_delivery_leases
          WHERE parent_run_id=$1 AND account_id=$2 AND workspace_id=$3 AND generated_index=0",
     )
     .bind(fixture.receipt_lease.producer_run_id.as_slice())
@@ -2020,7 +2020,7 @@ async fn postgres_generated_no_match_delivery_to_valkey_wait_lost_ack_replays_on
         .await
         .unwrap();
     let visible_generation: i64 = sqlx::query_scalar(
-        "SELECT generation FROM native_no_match_delivery_lease_test
+        "SELECT generation FROM native_generated_event_delivery_leases
          WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3 AND generated_index=$4",
     )
     .bind(&first.account_id)
@@ -2215,7 +2215,7 @@ async fn postgres_generated_no_match_delivery_rejects_wrong_tenant_without_valke
     assert!(matches!(wrong_tenant, Err(PostgresTerminalError::Conflict)));
     transaction.commit().await.unwrap();
     let lease_rows: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM native_no_match_delivery_lease_test
+        "SELECT count(*)::bigint FROM native_generated_event_delivery_leases
          WHERE parent_run_id=$1 AND generated_index=$2",
     )
     .bind(parent_run_id.as_slice())

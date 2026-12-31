@@ -13,16 +13,38 @@ use std::fmt;
 use crate::postgres_terminal_store::GeneratedEventParent;
 use native_step_state::terminal::{ProjectionEventV1, TerminalPayload};
 
-const MIGRATION_VERSION: i64 = 1;
-const MIGRATION_SQL: &str =
+const MIGRATION_V1_VERSION: i64 = 1;
+const MIGRATION_V1_SQL: &str =
     include_str!("../postgres_migrations/000009_native_generated_event_delivery.sql");
+const MIGRATION_V2_VERSION: i64 = 2;
+const MIGRATION_V2_SQL: &str =
+    include_str!("../postgres_migrations/000012_native_generated_event_delivery_lease.sql");
+const MIGRATIONS: [(i64, &str); 2] = [
+    (MIGRATION_V1_VERSION, MIGRATION_V1_SQL),
+    (MIGRATION_V2_VERSION, MIGRATION_V2_SQL),
+];
 const MAX_EXACT_MS: i64 = (1_i64 << 53) - 1;
+const MAX_DISCOVERY_PAGE_SIZE: i64 = 128;
 const ENQUEUE_SAVEPOINT: &str = "native_generated_event_delivery_enqueue_v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EnqueueOutcome {
     Inserted,
     Replayed,
+}
+
+/// A non-authorizing hint returned by bounded generated-event discovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GeneratedEventDeliveryCandidate {
+    pub(crate) receipt_id: i64,
+    pub(crate) parent_run_id: [u8; 16],
+    pub(crate) generated_index: i32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GeneratedEventDeliveryCandidatePage {
+    pub(crate) candidates: Vec<GeneratedEventDeliveryCandidate>,
+    pub(crate) next_cursor: i64,
 }
 
 #[cfg(test)]
@@ -112,8 +134,32 @@ struct EventRowSnapshot {
     event_ts_us: i64,
 }
 
+type DeliveryIndexRow = (
+    String,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    i16,
+    i16,
+    Vec<String>,
+);
+type DeliveryLeaseColumnRow = (
+    String,
+    String,
+    Option<i32>,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
 impl PostgresGeneratedEventDeliveryRepository {
-    /// Applies a checksummed extension after the Go and event/run schemas.
+    /// Applies the checksummed delivery schema after the Go and event/run schemas.
     /// This migration is deliberately separate from runtime service startup.
     pub(crate) async fn migrate(pool: &PgPool) -> Result<(), String> {
         crate::postgres_event_run_store::migrate(pool).await?;
@@ -127,88 +173,77 @@ impl PostgresGeneratedEventDeliveryRepository {
                 format!("could not lock generated event delivery migration: {error}")
             })?;
 
-        let ledger_exists: bool = sqlx::query_scalar(
-            "SELECT to_regclass('inngest_rust_event_delivery_migrations') IS NOT NULL",
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|error| format!("could not inspect event delivery migration ledger: {error}"))?;
-        if !ledger_exists {
-            let artifacts: bool = sqlx::query_scalar(
-                "SELECT to_regclass('native_generated_event_deliveries') IS NOT NULL
-                     OR to_regprocedure('native_generated_event_delivery_immutable()') IS NOT NULL",
-            )
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(|error| format!("could not inspect event delivery schema: {error}"))?;
-            if artifacts {
-                return Err(
-                    "unversioned generated event delivery schema exists; refusing to adopt it"
-                        .into(),
-                );
+        let result = migrate_event_delivery_schema(&mut transaction).await;
+        match result {
+            Ok(()) => transaction
+                .commit()
+                .await
+                .map_err(|error| format!("could not commit event delivery migration: {error}")),
+            Err(error) => {
+                transaction.rollback().await.map_err(|rollback_error| {
+                    format!(
+                        "{error}; could not roll back generated event delivery migration: {rollback_error}"
+                    )
+                })?;
+                Err(error)
             }
-            sqlx::raw_sql(
-                "CREATE TABLE inngest_rust_event_delivery_migrations (
-                    version BIGINT PRIMARY KEY,
-                    checksum BYTEA NOT NULL,
-                    applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-                )",
-            )
-            .execute(&mut *transaction)
-            .await
-            .map_err(|error| {
-                format!("could not create event delivery migration ledger: {error}")
-            })?;
+        }
+    }
+
+    /// Returns one page of advisory candidates in tenant-scoped keyset order.
+    /// Pages scan IDs after the exclusive cursor and wrap to ID 0 only when
+    /// that query returns no candidates; a page never mixes the tail and head.
+    /// A wrapped page can revisit earlier IDs and leave the cursor unchanged
+    /// when it reaches the old cursor. An empty tenant returns no candidates
+    /// and leaves the cursor unchanged; a singleton ready receipt can be
+    /// returned again on wrap with the same cursor. Discovery never takes row
+    /// locks, and candidates still require source-first claim authorization.
+    pub(crate) async fn discover_ready_in(
+        connection: &mut PgConnection,
+        account_id: &str,
+        workspace_id: &str,
+        cursor: i64,
+        now_ms: i64,
+        limit: u16,
+    ) -> Result<GeneratedEventDeliveryCandidatePage, GeneratedEventDeliveryError> {
+        if cursor < 0 {
+            return Err(GeneratedEventDeliveryError::Invalid(
+                "generated event delivery discovery cursor is invalid",
+            ));
+        }
+        if !(0..=MAX_EXACT_MS).contains(&now_ms) {
+            return Err(GeneratedEventDeliveryError::Invalid(
+                "generated event delivery discovery timestamp is invalid",
+            ));
+        }
+        let limit = i64::from(limit);
+        if !(1..=MAX_DISCOVERY_PAGE_SIZE).contains(&limit) {
+            return Err(GeneratedEventDeliveryError::Invalid(
+                "generated event delivery discovery limit is out of range",
+            ));
         }
 
-        let migrations: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT version, checksum FROM inngest_rust_event_delivery_migrations ORDER BY version",
+        let mut candidates = load_ready_candidates_after(
+            connection,
+            account_id,
+            workspace_id,
+            cursor,
+            now_ms,
+            limit,
         )
-        .fetch_all(&mut *transaction)
-        .await
-        .map_err(|error| format!("could not read event delivery migration ledger: {error}"))?;
-        if migrations
-            .iter()
-            .any(|(version, _)| *version > MIGRATION_VERSION)
-        {
-            return Err("generated event delivery schema is newer than this binary".into());
+        .await?;
+        if candidates.is_empty() && cursor > 0 {
+            candidates =
+                load_ready_candidates_after(connection, account_id, workspace_id, 0, now_ms, limit)
+                    .await?;
         }
-        if migrations
-            .iter()
-            .any(|(version, _)| *version != MIGRATION_VERSION)
-        {
-            return Err("generated event delivery migration ledger has a version gap".into());
-        }
-        let checksum = Sha256::digest(MIGRATION_SQL.as_bytes()).to_vec();
-        match migrations.as_slice() {
-            [] => {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION_SQL))
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(|error| {
-                        format!("generated event delivery PostgreSQL migration failed: {error}")
-                    })?;
-                sqlx::query(
-                    "INSERT INTO inngest_rust_event_delivery_migrations(version, checksum)
-                     VALUES ($1, $2)",
-                )
-                .bind(MIGRATION_VERSION)
-                .bind(checksum)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|error| format!("could not record event delivery migration: {error}"))?;
-            }
-            [(version, stored)] if *version == MIGRATION_VERSION && *stored == checksum => {}
-            [(version, _)] if *version == MIGRATION_VERSION => {
-                return Err("generated event delivery migration checksum changed".into());
-            }
-            _ => return Err("generated event delivery migration ledger is incomplete".into()),
-        }
-        validate_schema(&mut transaction).await?;
-        transaction
-            .commit()
-            .await
-            .map_err(|error| format!("could not commit event delivery migration: {error}"))
+        let next_cursor = candidates
+            .last()
+            .map_or(cursor, |candidate| candidate.receipt_id);
+        Ok(GeneratedEventDeliveryCandidatePage {
+            candidates,
+            next_cursor,
+        })
     }
 
     /// Enqueues the complete generated-event set from a validated terminal in
@@ -241,6 +276,114 @@ impl PostgresGeneratedEventDeliveryRepository {
         let intents = derive_intents(terminal, &parent)?;
         verify_delivery_intents(connection, &intents).await
     }
+}
+
+async fn migrate_event_delivery_schema(connection: &mut PgConnection) -> Result<(), String> {
+    let ambiguous_legacy_test_state: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_class relation
+             JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+             WHERE namespace.nspname = current_schema()
+               AND relation.relname IN (
+                   'native_no_match_delivery_lease_test',
+                   'inngest_rust_no_match_delivery_lease_test_migrations'
+               )
+         )",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|error| format!("could not inspect legacy delivery lease state: {error}"))?;
+    if ambiguous_legacy_test_state {
+        return Err(
+            "legacy no-match delivery lease test state exists; refusing ambiguous upgrade".into(),
+        );
+    }
+
+    let ledger_exists: bool = sqlx::query_scalar(
+        "SELECT to_regclass('inngest_rust_event_delivery_migrations') IS NOT NULL",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|error| format!("could not inspect event delivery migration ledger: {error}"))?;
+    if !ledger_exists {
+        if delivery_schema_artifacts_exist(connection).await? {
+            return Err(
+                "unversioned generated event delivery schema exists; refusing to adopt it".into(),
+            );
+        }
+        sqlx::raw_sql(
+            "CREATE TABLE inngest_rust_event_delivery_migrations (
+                version BIGINT PRIMARY KEY,
+                checksum BYTEA NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| format!("could not create event delivery migration ledger: {error}"))?;
+    }
+
+    let migrations: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, checksum FROM inngest_rust_event_delivery_migrations ORDER BY version",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| format!("could not read event delivery migration ledger: {error}"))?;
+    if migrations
+        .iter()
+        .any(|(version, _)| *version > MIGRATION_V2_VERSION)
+    {
+        return Err("generated event delivery schema is newer than this binary".into());
+    }
+    if migrations.len() > MIGRATIONS.len()
+        || migrations
+            .iter()
+            .enumerate()
+            .any(|(index, (version, _))| *version != index as i64 + 1)
+    {
+        return Err("generated event delivery migration ledger has a version gap".into());
+    }
+    if migrations.is_empty() && delivery_schema_artifacts_exist(connection).await? {
+        return Err(
+            "unversioned generated event delivery schema exists; refusing to adopt it".into(),
+        );
+    }
+
+    for ((stored_version, stored_checksum), (expected_version, migration_sql)) in
+        migrations.iter().zip(MIGRATIONS.iter())
+    {
+        let expected_checksum = Sha256::digest(migration_sql.as_bytes()).to_vec();
+        if stored_version != expected_version {
+            return Err("generated event delivery migration ledger is incomplete".into());
+        }
+        if stored_checksum != &expected_checksum {
+            return Err(format!(
+                "generated event delivery migration checksum changed for version {stored_version}"
+            ));
+        }
+    }
+
+    for (version, migration_sql) in MIGRATIONS.iter().skip(migrations.len()) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(*migration_sql))
+            .execute(&mut *connection)
+            .await
+            .map_err(|error| {
+                format!("generated event delivery PostgreSQL migration {version} failed: {error}")
+            })?;
+        let checksum = Sha256::digest(migration_sql.as_bytes()).to_vec();
+        sqlx::query(
+            "INSERT INTO inngest_rust_event_delivery_migrations(version, checksum)
+             VALUES ($1, $2)",
+        )
+        .bind(*version)
+        .bind(checksum)
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| format!("could not record event delivery migration {version}: {error}"))?;
+    }
+
+    validate_schema(connection).await?;
+    Ok(())
 }
 
 async fn finish_enqueue_savepoint(
@@ -706,6 +849,455 @@ async fn validate_schema(connection: &mut PgConnection) -> Result<(), String> {
     if !valid_trigger {
         return Err("generated event delivery schema does not match its migration".into());
     }
+    validate_delivery_indexes(connection).await?;
+    validate_delivery_lease_schema(connection).await?;
+    Ok(())
+}
+
+async fn delivery_schema_artifacts_exist(connection: &mut PgConnection) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_class relation
+             JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+             WHERE namespace.nspname = current_schema()
+               AND relation.relname IN (
+                   'native_generated_event_deliveries',
+                   'native_generated_event_delivery_leases',
+                   'native_generated_event_deliveries_tenant_id_idx'
+               )
+         )
+         OR to_regprocedure('native_generated_event_delivery_immutable()') IS NOT NULL",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|error| format!("could not inspect event delivery schema artifacts: {error}"))
+}
+
+const READY_CANDIDATES_AFTER_SQL: &str =
+    "SELECT delivery.id, delivery.parent_run_id, delivery.generated_index
+    FROM native_generated_event_deliveries delivery
+    LEFT JOIN native_generated_event_delivery_leases lease
+      ON lease.receipt_id = delivery.id
+    WHERE delivery.account_id = $1 AND delivery.workspace_id = $2
+      AND delivery.id > $3
+      AND (lease.receipt_id IS NULL OR
+           (lease.acknowledged_at_ms IS NULL AND
+            (lease.lease_until_ms IS NULL OR lease.lease_until_ms <= $4)))
+    ORDER BY delivery.id
+    LIMIT $5";
+async fn load_ready_candidates_after(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    cursor: i64,
+    now_ms: i64,
+    limit: i64,
+) -> Result<Vec<GeneratedEventDeliveryCandidate>, GeneratedEventDeliveryError> {
+    load_ready_candidates(
+        connection,
+        READY_CANDIDATES_AFTER_SQL,
+        account_id,
+        workspace_id,
+        cursor,
+        now_ms,
+        limit,
+    )
+    .await
+}
+
+async fn load_ready_candidates(
+    connection: &mut PgConnection,
+    query: &'static str,
+    account_id: &str,
+    workspace_id: &str,
+    cursor: i64,
+    now_ms: i64,
+    limit: i64,
+) -> Result<Vec<GeneratedEventDeliveryCandidate>, GeneratedEventDeliveryError> {
+    let rows = sqlx::query(query)
+        .bind(account_id)
+        .bind(workspace_id)
+        .bind(cursor)
+        .bind(now_ms)
+        .bind(limit)
+        .fetch_all(&mut *connection)
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            let parent_run_id: Vec<u8> = row.try_get("parent_run_id")?;
+            let parent_run_id: [u8; 16] = parent_run_id.try_into().map_err(|_| {
+                GeneratedEventDeliveryError::Invalid(
+                    "generated event delivery parent run ID is invalid",
+                )
+            })?;
+            Ok(GeneratedEventDeliveryCandidate {
+                receipt_id: row.try_get("id")?,
+                parent_run_id,
+                generated_index: row.try_get("generated_index")?,
+            })
+        })
+        .collect()
+}
+
+async fn validate_delivery_indexes(connection: &mut PgConnection) -> Result<(), String> {
+    let indexes: Vec<DeliveryIndexRow> = sqlx::query_as(
+        "SELECT index_relation.relname, index_row.indisunique, index_row.indisprimary,
+                index_row.indisvalid, index_row.indisready, index_row.indpred IS NULL,
+                index_row.indexprs IS NULL, index_row.indnkeyatts, index_row.indnatts,
+                ARRAY(
+                    SELECT COALESCE(attribute.attname::text, '<expression>')
+                    FROM unnest(index_row.indkey::smallint[]) WITH ORDINALITY
+                        AS index_key(attnum, ordinal)
+                    LEFT JOIN pg_attribute attribute
+                      ON attribute.attrelid = index_row.indrelid
+                     AND attribute.attnum = index_key.attnum
+                    WHERE index_key.ordinal <= index_row.indnatts
+                    ORDER BY index_key.ordinal
+                )
+         FROM pg_index index_row
+         JOIN pg_class table_relation ON table_relation.oid = index_row.indrelid
+         JOIN pg_namespace namespace ON namespace.oid = table_relation.relnamespace
+         JOIN pg_class index_relation ON index_relation.oid = index_row.indexrelid
+         WHERE namespace.nspname = current_schema()
+           AND table_relation.relname = 'native_generated_event_deliveries'
+         ORDER BY index_relation.relname",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| format!("could not validate generated event delivery indexes: {error}"))?;
+    let expected_indexes = [
+        (
+            "native_generated_event_deliveries_event_external_id_key",
+            true,
+            false,
+            vec!["event_external_id"],
+        ),
+        (
+            "native_generated_event_deliveries_event_internal_id_key",
+            true,
+            false,
+            vec!["event_internal_id"],
+        ),
+        (
+            "native_generated_event_deliveries_event_row_id_key",
+            true,
+            false,
+            vec!["event_row_id"],
+        ),
+        (
+            "native_generated_event_deliveries_parent_order_key",
+            true,
+            false,
+            vec![
+                "account_id",
+                "workspace_id",
+                "parent_run_id",
+                "generated_index",
+            ],
+        ),
+        (
+            "native_generated_event_deliveries_pkey",
+            true,
+            true,
+            vec!["id"],
+        ),
+        (
+            "native_generated_event_deliveries_tenant_id_idx",
+            false,
+            false,
+            vec!["account_id", "workspace_id", "id"],
+        ),
+    ];
+    let indexes_match = indexes.len() == expected_indexes.len()
+        && indexes.iter().all(
+            |(
+                name,
+                unique,
+                primary,
+                valid,
+                ready,
+                no_predicate,
+                no_expressions,
+                key_count,
+                attr_count,
+                keys,
+            )| {
+                *valid
+                    && *ready
+                    && *no_predicate
+                    && *no_expressions
+                    && *key_count == *attr_count
+                    && expected_indexes.iter().any(
+                        |(expected_name, expected_unique, expected_primary, expected_keys)| {
+                            name == expected_name
+                                && unique == expected_unique
+                                && primary == expected_primary
+                                && keys
+                                    .iter()
+                                    .map(String::as_str)
+                                    .eq(expected_keys.iter().copied())
+                        },
+                    )
+            },
+        );
+    if !indexes_match {
+        return Err(format!(
+            "generated event delivery schema does not match its migration (indexes: {indexes:?})"
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_delivery_lease_schema(connection: &mut PgConnection) -> Result<(), String> {
+    let table_matches: bool = sqlx::query_scalar(
+        "SELECT COALESCE((
+             SELECT relkind = 'r' AND relpersistence = 'p'
+             FROM pg_class
+             WHERE oid = to_regclass('native_generated_event_delivery_leases')
+         ), FALSE)",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|error| format!("could not validate generated event delivery lease table: {error}"))?;
+    if !table_matches {
+        return Err("generated event delivery lease schema does not match its migration".into());
+    }
+
+    let columns: Vec<DeliveryLeaseColumnRow> = sqlx::query_as(
+        "SELECT column_name, data_type, character_maximum_length, is_nullable,
+                column_default, is_identity, identity_generation, is_generated,
+                generation_expression
+         FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND table_name = 'native_generated_event_delivery_leases'
+         ORDER BY ordinal_position",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| {
+        format!("could not validate generated event delivery lease columns: {error}")
+    })?;
+    let expected_columns = [
+        ("receipt_id", "bigint", None, "NO", None),
+        ("account_id", "character", Some(36), "NO", None),
+        ("workspace_id", "character", Some(36), "NO", None),
+        ("parent_run_id", "bytea", None, "NO", None),
+        ("generated_index", "integer", None, "NO", None),
+        ("generation", "bigint", None, "NO", Some("0")),
+        ("lease_token", "uuid", None, "YES", None),
+        ("lease_until_ms", "bigint", None, "YES", None),
+        ("acknowledged_at_ms", "bigint", None, "YES", None),
+    ];
+    let columns_match = columns.len() == expected_columns.len()
+        && columns.iter().zip(expected_columns).all(
+            |(
+                (
+                    name,
+                    data_type,
+                    length,
+                    nullable,
+                    default,
+                    identity,
+                    identity_generation,
+                    generated,
+                    generation_expression,
+                ),
+                (
+                    expected_name,
+                    expected_type,
+                    expected_length,
+                    expected_nullable,
+                    expected_default,
+                ),
+            )| {
+                name == expected_name
+                    && data_type == expected_type
+                    && *length == expected_length
+                    && nullable == expected_nullable
+                    && default.as_deref() == expected_default
+                    && identity == "NO"
+                    && identity_generation.is_none()
+                    && generated == "NEVER"
+                    && generation_expression.is_none()
+            },
+        );
+    if !columns_match {
+        return Err(format!(
+            "generated event delivery lease schema does not match its migration (columns: {columns:?})"
+        ));
+    }
+
+    let constraints: Vec<(String, String, String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT constraint_row.conname, constraint_row.contype::text,
+                pg_get_constraintdef(constraint_row.oid), constraint_row.condeferrable,
+                constraint_row.condeferred, constraint_row.convalidated
+         FROM pg_constraint constraint_row
+         JOIN pg_class relation ON relation.oid = constraint_row.conrelid
+         JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+         WHERE namespace.nspname = current_schema()
+           AND relation.relname = 'native_generated_event_delivery_leases'
+         ORDER BY constraint_row.conname",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| {
+        format!("could not validate generated event delivery lease constraints: {error}")
+    })?;
+    let expected_constraints = [
+        (
+            "native_generated_event_delivery_leases_generated_index_check",
+            "c",
+            "check((generated_index>=0))",
+        ),
+        (
+            "native_generated_event_delivery_leases_generation_check",
+            "c",
+            "check((generation>=0))",
+        ),
+        (
+            "native_generated_event_delivery_leases_identity_key",
+            "u",
+            "unique(account_id,workspace_id,parent_run_id,generated_index)",
+        ),
+        (
+            "native_generated_event_delivery_leases_lease_token_key",
+            "u",
+            "unique(lease_token)",
+        ),
+        (
+            "native_generated_event_delivery_leases_parent_run_id_check",
+            "c",
+            "check((octet_length(parent_run_id)=16))",
+        ),
+        (
+            "native_generated_event_delivery_leases_pkey",
+            "p",
+            "primarykey(receipt_id)",
+        ),
+        (
+            "native_generated_event_delivery_leases_receipt_id_fkey",
+            "f",
+            "foreignkey(receipt_id)referencesnative_generated_event_deliveries(id)ondeleterestrict",
+        ),
+        (
+            "native_generated_event_delivery_leases_receipt_identity_fkey",
+            "f",
+            "foreignkey(account_id,workspace_id,parent_run_id,generated_index)referencesnative_generated_event_deliveries(account_id,workspace_id,parent_run_id,generated_index)ondeleterestrict",
+        ),
+        (
+            "native_generated_event_delivery_leases_state_check",
+            "c",
+            "check((((generation=0)and(lease_tokenisnull)and(lease_until_msisnull)and(acknowledged_at_msisnull))or((generation>0)and(lease_tokenisnotnull)and(lease_until_msisnotnull)and((lease_until_ms>=0)and(lease_until_ms<='9007199254740991'::bigint))and((acknowledged_at_msisnull)or((acknowledged_at_ms>=0)and(acknowledged_at_ms<=(lease_until_ms-1)))))))",
+        ),
+    ];
+    let constraints_match = constraints.len() == expected_constraints.len()
+        && constraints.iter().all(
+            |(name, kind, definition, deferrable, deferred, validated)| {
+                !deferrable
+                    && !deferred
+                    && *validated
+                    && expected_constraints.iter().any(
+                        |(expected_name, expected_kind, expected_definition)| {
+                            name == expected_name
+                                && kind == expected_kind
+                                && normalize_constraint_definition(definition)
+                                    == *expected_definition
+                        },
+                    )
+            },
+        );
+    if !constraints_match {
+        return Err(format!(
+            "generated event delivery lease schema does not match its migration (constraints: {constraints:?})"
+        ));
+    }
+
+    let indexes: Vec<DeliveryIndexRow> = sqlx::query_as(
+        "SELECT index_relation.relname, index_row.indisunique, index_row.indisprimary,
+                index_row.indisvalid, index_row.indisready, index_row.indpred IS NULL,
+                index_row.indexprs IS NULL, index_row.indnkeyatts, index_row.indnatts,
+                ARRAY(
+                    SELECT COALESCE(attribute.attname::text, '<expression>')
+                    FROM unnest(index_row.indkey::smallint[]) WITH ORDINALITY
+                        AS index_key(attnum, ordinal)
+                    LEFT JOIN pg_attribute attribute
+                      ON attribute.attrelid = index_row.indrelid
+                     AND attribute.attnum = index_key.attnum
+                    WHERE index_key.ordinal <= index_row.indnatts
+                    ORDER BY index_key.ordinal
+                )
+         FROM pg_index index_row
+         JOIN pg_class table_relation ON table_relation.oid = index_row.indrelid
+         JOIN pg_namespace namespace ON namespace.oid = table_relation.relnamespace
+         JOIN pg_class index_relation ON index_relation.oid = index_row.indexrelid
+         WHERE namespace.nspname = current_schema()
+           AND table_relation.relname = 'native_generated_event_delivery_leases'
+         ORDER BY index_relation.relname",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| {
+        format!("could not validate generated event delivery lease indexes: {error}")
+    })?;
+    let expected_indexes = [
+        (
+            "native_generated_event_delivery_leases_identity_key",
+            false,
+            vec![
+                "account_id",
+                "workspace_id",
+                "parent_run_id",
+                "generated_index",
+            ],
+        ),
+        (
+            "native_generated_event_delivery_leases_lease_token_key",
+            false,
+            vec!["lease_token"],
+        ),
+        (
+            "native_generated_event_delivery_leases_pkey",
+            true,
+            vec!["receipt_id"],
+        ),
+    ];
+    let indexes_match = indexes.len() == expected_indexes.len()
+        && indexes.iter().all(
+            |(
+                name,
+                unique,
+                primary,
+                valid,
+                ready,
+                no_predicate,
+                no_expressions,
+                key_count,
+                attr_count,
+                keys,
+            )| {
+                *unique
+                    && *valid
+                    && *ready
+                    && *no_predicate
+                    && *no_expressions
+                    && *key_count == *attr_count
+                    && expected_indexes.iter().any(
+                        |(expected_name, expected_primary, expected_keys)| {
+                            name == expected_name
+                                && *primary == *expected_primary
+                                && keys
+                                    .iter()
+                                    .map(String::as_str)
+                                    .eq(expected_keys.iter().copied())
+                        },
+                    )
+            },
+        );
+    if !indexes_match {
+        return Err(format!(
+            "generated event delivery lease schema does not match its migration (indexes: {indexes:?})"
+        ));
+    }
     Ok(())
 }
 
@@ -981,6 +1573,222 @@ mod tests {
             .await?;
         let result = enqueue_delivery_intents(connection, intents).await;
         finish_enqueue_savepoint(connection, result).await
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_event_delivery_lease_upgrade_preserves_populated_receipts_and_rolls_back()
+     {
+        let Some(uri) = env::var("RUST_EVENT_DELIVERY_TEST_URI").ok() else {
+            eprintln!(
+                "skipping PostgreSQL generated event delivery; run rust/scripts/test-postgres-history.sh"
+            );
+            return;
+        };
+        let pool = database(&uri).await;
+        migrate(&pool).await;
+
+        let terminal = generated_event_delivery_terminal_fixture(&pool).await;
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            PostgresGeneratedEventDeliveryRepository::enqueue_terminal_in(
+                &mut transaction,
+                &terminal,
+            )
+            .await
+            .unwrap(),
+            EnqueueOutcome::Inserted
+        );
+        transaction.commit().await.unwrap();
+        drop(connection);
+        let parent = crate::postgres_terminal_store::load_generated_event_parent(
+            &mut pool.acquire().await.unwrap(),
+            &terminal,
+        )
+        .await
+        .unwrap();
+        let receipt_count_before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_generated_event_deliveries WHERE parent_run_id=$1",
+        )
+        .bind(parent.parent_run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(receipt_count_before > 0);
+        let first_receipt_id: i64 = sqlx::query_scalar(
+            "SELECT min(id) FROM native_generated_event_deliveries WHERE parent_run_id=$1",
+        )
+        .bind(parent.parent_run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let version_one_checksum: Vec<u8> = sqlx::query_scalar(
+            "SELECT checksum FROM inngest_rust_event_delivery_migrations WHERE version=1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let version_one_checksum_hex: String = version_one_checksum
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            version_one_checksum_hex,
+            "f604e56e6b6951d5aa33d35c07a9702b7737d041443aae5eede24b4f6303fc68",
+            "migration 009 checksum must remain stable"
+        );
+
+        sqlx::query("DROP TABLE native_generated_event_delivery_leases")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX native_generated_event_deliveries_tenant_id_idx")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM inngest_rust_event_delivery_migrations WHERE version=2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE native_generated_event_deliveries_tenant_id_idx (id BIGINT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let error = PostgresGeneratedEventDeliveryRepository::migrate(&pool)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("migration 2 failed"),
+            "upgrade collision should fail inside version 2: {error}"
+        );
+        let lease_table_exists: bool = sqlx::query_scalar(
+            "SELECT to_regclass('native_generated_event_delivery_leases') IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            !lease_table_exists,
+            "failed upgrade must roll back its table"
+        );
+        let version_two_entries: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM inngest_rust_event_delivery_migrations WHERE version=2",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            version_two_entries, 0,
+            "failed upgrade must not advance ledger"
+        );
+        let receipt_count_after_failure: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_generated_event_deliveries WHERE parent_run_id=$1",
+        )
+        .bind(parent.parent_run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(receipt_count_after_failure, receipt_count_before);
+
+        sqlx::query("DROP TABLE native_generated_event_deliveries_tenant_id_idx")
+            .execute(&pool)
+            .await
+            .unwrap();
+        PostgresGeneratedEventDeliveryRepository::migrate(&pool)
+            .await
+            .unwrap();
+        let receipt_count_after_upgrade: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_generated_event_deliveries WHERE parent_run_id=$1",
+        )
+        .bind(parent.parent_run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(receipt_count_after_upgrade, receipt_count_before);
+        let lease_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_generated_event_delivery_leases lease
+             JOIN native_generated_event_deliveries delivery ON delivery.id=lease.receipt_id
+             WHERE delivery.parent_run_id=$1",
+        )
+        .bind(parent.parent_run_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(lease_rows, 0, "upgrade must not invent prior claims");
+
+        let candidates = PostgresGeneratedEventDeliveryRepository::discover_ready_in(
+            &mut pool.acquire().await.unwrap(),
+            &parent.account_id,
+            &parent.workspace_id,
+            first_receipt_id - 1,
+            0,
+            128,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            candidates
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.parent_run_id == parent.parent_run_id)
+                .count() as i64,
+            receipt_count_before,
+            "pre-existing receipts must discover as never claimed after upgrade"
+        );
+
+        let version_two_checksum: Vec<u8> = sqlx::query_scalar(
+            "SELECT checksum FROM inngest_rust_event_delivery_migrations WHERE version=2",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE inngest_rust_event_delivery_migrations SET checksum=$1 WHERE version=2",
+        )
+        .bind(vec![0_u8; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = PostgresGeneratedEventDeliveryRepository::migrate(&pool)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("checksum changed for version 2"),
+            "a changed migration checksum must fail closed: {error}"
+        );
+        sqlx::query(
+            "UPDATE inngest_rust_event_delivery_migrations SET checksum=$1 WHERE version=2",
+        )
+        .bind(version_two_checksum)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("DELETE FROM inngest_rust_event_delivery_migrations WHERE version=1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = PostgresGeneratedEventDeliveryRepository::migrate(&pool)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("version gap"),
+            "a missing migration ledger version must fail closed: {error}"
+        );
+        sqlx::query(
+            "INSERT INTO inngest_rust_event_delivery_migrations(version, checksum)
+             VALUES (1, $1)",
+        )
+        .bind(version_one_checksum)
+        .execute(&pool)
+        .await
+        .unwrap();
+        PostgresGeneratedEventDeliveryRepository::migrate(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
     }
 
     #[tokio::test]

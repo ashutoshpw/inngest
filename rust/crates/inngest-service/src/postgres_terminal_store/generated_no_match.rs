@@ -7651,7 +7651,7 @@ mod tests {
 
     async fn lease_row_count(pool: &PgPool, parent_run_id: [u8; 16]) -> i64 {
         sqlx::query_scalar(
-            "SELECT count(*)::bigint FROM native_no_match_delivery_lease_test
+            "SELECT count(*)::bigint FROM native_generated_event_delivery_leases
              WHERE parent_run_id=$1",
         )
         .bind(parent_run_id.as_slice())
@@ -7661,11 +7661,15 @@ mod tests {
     }
 
     async fn reset_lease_migration(pool: &PgPool) {
-        sqlx::query("DROP TABLE IF EXISTS native_no_match_delivery_lease_test")
+        sqlx::query("DROP TABLE IF EXISTS native_generated_event_delivery_leases")
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("DROP TABLE IF EXISTS inngest_rust_no_match_delivery_lease_test_migrations")
+        sqlx::query("DROP INDEX IF EXISTS native_generated_event_deliveries_tenant_id_idx")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM inngest_rust_event_delivery_migrations WHERE version=2")
             .execute(pool)
             .await
             .unwrap();
@@ -7675,8 +7679,8 @@ mod tests {
     async fn assert_lease_migration_ledger_intact(pool: &PgPool) {
         let entries: i64 = sqlx::query_scalar(
             "SELECT count(*)::bigint
-             FROM inngest_rust_no_match_delivery_lease_test_migrations
-             WHERE version=1",
+             FROM inngest_rust_event_delivery_migrations
+             WHERE version=2",
         )
         .fetch_one(pool)
         .await
@@ -7687,10 +7691,566 @@ mod tests {
         );
     }
 
+    async fn delivery_receipt_ids(pool: &PgPool, parent_run_id: [u8; 16]) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT id FROM native_generated_event_deliveries
+             WHERE parent_run_id=$1 ORDER BY generated_index",
+        )
+        .bind(parent_run_id.as_slice())
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn ready_delivery_receipt_ids(
+        pool: &PgPool,
+        account_id: &str,
+        workspace_id: &str,
+        now_ms: i64,
+    ) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT delivery.id
+             FROM native_generated_event_deliveries delivery
+             LEFT JOIN native_generated_event_delivery_leases lease
+               ON lease.receipt_id = delivery.id
+             WHERE delivery.account_id = $1 AND delivery.workspace_id = $2
+               AND (lease.receipt_id IS NULL OR
+                    (lease.acknowledged_at_ms IS NULL AND
+                     (lease.lease_until_ms IS NULL OR lease.lease_until_ms <= $3)))
+             ORDER BY delivery.id",
+        )
+        .bind(account_id)
+        .bind(workspace_id)
+        .bind(now_ms)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn discover_delivery_page(
+        pool: &PgPool,
+        account_id: &str,
+        workspace_id: &str,
+        cursor: i64,
+        now_ms: i64,
+        limit: u16,
+    ) -> crate::postgres_event_delivery::GeneratedEventDeliveryCandidatePage {
+        let mut connection = pool.acquire().await.unwrap();
+        PostgresGeneratedEventDeliveryRepository::discover_ready_in(
+            &mut connection,
+            account_id,
+            workspace_id,
+            cursor,
+            now_ms,
+            limit,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_delivery_discovery_wraps_bounded_pages_and_scopes_tenant() {
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let receipt_ids = delivery_receipt_ids(&pool, terminal.payload().source.run_id).await;
+        assert_eq!(receipt_ids.len(), 2);
+
+        let target_ready = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            receipt_ids[0] - 1,
+            100,
+            128,
+        )
+        .await;
+        assert!(
+            target_ready
+                .candidates
+                .iter()
+                .any(|candidate| candidate.receipt_id == receipt_ids[0])
+        );
+        assert!(
+            target_ready
+                .candidates
+                .iter()
+                .any(|candidate| candidate.receipt_id == receipt_ids[1])
+        );
+
+        let wrapped = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            i64::MAX,
+            100,
+            1,
+        )
+        .await;
+        assert_eq!(wrapped.candidates.len(), 1, "page must respect its bound");
+        assert_eq!(wrapped.next_cursor, wrapped.candidates[0].receipt_id);
+
+        let next = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            wrapped.next_cursor,
+            100,
+            1,
+        )
+        .await;
+        assert_eq!(next.candidates.len(), 1, "page must respect its bound");
+        assert!(next.candidates[0].receipt_id > wrapped.candidates[0].receipt_id);
+
+        let other_tenant = discover_delivery_page(
+            &pool,
+            &Uuid::new_v4().to_string(),
+            &identity.env_id,
+            0,
+            100,
+            128,
+        )
+        .await;
+        assert!(other_tenant.candidates.is_empty());
+
+        let bad_cursor = PostgresGeneratedEventDeliveryRepository::discover_ready_in(
+            &mut pool.acquire().await.unwrap(),
+            &identity.account_id,
+            &identity.env_id,
+            -1,
+            100,
+            1,
+        )
+        .await;
+        assert!(matches!(
+            bad_cursor,
+            Err(GeneratedEventDeliveryError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_delivery_discovery_uses_one_directional_pages_and_wraps_after_tail()
+    {
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let receipt_ids = delivery_receipt_ids(&pool, terminal.payload().source.run_id).await;
+        assert_eq!(receipt_ids.len(), 2);
+
+        // The tail has one row and the page has spare capacity. Return only
+        // that row; the head is a separate page after the tail becomes empty.
+        let tail = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            receipt_ids[0],
+            100,
+            2,
+        )
+        .await;
+        assert_eq!(
+            tail.candidates
+                .iter()
+                .map(|candidate| candidate.receipt_id)
+                .collect::<Vec<_>>(),
+            vec![receipt_ids[1]]
+        );
+        assert_eq!(tail.next_cursor, receipt_ids[1]);
+
+        let wrapped = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            tail.next_cursor,
+            100,
+            2,
+        )
+        .await;
+        let wrapped_ids = wrapped
+            .candidates
+            .iter()
+            .map(|candidate| candidate.receipt_id)
+            .collect::<Vec<_>>();
+        let head_ids =
+            ready_delivery_receipt_ids(&pool, &identity.account_id, &identity.env_id, 100).await;
+        let expected_head_ids = head_ids.iter().take(2).copied().collect::<Vec<_>>();
+        assert_eq!(wrapped_ids, expected_head_ids);
+        assert!(wrapped_ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(wrapped.next_cursor, *wrapped_ids.last().unwrap());
+        assert_eq!(head_ids.last(), Some(&receipt_ids[1]));
+
+        // Continue forward from the wrapped head page until the prior tail is
+        // reached. Each scan remains a strictly increasing keyset page.
+        let mut scan_cursor = wrapped.next_cursor;
+        let remaining_ids = head_ids
+            .iter()
+            .copied()
+            .filter(|receipt_id| *receipt_id > scan_cursor)
+            .collect::<Vec<_>>();
+        for expected_page in remaining_ids.chunks(2) {
+            let page = discover_delivery_page(
+                &pool,
+                &identity.account_id,
+                &identity.env_id,
+                scan_cursor,
+                100,
+                2,
+            )
+            .await;
+            let page_ids = page
+                .candidates
+                .iter()
+                .map(|candidate| candidate.receipt_id)
+                .collect::<Vec<_>>();
+            assert_eq!(page_ids, expected_page);
+            assert!(page_ids.windows(2).all(|pair| pair[0] < pair[1]));
+            scan_cursor = page.next_cursor;
+        }
+        assert_eq!(scan_cursor, receipt_ids[1]);
+
+        // Newly sealed rows above the old cursor become visible on the next
+        // forward page after the wrap cycle returns to that tail.
+        let (later_pool, later_terminal, later_parent) = fixture().await;
+        add_valid_unrelated_registrations(&later_pool, &later_parent).await;
+        let mut connection = later_pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        project_no_matching_generated_for_test_in(&mut transaction, &later_terminal)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let later_receipt_ids =
+            delivery_receipt_ids(&later_pool, later_terminal.payload().source.run_id).await;
+        assert_eq!(later_receipt_ids.len(), 2);
+        assert!(later_receipt_ids[0] > receipt_ids[1]);
+
+        let later_page = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            scan_cursor,
+            100,
+            2,
+        )
+        .await;
+        let later_ids = later_page
+            .candidates
+            .iter()
+            .map(|candidate| candidate.receipt_id)
+            .collect::<Vec<_>>();
+        assert_eq!(later_ids, later_receipt_ids);
+        assert!(later_ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(later_page.next_cursor, *later_receipt_ids.last().unwrap());
+
+        let next_wrap = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            later_page.next_cursor,
+            100,
+            2,
+        )
+        .await;
+        let next_wrap_ids = next_wrap
+            .candidates
+            .iter()
+            .map(|candidate| candidate.receipt_id)
+            .collect::<Vec<_>>();
+        assert_eq!(next_wrap_ids, expected_head_ids);
+        assert!(next_wrap_ids.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let empty = discover_delivery_page(
+            &pool,
+            &Uuid::new_v4().to_string(),
+            &identity.env_id,
+            71,
+            100,
+            2,
+        )
+        .await;
+        assert!(empty.candidates.is_empty());
+        assert_eq!(empty.next_cursor, 71);
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_delivery_discovery_filters_live_expired_and_acknowledged_state_without_locking()
+     {
+        use super::lease::{AckOutcome, ClaimOutcome};
+
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let receipt_ids = delivery_receipt_ids(&pool, terminal.payload().source.run_id).await;
+        assert_eq!(receipt_ids.len(), 2);
+        let initially_ready = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            receipt_ids[0] - 1,
+            100,
+            128,
+        )
+        .await;
+        assert!(
+            initially_ready
+                .candidates
+                .iter()
+                .any(|candidate| candidate.receipt_id == receipt_ids[0])
+        );
+        assert!(
+            initially_ready
+                .candidates
+                .iter()
+                .any(|candidate| candidate.receipt_id == receipt_ids[1])
+        );
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(live) = super::lease::claim_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            0,
+            || 100,
+            50,
+        )
+        .await
+        .unwrap() else {
+            panic!("first receipt should be claimable");
+        };
+        transaction.commit().await.unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(acknowledged) = super::lease::claim_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            terminal.payload().source.run_id,
+            1,
+            || 100,
+            100,
+        )
+        .await
+        .unwrap() else {
+            panic!("second receipt should be claimable");
+        };
+        assert_eq!(
+            super::lease::ack_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                terminal.payload().source.run_id,
+                1,
+                acknowledged.token,
+                acknowledged.generation,
+                || 101,
+            )
+            .await
+            .unwrap(),
+            AckOutcome::Acknowledged
+        );
+        transaction.commit().await.unwrap();
+
+        let before_expiry = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            receipt_ids[0] - 1,
+            120,
+            128,
+        )
+        .await;
+        assert!(
+            !before_expiry
+                .candidates
+                .iter()
+                .any(|candidate| candidate.receipt_id == receipt_ids[0])
+        );
+        assert!(
+            !before_expiry
+                .candidates
+                .iter()
+                .any(|candidate| candidate.receipt_id == receipt_ids[1])
+        );
+
+        let at_expiry = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            receipt_ids[0] - 1,
+            live.lease_until_ms,
+            128,
+        )
+        .await;
+        assert!(
+            at_expiry
+                .candidates
+                .iter()
+                .any(|candidate| candidate.receipt_id == receipt_ids[0])
+        );
+        assert!(
+            !at_expiry
+                .candidates
+                .iter()
+                .any(|candidate| candidate.receipt_id == receipt_ids[1])
+        );
+
+        let mut blocker_connection = pool.acquire().await.unwrap();
+        let mut blocker_transaction = blocker_connection.begin().await.unwrap();
+        sqlx::query(
+            "SELECT receipt_id FROM native_generated_event_delivery_leases
+             WHERE receipt_id=$1 FOR UPDATE",
+        )
+        .bind(receipt_ids[0])
+        .fetch_one(&mut *blocker_transaction)
+        .await
+        .unwrap();
+        let nonlocking_read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            discover_delivery_page(
+                &pool,
+                &identity.account_id,
+                &identity.env_id,
+                receipt_ids[0] - 1,
+                live.lease_until_ms,
+                128,
+            ),
+        )
+        .await
+        .expect("discovery must not wait for lease row locks");
+        assert!(
+            nonlocking_read
+                .candidates
+                .iter()
+                .any(|candidate| candidate.receipt_id == receipt_ids[0])
+        );
+        blocker_transaction.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_generated_delivery_duplicate_candidates_still_require_authenticated_claim() {
+        use super::lease::ClaimOutcome;
+
+        let (pool, terminal, parent) = sealed_lease_fixture().await;
+        let identity = parent.identity();
+        let receipt_ids = delivery_receipt_ids(&pool, terminal.payload().source.run_id).await;
+        let cursor = receipt_ids[0] - 1;
+        let first_copy = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            cursor,
+            100,
+            1,
+        )
+        .await;
+        let second_copy = discover_delivery_page(
+            &pool,
+            &identity.account_id,
+            &identity.env_id,
+            cursor,
+            100,
+            1,
+        )
+        .await;
+        assert_eq!(first_copy.candidates, second_copy.candidates);
+        let candidate = &first_copy.candidates[0];
+        assert_eq!(candidate.receipt_id, receipt_ids[0]);
+
+        let mut unauthorized_connection = pool.acquire().await.unwrap();
+        let mut unauthorized_transaction = unauthorized_connection.begin().await.unwrap();
+        assert!(matches!(
+            super::lease::claim_in(
+                &mut unauthorized_transaction,
+                &Uuid::new_v4().to_string(),
+                &identity.env_id,
+                candidate.parent_run_id,
+                u16::try_from(candidate.generated_index).unwrap(),
+                || 100,
+                100,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        unauthorized_transaction.commit().await.unwrap();
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            0,
+            "an advisory candidate must not authorize lease-state creation"
+        );
+
+        let mut first_connection = pool.acquire().await.unwrap();
+        let mut first_transaction = first_connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(first_claim) = super::lease::claim_in(
+            &mut first_transaction,
+            &identity.account_id,
+            &identity.env_id,
+            candidate.parent_run_id,
+            u16::try_from(candidate.generated_index).unwrap(),
+            || 100,
+            100,
+        )
+        .await
+        .unwrap() else {
+            panic!("authenticated first candidate claim should succeed");
+        };
+        let mut second_connection = pool.acquire().await.unwrap();
+        let mut second_transaction = second_connection.begin().await.unwrap();
+        let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *second_transaction)
+            .await
+            .unwrap();
+        let mut second_claim = Box::pin(super::lease::claim_in(
+            &mut second_transaction,
+            &identity.account_id,
+            &identity.env_id,
+            candidate.parent_run_id,
+            u16::try_from(candidate.generated_index).unwrap(),
+            || 100,
+            100,
+        ));
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut second_claim => {
+                    panic!("duplicate claim completed before the first transaction committed (ok={})", result.is_ok());
+                }
+                _ = tokio::task::yield_now() => {}
+            }
+            if backend_waits_on_any_lock(&mut first_transaction, second_pid).await {
+                break;
+            }
+        }
+        first_transaction.commit().await.unwrap();
+        assert!(matches!(second_claim.await.unwrap(), ClaimOutcome::Busy));
+        second_transaction.commit().await.unwrap();
+        assert_eq!(first_claim.generation, 1);
+        assert_eq!(
+            lease_row_count(&pool, terminal.payload().source.run_id).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_no_match_lease_migration_rejects_ambiguous_legacy_test_state() {
+        let (pool, _, _) = sealed_lease_fixture().await;
+        sqlx::query("CREATE TABLE native_no_match_delivery_lease_test (receipt_id BIGINT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = super::lease::migrate(&pool).await.unwrap_err();
+        assert!(
+            error.contains("ambiguous upgrade"),
+            "legacy test-only lease state must fail closed: {error}"
+        );
+        sqlx::query("DROP TABLE native_no_match_delivery_lease_test")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn postgres_no_match_lease_migration_rejects_dropped_table_with_ledger() {
         let (pool, _, _) = sealed_lease_fixture().await;
-        sqlx::query("DROP TABLE native_no_match_delivery_lease_test")
+        sqlx::query("DROP TABLE native_generated_event_delivery_leases")
             .execute(&pool)
             .await
             .unwrap();
@@ -7706,15 +8266,15 @@ mod tests {
     async fn postgres_no_match_lease_migration_rejects_weakened_check_with_ledger() {
         let (pool, _, _) = sealed_lease_fixture().await;
         sqlx::query(
-            "ALTER TABLE native_no_match_delivery_lease_test
-             DROP CONSTRAINT native_no_match_delivery_lease_test_state_check",
+            "ALTER TABLE native_generated_event_delivery_leases
+             DROP CONSTRAINT native_generated_event_delivery_leases_state_check",
         )
         .execute(&pool)
         .await
         .unwrap();
         sqlx::query(
-            "ALTER TABLE native_no_match_delivery_lease_test
-             ADD CONSTRAINT native_no_match_delivery_lease_test_state_check
+            "ALTER TABLE native_generated_event_delivery_leases
+             ADD CONSTRAINT native_generated_event_delivery_leases_state_check
              CHECK (generation >= 0)",
         )
         .execute(&pool)
@@ -7733,17 +8293,17 @@ mod tests {
         let (pool, _, _) = sealed_lease_fixture().await;
         for (statement, drift) in [
             (
-                "ALTER TABLE native_no_match_delivery_lease_test
+                "ALTER TABLE native_generated_event_delivery_leases
                  ALTER COLUMN generation DROP DEFAULT",
                 "dropped generation default",
             ),
             (
-                "ALTER TABLE native_no_match_delivery_lease_test
+                "ALTER TABLE native_generated_event_delivery_leases
                  ALTER COLUMN generation SET DEFAULT 1",
                 "nonzero generation default",
             ),
             (
-                "ALTER TABLE native_no_match_delivery_lease_test
+                "ALTER TABLE native_generated_event_delivery_leases
                  ALTER COLUMN lease_until_ms SET DEFAULT 0",
                 "unexpected lease deadline default",
             ),
@@ -7763,14 +8323,14 @@ mod tests {
     async fn postgres_no_match_lease_migration_rejects_identity_column_with_ledger() {
         let (pool, _, _) = sealed_lease_fixture().await;
         sqlx::query(
-            "ALTER TABLE native_no_match_delivery_lease_test
+            "ALTER TABLE native_generated_event_delivery_leases
              ALTER COLUMN generation DROP DEFAULT",
         )
         .execute(&pool)
         .await
         .unwrap();
         sqlx::query(
-            "ALTER TABLE native_no_match_delivery_lease_test
+            "ALTER TABLE native_generated_event_delivery_leases
              ALTER COLUMN generation ADD GENERATED BY DEFAULT AS IDENTITY",
         )
         .execute(&pool)
@@ -7789,15 +8349,15 @@ mod tests {
     async fn postgres_no_match_lease_migration_rejects_changed_foreign_key_with_ledger() {
         let (pool, _, _) = sealed_lease_fixture().await;
         sqlx::query(
-            "ALTER TABLE native_no_match_delivery_lease_test
-             DROP CONSTRAINT native_no_match_delivery_lease_test_receipt_identity_fkey",
+            "ALTER TABLE native_generated_event_delivery_leases
+             DROP CONSTRAINT native_generated_event_delivery_leases_receipt_identity_fkey",
         )
         .execute(&pool)
         .await
         .unwrap();
         sqlx::query(
-            "ALTER TABLE native_no_match_delivery_lease_test
-             ADD CONSTRAINT native_no_match_delivery_lease_test_receipt_identity_fkey
+            "ALTER TABLE native_generated_event_delivery_leases
+             ADD CONSTRAINT native_generated_event_delivery_leases_receipt_identity_fkey
              FOREIGN KEY (account_id, workspace_id, parent_run_id, generated_index)
              REFERENCES native_generated_event_deliveries
                  (account_id, workspace_id, parent_run_id, generated_index)
@@ -7819,8 +8379,8 @@ mod tests {
     async fn postgres_no_match_lease_migration_rejects_extra_index_with_ledger() {
         let (pool, _, _) = sealed_lease_fixture().await;
         sqlx::query(
-            "CREATE INDEX native_no_match_delivery_lease_test_unexpected_idx
-             ON native_no_match_delivery_lease_test (lease_until_ms)",
+            "CREATE INDEX native_generated_event_delivery_leases_unexpected_idx
+             ON native_generated_event_delivery_leases (lease_until_ms)",
         )
         .execute(&pool)
         .await
@@ -7867,7 +8427,7 @@ mod tests {
             let mut blocker_connection = pool.acquire().await.unwrap();
             let mut blocker_transaction = blocker_connection.begin().await.unwrap();
             sqlx::query(
-                "SELECT receipt_id FROM native_no_match_delivery_lease_test
+                "SELECT receipt_id FROM native_generated_event_delivery_leases
                  WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3
                    AND generated_index=0 FOR UPDATE",
             )
@@ -7949,7 +8509,7 @@ mod tests {
             let mut blocker_connection = pool.acquire().await.unwrap();
             let mut blocker_transaction = blocker_connection.begin().await.unwrap();
             sqlx::query(
-                "SELECT receipt_id FROM native_no_match_delivery_lease_test
+                "SELECT receipt_id FROM native_generated_event_delivery_leases
                  WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3
                    AND generated_index=0 FOR UPDATE",
             )
@@ -8028,7 +8588,7 @@ mod tests {
             let mut blocker_connection = pool.acquire().await.unwrap();
             let mut blocker_transaction = blocker_connection.begin().await.unwrap();
             sqlx::query(
-                "SELECT receipt_id FROM native_no_match_delivery_lease_test
+                "SELECT receipt_id FROM native_generated_event_delivery_leases
                  WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3
                    AND generated_index=0 FOR UPDATE",
             )

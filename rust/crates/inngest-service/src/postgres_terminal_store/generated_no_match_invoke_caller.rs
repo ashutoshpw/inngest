@@ -930,7 +930,7 @@ async fn assert_waiting_span(pool: &PgPool, waiter: &InvokeWaiterEvidence) {
 
 async fn assert_receipt_not_acknowledged(pool: &PgPool, fixture: &Fixture) {
     let acknowledged: Option<i64> = sqlx::query_scalar(
-        "SELECT acknowledged_at_ms FROM native_no_match_delivery_lease_test
+        "SELECT acknowledged_at_ms FROM native_generated_event_delivery_leases
          WHERE parent_run_id=$1 AND account_id=$2 AND workspace_id=$3 AND generated_index=0",
     )
     .bind(fixture.receipt_lease.producer_run_id.as_slice())
