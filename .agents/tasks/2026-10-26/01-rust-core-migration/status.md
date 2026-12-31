@@ -1855,3 +1855,15 @@ private target types and a separate processing clock. The resolver and apply
 compile with the feature enabled, but only tests call them. Exact-step
 filtering, the finish race, cleanup, and tracing remain open. No activation or
 service startup wiring was added.
+
+## 2026-12-31: PostgreSQL consumed WaitForEvent terminal arbitration
+
+Terminal projection checks for consumed, unapplied (`applied=0`) WaitForEvent
+pauses after receipt replay while holding the run-status lock. It returns a
+conflict without writes so durable event intent remains available for event
+resolution and terminal recovery can retry. Tests verify the conflict, the
+resolved `applied=1` path, replay before the guard, tenant-binding conflicts,
+and lock ordering. No startup migration registration or runtime activation was
+added; event delivery and recovery remain pending activation.
+
+Rollback: revert this commit. No schema or runtime rollback is needed.

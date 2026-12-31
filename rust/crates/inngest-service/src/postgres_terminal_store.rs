@@ -397,6 +397,30 @@ impl PostgresTerminalStore {
             tx.commit().await?;
             return Ok(confirmed);
         }
+        // Terminal cleanup deletes pauses by run ID, so a pause carrying a
+        // different tenant/function binding is inconsistent evidence and must
+        // not be erased. A consumed, unapplied WaitForEvent pause is durable
+        // event intent; leave it for the event resumer and retry terminalization.
+        let identity = parent.source.identity();
+        let pause_arbitration_conflict: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM native_pauses p
+                WHERE p.run_id=$1 AND (
+                    p.function_id<>$2 OR p.account_id<>$3 OR p.workspace_id<>$4
+                    OR (p.opcode='WaitForEvent' AND NOT p.cancel
+                        AND p.state='consumed' AND p.applied=0)
+                )
+            )",
+        )
+        .bind(&identity.run_id)
+        .bind(&identity.function_id)
+        .bind(&identity.account_id)
+        .bind(&identity.env_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pause_arbitration_conflict {
+            return Err(PostgresTerminalError::Conflict);
+        }
         if matches!(run_status.as_str(), "cancelled" | "completed" | "failed") {
             return Err(PostgresTerminalError::Conflict);
         }
@@ -4212,4 +4236,6 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(replayed_evidence, stored_evidence);
     }
+    #[path = "finish_arbitration.rs"]
+    mod finish_arbitration;
 }
