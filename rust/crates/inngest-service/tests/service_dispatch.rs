@@ -2645,12 +2645,16 @@ async fn parallel_wait_timeout_resumes_with_null() {
 struct Overlap {
     in_flight: AtomicUsize,
     peak: AtomicUsize,
-    second_arrived: tokio::sync::Notify,
+    first_entry: std::sync::Mutex<Option<tokio::time::Instant>>,
+    first_arrived: tokio::sync::Notify,
+    both_entered: tokio::sync::Notify,
+    run_ids: std::sync::Mutex<std::collections::HashSet<String>>,
+    timed_out: std::sync::atomic::AtomicBool,
 }
 
-/// Each call waits (up to `hold`) for a second call to be in flight at the
-/// same time, then answers with `reply(step_id, discoveries_before)`. Calls
-/// that can run concurrently meet quickly; serialized calls never do.
+/// Each call waits until two distinct runs are in flight, then answers with
+/// `reply(step_id, discoveries_before)`. The overlap budget starts at the
+/// first SDK handler entry and is shared by the test and both handlers.
 fn overlap_stub<F>(calls: Calls, overlap: Arc<Overlap>, hold: Duration, reply: F) -> Router
 where
     F: Fn(&str, usize) -> StubReply + Clone + Send + Sync + 'static,
@@ -2663,27 +2667,56 @@ where
                   body: axum::body::Bytes| {
                 let (calls, overlap, reply) = (calls.clone(), overlap.clone(), reply.clone());
                 async move {
+                    let entered_at = tokio::time::Instant::now();
+                    let window_end = {
+                        let mut first_entry = overlap.first_entry.lock().unwrap();
+                        match *first_entry {
+                            Some(first_entry) => first_entry + hold,
+                            None => {
+                                *first_entry = Some(entered_at);
+                                overlap.first_arrived.notify_one();
+                                entered_at + hold
+                            }
+                        }
+                    };
+                    let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    overlap.peak.fetch_max(now, Ordering::SeqCst);
+
+                    // Enable before adding the run ID so the second handler
+                    // cannot notify between the count check and this wait.
+                    let both_entered = overlap.both_entered.notified();
+                    tokio::pin!(both_entered);
+                    both_entered.as_mut().enable();
                     let step_id = query
                         .unwrap_or_default()
                         .split('&')
                         .find_map(|pair| pair.strip_prefix("stepId=").map(str::to_owned))
                         .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let run_id = request["ctx"]["run_id"]
+                        .as_str()
+                        .expect("SDK request has a run ID")
+                        .to_owned();
                     let discoveries = {
                         let mut calls = calls.lock().unwrap();
                         let discoveries = calls.iter().filter(|c| c.0 == "step").count();
-                        calls.push((step_id.clone(), serde_json::from_slice(&body).unwrap()));
+                        calls.push((step_id.clone(), request));
                         discoveries
                     };
-                    let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                    overlap.peak.fetch_max(now, Ordering::SeqCst);
-                    if now == 1 {
-                        // Keep the first request open for a bounded interval
-                        // so the test observes a real second admission instead
-                        // of inferring concurrency from elapsed wall time.
-                        let _ = tokio::time::timeout(hold, overlap.second_arrived.notified()).await;
-                    } else {
-                        overlap.second_arrived.notify_one();
+                    let distinct_runs = {
+                        let mut run_ids = overlap.run_ids.lock().unwrap();
+                        run_ids.insert(run_id);
+                        run_ids.len()
+                    };
+                    if distinct_runs >= 2 {
+                        overlap.both_entered.notify_waiters();
+                    } else if tokio::time::timeout_at(window_end, both_entered)
+                        .await
+                        .is_err()
+                    {
+                        overlap.timed_out.store(true, Ordering::SeqCst);
                     }
+
                     overlap.in_flight.fetch_sub(1, Ordering::SeqCst);
                     let (status, _, text) = reply(&step_id, discoveries);
                     let status = axum::http::StatusCode::from_u16(status).unwrap();
@@ -2698,11 +2731,74 @@ where
     )
 }
 
+async fn wait_for_first_sdk_entry(overlap: &Overlap) -> tokio::time::Instant {
+    let first_arrived = overlap.first_arrived.notified();
+    tokio::pin!(first_arrived);
+    first_arrived.as_mut().enable();
+    tokio::time::timeout(Duration::from_secs(5), first_arrived)
+        .await
+        .expect("first SDK handler did not enter within 5s");
+    overlap
+        .first_entry
+        .lock()
+        .unwrap()
+        .expect("the first SDK handler must record its entry time")
+}
+
+async fn wait_for_two_distinct_sdk_runs(overlap: &Overlap, deadline: tokio::time::Instant) {
+    loop {
+        let both_entered = overlap.both_entered.notified();
+        tokio::pin!(both_entered);
+        both_entered.as_mut().enable();
+        if overlap.run_ids.lock().unwrap().len() >= 2 {
+            return;
+        }
+        tokio::time::timeout_at(deadline, both_entered)
+            .await
+            .expect("two distinct SDK runs did not enter in the original 5s window");
+    }
+}
+
+async fn assert_two_sdk_runs_overlapped(harness: &Harness, calls: &Calls, overlap: &Overlap) {
+    let runs = tokio::time::timeout(Duration::from_secs(5), scheduled_runs(harness))
+        .await
+        .expect("two runs were not scheduled within 5s");
+    assert_eq!(runs.len(), 2, "exactly two runs should be scheduled");
+    let scheduled: std::collections::HashSet<_> = runs.iter().cloned().collect();
+    let observed = overlap.run_ids.lock().unwrap().clone();
+    assert_eq!(
+        observed.len(),
+        2,
+        "SDK entries must belong to distinct runs"
+    );
+    assert_eq!(
+        observed, scheduled,
+        "both scheduled runs must reach the SDK"
+    );
+
+    let completion_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    for run in &runs {
+        tokio::time::timeout_at(
+            completion_deadline,
+            harness.wait_run_status(run, "completed"),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("run {run} did not complete within 20s"));
+    }
+    assert!(
+        !overlap.timed_out.load(Ordering::SeqCst),
+        "two distinct SDK handlers did not rendezvous within 5s; run IDs: {observed:?}, peak in flight: {}",
+        overlap.peak.load(Ordering::SeqCst),
+    );
+    assert_eq!(overlap.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn sdk_calls_of_different_runs_run_concurrently() {
-    // Go: queueProcessor runs numWorkers workers; items of different runs are
-    // executed at the same time. Each call holds until the other arrives, so
-    // a sequential worker would answer the first only after `hold` passed.
+    // A single accepted event schedules both registrations in one intake
+    // transaction, with no function concurrency options. The harness clamps
+    // four configured workers to the scanner's five-worker minimum.
     let calls: Calls = Default::default();
     let overlap = Arc::new(Overlap::default());
     let stub = overlap_stub(
@@ -2711,30 +2807,48 @@ async fn sdk_calls_of_different_runs_run_concurrently() {
         Duration::from_secs(5),
         |_, _| (200, false, r#"{"done":true}"#.to_owned()),
     );
-    let harness = Harness::start_full(stub, None, 1, 4).await;
-    harness.send("svc/event", json!({"second": true})).await;
-    let runs: Vec<String> = sqlx::query_scalar("SELECT payload FROM native_outbox ORDER BY rowid")
-        .fetch_all(&harness.pool)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|payload: String| {
-            ScheduleSourceV1::from_bytes(payload.as_bytes())
-                .unwrap()
-                .identity
-                .run_id
-        })
-        .collect();
-    assert_eq!(runs.len(), 2);
-    for run in &runs {
-        harness.wait_run_status(run, "completed").await;
-    }
-    assert_eq!(
-        overlap.peak.load(Ordering::SeqCst),
-        2,
-        "the two runs' SDK calls never overlapped"
-    );
-    assert_eq!(calls.lock().unwrap().len(), 2);
+    let harness = tokio::time::timeout(
+        Duration::from_secs(20),
+        Harness::start_app(stub, None, 1, 4, |sdk_addr| {
+            vec![json!({"id":"svc-function-second", "name":"Svc Function Second", "triggers":[{"event":"svc/event"}],
+                "steps":{"step":{"id":"step", "name":"step", "runtime":{"url":format!("http://{sdk_addr}/serve")}}}})]
+        }),
+    )
+    .await
+    .expect("common-scan harness setup did not finish within 20s");
+    let entered_at = wait_for_first_sdk_entry(&overlap).await;
+    wait_for_two_distinct_sdk_runs(&overlap, entered_at + Duration::from_secs(5)).await;
+    assert_two_sdk_runs_overlapped(&harness, &calls, &overlap).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_calls_of_staggered_runs_overlap_with_minimum_scanner_capacity() {
+    // The scanner requires five free permits before each scan. A first claim
+    // from a five-worker pool leaves four, so use six workers to let a later
+    // event be found by the next scan while the first SDK call is still open.
+    let calls: Calls = Default::default();
+    let overlap = Arc::new(Overlap::default());
+    let overlap_budget = Duration::from_secs(5);
+    let stub = overlap_stub(calls.clone(), overlap.clone(), overlap_budget, |_, _| {
+        (200, false, r#"{"done":true}"#.to_owned())
+    });
+    let harness = tokio::time::timeout(
+        Duration::from_secs(20),
+        Harness::start_full(stub, None, 1, 6),
+    )
+    .await
+    .expect("staggered harness setup did not finish within 20s");
+    let entered_at = wait_for_first_sdk_entry(&overlap).await;
+    let window_end = entered_at + overlap_budget;
+    tokio::time::timeout_at(
+        window_end,
+        harness.send("svc/event", json!({"second": true})),
+    )
+    .await
+    .expect("second event send exceeded the original 5s overlap window");
+    wait_for_two_distinct_sdk_runs(&overlap, window_end).await;
+    assert_two_sdk_runs_overlapped(&harness, &calls, &overlap).await;
     harness.shutdown().await;
 }
 

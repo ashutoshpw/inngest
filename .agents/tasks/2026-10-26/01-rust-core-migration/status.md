@@ -1775,3 +1775,18 @@ and generation while extending the lease deadline. Cross-family and
 stale-generation renewal attempts return conflicts and leave the lease row
 unchanged. The migration and lease operations remain test-invoked; generated-
 event delivery remains inactive at startup.
+
+## 2026-12-31: service dispatch overlap deadline and scanner capacity regressions
+
+Reworked `sdk_calls_of_different_runs_run_concurrently` to cover two default
+registrations matched by one event. The service uses its five-worker scanner
+minimum when the harness configures four workers. Both distinct runs must enter
+the SDK handler and rendezvous within one shared five-second window measured
+from the first handler entry.
+
+Added `sdk_calls_of_staggered_runs_overlap_with_minimum_scanner_capacity`
+with one default registration and six workers. A second event is sent after the
+first SDK entry; the scanner can admit it while the first request remains open.
+The same first-entry five-second deadline applies. Both tests verify distinct
+scheduled run IDs, concurrent SDK entry, and completion. This changes test
+coverage only; production dispatch is unchanged.
