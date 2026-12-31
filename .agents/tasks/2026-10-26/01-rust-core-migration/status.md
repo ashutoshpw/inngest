@@ -1796,3 +1796,11 @@ coverage only; production dispatch is unchanged.
 ## 2026-12-31: PostgreSQL generated-delivery payload read contention regressions
 
 Added three PostgreSQL 17 contention regressions. postgres_generated_delivery_payload_read_holds_lease_lock_until_caller_transaction_ends verifies that the lease-row writer waits for the payload reader transaction. postgres_generated_delivery_payload_read_samples_expiry_after_waiting_for_lease_lock verifies that the reader samples time after acquiring the blocked lease lock and rejects the exact deadline and a time one millisecond past it. postgres_generated_delivery_payload_read_holds_authenticated_payload_row_lock_until_caller_transaction_ends verifies that the authenticated payload-row writer waits until the read transaction commits, then reaches the immutable-row trigger. The five-second lock-observation deadlines are unchanged. Migration registration and service startup remain unchanged; generated-event delivery remains inactive at startup.
+
+## 2026-12-31: test-only no-match delivery payload helper refactor
+
+Refactored the no-match delivery test helpers to use the authenticated claimed-payload reader and lease receipt already exercised by the service module. Added coverage that a tampered stored payload is rejected before Valkey effects and that an invalid claimed payload rolls back its lease claim. This changes test helpers and coverage only; there are no runtime, migration, startup, or delivery-activation changes. Generated-event delivery remains inactive at startup.
+
+Rollback: revert this commit. No database or Valkey rollback is needed because the change is test-only.
+
+Validation used the exact approved patch `5fa0e631d1a1d007bc59836fdd32d05fe8a11003dadaf34fae2599952990260e` on base `56017f6c1075c2a3d9378cf38f00ce7d3c6299b7`. Formatting passed with `cargo +1.94.0 fmt --all -- --check`; the unchanged PostgreSQL 17 harness passed 105/105 with the three delivery contention checks, lost-ack replay, and invoke recovery; strict `inngest-service` Clippy passed for all features and targets with `-D warnings`. Cargo commands were serialized with `/tmp/inngest-rust-core-01-cargo.lock`.

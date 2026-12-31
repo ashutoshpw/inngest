@@ -70,19 +70,6 @@ struct AuthenticatedDelivery {
     event_ts_ms: i64,
 }
 
-struct StoredDelivery {
-    account_id: String,
-    workspace_id: String,
-    parent_run_id: Vec<u8>,
-    generated_index: i32,
-    event_row_id: i64,
-    event_internal_id: Vec<u8>,
-    event_external_id: String,
-    event_ts_ms: i64,
-    event_json: String,
-    delivery_sha256: String,
-}
-
 struct DirectTarget {
     run_id: String,
     run_bytes: [u8; 16],
@@ -371,16 +358,26 @@ async fn claim_authenticated_delivery(
         super::super::lease::ClaimOutcome::Claimed(lease) => lease,
         other => return Err(format!("expected a fresh no-match claim, got {other:?}")),
     };
-    let stored = read_stored_delivery(
+    let event_json = super::super::lease::read_claimed_payload_in(
         &mut transaction,
         &account_id,
         &workspace_id,
         parent_run_id,
         generated_index,
-        &lease.receipt,
+        lease.token,
+        lease.generation,
+        || now_ms,
     )
-    .await?;
-    let delivery = authenticated_from_stored(lease, stored)?;
+    .await
+    .map_err(|error| format!("could not authenticate claimed no-match payload: {error}"))?;
+    let delivery = authenticated_from_payload(
+        lease,
+        &account_id,
+        &workspace_id,
+        parent_run_id,
+        generated_index,
+        event_json,
+    )?;
     transaction
         .commit()
         .await
@@ -388,121 +385,36 @@ async fn claim_authenticated_delivery(
     Ok(delivery)
 }
 
-async fn read_stored_delivery(
-    connection: &mut sqlx::PgConnection,
+fn authenticated_from_payload(
+    lease: super::super::lease::DeliveryLease,
     account_id: &str,
     workspace_id: &str,
     parent_run_id: [u8; 16],
     generated_index: u16,
-    receipt: &crate::postgres_event_delivery::GeneratedEventDeliveryReceipt,
-) -> Result<StoredDelivery, String> {
-    let row = sqlx::query(
-        "SELECT account_id,workspace_id,parent_run_id,generated_index,event_row_id,
-                event_internal_id,event_external_id,event_ts_ms,delivery_payload,delivery_sha256
-         FROM native_generated_event_deliveries
-         WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3
-           AND generated_index=$4 AND event_row_id=$5 AND event_internal_id=$6
-           AND event_external_id=$7 AND delivery_sha256=$8",
-    )
-    .bind(account_id)
-    .bind(workspace_id)
-    .bind(parent_run_id.as_slice())
-    .bind(i32::from(generated_index))
-    .bind(receipt.event_row_id)
-    .bind(receipt.event_internal_id.as_slice())
-    .bind(&receipt.event_external_id)
-    .bind(&receipt.delivery_sha256)
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(|error| format!("could not read authenticated generated event: {error}"))?
-    .ok_or_else(|| "generated event receipt did not match its stored row".to_owned())?;
-    let stored = StoredDelivery {
-        account_id: row
-            .try_get::<String, _>("account_id")
-            .map_err(|error| error.to_string())?
-            .trim()
-            .to_owned(),
-        workspace_id: row
-            .try_get::<String, _>("workspace_id")
-            .map_err(|error| error.to_string())?
-            .trim()
-            .to_owned(),
-        parent_run_id: row
-            .try_get("parent_run_id")
-            .map_err(|error: sqlx::Error| error.to_string())?,
-        generated_index: row
-            .try_get("generated_index")
-            .map_err(|error: sqlx::Error| error.to_string())?,
-        event_row_id: row
-            .try_get("event_row_id")
-            .map_err(|error: sqlx::Error| error.to_string())?,
-        event_internal_id: row
-            .try_get("event_internal_id")
-            .map_err(|error: sqlx::Error| error.to_string())?,
-        event_external_id: row
-            .try_get("event_external_id")
-            .map_err(|error: sqlx::Error| error.to_string())?,
-        event_ts_ms: row
-            .try_get("event_ts_ms")
-            .map_err(|error: sqlx::Error| error.to_string())?,
-        event_json: row
-            .try_get("delivery_payload")
-            .map_err(|error: sqlx::Error| error.to_string())?,
-        delivery_sha256: row
-            .try_get("delivery_sha256")
-            .map_err(|error: sqlx::Error| error.to_string())?,
-    };
-    if stored.account_id != account_id
-        || stored.workspace_id != workspace_id
-        || stored.parent_run_id.as_slice() != parent_run_id
-        || stored.generated_index != i32::from(generated_index)
-        || stored.event_row_id != receipt.event_row_id
-        || stored.event_internal_id.as_slice() != receipt.event_internal_id
-        || stored.event_external_id != receipt.event_external_id
-        || stored.delivery_sha256 != receipt.delivery_sha256
-        || digest(stored.event_json.as_bytes()) != stored.delivery_sha256
+    event_json: String,
+) -> Result<AuthenticatedDelivery, String> {
+    let parsed_event = ProjectionEventV1::from_json(&event_json)
+        .map_err(|error| format!("stored generated event is invalid: {error}"))?;
+    let event_value: serde_json::Value = serde_json::from_str(&event_json)
+        .map_err(|error| format!("stored generated event is invalid JSON: {error}"))?;
+    if digest(event_json.as_bytes()) != lease.receipt.delivery_sha256
+        || parsed_event.id != lease.receipt.event_external_id
     {
         return Err("stored generated event did not match its authenticated receipt".into());
     }
-    Ok(stored)
-}
-
-fn authenticated_from_stored(
-    lease: super::super::lease::DeliveryLease,
-    stored: StoredDelivery,
-) -> Result<AuthenticatedDelivery, String> {
-    let event = ProjectionEventV1::from_json(&stored.event_json)
-        .map_err(|error| format!("stored generated event is invalid: {error}"))?;
-    let event_value: serde_json::Value = serde_json::from_str(&stored.event_json)
-        .map_err(|error| format!("stored generated event is invalid JSON: {error}"))?;
-    let event_internal_id = Ulid::from_bytes(
-        stored
-            .event_internal_id
-            .as_slice()
-            .try_into()
-            .map_err(|_| "stored generated event internal ID is invalid")?,
-    )
-    .to_string();
-    if event.id != stored.event_external_id || event.ts != stored.event_ts_ms {
-        return Err("stored generated event identity did not match its receipt".into());
-    }
+    let event_internal_id = Ulid::from_bytes(lease.receipt.event_internal_id).to_string();
     Ok(AuthenticatedDelivery {
-        account_id: stored.account_id,
-        workspace_id: stored.workspace_id,
-        parent_run_id: stored
-            .parent_run_id
-            .as_slice()
-            .try_into()
-            .map_err(|_| "stored generated parent run ID is invalid")?,
-        generated_index: u16::try_from(stored.generated_index)
-            .map_err(|_| "stored generated event index is invalid")?,
+        account_id: account_id.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        parent_run_id,
+        generated_index,
+        event_ts_ms: parsed_event.ts,
+        event_external_id: lease.receipt.event_external_id.clone(),
+        delivery_sha256: lease.receipt.delivery_sha256.clone(),
         lease,
-        event_json: stored.event_json,
+        event_json,
         event: event_value,
         event_internal_id,
-        event_external_id: stored.event_external_id,
-        delivery_sha256: stored.delivery_sha256,
-        event_ts_ms: stored.event_ts_ms,
     })
 }
 
@@ -534,16 +446,19 @@ async fn prepare_delivery(
     if current_receipt != delivery.lease.receipt {
         return Err("no-match claim receipt changed".into());
     }
-    let stored = read_stored_delivery(
+    let event_json = super::super::lease::read_claimed_payload_in(
         &mut transaction,
         &delivery.account_id,
         &delivery.workspace_id,
         delivery.parent_run_id,
         delivery.generated_index,
-        &current_receipt,
+        delivery.lease.token,
+        delivery.lease.generation,
+        || lease_now_ms,
     )
-    .await?;
-    validate_delivery_binding(&delivery, &stored)?;
+    .await
+    .map_err(|error| format!("could not authenticate claimed no-match payload: {error}"))?;
+    validate_delivery_binding(&delivery, &event_json)?;
     transaction
         .commit()
         .await
@@ -559,19 +474,13 @@ async fn prepare_delivery(
 
 fn validate_delivery_binding(
     delivery: &AuthenticatedDelivery,
-    stored: &StoredDelivery,
+    stored_event_json: &str,
 ) -> Result<(), String> {
     let parsed = ProjectionEventV1::from_json(&delivery.event_json)
         .map_err(|error| format!("authenticated event body was tampered: {error}"))?;
-    if stored.account_id != delivery.account_id
-        || stored.workspace_id != delivery.workspace_id
-        || stored.parent_run_id.as_slice() != delivery.parent_run_id
-        || stored.generated_index != i32::from(delivery.generated_index)
-        || stored.event_row_id != delivery.lease.receipt.event_row_id
-        || stored.event_internal_id.as_slice() != delivery.lease.receipt.event_internal_id
-        || stored.event_external_id != delivery.event_external_id
-        || stored.delivery_sha256 != delivery.delivery_sha256
-        || stored.event_json != delivery.event_json
+    if stored_event_json != delivery.event_json
+        || delivery.lease.receipt.event_external_id != delivery.event_external_id
+        || delivery.lease.receipt.delivery_sha256 != delivery.delivery_sha256
         || digest(delivery.event_json.as_bytes()) != delivery.delivery_sha256
         || parsed.id != delivery.event_external_id
         || parsed.ts != delivery.event_ts_ms
@@ -2274,6 +2183,51 @@ async fn postgres_generated_no_match_delivery_rejects_tampered_body_and_tenant()
     assert!(prepare_delivery(&pool, tampered_body, 1_000).await.is_err());
     assert_no_effects(&valkey).await;
 
+    sqlx::query(
+        "ALTER TABLE native_generated_event_deliveries
+         DISABLE TRIGGER native_generated_event_delivery_immutable",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE native_generated_event_deliveries
+         SET delivery_payload=jsonb_set(delivery_payload::jsonb, '{name}',
+             to_jsonb('tampered/event'::text))::text
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(delivery.parent_run_id.as_slice())
+    .bind(i32::from(delivery.generated_index))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "ALTER TABLE native_generated_event_deliveries
+         ENABLE TRIGGER native_generated_event_delivery_immutable",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        prepare_delivery(&pool, delivery.clone(), 1_000)
+            .await
+            .is_err(),
+        "an invalid stored delivery payload must be rejected during preparation"
+    );
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT generation FROM native_generated_event_delivery_leases
+         WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3 AND generated_index=$4",
+    )
+    .bind(&delivery.account_id)
+    .bind(&delivery.workspace_id)
+    .bind(delivery.parent_run_id.as_slice())
+    .bind(i32::from(delivery.generated_index))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, delivery.lease.generation);
+    assert_no_effects(&valkey).await;
+
     let mut tampered_tenant = delivery;
     tampered_tenant.account_id = Uuid::new_v4().to_string();
     assert!(
@@ -2282,6 +2236,50 @@ async fn postgres_generated_no_match_delivery_rejects_tampered_body_and_tenant()
             .is_err()
     );
     assert_no_effects(&valkey).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_rolls_back_invalid_payload_claim() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    sqlx::query(
+        "ALTER TABLE native_generated_event_deliveries
+         DISABLE TRIGGER native_generated_event_delivery_immutable",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE native_generated_event_deliveries
+         SET delivery_payload=jsonb_set(delivery_payload::jsonb, '{name}',
+             to_jsonb('tampered/event'::text))::text
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(terminal.payload().source.run_id.as_slice())
+    .bind(i32::from(generated.generated_index))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "ALTER TABLE native_generated_event_deliveries
+         ENABLE TRIGGER native_generated_event_delivery_immutable",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(
+        claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+            .await
+            .is_err(),
+        "an invalid stored delivery payload must be rejected"
+    );
+    assert_eq!(
+        super::lease_row_count(&pool, terminal.payload().source.run_id).await,
+        0,
+        "rolling back an invalid claimed payload must remove its claim"
+    );
 }
 
 async fn claim_no_match_payload_lease(
