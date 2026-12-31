@@ -4,6 +4,7 @@
 
 use super::lease::ClaimOutcome;
 use crate::{
+    executor::invoke_direct::InvokeCompletion,
     postgres_event_delivery::{
         GeneratedEventDeliveryReceipt, PostgresGeneratedEventDeliveryRepository,
     },
@@ -12,7 +13,7 @@ use crate::{
     },
     run_trace::{RUN_RUNNING, RunIdentity, root_span_id, span_output_id, trace_id},
 };
-use native_step_state::schedule::ScheduleSource;
+use native_step_state::{schedule::ScheduleSource, terminal::ProjectionEventV1};
 use serde_json::{Value, json};
 use sqlx::{
     Acquire, Row,
@@ -30,45 +31,47 @@ const MAX_EXACT_MS: i64 = (1_i64 << 53) - 1;
 const STEP_ID: &str = "invoke-child";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct TenantBinding {
-    account_id: String,
-    workspace_id: String,
+pub(super) struct TenantBinding {
+    pub(super) account_id: String,
+    pub(super) workspace_id: String,
 }
 
-/// Test evidence mirrors one InvokeFunction pause and the waiting span written
-/// by run_trace.rs. It is not persisted as a PostgreSQL pause or used as live
-/// pause authority.
+/// Evidence copied from the real Valkey invoke pause and its waiting trace.
+/// PostgreSQL authenticates the caller and completion but does not own the pause.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct InvokeWaiterEvidence {
-    caller: RunIdentity,
-    step_id: String,
-    step_name: String,
-    correlation_id: String,
-    target_function_id: String,
-    invoked_run_id: String,
-    function_attempt: u32,
-    expires_at_ms: i64,
-    triggering_event_id: String,
-    started_at_ms: i64,
+pub(super) struct InvokeWaiterEvidence {
+    pub(super) caller: RunIdentity,
+    pub(super) source_function_version: i64,
+    pub(super) step_id: String,
+    pub(super) step_name: String,
+    pub(super) correlation_id: String,
+    pub(super) target_function_id: String,
+    pub(super) invoked_run_id: String,
+    pub(super) function_attempt: u32,
+    pub(super) expires_at_ms: i64,
+    pub(super) triggering_event_id: String,
+    pub(super) started_at_ms: i64,
 }
 
 #[derive(Clone)]
-struct ReceiptLease {
-    producer_run_id: [u8; 16],
-    token: Uuid,
-    generation: i64,
+pub(super) struct ReceiptLease {
+    pub(super) producer_run_id: [u8; 16],
+    pub(super) token: Uuid,
+    pub(super) generation: i64,
+    pub(super) lease_until_ms: i64,
 }
 
-struct Fixture {
-    pool: PgPool,
-    tenant: TenantBinding,
-    receipt_lease: ReceiptLease,
-    waiter: InvokeWaiterEvidence,
+pub(super) struct Fixture {
+    pub(super) pool: PgPool,
+    pub(super) tenant: TenantBinding,
+    pub(super) receipt_lease: ReceiptLease,
+    pub(super) waiter: InvokeWaiterEvidence,
 }
 
 struct VerifiedSchedule {
     identity: RunIdentity,
     function_slug: String,
+    function_version: i64,
 }
 
 fn now_ms() -> i64 {
@@ -78,11 +81,11 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn span_id(step_id: &str) -> String {
+pub(super) fn span_id(step_id: &str) -> String {
     native_step_state::trace::deterministic_span_config(step_id.as_bytes()).1
 }
 
-fn waiting_attributes(waiter: &InvokeWaiterEvidence) -> Value {
+pub(super) fn waiting_attributes(waiter: &InvokeWaiterEvidence) -> Value {
     json!({
         "dynamic.status": "Invoking",
         "run.id": waiter.caller.run_id,
@@ -133,7 +136,14 @@ async fn insert_waiting_invoke_span(pool: &PgPool, waiter: &InvokeWaiterEvidence
     .unwrap();
 }
 
-async fn make_fixture(direct_owner: bool) -> Fixture {
+pub(super) async fn make_fixture(direct_owner: bool) -> Fixture {
+    make_fixture_with_completion_delay(direct_owner, 60_000).await
+}
+
+pub(super) async fn make_fixture_with_completion_delay(
+    direct_owner: bool,
+    finished_after_schedule_ms: i64,
+) -> Fixture {
     let Some(uri) = env::var("RUST_TERMINAL_TEST_FRESH_URI").ok() else {
         panic!("run rust/scripts/test-postgres-history.sh for PostgreSQL 17 tests");
     };
@@ -155,6 +165,7 @@ async fn make_fixture(direct_owner: bool) -> Fixture {
         crate::postgres_terminal_store::tests::generated_invoke_terminal_fixture(
             &pool,
             &correlation_id,
+            finished_after_schedule_ms,
         )
         .await;
     let caller_source = crate::postgres_terminal_store::tests::persist_invoke_caller_draft(
@@ -219,6 +230,7 @@ async fn make_fixture(direct_owner: bool) -> Fixture {
             app_id: caller_source.identity().app_id.clone(),
             function_id: caller_source.identity().function_id.clone(),
         },
+        source_function_version: i64::from(caller_source.function().version),
         step_id,
         step_name: "invoke child".to_owned(),
         correlation_id,
@@ -238,6 +250,7 @@ async fn make_fixture(direct_owner: bool) -> Fixture {
             producer_run_id: terminal.payload().source.run_id,
             token: lease.token,
             generation: lease.generation,
+            lease_until_ms: lease.lease_until_ms,
         },
         waiter,
     }
@@ -378,6 +391,7 @@ async fn load_canonical_schedule_in(
             function_id: source_identity.function_id.clone(),
         },
         function_slug,
+        function_version: run_function_version,
     })
 }
 
@@ -455,14 +469,26 @@ async fn verify_running_trace_root_in(
     Ok(())
 }
 
-async fn project_finished_invoke_for_test_in(
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct AuthenticatedInvokeCompletion {
+    pub(super) waiter: InvokeWaiterEvidence,
+    pub(super) producer: RunIdentity,
+    pub(super) completion: InvokeCompletion,
+    pub(super) handling_now_ms: i64,
+    pub(super) output: String,
+}
+
+/// Authenticates the live PG receipt, its stored event body, and the canonical
+/// direct caller. This phase is read-only apart from row locks and returns only
+/// after all of those locks can be released before touching Valkey.
+pub(super) async fn authenticate_finished_invoke_for_test_in(
     connection: &mut PgConnection,
     tenant: &TenantBinding,
     receipt_lease: &ReceiptLease,
     generated_index: u16,
     now_ms: i64,
     waiter: Option<&InvokeWaiterEvidence>,
-) -> Result<bool, String> {
+) -> Result<AuthenticatedInvokeCompletion, String> {
     let producer_run_id = Ulid::from_bytes(receipt_lease.producer_run_id).to_string();
     let receipt: GeneratedEventDeliveryReceipt = super::lease::retry_in(
         connection,
@@ -480,7 +506,9 @@ async fn project_finished_invoke_for_test_in(
     let producer =
         load_canonical_schedule_in(connection, &producer_run_id, tenant, "completed").await?;
     let event_row = sqlx::query(
-        "SELECT internal_id,account_id,workspace_id,event_id,event_name,event_data
+        "SELECT internal_id,account_id,workspace_id,event_id,event_name,event_data,event_user,event_v,
+                ROUND(EXTRACT(EPOCH FROM received_at)*1000)::BIGINT AS received_at_ms,
+                ROUND(EXTRACT(EPOCH FROM event_ts)*1000)::BIGINT AS event_ts_ms
          FROM events WHERE rust_row_id=$1 FOR UPDATE",
     )
     .bind(receipt.event_row_id)
@@ -494,6 +522,10 @@ async fn project_finished_invoke_for_test_in(
     let event_id: String = event_row.try_get("event_id").map_err(sql_error)?;
     let event_name: String = event_row.try_get("event_name").map_err(sql_error)?;
     let event_data: String = event_row.try_get("event_data").map_err(sql_error)?;
+    let event_user: String = event_row.try_get("event_user").map_err(sql_error)?;
+    let event_v: Option<String> = event_row.try_get("event_v").map_err(sql_error)?;
+    let received_at_ms: i64 = event_row.try_get("received_at_ms").map_err(sql_error)?;
+    let event_ts_ms: i64 = event_row.try_get("event_ts_ms").map_err(sql_error)?;
     if internal_id.as_slice() != receipt.event_internal_id.as_slice()
         || event_account.as_deref() != Some(tenant.account_id.as_str())
         || event_workspace.as_deref() != Some(tenant.workspace_id.as_str())
@@ -502,10 +534,101 @@ async fn project_finished_invoke_for_test_in(
     {
         return Err("generated receipt event does not match its tenant or identity".to_owned());
     }
-    let event_data: Value = serde_json::from_str(&event_data)
-        .map_err(|_| "generated function.finished data is invalid JSON".to_owned())?;
-    let data = event_data
-        .as_object()
+
+    let stored_delivery = sqlx::query(
+        "SELECT account_id,workspace_id,parent_run_id,terminal_finished_at_ms,generated_index,
+                event_row_id,event_internal_id,event_external_id,event_ts_ms,delivery_payload,delivery_sha256
+         FROM native_generated_event_deliveries
+         WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3 AND generated_index=$4
+           AND event_row_id=$5 AND event_internal_id=$6 AND event_external_id=$7
+           AND delivery_sha256=$8
+         FOR UPDATE",
+    )
+    .bind(&tenant.account_id)
+    .bind(&tenant.workspace_id)
+    .bind(receipt_lease.producer_run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .bind(receipt.event_row_id)
+    .bind(receipt.event_internal_id.as_slice())
+    .bind(&receipt.event_external_id)
+    .bind(&receipt.delivery_sha256)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|error| format!("could not lock authenticated generated event body: {error}"))?
+    .ok_or_else(|| "generated receipt does not match its stored delivery body".to_owned())?;
+    let stored_account: String = stored_delivery.try_get("account_id").map_err(sql_error)?;
+    let stored_workspace: String = stored_delivery.try_get("workspace_id").map_err(sql_error)?;
+    let stored_parent: Vec<u8> = stored_delivery
+        .try_get("parent_run_id")
+        .map_err(sql_error)?;
+    let stored_finished_at_ms: i64 = stored_delivery
+        .try_get("terminal_finished_at_ms")
+        .map_err(sql_error)?;
+    let stored_index: i32 = stored_delivery
+        .try_get("generated_index")
+        .map_err(sql_error)?;
+    let stored_row_id: i64 = stored_delivery.try_get("event_row_id").map_err(sql_error)?;
+    let stored_internal: Vec<u8> = stored_delivery
+        .try_get("event_internal_id")
+        .map_err(sql_error)?;
+    let stored_external: String = stored_delivery
+        .try_get("event_external_id")
+        .map_err(sql_error)?;
+    let stored_ts_ms: i64 = stored_delivery.try_get("event_ts_ms").map_err(sql_error)?;
+    let stored_json: String = stored_delivery
+        .try_get("delivery_payload")
+        .map_err(sql_error)?;
+    let stored_sha256: String = stored_delivery
+        .try_get("delivery_sha256")
+        .map_err(sql_error)?;
+    if stored_account != tenant.account_id
+        || stored_workspace != tenant.workspace_id
+        || stored_parent.as_slice() != receipt_lease.producer_run_id.as_slice()
+        || stored_finished_at_ms != received_at_ms
+        || !(0..=MAX_EXACT_MS).contains(&received_at_ms)
+        || stored_index != i32::from(generated_index)
+        || stored_row_id != receipt.event_row_id
+        || stored_internal.as_slice() != receipt.event_internal_id.as_slice()
+        || stored_external != receipt.event_external_id
+        || stored_ts_ms != event_ts_ms
+        || stored_sha256 != receipt.delivery_sha256
+        || crate::postgres_terminal_store::digest(stored_json.as_bytes()) != stored_sha256
+    {
+        return Err("stored generated event did not match its authenticated receipt".to_owned());
+    }
+    let stored_event = ProjectionEventV1::from_json(&stored_json)
+        .map_err(|error| format!("stored generated event is invalid: {error}"))?;
+    let stored_data: Value = serde_json::from_str(&event_data)
+        .map_err(|_| "stored function.finished data is invalid JSON".to_owned())?;
+    let stored_user: Value = serde_json::from_str(&event_user)
+        .map_err(|_| "stored function.finished user is invalid JSON".to_owned())?;
+    let normalized_data = stored_event.data.clone().unwrap_or_else(|| json!({}));
+    let normalized_user = stored_event.user.clone().unwrap_or(Value::Null);
+    if stored_event.id != event_id {
+        return Err("stored generated event ID does not match its PostgreSQL row".to_owned());
+    }
+    if stored_event.name != event_name {
+        return Err("stored generated event name does not match its PostgreSQL row".to_owned());
+    }
+    if stored_event.ts != event_ts_ms {
+        return Err(
+            "stored generated event timestamp does not match its PostgreSQL row".to_owned(),
+        );
+    }
+    if stored_event.v != event_v.clone().unwrap_or_default() {
+        return Err("stored generated event version does not match its PostgreSQL row".to_owned());
+    }
+    if normalized_data != stored_data {
+        return Err("stored generated event data does not match its PostgreSQL row".to_owned());
+    }
+    if normalized_user != stored_user {
+        return Err("stored generated event user does not match its PostgreSQL row".to_owned());
+    }
+    let event: Value = serde_json::from_str(&stored_json)
+        .map_err(|_| "authenticated generated event body is invalid JSON".to_owned())?;
+    let data = event
+        .get("data")
+        .and_then(Value::as_object)
         .ok_or_else(|| "generated function.finished data is missing".to_owned())?;
     if data.get("run_id").and_then(Value::as_str) != Some(producer.identity.run_id.as_str())
         || data.get("function_id").and_then(Value::as_str) != Some(producer.function_slug.as_str())
@@ -522,14 +645,14 @@ async fn project_finished_invoke_for_test_in(
     let waiter = waiter.ok_or_else(|| "matching invoke waiter is missing".to_owned())?;
     let caller =
         load_canonical_schedule_in(connection, &waiter.caller.run_id, tenant, "running").await?;
-    if caller.identity != waiter.caller {
+    if caller.identity != waiter.caller || caller.function_version != waiter.source_function_version
+    {
         return Err("invoke waiter does not match the canonical caller source".to_owned());
     }
     if waiter.step_id.is_empty()
         || waiter.step_id.len() > 1024
         || waiter.expires_at_ms < 0
         || waiter.expires_at_ms > MAX_EXACT_MS
-        || now_ms > waiter.expires_at_ms
         || waiter.correlation_id != format!("{}.{}", caller.identity.run_id, waiter.step_id)
         || waiter.correlation_id
             != data
@@ -546,6 +669,88 @@ async fn project_finished_invoke_for_test_in(
     let expected_trace_id = trace_id(&caller.identity.run_id);
     let expected_span_id = span_id(&waiter.step_id);
     let expected_root_span_id = root_span_id(&caller.identity.run_id);
+    let span = sqlx::query(
+        "SELECT parent_span_id,name,attributes::text AS attributes_text,status,
+                output::text AS output_text,account_id,app_id,function_id,run_id,env_id,dynamic_span_id,
+                FLOOR(EXTRACT(EPOCH FROM start_time)*1000)::BIGINT AS start_time_ms,
+                FLOOR(EXTRACT(EPOCH FROM end_time)*1000)::BIGINT AS end_time_ms
+         FROM spans WHERE trace_id=$1 AND span_id=$2 FOR UPDATE",
+    )
+    .bind(&expected_trace_id)
+    .bind(&expected_span_id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|error| format!("could not lock waiting invoke span: {error}"))?
+    .ok_or_else(|| "waiting invoke span is missing".to_owned())?;
+    let span_status: Option<String> = span.try_get("status").map_err(sql_error)?;
+    if span
+        .try_get::<Option<String>, _>("parent_span_id")
+        .map_err(sql_error)?
+        .as_deref()
+        != Some(expected_root_span_id.as_str())
+        || span.try_get::<String, _>("name").map_err(sql_error)? != "executor.step"
+        || span.try_get::<String, _>("account_id").map_err(sql_error)? != caller.identity.account_id
+        || span.try_get::<String, _>("app_id").map_err(sql_error)? != caller.identity.app_id
+        || span
+            .try_get::<String, _>("function_id")
+            .map_err(sql_error)?
+            != caller.identity.function_id
+        || span.try_get::<String, _>("run_id").map_err(sql_error)? != caller.identity.run_id
+        || span.try_get::<String, _>("env_id").map_err(sql_error)? != caller.identity.workspace_id
+        || span
+            .try_get::<Option<String>, _>("dynamic_span_id")
+            .map_err(sql_error)?
+            .as_deref()
+            != Some(expected_span_id.as_str())
+        || span.try_get::<i64, _>("start_time_ms").map_err(sql_error)? != waiter.started_at_ms
+        || !matches!(span_status.as_deref(), Some("Invoking" | "Completed"))
+        || (span_status.as_deref() == Some("Invoking") && now_ms > waiter.expires_at_ms)
+    {
+        return Err("waiting invoke span does not match the live Valkey waiter".to_owned());
+    }
+    if span_status.as_deref() == Some("Invoking") {
+        let attributes_text: String = span.try_get("attributes_text").map_err(sql_error)?;
+        let attributes: Value = serde_json::from_str(&attributes_text)
+            .map_err(|_| "invoke span attributes are invalid JSON".to_owned())?;
+        let output: Option<String> = span.try_get("output_text").map_err(sql_error)?;
+        if attributes != waiting_attributes(waiter)
+            || span.try_get::<i64, _>("end_time_ms").map_err(sql_error)? != waiter.started_at_ms
+            || output.is_some()
+        {
+            return Err("waiting invoke span is not in its canonical pending state".to_owned());
+        }
+    }
+
+    let failed = data.contains_key("error");
+    let output = if failed {
+        json!({"error": data.get("error").cloned().unwrap_or(Value::Null)}).to_string()
+    } else {
+        json!({"data": data.get("result").cloned().unwrap_or(Value::Null)}).to_string()
+    };
+    let event_internal_id = Ulid::from_bytes(receipt.event_internal_id).to_string();
+    Ok(AuthenticatedInvokeCompletion {
+        waiter: waiter.clone(),
+        producer: producer.identity,
+        completion: InvokeCompletion {
+            event,
+            internal_id: event_internal_id,
+            received_at_ms,
+        },
+        handling_now_ms: now_ms,
+        output,
+    })
+}
+
+/// Projects an already authenticated completion. The caller must commit this
+/// PostgreSQL transaction before deleting the exact retained Valkey pause.
+pub(super) async fn project_authenticated_invoke_for_test_in(
+    connection: &mut PgConnection,
+    authenticated: &AuthenticatedInvokeCompletion,
+) -> Result<bool, String> {
+    let waiter = &authenticated.waiter;
+    let expected_trace_id = trace_id(&waiter.caller.run_id);
+    let expected_span_id = span_id(&waiter.step_id);
+    let expected_root_span_id = root_span_id(&waiter.caller.run_id);
     let span = sqlx::query(
         "SELECT parent_span_id,name,attributes::text AS attributes_text,status,output::text AS output_text,
                 account_id,app_id,function_id,run_id,env_id,dynamic_span_id,
@@ -569,14 +774,14 @@ async fn project_finished_invoke_for_test_in(
         .as_deref()
         != Some(expected_root_span_id.as_str())
         || span.try_get::<String, _>("name").map_err(sql_error)? != "executor.step"
-        || span.try_get::<String, _>("account_id").map_err(sql_error)? != caller.identity.account_id
-        || span.try_get::<String, _>("app_id").map_err(sql_error)? != caller.identity.app_id
+        || span.try_get::<String, _>("account_id").map_err(sql_error)? != waiter.caller.account_id
+        || span.try_get::<String, _>("app_id").map_err(sql_error)? != waiter.caller.app_id
         || span
             .try_get::<String, _>("function_id")
             .map_err(sql_error)?
-            != caller.identity.function_id
-        || span.try_get::<String, _>("run_id").map_err(sql_error)? != caller.identity.run_id
-        || span.try_get::<String, _>("env_id").map_err(sql_error)? != caller.identity.workspace_id
+            != waiter.caller.function_id
+        || span.try_get::<String, _>("run_id").map_err(sql_error)? != waiter.caller.run_id
+        || span.try_get::<String, _>("env_id").map_err(sql_error)? != waiter.caller.workspace_id
         || span
             .try_get::<Option<String>, _>("dynamic_span_id")
             .map_err(sql_error)?
@@ -584,42 +789,46 @@ async fn project_finished_invoke_for_test_in(
             != Some(expected_span_id.as_str())
         || span.try_get::<i64, _>("start_time_ms").map_err(sql_error)? != waiter.started_at_ms
     {
-        return Err("waiting invoke span does not match typed waiter evidence".to_owned());
+        return Err("waiting invoke span changed after completion authentication".to_owned());
     }
 
-    let failed = data.contains_key("error");
-    let output = if failed {
-        json!({"error": data.get("error").cloned().unwrap_or(Value::Null)}).to_string()
-    } else {
-        json!({"data": data.get("result").cloned().unwrap_or(Value::Null)}).to_string()
-    };
-    let return_event_id = Ulid::from_bytes(receipt.event_internal_id).to_string();
-    let dynamic_status = if failed { "Errored" } else { "Completed" };
-    let expected_output: Value = serde_json::from_str(&output)
+    let expected_output: Value = serde_json::from_str(&authenticated.output)
         .map_err(|_| "invoke resume output is invalid JSON".to_owned())?;
-    let expected_output_id = span_output_id(
-        &caller.identity.run_id,
-        &expected_trace_id,
-        &expected_span_id,
-    );
+    let return_event_id = authenticated.completion.internal_id.clone();
+    let dynamic_status = if authenticated
+        .completion
+        .event
+        .pointer("/data/error")
+        .is_some()
+    {
+        "Errored"
+    } else {
+        "Completed"
+    };
+    let expected_output_id =
+        span_output_id(&waiter.caller.run_id, &expected_trace_id, &expected_span_id);
 
     if matches!(
         span_status.as_deref(),
         Some("Completed" | "TimedOut" | "Failed" | "Cancelled" | "Skipped")
     ) {
+        let ended_at_ms = attributes
+            .get("ended_at")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "completed invoke trace has no integer ended_at".to_owned())?;
         let mut expected = waiting_attributes(waiter);
         let object = expected
             .as_object_mut()
             .expect("waiting attributes are an object");
         object.insert("dynamic.status".into(), dynamic_status.into());
-        object.insert("ended_at".into(), now_ms.into());
+        object.insert("ended_at".into(), ended_at_ms.into());
         object.insert("step.wait.expired".into(), false.into());
         object.insert("step.invoke.finish.event.id".into(), return_event_id.into());
         object.insert(
             "step.invoke.run.id".into(),
-            producer.identity.run_id.clone().into(),
+            authenticated.producer.run_id.clone().into(),
         );
-        object.insert("step.output".into(), output.clone().into());
+        object.insert("step.output".into(), authenticated.output.clone().into());
         object.insert("output.id".into(), expected_output_id.into());
         let stored_output: Option<String> = span.try_get("output_text").map_err(sql_error)?;
         let stored_output = stored_output
@@ -627,9 +836,11 @@ async fn project_finished_invoke_for_test_in(
             .transpose()
             .map_err(|_| "stored invoke output is invalid JSON".to_owned())?;
         if span_status.as_deref() != Some("Completed")
+            || ended_at_ms < waiter.started_at_ms
+            || ended_at_ms > waiter.expires_at_ms
             || attributes != expected
             || stored_output.as_ref() != Some(&expected_output)
-            || span.try_get::<i64, _>("end_time_ms").map_err(sql_error)? != now_ms
+            || span.try_get::<i64, _>("end_time_ms").map_err(sql_error)? != ended_at_ms
         {
             return Err("invoke trace already has a conflicting terminal result".to_owned());
         }
@@ -645,17 +856,25 @@ async fn project_finished_invoke_for_test_in(
     {
         return Err("waiting invoke span is not in its canonical pending state".to_owned());
     }
+    if authenticated.handling_now_ms < waiter.started_at_ms
+        || authenticated.handling_now_ms > waiter.expires_at_ms
+    {
+        return Err("invoke completion time is outside the live waiter interval".to_owned());
+    }
 
     let mut completed_attributes = waiting_attributes(waiter);
     let object = completed_attributes
         .as_object_mut()
         .ok_or_else(|| "invoke span attributes are not an object".to_owned())?;
     object.insert("dynamic.status".into(), dynamic_status.into());
-    object.insert("ended_at".into(), now_ms.into());
+    object.insert("ended_at".into(), authenticated.handling_now_ms.into());
     object.insert("step.wait.expired".into(), false.into());
     object.insert("step.invoke.finish.event.id".into(), return_event_id.into());
-    object.insert("step.invoke.run.id".into(), producer.identity.run_id.into());
-    object.insert("step.output".into(), output.clone().into());
+    object.insert(
+        "step.invoke.run.id".into(),
+        authenticated.producer.run_id.clone().into(),
+    );
+    object.insert("step.output".into(), authenticated.output.clone().into());
     object.insert("output.id".into(), expected_output_id.into());
     let updated = sqlx::query(
         "UPDATE spans SET
@@ -663,12 +882,12 @@ async fn project_finished_invoke_for_test_in(
            attributes=$2::jsonb, output=$3::jsonb, status='Completed'
          WHERE trace_id=$4 AND span_id=$5 AND run_id=$6 AND status='Invoking'",
     )
-    .bind(now_ms)
+    .bind(authenticated.handling_now_ms)
     .bind(completed_attributes.to_string())
-    .bind(&output)
+    .bind(&authenticated.output)
     .bind(&expected_trace_id)
     .bind(&expected_span_id)
-    .bind(&caller.identity.run_id)
+    .bind(&waiter.caller.run_id)
     .execute(&mut *connection)
     .await
     .map_err(|error| format!("could not project invoke completion span: {error}"))?;
@@ -676,6 +895,26 @@ async fn project_finished_invoke_for_test_in(
         return Err("waiting invoke span changed during completion projection".to_owned());
     }
     Ok(true)
+}
+
+async fn project_finished_invoke_for_test_in(
+    connection: &mut PgConnection,
+    tenant: &TenantBinding,
+    receipt_lease: &ReceiptLease,
+    generated_index: u16,
+    now_ms: i64,
+    waiter: Option<&InvokeWaiterEvidence>,
+) -> Result<bool, String> {
+    let authenticated = authenticate_finished_invoke_for_test_in(
+        connection,
+        tenant,
+        receipt_lease,
+        generated_index,
+        now_ms,
+        waiter,
+    )
+    .await?;
+    project_authenticated_invoke_for_test_in(connection, &authenticated).await
 }
 
 async fn assert_waiting_span(pool: &PgPool, waiter: &InvokeWaiterEvidence) {
@@ -706,7 +945,7 @@ async fn assert_receipt_not_acknowledged(pool: &PgPool, fixture: &Fixture) {
 #[tokio::test]
 async fn postgres_invoke_finished_projects_exact_waiting_caller_and_exact_retry() {
     let fixture = make_fixture(true).await;
-    let completion_at_ms = now_ms();
+    let completion_at_ms = now_ms().max(fixture.waiter.started_at_ms);
     let mut connection = fixture.pool.acquire().await.unwrap();
     let mut transaction = connection.begin().await.unwrap();
     assert!(

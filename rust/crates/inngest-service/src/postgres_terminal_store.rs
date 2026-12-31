@@ -3105,6 +3105,7 @@ pub(crate) mod tests {
     pub(crate) async fn generated_invoke_terminal_fixture(
         pool: &PgPool,
         correlation_id: &str,
+        finished_after_schedule_ms: i64,
     ) -> (TerminalPayload, ScheduleSource) {
         let (mut event, reservation, mut run) = crate::event_run_store::tests::fixture();
         let mut public: ScheduleSourceV1 = serde_json::from_str(&run.source_payload).unwrap();
@@ -3149,19 +3150,20 @@ pub(crate) mod tests {
         transaction.commit().await.unwrap();
         drop(connection);
 
-        let finished_at_ms = source.scheduled_at_ms() + 3_000;
+        let finished_at_ms = source.scheduled_at_ms() + finished_after_schedule_ms;
         let random_part = Uuid::new_v4().as_u128() & ((1_u128 << 80) - 1);
         let pins = vec![PinnedEventIdentityV1 {
             external_id: Ulid::from_parts(finished_at_ms as u64, random_part).to_string(),
             internal_id: Ulid::new().to_string(),
         }];
-        let terminal = settle_and_build_terminal_with_pins(
+        let terminal = settle_and_build_terminal_with_pins_at(
             pool,
             &source,
             &run,
             TerminalStatus::Completed,
             false,
             pins,
+            finished_at_ms,
         )
         .await;
         (terminal, source)
@@ -3251,6 +3253,27 @@ pub(crate) mod tests {
         add_cancel_pause: bool,
         pinned_ids: Vec<PinnedEventIdentityV1>,
     ) -> TerminalPayload {
+        settle_and_build_terminal_with_pins_at(
+            pool,
+            source,
+            run,
+            status,
+            add_cancel_pause,
+            pinned_ids,
+            source.scheduled_at_ms() + 3_000,
+        )
+        .await
+    }
+
+    async fn settle_and_build_terminal_with_pins_at(
+        pool: &PgPool,
+        source: &ScheduleSource,
+        run: &ScheduledRunRow,
+        status: TerminalStatus,
+        add_cancel_pause: bool,
+        pinned_ids: Vec<PinnedEventIdentityV1>,
+        finished_at_ms: i64,
+    ) -> TerminalPayload {
         let store = PostgresScheduleStore::new(pool.clone());
         let sampled = source.scheduled_at_ms() + 1_000;
         let claim = store.claim_next_direct(sampled).await.unwrap().unwrap();
@@ -3307,7 +3330,6 @@ pub(crate) mod tests {
             terminal_witness.metadata().get("id").unwrap().clone(),
         )
         .unwrap();
-        let finished_at_ms = sampled + 2_000;
         let finished_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(finished_at_ms)
             .unwrap()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")

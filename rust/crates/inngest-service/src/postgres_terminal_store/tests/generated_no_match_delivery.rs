@@ -1,22 +1,28 @@
-//! Test-only proof that a sealed no-match generated event can safely drive a
-//! real Valkey WaitForEvent resume across a lost PostgreSQL acknowledgement.
+//! Test-only proofs that sealed no-match generated events safely resume real
+//! Valkey WaitForEvent and InvokeFunction pauses across lost PG acknowledgements.
 
 use super::{add_valid_unrelated_registrations, fixture};
 use crate::{
     event_run_store::{EventRunSchedulingRepository, tests::fixture as event_run_fixture},
-    executor::Executor,
+    executor::{
+        Executor, Handled, Reply, Run,
+        invoke_direct::{
+            InvokePublication, InvokePublishError, InvokePublishOutcome, InvokePublisher,
+        },
+    },
     postgres_event_run_store::PostgresEventRunRepository,
     postgres_terminal_store::PostgresTerminalError,
 };
 use native_step_state::{
     pause_store::{Pause, PauseIdentifier, PauseKeys, PauseStore},
-    queue_item::hash_id,
+    queue_item::{Edge, Item, hash_id},
     queue_store::{QueueKeys, QueueStore},
     run_state::{CreateState, Identifier, RunStateKeys, RunStateStore},
     schedule::ScheduleSource,
     terminal::{GeneratedEventV1, ProjectionEventV1, TerminalPayload},
 };
 use redis::aio::MultiplexedConnection;
+use sdk_transport::sdk_response::GeneratorOpcode;
 use sha2::{Digest, Sha256};
 use sqlx::{Acquire, Row, postgres::PgPool};
 use std::{
@@ -24,7 +30,8 @@ use std::{
     net::TcpListener,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::TempDir;
 use ulid::Ulid;
@@ -32,6 +39,19 @@ use uuid::Uuid;
 
 const EVENT_PAUSE_STEP: &str = "wait-for-generated-event";
 const LEASE_DURATION_MS: i64 = 100;
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time is after the Unix epoch")
+        .as_millis() as i64
+}
+
+async fn wait_until_ms(target_ms: i64) {
+    while now_ms() < target_ms {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 
 /// The fields that can cause Valkey writes are private and can only be
 /// constructed by authenticating a sealed generated-event receipt in PG.
@@ -91,6 +111,7 @@ struct TargetFixture {
     account_id: String,
     workspace_id: String,
     app_id: String,
+    function_version: i64,
     event_internal_id: String,
     pause_account_id: String,
     pause_step_id: String,
@@ -216,7 +237,7 @@ impl ValkeyFixture {
         let identifier = Identifier {
             run_id: target.run_id.clone(),
             function_id: target.function_id.clone(),
-            function_version: 1,
+            function_version: target.function_version,
             event_id: target.event_internal_id.clone(),
             event_ids: vec![target.event_internal_id.clone()],
             account_id: target.account_id.clone(),
@@ -870,6 +891,7 @@ async fn seed_wait_target(
         account_id: identity.account_id,
         workspace_id: identity.env_id,
         app_id: identity.app_id,
+        function_version: i64::from(source.function().version),
         event_internal_id: source.internal_event_id().to_owned(),
         pause_account_id,
         pause_step_id,
@@ -882,6 +904,1099 @@ fn digest(bytes: &[u8]) -> String {
 
 async fn assert_no_effects(fixture: &ValkeyFixture) {
     fixture.assert_no_effects().await;
+}
+
+#[derive(Default)]
+struct RecordingInvokePublisher {
+    publications: Mutex<Vec<InvokePublication>>,
+}
+
+impl InvokePublisher for RecordingInvokePublisher {
+    async fn publish(
+        &self,
+        publication: &InvokePublication,
+    ) -> Result<InvokePublishOutcome, InvokePublishError> {
+        self.publications.lock().unwrap().push(publication.clone());
+        Ok(InvokePublishOutcome::Published)
+    }
+}
+
+fn invoke_caller_target(
+    waiter: &super::super::invoke_caller_proof::InvokeWaiterEvidence,
+) -> TargetFixture {
+    TargetFixture {
+        run_id: waiter.caller.run_id.clone(),
+        function_id: waiter.caller.function_id.clone(),
+        account_id: waiter.caller.account_id.clone(),
+        workspace_id: waiter.caller.workspace_id.clone(),
+        app_id: waiter.caller.app_id.clone(),
+        function_version: waiter.source_function_version,
+        event_internal_id: waiter.triggering_event_id.clone(),
+        pause_account_id: waiter.caller.account_id.clone(),
+        pause_step_id: waiter.step_id.clone(),
+    }
+}
+
+async fn start_real_invoke(
+    fixture: &mut super::super::invoke_caller_proof::Fixture,
+    valkey: &ValkeyFixture,
+) -> (Pause, InvokePublication) {
+    let waiter = &fixture.waiter;
+    let metadata = valkey
+        .run_state
+        .load_metadata(&waiter.caller.run_id)
+        .await
+        .unwrap();
+    let events = valkey
+        .run_state
+        .load_events(&waiter.caller.function_id, &waiter.caller.run_id)
+        .await
+        .unwrap();
+    assert_eq!(metadata.identifier.event_id, waiter.triggering_event_id);
+    assert_eq!(
+        metadata.identifier.function_version,
+        waiter.source_function_version
+    );
+    let run = Run {
+        metadata,
+        item: Item {
+            kind: "edge".into(),
+            identifier: valkey.target_identifier(),
+            ..Item::default()
+        },
+        edge: Edge {
+            incoming: "trigger".into(),
+            outgoing: "$trigger".into(),
+            ..Edge::default()
+        },
+        stack_index: 0,
+        events,
+    };
+    let options = serde_json::json!({
+        "function_id": waiter.target_function_id,
+        "payload": {"data": {"value": 1}},
+        "timeout": "120s"
+    });
+    let op = GeneratorOpcode {
+        op: "InvokeFunction".into(),
+        id: waiter.step_id.clone(),
+        name: waiter.step_name.clone(),
+        display_name: Some(waiter.step_name.clone()),
+        data: None,
+        opts: Some(serde_json::value::RawValue::from_string(options.to_string()).unwrap()),
+        error: None,
+        raw: serde_json::value::RawValue::from_string(
+            serde_json::json!({
+                "op": "InvokeFunction",
+                "id": waiter.step_id,
+                "name": waiter.step_name,
+                "opts": options
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    };
+    let publisher = RecordingInvokePublisher::default();
+    assert_eq!(
+        valkey
+            .executor
+            .handle_response_with_invoke_publisher(
+                &run,
+                Reply {
+                    ops: std::slice::from_ref(&op),
+                    request_version: 2,
+                    no_retry: false,
+                    retry_at_ms: None,
+                },
+                &publisher,
+            )
+            .await
+            .unwrap(),
+        Handled::Continued
+    );
+    let publication = publisher
+        .publications
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("real InvokeFunction response records one publication");
+    assert_eq!(publisher.publications.lock().unwrap().len(), 1);
+    let pause = valkey
+        .executor
+        .pauses
+        .by_invoke_correlation_id(
+            &waiter.caller.workspace_id,
+            &format!("{}.{}", waiter.caller.run_id, waiter.step_id),
+        )
+        .await
+        .unwrap()
+        .expect("InvokeFunction creates a live Valkey pause by correlation ID");
+    assert_eq!(pause.opcode.as_deref(), Some("InvokeFunction"));
+    assert_eq!(
+        pause.invoke_correlation_id.as_deref(),
+        Some(publication.correlation_id.as_str())
+    );
+    assert_eq!(
+        pause.invoke_target_fn_id.as_deref(),
+        Some(waiter.target_function_id.as_str())
+    );
+    assert_eq!(pause.identifier.run_id, waiter.caller.run_id);
+    assert_eq!(pause.identifier.function_id, waiter.caller.function_id);
+    assert_eq!(pause.identifier.account_id, waiter.caller.account_id);
+    assert_eq!(pause.workspace_id, waiter.caller.workspace_id);
+    assert_eq!(pause.data_key, waiter.step_id);
+    assert_eq!(pause.expires_ms, publication.expires_at_ms);
+    assert_eq!(publication.dedupe_key, pause.id);
+    assert_eq!(publication.group_id, pause.group_id);
+    assert_eq!(pause.step_name, waiter.step_name);
+    assert_eq!(
+        pause.event.as_deref(),
+        Some(crate::executor::invoke_direct::FUNCTION_FINISHED)
+    );
+
+    let pause_started_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+        .unwrap()
+        .timestamp_millis();
+    fixture.waiter.started_at_ms = pause_started_at_ms;
+    fixture.waiter.expires_at_ms = pause.expires_ms;
+    fixture.waiter.correlation_id = publication.correlation_id.clone();
+    fixture.waiter.target_function_id = publication.target_function_id.clone();
+    fixture.waiter.step_name = pause.step_name.clone();
+    fixture.waiter.function_attempt = publication.function_attempt;
+    assert_eq!(publication.run_id, fixture.waiter.caller.run_id);
+    assert_eq!(publication.step_id, fixture.waiter.step_id);
+    assert_eq!(publication.function_id, fixture.waiter.caller.function_id);
+    assert_eq!(publication.account_id, fixture.waiter.caller.account_id);
+    assert_eq!(publication.workspace_id, fixture.waiter.caller.workspace_id);
+    assert_eq!(publication.source_app_id, fixture.waiter.caller.app_id);
+    assert_eq!(
+        serde_json::Value::Object(publication.payload.data.clone()),
+        serde_json::json!({"value": 1})
+    );
+    assert_eq!(
+        publication.source_function_version,
+        fixture.waiter.source_function_version
+    );
+    assert_eq!(publication.receipt_at_ms, fixture.waiter.started_at_ms);
+    assert_eq!(publication.expires_at_ms, fixture.waiter.expires_at_ms);
+    assert_eq!(
+        publication.function_attempt,
+        fixture.waiter.function_attempt
+    );
+
+    let attributes =
+        super::super::invoke_caller_proof::waiting_attributes(&fixture.waiter).to_string();
+    let updated = sqlx::query(
+        "UPDATE spans SET
+           start_time=TIMESTAMP WITH TIME ZONE 'epoch' + ($1::double precision * INTERVAL '1 millisecond'),
+           end_time=TIMESTAMP WITH TIME ZONE 'epoch' + ($1::double precision * INTERVAL '1 millisecond'),
+           attributes=$2::jsonb
+         WHERE run_id=$3 AND span_id=$4 AND status='Invoking'",
+    )
+    .bind(pause_started_at_ms)
+    .bind(attributes)
+    .bind(&fixture.waiter.caller.run_id)
+    .bind(super::super::invoke_caller_proof::span_id(&fixture.waiter.step_id))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    (pause, publication)
+}
+
+impl ValkeyFixture {
+    fn target_identifier(&self) -> Identifier {
+        Identifier {
+            run_id: self.target.run_id.clone(),
+            function_id: self.target.function_id.clone(),
+            function_version: self.target.function_version,
+            event_id: self.target.event_internal_id.clone(),
+            event_ids: vec![self.target.event_internal_id.clone()],
+            account_id: self.target.account_id.clone(),
+            env_id: self.target.workspace_id.clone(),
+            app_id: self.target.app_id.clone(),
+            ..Identifier::default()
+        }
+    }
+}
+
+async fn authenticate_invoke(
+    fixture: &super::super::invoke_caller_proof::Fixture,
+    lease: &super::super::invoke_caller_proof::ReceiptLease,
+    handling_now_ms: i64,
+) -> super::super::invoke_caller_proof::AuthenticatedInvokeCompletion {
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let authenticated =
+        super::super::invoke_caller_proof::authenticate_finished_invoke_for_test_in(
+            &mut transaction,
+            &fixture.tenant,
+            lease,
+            0,
+            handling_now_ms,
+            Some(&fixture.waiter),
+        )
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    authenticated
+}
+
+async fn assert_invoke_auth_locks_released(
+    fixture: &super::super::invoke_caller_proof::Fixture,
+    authenticated: &super::super::invoke_caller_proof::AuthenticatedInvokeCompletion,
+) {
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let producer_bytes = Ulid::from_string(&authenticated.producer.run_id)
+        .unwrap()
+        .to_bytes();
+    let caller_bytes = Ulid::from_string(&authenticated.waiter.caller.run_id)
+        .unwrap()
+        .to_bytes();
+    sqlx::query(
+        "SELECT parent_run_id FROM native_no_match_delivery_lease_test
+         WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3 AND generated_index=0
+         FOR UPDATE NOWAIT",
+    )
+    .bind(&fixture.tenant.account_id)
+    .bind(&fixture.tenant.workspace_id)
+    .bind(fixture.receipt_lease.producer_run_id.as_slice())
+    .fetch_one(&mut *transaction)
+    .await
+    .expect("receipt lease lock is released before Valkey");
+    for run_bytes in [&producer_bytes, &caller_bytes] {
+        let run_id = Ulid::from_bytes(*run_bytes).to_string();
+        sqlx::query("SELECT run_id FROM native_run_owners WHERE run_id=$1 FOR UPDATE NOWAIT")
+            .bind(&run_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("owner lock is released before Valkey");
+        sqlx::query("SELECT id FROM native_outbox WHERE dedupe_key=$1 FOR UPDATE NOWAIT")
+            .bind(format!("schedule:{run_id}"))
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("schedule outbox lock is released before Valkey");
+        sqlx::query("SELECT run_id FROM native_run_status WHERE run_id=$1 FOR UPDATE NOWAIT")
+            .bind(run_bytes.as_slice())
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("run status lock is released before Valkey");
+        sqlx::query("SELECT run_id FROM function_runs WHERE run_id=$1 FOR UPDATE NOWAIT")
+            .bind(run_bytes.as_slice())
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("function run lock is released before Valkey");
+    }
+    for (function_id, app_id) in [
+        (
+            authenticated.producer.function_id.as_str(),
+            authenticated.producer.app_id.as_str(),
+        ),
+        (
+            authenticated.waiter.caller.function_id.as_str(),
+            authenticated.waiter.caller.app_id.as_str(),
+        ),
+    ] {
+        sqlx::query("SELECT id FROM functions WHERE id=$1 FOR UPDATE NOWAIT")
+            .bind(function_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("canonical function lock is released before Valkey");
+        sqlx::query("SELECT id FROM apps WHERE id=$1 FOR UPDATE NOWAIT")
+            .bind(app_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("canonical app lock is released before Valkey");
+    }
+    let event_bytes = Ulid::from_string(&authenticated.completion.internal_id)
+        .unwrap()
+        .to_bytes();
+    sqlx::query("SELECT rust_row_id FROM events WHERE internal_id=$1 FOR UPDATE NOWAIT")
+        .bind(event_bytes.as_slice())
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("authenticated event lock is released before Valkey");
+    sqlx::query(
+        "SELECT event_row_id FROM native_generated_event_deliveries
+         WHERE event_internal_id=$1 FOR UPDATE NOWAIT",
+    )
+    .bind(event_bytes.as_slice())
+    .fetch_one(&mut *transaction)
+    .await
+    .expect("stored delivery body lock is released before Valkey");
+    let caller_trace_id = crate::run_trace::trace_id(&authenticated.waiter.caller.run_id);
+    sqlx::query("SELECT run_id FROM trace_runs WHERE run_id=$1 FOR UPDATE NOWAIT")
+        .bind(&authenticated.waiter.caller.run_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("caller trace root lock is released before Valkey");
+    sqlx::query("SELECT span_id FROM spans WHERE trace_id=$1 AND span_id=$2 FOR UPDATE NOWAIT")
+        .bind(&caller_trace_id)
+        .bind(crate::run_trace::root_span_id(
+            &authenticated.waiter.caller.run_id,
+        ))
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("caller root span lock is released before Valkey");
+    sqlx::query("SELECT span_id FROM spans WHERE trace_id=$1 AND span_id=$2 FOR UPDATE NOWAIT")
+        .bind(&caller_trace_id)
+        .bind(super::super::invoke_caller_proof::span_id(
+            &authenticated.waiter.step_id,
+        ))
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("caller invoke span lock is released before Valkey");
+    transaction.rollback().await.unwrap();
+}
+
+async fn assert_invoke_trace_status(
+    fixture: &super::super::invoke_caller_proof::Fixture,
+    expected: &str,
+) {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM spans WHERE run_id=$1 AND span_id=$2")
+            .bind(&fixture.waiter.caller.run_id)
+            .bind(super::super::invoke_caller_proof::span_id(
+                &fixture.waiter.step_id,
+            ))
+            .fetch_optional(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(status.as_deref(), Some(expected));
+}
+
+async fn assert_invoke_unacknowledged(fixture: &super::super::invoke_caller_proof::Fixture) {
+    let acknowledged: Option<i64> = sqlx::query_scalar(
+        "SELECT acknowledged_at_ms FROM native_no_match_delivery_lease_test
+         WHERE parent_run_id=$1 AND account_id=$2 AND workspace_id=$3 AND generated_index=0",
+    )
+    .bind(fixture.receipt_lease.producer_run_id.as_slice())
+    .bind(&fixture.tenant.account_id)
+    .bind(&fixture.tenant.workspace_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(acknowledged, None);
+}
+
+async fn acknowledge_invoke(
+    fixture: &super::super::invoke_caller_proof::Fixture,
+    lease: &super::super::invoke_caller_proof::ReceiptLease,
+    now_ms: i64,
+) -> Result<super::super::lease::AckOutcome, PostgresTerminalError> {
+    let mut connection = fixture.pool.acquire().await?;
+    let mut transaction = connection.begin().await?;
+    let outcome = super::super::lease::ack_in(
+        &mut transaction,
+        &fixture.tenant.account_id,
+        &fixture.tenant.workspace_id,
+        lease.producer_run_id,
+        0,
+        lease.token,
+        lease.generation,
+        || now_ms,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(outcome)
+}
+
+async fn assert_exact_invoke_valkey_effects(
+    valkey: &ValkeyFixture,
+    fixture: &super::super::invoke_caller_proof::Fixture,
+    expected_output: &str,
+) {
+    let steps = valkey
+        .run_state
+        .load_steps(
+            &fixture.waiter.caller.function_id,
+            &fixture.waiter.caller.run_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(
+        steps.get(&fixture.waiter.step_id).map(Vec::as_slice),
+        Some(expected_output.as_bytes())
+    );
+    let jobs = valkey
+        .queue
+        .run_jobs(
+            &fixture.waiter.caller.run_id,
+            &fixture.waiter.caller.workspace_id,
+        )
+        .await
+        .unwrap();
+    let expected_job = format!(
+        "{}:{}-{}-event",
+        fixture.waiter.caller.function_id, fixture.waiter.caller.run_id, fixture.waiter.step_id,
+    );
+    let expected_queue_id = hash_id(&expected_job);
+    let matching: Vec<_> = jobs
+        .iter()
+        .filter(|job| job.id == expected_queue_id)
+        .collect();
+    assert_eq!(matching.len(), 1, "invoke retry enqueues one continuation");
+    assert_eq!(
+        matching[0].data.job_id.as_deref(),
+        Some(expected_queue_id.as_str())
+    );
+    assert_eq!(
+        matching[0].data.identifier.run_id,
+        fixture.waiter.caller.run_id
+    );
+    assert_eq!(
+        matching[0].data.identifier.function_id,
+        fixture.waiter.caller.function_id
+    );
+}
+
+async fn apply_live_invoke_completion(
+    fixture: &super::super::invoke_caller_proof::Fixture,
+    valkey: &ValkeyFixture,
+    authenticated: &super::super::invoke_caller_proof::AuthenticatedInvokeCompletion,
+    now_ms: i64,
+) -> (Pause, String) {
+    let resumed = valkey
+        .executor
+        .handle_direct_invoke_completion(
+            &fixture.waiter.caller.run_id,
+            &fixture.waiter.caller.function_id,
+            &fixture.waiter.caller.account_id,
+            &fixture.waiter.caller.workspace_id,
+            &authenticated.completion,
+            now_ms,
+        )
+        .await
+        .unwrap()
+        .expect("direct completion must find the InvokeFunction pause by correlation");
+    let expected_output = serde_json::to_string(&crate::pause::resume_data(
+        "InvokeFunction",
+        &authenticated.completion.event,
+    ))
+    .unwrap();
+    assert_eq!(resumed.1, expected_output);
+    (resumed.0, expected_output)
+}
+
+async fn test_caller_valkey_fixture(
+    fixture: &super::super::invoke_caller_proof::Fixture,
+    event_ts_ms: i64,
+) -> ValkeyFixture {
+    ValkeyFixture::new(invoke_caller_target(&fixture.waiter), event_ts_ms).await
+}
+
+async fn reclaim_invoke_receipt(
+    fixture: &super::super::invoke_caller_proof::Fixture,
+    now_ms: i64,
+) -> super::super::invoke_caller_proof::ReceiptLease {
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let outcome = super::super::lease::claim_in(
+        &mut transaction,
+        &fixture.tenant.account_id,
+        &fixture.tenant.workspace_id,
+        fixture.receipt_lease.producer_run_id,
+        0,
+        || now_ms,
+        3_600_000,
+    )
+    .await
+    .unwrap();
+    let super::super::lease::ClaimOutcome::Claimed(lease) = outcome else {
+        panic!("expired invoke receipt lease must be reclaimable");
+    };
+    transaction.commit().await.unwrap();
+    super::super::invoke_caller_proof::ReceiptLease {
+        producer_run_id: fixture.receipt_lease.producer_run_id,
+        token: lease.token,
+        generation: lease.generation,
+        lease_until_ms: lease.lease_until_ms,
+    }
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_invoke_recovers_valkey_effects_before_fenced_ack() {
+    let mut fixture = super::super::invoke_caller_proof::make_fixture(true).await;
+    let valkey = test_caller_valkey_fixture(&fixture, now_ms()).await;
+    let (pause, publication) = start_real_invoke(&mut fixture, &valkey).await;
+    let handling_now_ms = now_ms();
+    let first = authenticate_invoke(&fixture, &fixture.receipt_lease, handling_now_ms).await;
+    let pause_created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+        .unwrap()
+        .timestamp_millis();
+    assert!(
+        first.completion.received_at_ms >= pause_created_at_ms,
+        "the generated completion receipt must be at or after the live invoke pause"
+    );
+    assert_ne!(
+        first.completion.received_at_ms, handling_now_ms,
+        "InvokeCompletion must preserve PG receipt time instead of using handling time"
+    );
+    assert_eq!(first.waiter.correlation_id, publication.correlation_id);
+    assert_eq!(
+        first.waiter.target_function_id,
+        publication.target_function_id
+    );
+    assert_eq!(first.producer.run_id, fixture.waiter.invoked_run_id);
+    assert_eq!(first.producer.function_id, publication.target_function_id);
+    assert_eq!(
+        publication.source_function_version,
+        fixture.waiter.source_function_version
+    );
+    assert_eq!(
+        valkey
+            .executor
+            .pauses
+            .ids_for_run(&fixture.waiter.caller.run_id)
+            .await
+            .unwrap(),
+        vec![pause.id.clone()],
+        "the live caller has one InvokeFunction pause"
+    );
+    let pg_pause_count: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM native_pauses WHERE run_id=$1 AND step_id=$2",
+    )
+    .bind(&fixture.waiter.caller.run_id)
+    .bind(&fixture.waiter.step_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(pg_pause_count, 0, "the caller pause is Valkey-only");
+    assert_invoke_auth_locks_released(&fixture, &first).await;
+
+    let (live_pause, expected_output) =
+        apply_live_invoke_completion(&fixture, &valkey, &first, handling_now_ms).await;
+    assert_eq!(live_pause, pause);
+    assert_exact_invoke_valkey_effects(&valkey, &fixture, &expected_output).await;
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let function_name = format!("reject_valkey_invoke_trace_{suffix}");
+    let trigger_name = format!("reject_valkey_invoke_trace_{suffix}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {function_name}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.status='Completed' THEN
+                 RAISE EXCEPTION 'injected invoke trace failure after Valkey effects';
+             END IF;
+             RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER {trigger_name} BEFORE UPDATE ON spans
+         FOR EACH ROW EXECUTE FUNCTION {function_name}();"
+    )))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let reauthenticated =
+        super::super::invoke_caller_proof::authenticate_finished_invoke_for_test_in(
+            &mut transaction,
+            &fixture.tenant,
+            &fixture.receipt_lease,
+            0,
+            handling_now_ms,
+            Some(&fixture.waiter),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reauthenticated, first);
+    assert!(
+        super::super::invoke_caller_proof::project_authenticated_invoke_for_test_in(
+            &mut transaction,
+            &reauthenticated,
+        )
+        .await
+        .is_err(),
+        "trace failure must happen after the Valkey step and continuation exist"
+    );
+    transaction.rollback().await.unwrap();
+    drop(connection);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {trigger_name} ON spans; DROP FUNCTION {function_name}();"
+    )))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    assert_invoke_trace_status(&fixture, "Invoking").await;
+    assert_invoke_unacknowledged(&fixture).await;
+    assert_eq!(
+        valkey
+            .executor
+            .pauses
+            .by_invoke_correlation_id(
+                &fixture.waiter.caller.workspace_id,
+                &fixture.waiter.correlation_id,
+            )
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&pause),
+        "a failed trace commit leaves the exact invoke pause for retry"
+    );
+    assert_exact_invoke_valkey_effects(&valkey, &fixture, &expected_output).await;
+
+    let (retry_pause, retry_output) =
+        apply_live_invoke_completion(&fixture, &valkey, &first, handling_now_ms).await;
+    assert_eq!(retry_pause, pause);
+    assert_eq!(retry_output, expected_output);
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let reauthenticated =
+        super::super::invoke_caller_proof::authenticate_finished_invoke_for_test_in(
+            &mut transaction,
+            &fixture.tenant,
+            &fixture.receipt_lease,
+            0,
+            handling_now_ms,
+            Some(&fixture.waiter),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reauthenticated, first);
+    assert!(
+        super::super::invoke_caller_proof::project_authenticated_invoke_for_test_in(
+            &mut transaction,
+            &reauthenticated,
+        )
+        .await
+        .unwrap(),
+        "retry projects the waiting span after the Valkey side is idempotent"
+    );
+    transaction.commit().await.unwrap();
+    drop(connection);
+
+    assert_invoke_trace_status(&fixture, "Completed").await;
+    assert_exact_invoke_valkey_effects(&valkey, &fixture, &expected_output).await;
+    assert!(
+        valkey
+            .executor
+            .pauses
+            .by_invoke_correlation_id(
+                &fixture.waiter.caller.workspace_id,
+                &fixture.waiter.correlation_id,
+            )
+            .await
+            .unwrap()
+            .is_some(),
+        "pause remains until the trace transaction commits"
+    );
+    valkey.executor.pauses.delete(&retry_pause).await.unwrap();
+    assert!(
+        valkey
+            .executor
+            .pauses
+            .by_invoke_correlation_id(
+                &fixture.waiter.caller.workspace_id,
+                &fixture.waiter.correlation_id,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "the exact pause is removed after trace commit"
+    );
+    assert_invoke_unacknowledged(&fixture).await;
+
+    // Simulate process loss after pause removal but before the fenced PG ack.
+    let replay_now_ms = fixture.receipt_lease.lease_until_ms;
+    assert!(matches!(
+        acknowledge_invoke(&fixture, &fixture.receipt_lease, replay_now_ms).await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    let replay_lease = reclaim_invoke_receipt(&fixture, replay_now_ms).await;
+    assert_eq!(
+        replay_lease.generation,
+        fixture.receipt_lease.generation + 1
+    );
+    assert!(
+        valkey
+            .executor
+            .pauses
+            .by_invoke_correlation_id(
+                &fixture.waiter.caller.workspace_id,
+                &fixture.waiter.correlation_id,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let replay_auth = authenticate_invoke(&fixture, &replay_lease, replay_now_ms).await;
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(
+        !super::super::invoke_caller_proof::project_authenticated_invoke_for_test_in(
+            &mut transaction,
+            &replay_auth,
+        )
+        .await
+        .unwrap(),
+        "pause-free recovery accepts only an exact already-completed trace"
+    );
+    transaction.commit().await.unwrap();
+    drop(connection);
+    assert_exact_invoke_valkey_effects(&valkey, &fixture, &expected_output).await;
+    assert_eq!(
+        acknowledge_invoke(&fixture, &replay_lease, replay_now_ms + 1)
+            .await
+            .unwrap(),
+        super::super::lease::AckOutcome::Acknowledged
+    );
+    assert_eq!(
+        acknowledge_invoke(&fixture, &replay_lease, replay_now_ms + 2)
+            .await
+            .unwrap(),
+        super::super::lease::AckOutcome::AlreadyAcknowledged
+    );
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_invoke_rejects_receipt_older_than_live_pause() {
+    let mut fixture =
+        super::super::invoke_caller_proof::make_fixture_with_completion_delay(true, 3_000).await;
+    let before_pause = authenticate_invoke(&fixture, &fixture.receipt_lease, now_ms()).await;
+    let received_at_ms = before_pause.completion.received_at_ms;
+    wait_until_ms(received_at_ms + 1).await;
+
+    let valkey = test_caller_valkey_fixture(&fixture, now_ms()).await;
+    let (pause, _) = start_real_invoke(&mut fixture, &valkey).await;
+    let pause_created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+        .unwrap()
+        .timestamp_millis();
+    assert!(
+        received_at_ms < pause_created_at_ms,
+        "the persisted function.finished receipt must predate the real Valkey invoke pause"
+    );
+    let handling_now_ms = now_ms();
+    assert!(handling_now_ms >= pause_created_at_ms);
+    let retry = authenticate_invoke(&fixture, &fixture.receipt_lease, handling_now_ms).await;
+    assert_eq!(
+        retry.completion, before_pause.completion,
+        "PG receipt time and event identity stay fixed across recovery retries"
+    );
+    assert_invoke_auth_locks_released(&fixture, &retry).await;
+
+    assert!(
+        valkey
+            .executor
+            .handle_direct_invoke_completion(
+                &fixture.waiter.caller.run_id,
+                &fixture.waiter.caller.function_id,
+                &fixture.waiter.caller.account_id,
+                &fixture.waiter.caller.workspace_id,
+                &retry.completion,
+                handling_now_ms,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "the executor receipt-time guard rejects a completion older than its live pause"
+    );
+    assert!(
+        valkey
+            .run_state
+            .load_steps(
+                &fixture.waiter.caller.function_id,
+                &fixture.waiter.caller.run_id,
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "an old completion cannot save the invoke step"
+    );
+    let jobs = valkey
+        .queue
+        .run_jobs(
+            &fixture.waiter.caller.run_id,
+            &fixture.waiter.caller.workspace_id,
+        )
+        .await
+        .unwrap();
+    let expected_job = format!(
+        "{}:{}-{}-event",
+        fixture.waiter.caller.function_id, fixture.waiter.caller.run_id, fixture.waiter.step_id,
+    );
+    assert!(
+        jobs.iter().all(|job| job.id != hash_id(&expected_job)),
+        "an old completion cannot enqueue an invoke continuation"
+    );
+    assert_eq!(
+        valkey
+            .executor
+            .pauses
+            .by_invoke_correlation_id(
+                &fixture.waiter.caller.workspace_id,
+                &fixture.waiter.correlation_id,
+            )
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&pause),
+        "an old completion leaves the exact live pause in place"
+    );
+    assert_invoke_trace_status(&fixture, "Invoking").await;
+    assert_invoke_unacknowledged(&fixture).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_invoke_rejects_waiter_mismatches_expiry_and_missing_pause() {
+    let mut fixture = super::super::invoke_caller_proof::make_fixture(true).await;
+    let valkey = test_caller_valkey_fixture(&fixture, now_ms()).await;
+    let (pause, _) = start_real_invoke(&mut fixture, &valkey).await;
+    let handling_now_ms = now_ms();
+
+    let mut wrong_tenant = fixture.tenant.clone();
+    wrong_tenant.workspace_id = Uuid::new_v4().to_string();
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(
+        super::super::invoke_caller_proof::authenticate_finished_invoke_for_test_in(
+            &mut transaction,
+            &wrong_tenant,
+            &fixture.receipt_lease,
+            0,
+            handling_now_ms,
+            Some(&fixture.waiter),
+        )
+        .await
+        .is_err()
+    );
+    transaction.rollback().await.unwrap();
+
+    let mut mismatches = Vec::new();
+    let mut wrong_correlation = fixture.waiter.clone();
+    wrong_correlation.correlation_id = "other-run.other-step".into();
+    mismatches.push(wrong_correlation);
+    let mut wrong_target = fixture.waiter.clone();
+    wrong_target.target_function_id = Uuid::new_v4().to_string();
+    mismatches.push(wrong_target);
+    let mut wrong_producer = fixture.waiter.clone();
+    wrong_producer.invoked_run_id = Ulid::new().to_string();
+    mismatches.push(wrong_producer);
+    let mut wrong_caller = fixture.waiter.clone();
+    wrong_caller.caller.function_id = Uuid::new_v4().to_string();
+    mismatches.push(wrong_caller);
+    let mut wrong_start_time = fixture.waiter.clone();
+    wrong_start_time.started_at_ms += 1;
+    mismatches.push(wrong_start_time);
+    let mut expired = fixture.waiter.clone();
+    expired.expires_at_ms = handling_now_ms - 1;
+    mismatches.push(expired);
+    for waiter in mismatches {
+        let mut connection = fixture.pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(
+            super::super::invoke_caller_proof::authenticate_finished_invoke_for_test_in(
+                &mut transaction,
+                &fixture.tenant,
+                &fixture.receipt_lease,
+                0,
+                handling_now_ms,
+                Some(&waiter),
+            )
+            .await
+            .is_err(),
+            "mismatched caller, producer, target, correlation, or time must fail closed"
+        );
+        transaction.rollback().await.unwrap();
+    }
+
+    let authenticated =
+        authenticate_invoke(&fixture, &fixture.receipt_lease, handling_now_ms).await;
+    let pause_created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+        .unwrap()
+        .timestamp_millis();
+    assert!(authenticated.completion.received_at_ms >= pause_created_at_ms);
+    let mut wrong_attempt = fixture.waiter.clone();
+    wrong_attempt.function_attempt += 1;
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(
+        super::super::invoke_caller_proof::authenticate_finished_invoke_for_test_in(
+            &mut transaction,
+            &fixture.tenant,
+            &fixture.receipt_lease,
+            0,
+            handling_now_ms,
+            Some(&wrong_attempt),
+        )
+        .await
+        .is_err(),
+        "step attempt must match the waiting span written by InvokeFunction"
+    );
+    transaction.rollback().await.unwrap();
+
+    let mismatched_event = {
+        let mut event = authenticated.completion.clone();
+        event.event["data"]["correlation_id"] = "not-the-live-correlation".into();
+        event
+    };
+    assert!(
+        valkey
+            .executor
+            .handle_direct_invoke_completion(
+                &fixture.waiter.caller.run_id,
+                &fixture.waiter.caller.function_id,
+                &fixture.waiter.caller.account_id,
+                &fixture.waiter.caller.workspace_id,
+                &mismatched_event,
+                handling_now_ms,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "completion only looks up the live pause by its exact correlation"
+    );
+    assert!(
+        valkey
+            .executor
+            .handle_direct_invoke_completion(
+                &fixture.waiter.caller.run_id,
+                &fixture.waiter.caller.function_id,
+                &fixture.waiter.caller.account_id,
+                &fixture.waiter.caller.workspace_id,
+                &authenticated.completion,
+                pause.expires_ms + 1,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "expired Valkey invoke pause must not save a step"
+    );
+    assert!(
+        valkey
+            .run_state
+            .load_steps(
+                &fixture.waiter.caller.function_id,
+                &fixture.waiter.caller.run_id,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        valkey
+            .executor
+            .pauses
+            .by_invoke_correlation_id(
+                &fixture.waiter.caller.workspace_id,
+                &fixture.waiter.correlation_id,
+            )
+            .await
+            .unwrap()
+            .as_ref()
+            == Some(&pause)
+    );
+    valkey.executor.pauses.delete(&pause).await.unwrap();
+    assert!(
+        valkey
+            .executor
+            .handle_direct_invoke_completion(
+                &fixture.waiter.caller.run_id,
+                &fixture.waiter.caller.function_id,
+                &fixture.waiter.caller.account_id,
+                &fixture.waiter.caller.workspace_id,
+                &authenticated.completion,
+                handling_now_ms,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "missing pause cannot be treated as a successful Valkey completion"
+    );
+    assert!(
+        valkey
+            .run_state
+            .load_steps(
+                &fixture.waiter.caller.function_id,
+                &fixture.waiter.caller.run_id,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_invoke_trace_status(&fixture, "Invoking").await;
+    assert_invoke_unacknowledged(&fixture).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_invoke_rejects_conflicting_valkey_output() {
+    let mut fixture = super::super::invoke_caller_proof::make_fixture(true).await;
+    let valkey = test_caller_valkey_fixture(&fixture, now_ms()).await;
+    let (pause, _) = start_real_invoke(&mut fixture, &valkey).await;
+    let handling_now_ms = now_ms();
+    let authenticated =
+        authenticate_invoke(&fixture, &fixture.receipt_lease, handling_now_ms).await;
+    let pause_created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+        .unwrap()
+        .timestamp_millis();
+    assert!(authenticated.completion.received_at_ms >= pause_created_at_ms);
+    let conflicting = serde_json::to_vec(&serde_json::json!({
+        "data": {"wrong": true}
+    }))
+    .unwrap();
+    valkey
+        .run_state
+        .save_step(
+            &fixture.waiter.caller.function_id,
+            &fixture.waiter.caller.run_id,
+            &fixture.waiter.step_id,
+            &conflicting,
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(
+        valkey
+            .executor
+            .handle_direct_invoke_completion(
+                &fixture.waiter.caller.run_id,
+                &fixture.waiter.caller.function_id,
+                &fixture.waiter.caller.account_id,
+                &fixture.waiter.caller.workspace_id,
+                &authenticated.completion,
+                handling_now_ms,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "conflicting output under the invoke step key must not proceed"
+    );
+    let jobs = valkey
+        .queue
+        .run_jobs(
+            &fixture.waiter.caller.run_id,
+            &fixture.waiter.caller.workspace_id,
+        )
+        .await
+        .unwrap();
+    let expected_job = format!(
+        "{}:{}-{}-event",
+        fixture.waiter.caller.function_id, fixture.waiter.caller.run_id, fixture.waiter.step_id,
+    );
+    assert!(
+        jobs.iter().all(|job| job.id != hash_id(&expected_job)),
+        "conflicting step output must not enqueue a continuation"
+    );
+    assert!(
+        valkey
+            .executor
+            .pauses
+            .by_invoke_correlation_id(
+                &fixture.waiter.caller.workspace_id,
+                &fixture.waiter.correlation_id,
+            )
+            .await
+            .unwrap()
+            .as_ref()
+            == Some(&pause)
+    );
+    assert_invoke_trace_status(&fixture, "Invoking").await;
+    assert_invoke_unacknowledged(&fixture).await;
 }
 
 #[tokio::test]

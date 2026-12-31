@@ -1728,3 +1728,17 @@ Validation on the isolated export of the exact approved test patch passed:
 `git diff --cached --check`, and strict service Clippy with all features and
 targets plus `-D warnings`. Logs are in
 `/tmp/inngest-service-dispatch-candidate-W6c8jd/logs/`.
+
+## 2026-12-31: test-only PostgreSQL generated invoke completion recovery
+
+Added a test-only recovery path for sealed generated `inngest/function.finished`
+receipts routed to a direct-owned invoke caller. It authenticates the persisted
+completion receipt and canonical caller evidence, applies the completion to the
+live Valkey invoke pause, then projects the waiting trace and acknowledges only
+after PostgreSQL commits. Persisted receipt time is retained across retries, so
+an older completion cannot satisfy a newer live pause. Valkey remains the pause
+authority; no production routing or runtime activation is added.
+
+Coverage exercises the successful Valkey recovery and exact retry after a late
+trace failure, rejection of old receipt time, caller/producer mismatches,
+expiry, missing pauses, and conflicting Valkey output.
