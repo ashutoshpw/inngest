@@ -1847,3 +1847,11 @@ The ancestry guard counts at most eight global parent edges, including sibling m
 Rollback: revert the integration commit. No schema, database, or Valkey rollback is needed because this change does not register a migration or activate runtime recovery.
 
 The exact candidate tree, validation commands, and per-command logs are recorded in `/tmp/inngest-r008-candidate.2DRqqK/manifest.txt` and the adjacent `logs/` directory. This entry is part of the tree that is validated.
+
+## 2026-12-31: PostgreSQL WaitForEvent resolver and apply boundary
+
+Added a `postgres-history`-gated WaitForEvent resolver and apply path with
+private target types and a separate processing clock. The resolver and apply
+compile with the feature enabled, but only tests call them. Exact-step
+filtering, the finish race, cleanup, and tracing remain open. No activation or
+service startup wiring was added.

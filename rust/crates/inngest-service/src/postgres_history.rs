@@ -14,6 +14,7 @@ use ulid::Ulid;
 mod authenticated_delivery;
 #[path = "postgres_history/generated_delivery.rs"]
 pub(crate) mod generated_delivery;
+pub(crate) mod generated_event_consumer;
 pub(crate) mod multiple_children_delivery;
 pub(crate) mod no_match_delivery;
 pub(crate) mod single_child_delivery;

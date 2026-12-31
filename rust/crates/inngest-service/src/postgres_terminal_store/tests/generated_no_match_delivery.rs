@@ -12,6 +12,7 @@ use crate::{
     },
     postgres_event_run_store::PostgresEventRunRepository,
     postgres_history::{
+        generated_event_consumer::{self, AuthenticatedDeliveryView, PreparedDelivery},
         multiple_children_delivery::{self, AuthenticatedMultipleChildrenDelivery},
         no_match_delivery::{self, AuthenticatedNoMatchDelivery},
         single_child_delivery::{self, AuthenticatedSingleChildDelivery},
@@ -33,7 +34,6 @@ use sqlx::{
     postgres::{PgConnection, PgPool},
 };
 use std::{
-    collections::HashMap,
     net::TcpListener,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -59,66 +59,6 @@ async fn wait_until_ms(target_ms: i64) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
-
-struct DirectTarget {
-    run_id: String,
-    run_bytes: [u8; 16],
-    function_id: String,
-    account_id: String,
-    workspace_id: String,
-    outbox_id: i64,
-    pause_step_id: String,
-}
-
-#[derive(Default)]
-struct OwnedTargets {
-    runs: HashMap<String, (String, String)>,
-    direct_targets: Vec<DirectTarget>,
-}
-
-struct PreparedDelivery<T> {
-    delivery: T,
-    targets: OwnedTargets,
-    handling_now_ms: i64,
-}
-
-trait AuthenticatedDeliveryView {
-    fn account_id(&self) -> &str;
-    fn workspace_id(&self) -> &str;
-    fn event(&self) -> &serde_json::Value;
-    fn event_internal_id(&self) -> &str;
-    fn event_ts_ms(&self) -> i64;
-}
-
-macro_rules! impl_delivery_view {
-    ($delivery:ty) => {
-        impl AuthenticatedDeliveryView for $delivery {
-            fn account_id(&self) -> &str {
-                <$delivery>::account_id(self)
-            }
-
-            fn workspace_id(&self) -> &str {
-                <$delivery>::workspace_id(self)
-            }
-
-            fn event(&self) -> &serde_json::Value {
-                <$delivery>::event(self)
-            }
-
-            fn event_internal_id(&self) -> &str {
-                <$delivery>::event_internal_id(self)
-            }
-
-            fn event_ts_ms(&self) -> i64 {
-                <$delivery>::event_ts_ms(self)
-            }
-        }
-    };
-}
-
-impl_delivery_view!(AuthenticatedNoMatchDelivery);
-impl_delivery_view!(AuthenticatedSingleChildDelivery);
-impl_delivery_view!(AuthenticatedMultipleChildrenDelivery);
 
 struct TargetFixture {
     run_id: String,
@@ -492,35 +432,35 @@ async fn assert_target_locks_are_released<T: AuthenticatedDeliveryView>(
     observer: &mut PgConnection,
     prepared: &PreparedDelivery<T>,
 ) {
-    assert!(!prepared.targets.direct_targets.is_empty());
-    for target in &prepared.targets.direct_targets {
-        assert_eq!(target.account_id, prepared.delivery.account_id());
-        assert_eq!(target.workspace_id, prepared.delivery.workspace_id());
+    assert!(!prepared.direct_targets().is_empty());
+    for target in prepared.direct_targets() {
+        assert_eq!(target.account_id(), prepared.delivery().account_id());
+        assert_eq!(target.workspace_id(), prepared.delivery().workspace_id());
         sqlx::query("SELECT run_id FROM native_run_status WHERE run_id=$1 FOR UPDATE NOWAIT")
-            .bind(target.run_bytes.as_slice())
+            .bind(target.run_bytes().as_slice())
             .fetch_one(&mut *observer)
             .await
             .expect("target run status lock was released before Valkey");
         sqlx::query("SELECT run_id FROM function_runs WHERE run_id=$1 FOR UPDATE NOWAIT")
-            .bind(target.run_bytes.as_slice())
+            .bind(target.run_bytes().as_slice())
             .fetch_one(&mut *observer)
             .await
             .expect("function run lock was released before Valkey");
         sqlx::query(
             "SELECT run_id FROM native_pauses WHERE run_id=$1 AND step_id=$2 FOR UPDATE NOWAIT",
         )
-        .bind(&target.run_id)
-        .bind(&target.pause_step_id)
+        .bind(target.run_id())
+        .bind(target.pause_step_id())
         .fetch_one(&mut *observer)
         .await
         .expect("pause lock was released before Valkey");
         sqlx::query("SELECT run_id FROM native_run_owners WHERE run_id=$1 FOR UPDATE NOWAIT")
-            .bind(&target.run_id)
+            .bind(target.run_id())
             .fetch_one(&mut *observer)
             .await
             .expect("owner lock was released before Valkey");
         sqlx::query("SELECT id FROM native_outbox WHERE id=$1 FOR UPDATE NOWAIT")
-            .bind(target.outbox_id)
+            .bind(target.outbox_id())
             .fetch_one(&mut *observer)
             .await
             .expect("outbox lock was released before Valkey");
@@ -595,7 +535,7 @@ async fn prepare_delivery(
         no_match_delivery::retry_and_prepare_no_match_delivery(pool, delivery, || lease_now_ms)
             .await
             .map_err(|error| format!("no-match claim is no longer live: {error}"))?;
-    prepare_authenticated_delivery(pool, delivery).await
+    generated_event_consumer::prepare_authenticated_delivery(pool, delivery).await
 }
 
 async fn prepare_single_child_delivery(
@@ -609,7 +549,7 @@ async fn prepare_single_child_delivery(
         })
         .await
         .map_err(|error| format!("single-child claim is no longer live: {error}"))?;
-    prepare_authenticated_delivery(pool, delivery).await
+    generated_event_consumer::prepare_authenticated_delivery(pool, delivery).await
 }
 
 async fn prepare_multiple_children_delivery(
@@ -624,208 +564,26 @@ async fn prepare_multiple_children_delivery(
     )
     .await
     .map_err(|error| format!("multiple-children claim is no longer live: {error}"))?;
-    prepare_authenticated_delivery(pool, delivery).await
-}
-
-async fn prepare_authenticated_delivery<T: AuthenticatedDeliveryView>(
-    pool: &PgPool,
-    delivery: T,
-) -> Result<PreparedDelivery<T>, String> {
-    let targets = resolve_direct_owned_runs(pool, &delivery).await?;
-    Ok(PreparedDelivery {
-        handling_now_ms: delivery.event_ts_ms(),
-        delivery,
-        targets,
-    })
-}
-
-async fn resolve_direct_owned_runs<T: AuthenticatedDeliveryView>(
-    pool: &PgPool,
-    delivery: &T,
-) -> Result<OwnedTargets, String> {
-    let event_name = delivery
-        .event()
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "authenticated generated event has no name".to_owned())?;
-    let mut connection = pool
-        .acquire()
-        .await
-        .map_err(|error| format!("could not acquire direct ownership connection: {error}"))?;
-    let mut transaction = connection
-        .begin()
-        .await
-        .map_err(|error| format!("could not begin direct ownership lookup: {error}"))?;
-    let candidates = sqlx::query(
-        "SELECT p.run_id,p.step_id,p.function_id,p.account_id,p.workspace_id,
-                ro.outbox_id,o.account_id AS source_account_id,
-                o.workspace_id AS source_workspace_id,o.kind,o.dedupe_key,o.payload
-         FROM native_pauses p
-         JOIN native_run_owners ro ON ro.run_id=p.run_id AND ro.owner='direct'
-         JOIN native_outbox o ON o.id=ro.outbox_id
-         WHERE p.account_id=$1 AND p.workspace_id=$2 AND p.event_name=$3
-           AND p.state='pending' AND p.opcode='WaitForEvent' AND NOT p.cancel
-           AND p.signal_id IS NULL AND o.kind='schedule_run'
-           AND o.account_id=$1 AND o.workspace_id=$2
-           AND o.dedupe_key='schedule:' || p.run_id
-         FOR SHARE OF p,ro,o",
-    )
-    .bind(delivery.account_id())
-    .bind(delivery.workspace_id())
-    .bind(event_name)
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| format!("could not load direct-owned event waits: {error}"))?;
-
-    let mut targets = OwnedTargets::default();
-    for row in candidates {
-        let run_id: String = row
-            .try_get("run_id")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let run_bytes = match Ulid::from_string(run_id.trim()) {
-            Ok(run_id) => run_id.to_bytes(),
-            Err(_) => continue,
-        };
-        let function_id: String = row
-            .try_get("function_id")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let pause_account: String = row
-            .try_get::<String, _>("account_id")
-            .map_err(|error| error.to_string())?
-            .trim()
-            .to_owned();
-        let pause_workspace: String = row
-            .try_get::<String, _>("workspace_id")
-            .map_err(|error| error.to_string())?
-            .trim()
-            .to_owned();
-        let source_account: String = row
-            .try_get::<String, _>("source_account_id")
-            .map_err(|error| error.to_string())?
-            .trim()
-            .to_owned();
-        let source_workspace: String = row
-            .try_get::<String, _>("source_workspace_id")
-            .map_err(|error| error.to_string())?
-            .trim()
-            .to_owned();
-        let source_kind: String = row
-            .try_get("kind")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let dedupe_key: String = row
-            .try_get("dedupe_key")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let outbox_id: i64 = row
-            .try_get("outbox_id")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let pause_step_id: String = row
-            .try_get("step_id")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let source_payload: String = row
-            .try_get("payload")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let source = match ScheduleSource::from_bytes(source_payload.as_bytes()) {
-            Ok(source) => source,
-            Err(_) => continue,
-        };
-        let source_identity = source.identity();
-        if source_account != delivery.account_id()
-            || source_workspace != delivery.workspace_id()
-            || pause_account != delivery.account_id()
-            || pause_workspace != delivery.workspace_id()
-            || dedupe_key != format!("schedule:{}", run_id.trim())
-            || source_kind != "schedule_run"
-            || source_identity.run_id != run_id.trim()
-            || source_identity.account_id != delivery.account_id()
-            || source_identity.env_id != delivery.workspace_id()
-            || source_identity.function_id != function_id
-        {
-            continue;
-        }
-
-        let status = sqlx::query(
-            "SELECT n.function_id AS status_function_id,n.status,n.blocked_reason,
-                    n.event_internal_id,fr.function_id AS run_function_id,
-                    fr.workspace_id::text AS run_workspace_id,fr.event_id
-             FROM native_run_status n
-             JOIN function_runs fr ON fr.run_id=n.run_id
-             WHERE n.run_id=$1
-             FOR SHARE OF n,fr",
-        )
-        .bind(run_bytes.as_slice())
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(|error| format!("could not verify direct-owned run: {error}"))?;
-        let Some(status) = status else {
-            continue;
-        };
-        let status_function: String = status
-            .try_get("status_function_id")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let run_function: String = status
-            .try_get("run_function_id")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let run_workspace: Option<String> = status
-            .try_get("run_workspace_id")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let run_status: String = status
-            .try_get("status")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let blocked_reason: Option<String> = status
-            .try_get("blocked_reason")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let status_event: Vec<u8> = status
-            .try_get("event_internal_id")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        let function_run_event: Vec<u8> = status
-            .try_get("event_id")
-            .map_err(|error: sqlx::Error| error.to_string())?;
-        if status_function != function_id
-            || run_function != function_id
-            || run_workspace.as_deref() != Some(delivery.workspace_id())
-            || !matches!(run_status.as_str(), "queued" | "running")
-            || blocked_reason.is_some()
-            || status_event != function_run_event
-        {
-            continue;
-        }
-        targets.runs.insert(
-            run_id.trim().to_owned(),
-            (delivery.account_id().to_owned(), function_id.clone()),
-        );
-        targets.direct_targets.push(DirectTarget {
-            run_id: run_id.trim().to_owned(),
-            run_bytes,
-            function_id,
-            account_id: delivery.account_id().to_owned(),
-            workspace_id: delivery.workspace_id().to_owned(),
-            outbox_id,
-            pause_step_id,
-        });
-    }
-    transaction
-        .commit()
-        .await
-        .map_err(|error| format!("could not release direct ownership locks: {error}"))?;
-    Ok(targets)
+    generated_event_consumer::prepare_authenticated_delivery(pool, delivery).await
 }
 
 async fn apply_prepared_delivery<T: AuthenticatedDeliveryView>(
     executor: &Executor<MultiplexedConnection>,
     prepared: &PreparedDelivery<T>,
-) -> Result<usize, String> {
-    executor
-        .handle_event_for_owned_runs(
-            prepared.delivery.workspace_id(),
-            prepared.delivery.event(),
-            prepared.delivery.event_internal_id(),
-            prepared.delivery.event_ts_ms(),
-            prepared.handling_now_ms,
-            &prepared.targets.runs,
-        )
-        .await
-        .map(|resumed| resumed.len())
-        .map_err(|error| format!("could not apply authenticated event to Valkey: {error:?}"))
+) -> Result<Vec<Pause>, String> {
+    apply_prepared_delivery_with_clock(executor, prepared, now_ms).await
+}
+
+async fn apply_prepared_delivery_with_clock<T, F>(
+    executor: &Executor<MultiplexedConnection>,
+    prepared: &PreparedDelivery<T>,
+    processing_clock: F,
+) -> Result<Vec<Pause>, String>
+where
+    T: AuthenticatedDeliveryView,
+    F: FnOnce() -> i64,
+{
+    generated_event_consumer::apply_prepared_delivery(executor, prepared, processing_clock).await
 }
 
 async fn ack_delivery(
@@ -2080,41 +1838,46 @@ async fn postgres_generated_no_match_delivery_to_valkey_wait_lost_ack_replays_on
     assert_eq!(visible_generation, first.lease_generation());
 
     let prepared = prepare_delivery(&pool, first.clone(), 1_000).await.unwrap();
-    assert!(prepared.targets.runs.contains_key(&valkey.target.run_id));
-    assert!(prepared.targets.direct_targets.iter().any(|target| {
-        target.run_id == valkey.target.run_id && target.function_id == valkey.target.function_id
+    assert!(
+        prepared
+            .direct_targets()
+            .iter()
+            .any(|target| target.run_id() == valkey.target.run_id)
+    );
+    assert!(prepared.direct_targets().iter().any(|target| {
+        target.run_id() == valkey.target.run_id && target.function_id() == valkey.target.function_id
     }));
     // The target resolver takes shared row locks while checking every matching
     // wait, direct owner, outbox source, run status, and function_runs workspace.
     // A second connection must acquire conflicting row locks before Valkey runs.
-    for target in &prepared.targets.direct_targets {
-        assert_eq!(target.account_id, first.account_id());
-        assert_eq!(target.workspace_id, first.workspace_id());
+    for target in prepared.direct_targets() {
+        assert_eq!(target.account_id(), first.account_id());
+        assert_eq!(target.workspace_id(), first.workspace_id());
         sqlx::query("SELECT run_id FROM native_run_status WHERE run_id=$1 FOR UPDATE NOWAIT")
-            .bind(target.run_bytes.as_slice())
+            .bind(target.run_bytes().as_slice())
             .fetch_one(&mut *observer)
             .await
             .expect("target run status lock was released before Valkey");
         sqlx::query("SELECT run_id FROM function_runs WHERE run_id=$1 FOR UPDATE NOWAIT")
-            .bind(target.run_bytes.as_slice())
+            .bind(target.run_bytes().as_slice())
             .fetch_one(&mut *observer)
             .await
             .expect("function run lock was released before Valkey");
         sqlx::query(
             "SELECT run_id FROM native_pauses WHERE run_id=$1 AND step_id=$2 FOR UPDATE NOWAIT",
         )
-        .bind(&target.run_id)
-        .bind(&target.pause_step_id)
+        .bind(target.run_id())
+        .bind(target.pause_step_id())
         .fetch_one(&mut *observer)
         .await
         .expect("pause lock was released before Valkey");
         sqlx::query("SELECT run_id FROM native_run_owners WHERE run_id=$1 FOR UPDATE NOWAIT")
-            .bind(&target.run_id)
+            .bind(target.run_id())
             .fetch_one(&mut *observer)
             .await
             .expect("owner lock was released before Valkey");
         sqlx::query("SELECT id FROM native_outbox WHERE id=$1 FOR UPDATE NOWAIT")
-            .bind(target.outbox_id)
+            .bind(target.outbox_id())
             .fetch_one(&mut *observer)
             .await
             .expect("outbox lock was released before Valkey");
@@ -2142,7 +1905,8 @@ async fn postgres_generated_no_match_delivery_to_valkey_wait_lost_ack_replays_on
     assert_eq!(
         apply_prepared_delivery(&valkey.executor, &prepared)
             .await
-            .unwrap(),
+            .unwrap()
+            .len(),
         1
     );
     let saved_steps = valkey
@@ -2197,7 +1961,8 @@ async fn postgres_generated_no_match_delivery_to_valkey_wait_lost_ack_replays_on
     assert_eq!(
         apply_prepared_delivery(&valkey.executor, &replay_prepared)
             .await
-            .unwrap(),
+            .unwrap()
+            .len(),
         1
     );
     let replay_steps = valkey
@@ -2290,12 +2055,177 @@ async fn postgres_generated_no_match_delivery_ignores_legacy_owned_wait_without_
         .await
         .unwrap();
     let prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
-    assert!(prepared.targets.runs.is_empty());
+    assert!(prepared.direct_targets().is_empty());
     assert_eq!(
         apply_prepared_delivery(&valkey.executor, &prepared)
             .await
-            .unwrap(),
+            .unwrap()
+            .len(),
         0
+    );
+    assert_no_effects(&valkey).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_rejects_wrong_app_without_valkey_effect() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    valkey
+        .save_wait_pause(&expected_event.name, expected_event.ts)
+        .await;
+    let wrong_app_id = Uuid::new_v4().to_string();
+    let update = sqlx::query("UPDATE functions SET app_id=$1 WHERE id=$2")
+        .bind(&wrong_app_id)
+        .bind(&valkey.target.function_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(update.rows_affected(), 1);
+    let stored_app_id: String = sqlx::query_scalar("SELECT app_id FROM functions WHERE id=$1")
+        .bind(&valkey.target.function_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_app_id.trim(), wrong_app_id);
+    assert_ne!(stored_app_id.trim(), valkey.target.app_id);
+
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
+    assert!(
+        prepared
+            .direct_targets()
+            .iter()
+            .all(|candidate| candidate.run_id() != valkey.target.run_id)
+    );
+    assert!(
+        apply_prepared_delivery(&valkey.executor, &prepared)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_no_effects(&valkey).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_rejects_finalized_or_finished_targets() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let finalized_target =
+        seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let finished_target =
+        seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let finalized_valkey = ValkeyFixture::new(finalized_target, expected_event.ts).await;
+    finalized_valkey
+        .save_wait_pause(&expected_event.name, expected_event.ts)
+        .await;
+    let finished_valkey = ValkeyFixture::new(finished_target, expected_event.ts).await;
+    finished_valkey
+        .save_wait_pause(&expected_event.name, expected_event.ts)
+        .await;
+
+    let finalization_payload = b"terminal";
+    let finalized_run_bytes = Ulid::from_string(&finalized_valkey.target.run_id)
+        .unwrap()
+        .to_bytes();
+    let finished_run_bytes = Ulid::from_string(&finished_valkey.target.run_id)
+        .unwrap()
+        .to_bytes();
+    sqlx::query(
+        "INSERT INTO native_finalizations(run_id,payload,payload_sha256,created_at_ms)
+         VALUES($1,$2,$3,0)",
+    )
+    .bind(finalized_run_bytes.as_slice())
+    .bind(finalization_payload.as_slice())
+    .bind(crate::postgres_terminal_store::digest(finalization_payload))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO function_finishes(run_id,status,output,completed_step_count)
+         VALUES($1,'Completed','{}',1)",
+    )
+    .bind(finished_run_bytes.as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let finalized_prepared = prepare_delivery(&pool, delivery.clone(), 1_000)
+        .await
+        .unwrap();
+    assert!(finalized_prepared.direct_targets().is_empty());
+    assert!(
+        apply_prepared_delivery(&finalized_valkey.executor, &finalized_prepared)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_no_effects(&finalized_valkey).await;
+
+    let finished_prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
+    assert!(finished_prepared.direct_targets().is_empty());
+    assert!(
+        apply_prepared_delivery(&finished_valkey.executor, &finished_prepared)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_no_effects(&finished_valkey).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_uses_processing_time_for_expiry() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    valkey
+        .save_wait_pause(&expected_event.name, expected_event.ts)
+        .await;
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let processing_clock_ms = std::cell::Cell::new(expected_event.ts);
+    let clock_reads = std::cell::Cell::new(0);
+    let prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
+    let expired_at_ms = expected_event.ts + 60_001;
+    processing_clock_ms.set(expired_at_ms);
+    assert!(
+        prepared.delivery().event_ts_ms() < expired_at_ms,
+        "event timestamp and processing-time expiry clock must remain distinct"
+    );
+    assert!(
+        prepared
+            .direct_targets()
+            .iter()
+            .any(|candidate| candidate.run_id() == valkey.target.run_id)
+    );
+    assert!(
+        apply_prepared_delivery_with_clock(&valkey.executor, &prepared, || {
+            clock_reads.set(clock_reads.get() + 1);
+            processing_clock_ms.get()
+        })
+        .await
+        .unwrap()
+        .is_empty(),
+        "the pause is expired at apply time even though the event predates expiry"
+    );
+    assert_eq!(
+        clock_reads.get(),
+        1,
+        "apply samples the injected clock once"
     );
     assert_no_effects(&valkey).await;
 }
@@ -3447,10 +3377,9 @@ async fn postgres_generated_single_child_delivery_to_valkey_wait_lost_ack_replay
         .unwrap();
     assert!(
         prepared
-            .targets
-            .direct_targets
+            .direct_targets()
             .iter()
-            .any(|target| target.run_id == valkey.target.run_id)
+            .any(|target| target.run_id() == valkey.target.run_id)
     );
     assert_target_locks_are_released(&mut observer, &prepared).await;
     assert_no_effects(&valkey).await;
@@ -3459,7 +3388,8 @@ async fn postgres_generated_single_child_delivery_to_valkey_wait_lost_ack_replay
     assert_eq!(
         apply_prepared_delivery(&valkey.executor, &prepared)
             .await
-            .unwrap(),
+            .unwrap()
+            .len(),
         1
     );
     let saved_steps = valkey
@@ -3512,7 +3442,8 @@ async fn postgres_generated_single_child_delivery_to_valkey_wait_lost_ack_replay
     assert_eq!(
         apply_prepared_delivery(&valkey.executor, &replay_prepared)
             .await
-            .unwrap(),
+            .unwrap()
+            .len(),
         1
     );
     let replay_steps = valkey
@@ -3630,10 +3561,9 @@ async fn postgres_generated_multiple_children_delivery_to_valkey_wait_lost_ack_r
         .unwrap();
     assert!(
         prepared
-            .targets
-            .direct_targets
+            .direct_targets()
             .iter()
-            .any(|target| target.run_id == valkey.target.run_id)
+            .any(|target| target.run_id() == valkey.target.run_id)
     );
     assert_target_locks_are_released(&mut observer, &prepared).await;
     assert_no_effects(&valkey).await;
@@ -3642,7 +3572,8 @@ async fn postgres_generated_multiple_children_delivery_to_valkey_wait_lost_ack_r
     assert_eq!(
         apply_prepared_delivery(&valkey.executor, &prepared)
             .await
-            .unwrap(),
+            .unwrap()
+            .len(),
         1
     );
     let saved_steps = valkey
@@ -3695,7 +3626,8 @@ async fn postgres_generated_multiple_children_delivery_to_valkey_wait_lost_ack_r
     assert_eq!(
         apply_prepared_delivery(&valkey.executor, &replay_prepared)
             .await
-            .unwrap(),
+            .unwrap()
+            .len(),
         1
     );
     let replay_steps = valkey
