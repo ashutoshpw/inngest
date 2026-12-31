@@ -2283,3 +2283,584 @@ async fn postgres_generated_no_match_delivery_rejects_tampered_body_and_tenant()
     );
     assert_no_effects(&valkey).await;
 }
+
+async fn claim_no_match_payload_lease(
+    pool: &PgPool,
+    terminal: &TerminalPayload,
+    parent: &ScheduleSource,
+    generated_index: u16,
+    now_ms: i64,
+    lease_duration_ms: i64,
+) -> super::super::lease::DeliveryLease {
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let super::super::lease::ClaimOutcome::Claimed(lease) = super::super::lease::claim_in(
+        &mut transaction,
+        &parent.identity().account_id,
+        &parent.identity().env_id,
+        terminal.payload().source.run_id,
+        generated_index,
+        || now_ms,
+        lease_duration_ms,
+    )
+    .await
+    .unwrap() else {
+        panic!("no-match payload lease should be claimable");
+    };
+    transaction.commit().await.unwrap();
+    lease
+}
+
+#[tokio::test]
+async fn postgres_generated_delivery_payload_read_returns_exact_bytes_for_each_family_and_rolls_back()
+ {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = terminal
+        .payload()
+        .all_generated_events()
+        .collect::<Vec<_>>();
+    let generated_index = u16::from(generated[0].generated_index);
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let super::super::lease::ClaimOutcome::Claimed(lease) = super::super::lease::claim_in(
+        &mut transaction,
+        &parent.identity().account_id,
+        &parent.identity().env_id,
+        terminal.payload().source.run_id,
+        generated_index,
+        || 100,
+        LEASE_DURATION_MS,
+    )
+    .await
+    .unwrap() else {
+        panic!("no-match payload lease should be claimable");
+    };
+    let before = super::generated_delivery_lease_state(
+        &mut transaction,
+        terminal.payload().source.run_id,
+        generated_index,
+    )
+    .await;
+    let payload = super::super::lease::read_claimed_payload_in(
+        &mut transaction,
+        &parent.identity().account_id,
+        &parent.identity().env_id,
+        terminal.payload().source.run_id,
+        generated_index,
+        lease.token,
+        lease.generation,
+        || 110,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        payload.as_bytes(),
+        generated[0].delivery_event_json.as_bytes()
+    );
+    assert_eq!(
+        super::generated_delivery_lease_state(
+            &mut transaction,
+            terminal.payload().source.run_id,
+            generated_index,
+        )
+        .await,
+        before,
+        "reading the no-match payload must leave lease state unchanged"
+    );
+    transaction.rollback().await.unwrap();
+    assert_eq!(
+        super::lease_row_count(&pool, terminal.payload().source.run_id).await,
+        0,
+        "rolling back the caller transaction must remove its claim"
+    );
+    drop(connection);
+
+    let (pool, terminal, parent, child) = super::sealed_single_child_lease_fixture().await;
+    let generated = terminal
+        .payload()
+        .all_generated_events()
+        .find(|event| u16::from(event.generated_index) == child.generated_index)
+        .unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let super::super::lease::ClaimOutcome::Claimed(lease) =
+        super::super::lease::claim_single_child_delivery_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            child.generated_index,
+            || 200,
+            LEASE_DURATION_MS,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("single-child payload lease should be claimable");
+    };
+    let before = super::generated_delivery_lease_state(
+        &mut transaction,
+        terminal.payload().source.run_id,
+        child.generated_index,
+    )
+    .await;
+    let payload = super::super::lease::read_single_child_claimed_payload_in(
+        &mut transaction,
+        &parent.identity().account_id,
+        &parent.identity().env_id,
+        terminal.payload().source.run_id,
+        child.generated_index,
+        lease.token,
+        lease.generation,
+        || 210,
+    )
+    .await
+    .unwrap();
+    assert_eq!(payload.as_bytes(), generated.delivery_event_json.as_bytes());
+    assert_eq!(
+        super::generated_delivery_lease_state(
+            &mut transaction,
+            terminal.payload().source.run_id,
+            child.generated_index,
+        )
+        .await,
+        before,
+        "reading the single-child payload must leave lease state unchanged"
+    );
+    transaction.commit().await.unwrap();
+    drop(connection);
+
+    let (pool, terminal, parent) = super::sealed_multiple_children_lease_fixture().await;
+    let generated = terminal
+        .payload()
+        .all_generated_events()
+        .collect::<Vec<_>>();
+    assert!(generated.len() > 1);
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    for (index, event) in generated.iter().enumerate() {
+        let generated_index = u16::from(event.generated_index);
+        assert_eq!(generated_index as usize, index);
+        let super::super::lease::ClaimOutcome::Claimed(lease) =
+            super::super::lease::claim_multiple_children_delivery_in(
+                &mut transaction,
+                &parent.identity().account_id,
+                &parent.identity().env_id,
+                terminal.payload().source.run_id,
+                generated_index,
+                || 300 + index as i64,
+                LEASE_DURATION_MS,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("multiple-child payload lease should be claimable");
+        };
+        let before = super::generated_delivery_lease_state(
+            &mut transaction,
+            terminal.payload().source.run_id,
+            generated_index,
+        )
+        .await;
+        let payload = super::super::lease::read_multiple_children_claimed_payload_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            generated_index,
+            lease.token,
+            lease.generation,
+            || 310 + index as i64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(payload.as_bytes(), event.delivery_event_json.as_bytes());
+        assert_eq!(
+            super::generated_delivery_lease_state(
+                &mut transaction,
+                terminal.payload().source.run_id,
+                generated_index,
+            )
+            .await,
+            before,
+            "reading a multiple-child payload must leave lease state unchanged"
+        );
+    }
+    transaction.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_generated_delivery_payload_read_rejects_stale_expired_wrong_token_tenant_family_and_index()
+ {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let generated_index = u16::from(generated.generated_index);
+    let first = claim_no_match_payload_lease(
+        &pool,
+        &terminal,
+        &parent,
+        generated_index,
+        100,
+        LEASE_DURATION_MS,
+    )
+    .await;
+
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let before = super::generated_delivery_lease_state(
+        &mut transaction,
+        terminal.payload().source.run_id,
+        generated_index,
+    )
+    .await;
+    let account_id = &parent.identity().account_id;
+    let workspace_id = &parent.identity().env_id;
+    let parent_run_id = terminal.payload().source.run_id;
+    for result in [
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            account_id,
+            workspace_id,
+            parent_run_id,
+            generated_index,
+            Uuid::new_v4(),
+            first.generation,
+            || 110,
+        )
+        .await,
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            account_id,
+            workspace_id,
+            parent_run_id,
+            generated_index,
+            first.token,
+            first.generation + 1,
+            || 110,
+        )
+        .await,
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            &Uuid::new_v4().to_string(),
+            workspace_id,
+            parent_run_id,
+            generated_index,
+            first.token,
+            first.generation,
+            || 110,
+        )
+        .await,
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            account_id,
+            &Uuid::new_v4().to_string(),
+            parent_run_id,
+            generated_index,
+            first.token,
+            first.generation,
+            || 110,
+        )
+        .await,
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            account_id,
+            workspace_id,
+            parent_run_id,
+            u16::MAX,
+            first.token,
+            first.generation,
+            || 110,
+        )
+        .await,
+        super::super::lease::read_single_child_claimed_payload_in(
+            &mut transaction,
+            account_id,
+            workspace_id,
+            parent_run_id,
+            generated_index,
+            first.token,
+            first.generation,
+            || 110,
+        )
+        .await,
+        super::super::lease::read_multiple_children_claimed_payload_in(
+            &mut transaction,
+            account_id,
+            workspace_id,
+            parent_run_id,
+            generated_index,
+            first.token,
+            first.generation,
+            || 110,
+        )
+        .await,
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            account_id,
+            workspace_id,
+            parent_run_id,
+            generated_index,
+            first.token,
+            first.generation,
+            || first.lease_until_ms,
+        )
+        .await,
+    ] {
+        assert!(matches!(result, Err(PostgresTerminalError::Conflict)));
+    }
+    assert_eq!(
+        super::generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index,)
+            .await,
+        before,
+        "rejected payload reads must not mutate lease state"
+    );
+
+    let super::super::lease::ClaimOutcome::Claimed(reclaimed) = super::super::lease::claim_in(
+        &mut transaction,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        || first.lease_until_ms,
+        LEASE_DURATION_MS,
+    )
+    .await
+    .unwrap() else {
+        panic!("expired no-match payload lease should be reclaimed");
+    };
+    assert_eq!(reclaimed.generation, first.generation + 1);
+    assert!(matches!(
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            account_id,
+            workspace_id,
+            parent_run_id,
+            generated_index,
+            first.token,
+            first.generation,
+            || first.lease_until_ms + 1,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    let before_live_read =
+        super::generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index)
+            .await;
+    let payload = super::super::lease::read_claimed_payload_in(
+        &mut transaction,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        reclaimed.token,
+        reclaimed.generation,
+        || first.lease_until_ms + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(payload.as_bytes(), generated.delivery_event_json.as_bytes());
+    assert_eq!(
+        super::generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index,)
+            .await,
+        before_live_read,
+        "a successful payload read must not renew or otherwise change the lease"
+    );
+    transaction.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_generated_delivery_payload_read_fails_closed_for_tampering_missing_rows_and_identity_mismatch()
+ {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let generated_index = u16::from(generated.generated_index);
+    let lease = claim_no_match_payload_lease(
+        &pool,
+        &terminal,
+        &parent,
+        generated_index,
+        100,
+        LEASE_DURATION_MS,
+    )
+    .await;
+    sqlx::query("ALTER TABLE native_generated_event_deliveries DISABLE TRIGGER native_generated_event_delivery_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE native_generated_event_deliveries
+         SET delivery_payload=jsonb_set(delivery_payload::jsonb, '{name}', to_jsonb('tampered/event'::text))::text
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(terminal.payload().source.run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE native_generated_event_deliveries ENABLE TRIGGER native_generated_event_delivery_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(matches!(
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            generated_index,
+            lease.token,
+            lease.generation,
+            || 110,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    transaction.rollback().await.unwrap();
+
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let generated_index = u16::from(generated.generated_index);
+    let lease = claim_no_match_payload_lease(
+        &pool,
+        &terminal,
+        &parent,
+        generated_index,
+        200,
+        LEASE_DURATION_MS,
+    )
+    .await;
+    sqlx::query("ALTER TABLE native_generated_event_deliveries DISABLE TRIGGER native_generated_event_delivery_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE native_generated_event_deliveries
+         SET event_ts_ms=event_ts_ms+1
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(terminal.payload().source.run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE native_generated_event_deliveries ENABLE TRIGGER native_generated_event_delivery_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(matches!(
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            generated_index,
+            lease.token,
+            lease.generation,
+            || 210,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    transaction.rollback().await.unwrap();
+
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let generated_index = u16::from(generated.generated_index);
+    let lease = claim_no_match_payload_lease(
+        &pool,
+        &terminal,
+        &parent,
+        generated_index,
+        300,
+        LEASE_DURATION_MS,
+    )
+    .await;
+    sqlx::query("ALTER TABLE native_generated_event_deliveries DISABLE TRIGGER native_generated_event_delivery_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE native_generated_event_deliveries SET event_internal_id=$3
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(terminal.payload().source.run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .bind(Ulid::new().to_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE native_generated_event_deliveries ENABLE TRIGGER native_generated_event_delivery_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(matches!(
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            generated_index,
+            lease.token,
+            lease.generation,
+            || 310,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    transaction.rollback().await.unwrap();
+
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let generated_index = u16::from(generated.generated_index);
+    sqlx::query("ALTER TABLE native_generated_event_deliveries DISABLE TRIGGER native_generated_event_delivery_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM native_generated_event_deliveries
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(terminal.payload().source.run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE native_generated_event_deliveries ENABLE TRIGGER native_generated_event_delivery_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(matches!(
+        super::super::lease::read_claimed_payload_in(
+            &mut transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            generated_index,
+            Uuid::new_v4(),
+            1,
+            || 410,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    transaction.rollback().await.unwrap();
+    assert_eq!(
+        super::lease_row_count(&pool, terminal.payload().source.run_id).await,
+        0,
+        "a missing delivery row must not create lease state"
+    );
+}

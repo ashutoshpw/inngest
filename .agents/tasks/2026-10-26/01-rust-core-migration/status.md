@@ -1790,3 +1790,5 @@ first SDK entry; the scanner can admit it while the first request remains open.
 The same first-entry five-second deadline applies. Both tests verify distinct
 scheduled run IDs, concurrent SDK entry, and completion. This changes test
 coverage only; production dispatch is unchanged.
+
+- **Test-only generated-delivery payload reads, 2026-12-31.** Added authenticated reads of exact stored generated-event payloads for no-match, single-child, and multiple-child receipt leases. Reads remain fenced by receipt identity, active lease token, generation, and deadline, and verify the stored payload digest and projection event identity before returning original bytes. Added PostgreSQL coverage for each receipt family, stale and expired lease fencing, tampered or mismatched identities, missing rows, and rollback. These helpers remain test-only; service startup, migrations, and runtime delivery activation are unchanged. Integration verification details are recorded in the accompanying candidate manifest.

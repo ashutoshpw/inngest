@@ -18,7 +18,8 @@ use native_step_state::{
     finalizing::TerminalReceiptBinding,
     operation::{SourceAuthority, SourceFacts},
     terminal::{
-        InternalSourceVersionedV2, TerminalPayload, TerminalProvenanceWire, TerminalStatus,
+        InternalSourceVersionedV2, ProjectionEventV1, TerminalPayload, TerminalProvenanceWire,
+        TerminalStatus,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -2287,6 +2288,175 @@ pub(crate) async fn retry_multiple_children_delivery_in(
         now_ms,
     )
     .await
+}
+
+/// Reads the exact stored payload only while the matching no-match claim is live.
+#[allow(clippy::too_many_arguments)] // Tenant, receipt index, and claim identity stay explicit.
+pub(crate) async fn read_claimed_payload_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<String, PostgresTerminalError> {
+    read_claimed_payload_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::NoMatch,
+        token,
+        generation,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Tenant, receipt index, and claim identity stay explicit.
+pub(crate) async fn read_single_child_claimed_payload_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<String, PostgresTerminalError> {
+    read_claimed_payload_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::SingleChild,
+        token,
+        generation,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Tenant, receipt index, and claim identity stay explicit.
+pub(crate) async fn read_multiple_children_claimed_payload_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<String, PostgresTerminalError> {
+    read_claimed_payload_for_seal_in(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        ReceiptSealKind::MultipleChildren,
+        token,
+        generation,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Tenant, seal, and lease identity stay explicit.
+async fn read_claimed_payload_for_seal_in(
+    connection: &mut PgConnection,
+    account_id: &str,
+    workspace_id: &str,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    seal_kind: ReceiptSealKind,
+    token: Uuid,
+    generation: i64,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<String, PostgresTerminalError> {
+    let authorized = authenticate(
+        connection,
+        account_id,
+        workspace_id,
+        parent_run_id,
+        generated_index,
+        seal_kind,
+    )
+    .await?;
+    let state = select_state_for_update(
+        connection,
+        authorized.receipt_id,
+        account_id,
+        workspace_id,
+        &parent_run_id,
+        generated_index,
+    )
+    .await?;
+    let now_ms = now_ms();
+    validate_now(now_ms)?;
+    if state.acknowledged_at_ms.is_some()
+        || state.lease_token != Some(token)
+        || state.generation != generation
+        || state.lease_until_ms.is_none_or(|until| now_ms >= until)
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+
+    // Authentication locks the sealed delivery row before the lease row. Read
+    // it again here to return its original text only after the claim is live.
+    let row = sqlx::query(
+        "SELECT account_id::text AS account_id, workspace_id::text AS workspace_id,
+                parent_run_id, generated_index, event_row_id, event_internal_id,
+                event_external_id, event_ts_ms, delivery_payload, delivery_sha256
+         FROM native_generated_event_deliveries
+         WHERE id=$1 AND account_id=$2 AND workspace_id=$3 AND parent_run_id=$4
+           AND generated_index=$5 AND event_row_id=$6 AND event_internal_id=$7
+           AND event_external_id=$8 AND delivery_sha256=$9",
+    )
+    .bind(authorized.receipt_id)
+    .bind(account_id)
+    .bind(workspace_id)
+    .bind(parent_run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .bind(authorized.receipt.event_row_id)
+    .bind(authorized.receipt.event_internal_id.as_slice())
+    .bind(&authorized.receipt.event_external_id)
+    .bind(&authorized.receipt.delivery_sha256)
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(PostgresTerminalError::Conflict)?;
+    let stored_account_id: String = row.try_get("account_id")?;
+    let stored_workspace_id: String = row.try_get("workspace_id")?;
+    let stored_parent_run_id: Vec<u8> = row.try_get("parent_run_id")?;
+    let stored_index: i32 = row.try_get("generated_index")?;
+    let stored_event_row_id: i64 = row.try_get("event_row_id")?;
+    let stored_event_internal_id: Vec<u8> = row.try_get("event_internal_id")?;
+    let stored_event_external_id: String = row.try_get("event_external_id")?;
+    let stored_event_ts_ms: i64 = row.try_get("event_ts_ms")?;
+    let stored_payload: String = row.try_get("delivery_payload")?;
+    let stored_sha256: String = row.try_get("delivery_sha256")?;
+    if stored_account_id.trim() != account_id
+        || stored_workspace_id.trim() != workspace_id
+        || stored_parent_run_id.as_slice() != parent_run_id
+        || stored_index != i32::from(generated_index)
+        || stored_event_row_id != authorized.receipt.event_row_id
+        || stored_event_internal_id.as_slice() != authorized.receipt.event_internal_id
+        || stored_event_external_id != authorized.receipt.event_external_id
+        || stored_sha256 != authorized.receipt.delivery_sha256
+        || digest(stored_payload.as_bytes()) != stored_sha256
+    {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    let event = ProjectionEventV1::from_json(&stored_payload)
+        .map_err(|_| PostgresTerminalError::Conflict)?;
+    if event.id != stored_event_external_id || event.ts != stored_event_ts_ms {
+        return Err(PostgresTerminalError::Conflict);
+    }
+    Ok(stored_payload)
 }
 
 #[allow(clippy::too_many_arguments)] // Keep tenant and receipt identity explicit at this test boundary.
