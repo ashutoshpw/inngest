@@ -101,12 +101,34 @@ After a successful transition, start with no mode flag or with
 `--direct-worker`. A legacy start is refused. A direct marker selects direct
 mode, subject to the normal live ownership checks.
 
-## Rollback
+## SQLite schema upgrades and rollback
 
-A direct marker is durable and there is no automatic downgrade. The transition
-command retains its pre-marker SQLite backup at the path supplied by the
-operator. To return to the legacy release, stop all service processes and
-restore that backup together with its matching Valkey snapshot. This rollback
-is only valid before relying on direct-mode writes; SQLite and Valkey snapshots
-cannot be merged automatically. Do not delete the marker or rewrite owner rows
-to force a legacy start; those actions can make durable run state unreachable.
+Before upgrading a binary that advances the native SQLite schema, stop every
+Go and Rust service process that can write the store. Take a consistent
+SQLite backup after the connections are closed; do not copy only the main file
+while a process may still be writing a WAL. For example:
+
+    sqlite3 /path/to/inngest.db ".backup '/path/to/inngest.before-v32.db'"
+    sqlite3 /path/to/inngest.before-v32.db "PRAGMA integrity_check;"
+
+Keep a matching Valkey snapshot from the same quiescent point when rollback
+consistency matters. Keep the original SQLite backup untouched. Restoring it
+to a separate path is a useful way to verify the backup before an upgrade.
+
+The V32 registration is a SQLite schema migration. It does not choose direct
+worker mode, write the direct marker, start workers, or modify Valkey. The V32
+migration is transactional, but a binary that only knows V31 refuses the V32
+schema, so returning to that release requires restoring the full pre-upgrade
+SQLite backup.
+
+Restoring the older SQLite backup loses SQLite writes made after the backup.
+Restore the matching Valkey snapshot as well: SQLite and Valkey state cannot be
+merged automatically, and a snapshot from a different point may leave run
+state and queued work inconsistent. There is no automatic downgrade. Do not
+delete a direct marker or rewrite owner rows to force a legacy start; those
+actions can make durable run state unreachable.
+
+For the explicit legacy-to-direct transition, the transition command retains
+its verified pre-marker SQLite backup at the path supplied by the operator.
+That backup must also be restored with a matching Valkey snapshot as described
+above.

@@ -1742,3 +1742,5 @@ authority; no production routing or runtime activation is added.
 Coverage exercises the successful Valkey recovery and exact retry after a late
 trace failure, rejection of old receipt time, caller/producer mismatches,
 expiry, missing pauses, and conflicting Valkey output.
+
+- **Registered V32 SQLite schema upgrade, 2026-12-31 (R008).** Registered `000032_terminal_compact_v2_matches.sql` as the next native SQLite migration and moved compact evidence tests onto the registered migrator. The upgrade remains schema-only: it does not select direct worker mode, write a direct marker, start workers, or modify Valkey. Populated V31 upgrade coverage verifies transaction rollback on an injected ledger failure, preservation of existing receipts, idempotency, refusal by a V31 schema validator, and restoration of a stopped-service pre-upgrade SQLite backup. Rollback guidance requires stopping SQLite writers, keeping the original SQLite backup, and restoring it with the matching Valkey snapshot from the same quiescent point. Full `inngest-service` tests passed, including 674 unit tests and all 87 service-dispatch tests.

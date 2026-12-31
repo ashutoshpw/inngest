@@ -30,7 +30,7 @@ const MIGRATIONS: [Migration; 5] = [
     },
 ];
 
-const NATIVE_MIGRATIONS: [Migration; 31] = [
+const NATIVE_MIGRATIONS: [Migration; 32] = [
     Migration {
         version: 1,
         source: include_str!("../native_migrations/000001_event_outbox.sql"),
@@ -156,6 +156,10 @@ const NATIVE_MIGRATIONS: [Migration; 31] = [
     Migration {
         version: 31,
         source: include_str!("../native_migrations/000031_terminal_compact_v2_manifest.sql"),
+    },
+    Migration {
+        version: 32,
+        source: include_str!("../native_migrations/000032_terminal_compact_v2_matches.sql"),
     },
 ];
 
@@ -436,6 +440,47 @@ async fn migrate_native_locked(
     )
     .await?;
     validate_native_storage(transaction).await
+}
+
+/// Build the checked-in V31 SQLite boundary for migration-upgrade tests.
+/// The test fixture then uses the normal registered migrator to apply V32.
+#[cfg(test)]
+pub(crate) async fn initialize_v31_schema_for_test(pool: &SqlitePool) {
+    sqlx::raw_sql(GOOSE_LEDGER).execute(pool).await.unwrap();
+    for migration in &MIGRATIONS {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(goose_up(migration.source).unwrap()))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO goose_db_version (version_id, is_applied) VALUES (?, 1)")
+            .bind(migration.version)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql(
+        "CREATE TABLE native_schema_version (
+             version INTEGER PRIMARY KEY NOT NULL,
+             applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+         )",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for migration in NATIVE_MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= 31)
+    {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration.source))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO native_schema_version (version) VALUES (?)")
+            .bind(migration.version)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
 }
 
 /// The newest native migration version this binary applies.
@@ -750,7 +795,7 @@ mod tests {
             native_before,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31,
+                24, 25, 26, 27, 28, 29, 30, 31, 32,
             ]
         );
         assert_eq!(
@@ -1200,7 +1245,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31,
+                24, 25, 26, 27, 28, 29, 30, 31, 32,
             ]
         );
         let existing: (String, String, String) = sqlx::query_as(
@@ -1302,7 +1347,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, 32);
         pool.close().await;
     }
 
@@ -1388,7 +1433,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, 32);
         for table in [
             "native_direct_event_deliveries",
             "native_direct_signal_receipts",
@@ -1928,7 +1973,7 @@ mod tests {
             native_after.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31,
+                24, 25, 26, 27, 28, 29, 30, 31, 32,
             ]
         );
         assert_eq!(
@@ -2226,7 +2271,7 @@ mod tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31,
+                24, 25, 26, 27, 28, 29, 30, 31, 32,
             ]
         );
         let owner: (String, i64, String) = sqlx::query_as(

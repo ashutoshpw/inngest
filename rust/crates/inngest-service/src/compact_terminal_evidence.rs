@@ -1,6 +1,6 @@
 //! Inactive compact V2 evidence codec for terminal fanout.
 //!
-//! The V32 test-only SQL migration enforces the envelope, bounded decision
+//! The registered V32 SQLite schema migration enforces the envelope, bounded decision
 //! indices, row/link identities, and equality with the terminal payload's
 //! commitment manifest. Rust replay still reopens the canonical terminal
 //! payload, expands each event by index, reads the linked row, validates its
@@ -30,59 +30,12 @@ use sqlx::{Row, SqliteConnection};
 use std::io::{self, Write};
 use ulid::Ulid;
 
-/// Apply the V32 SQL contract in tests without registering it as a production
-/// migration. The matcher and retained-reader tests share this exact setup.
+/// Apply the registered SQLite schema migration in tests.
 #[cfg(test)]
 pub(crate) async fn apply_v32_test_migration(pool: &sqlx::SqlitePool) {
-    const V32_SQL: &str =
-        include_str!("../native_migrations/000032_terminal_compact_v2_matches.sql");
-    let markers = [
-        "CREATE VIEW native_terminal_v2_matches(",
-        "CREATE VIEW native_terminal_v2_expected_links AS",
-        "DROP VIEW native_terminal_evidence_v2_invalid;",
-        "CREATE VIEW native_terminal_evidence_v2_invalid AS",
-        "DROP TRIGGER native_terminal_evidence_v2_insert;",
-        "CREATE TRIGGER native_terminal_evidence_v2_insert",
-    ];
-    let mut starts = Vec::with_capacity(markers.len());
-    let mut search_from = 0;
-    for marker in markers {
-        let relative = V32_SQL[search_from..]
-            .find(marker)
-            .unwrap_or_else(|| panic!("missing V32 migration marker: {marker}"));
-        let start = search_from + relative;
-        starts.push(start);
-        search_from = start + marker.len();
-    }
-    let mut connection = pool
-        .acquire()
+    crate::migrations::migrate(pool)
         .await
-        .expect("acquire V32 migration test connection");
-    for (index, start) in starts.iter().copied().enumerate() {
-        let end = starts.get(index + 1).copied().unwrap_or(V32_SQL.len());
-        if V32_SQL[start..].starts_with("DROP TRIGGER native_terminal_evidence_v2_insert;") {
-            sqlx::query("DROP TRIGGER IF EXISTS native_terminal_evidence_v2_insert")
-                .execute(&mut *connection)
-                .await
-                .expect("drop V31 terminal evidence insert trigger for V32 test migration");
-            let trigger_exists: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master
-                 WHERE type='trigger' AND name='native_terminal_evidence_v2_insert')",
-            )
-            .fetch_one(&mut *connection)
-            .await
-            .expect("inspect V32 terminal evidence insert trigger replacement");
-            assert_eq!(
-                trigger_exists, 0,
-                "V31 insert trigger must be absent before V32"
-            );
-            continue;
-        }
-        sqlx::raw_sql(&V32_SQL[start..end])
-            .execute(&mut *connection)
-            .await
-            .unwrap_or_else(|error| panic!("V32 statement {index} failed: {error}"));
-    }
+        .expect("apply registered V32 SQLite migration");
 }
 
 pub(crate) const MAX_COMPACT_MATCH_EVIDENCE_BYTES: usize = 4 * 1024 * 1024;
@@ -4197,7 +4150,14 @@ mod tests {
     async fn seed_v31_reader_fixture(
         mutation: V31FixtureMutation,
     ) -> (sqlx::SqlitePool, TerminalPayloadView) {
-        seed_v31_reader_fixture_with_input_count(mutation, 16).await
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrations::initialize_v31_schema_for_test(&pool).await;
+        let terminal = seed_v31_reader_fixture_on_pool(&pool, mutation, 16, None).await;
+        (pool, terminal)
     }
 
     async fn seed_v31_reader_fixture_with_input_count(
@@ -4218,7 +4178,17 @@ mod tests {
             .await
             .unwrap();
         crate::migrations::migrate(&pool).await.unwrap();
+        let terminal =
+            seed_v31_reader_fixture_on_pool(&pool, mutation, input_count, step_uri).await;
+        (pool, terminal)
+    }
 
+    async fn seed_v31_reader_fixture_on_pool(
+        pool: &sqlx::SqlitePool,
+        mutation: V31FixtureMutation,
+        input_count: usize,
+        step_uri: Option<&str>,
+    ) -> TerminalPayloadView {
         let (schedule, source, metadata_identifier, prepared_payload, projection) =
             v31_source_fixture_with_step_uri(mutation, input_count, step_uri);
         let base_view = compact_terminal_view_for_test(
@@ -4271,7 +4241,7 @@ mod tests {
         .bind(&source.source_payload)
         .bind(&prepared_payload)
         .bind(&source.schedule_sha256)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
 
@@ -4288,7 +4258,7 @@ mod tests {
         .bind(run.event_id.as_slice())
         .bind(run.batch_id.map(|id| id.to_vec()))
         .bind(&run.workspace_id)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
         sqlx::query(
@@ -4298,7 +4268,7 @@ mod tests {
         .bind(run_id.as_slice())
         .bind(&run.function_id)
         .bind(run.event_id.as_slice())
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
 
@@ -4320,7 +4290,7 @@ mod tests {
         .bind(&parent_event.event_user)
         .bind(&parent_event.event_v)
         .bind(&parent_event.event_ts)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
 
@@ -4354,7 +4324,7 @@ mod tests {
             .bind(&expected.event_user)
             .bind(&expected.event_v)
             .bind(&expected.event_ts)
-            .execute(&pool)
+            .execute(pool)
             .await
             .unwrap();
         }
@@ -4364,7 +4334,7 @@ mod tests {
                 "INSERT INTO events(rowid,internal_id,event_id,event_name,event_ts)
                  VALUES(9000,zeroblob(16),'unrelated','unrelated','raw timestamp')",
             )
-            .execute(&pool)
+            .execute(pool)
             .await
             .unwrap();
         }
@@ -4372,7 +4342,7 @@ mod tests {
         sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
             .bind(run_id.as_slice())
             .bind(std::str::from_utf8(terminal.as_bytes()).unwrap())
-            .execute(&pool)
+            .execute(pool)
             .await
             .unwrap();
         sqlx::query(
@@ -4384,7 +4354,7 @@ mod tests {
         .bind(&finish.output)
         .bind(finish.completed_step_count)
         .bind(&finish.created_at)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
 
@@ -4395,12 +4365,12 @@ mod tests {
             ("event", "parent", Some(1), Some(parent_event.internal_id)),
             ("finish", "finish", Some(1), Some(run_id)),
         ] {
-            insert_terminal_link(&pool, &run_id, kind, role, rowid, target_id).await;
+            insert_terminal_link(pool, &run_id, kind, role, rowid, target_id).await;
         }
         for row in &expected_rows {
             let generated_index = row.rowid - 2;
             insert_terminal_link(
-                &pool,
+                pool,
                 &run_id,
                 "event",
                 &format!("generated:{generated_index}"),
@@ -4427,13 +4397,12 @@ mod tests {
         sqlx::query("INSERT INTO native_terminal_evidence_v2(run_id,evidence) VALUES(?,?)")
             .bind(run_id.as_slice())
             .bind(String::from_utf8(evidence_bytes).unwrap())
-            .execute(&pool)
+            .execute(pool)
             .await
             .unwrap();
 
-        (pool, terminal)
+        terminal
     }
-
     fn read_compact_fixture_evidence(evidence_bytes: &str) -> CompactMatchEvidenceV2 {
         CompactMatchEvidenceV2::from_bounded_bytes(evidence_bytes.as_bytes()).unwrap()
     }
@@ -5323,6 +5292,7 @@ mod tests {
 
     async fn seed_v32_held_fixture() -> (sqlx::SqlitePool, TerminalPayloadView, String) {
         let (pool, terminal) = seed_v31_reader_fixture(V31FixtureMutation::None).await;
+        crate::migrations::migrate(&pool).await.unwrap();
         let evidence_bytes: String =
             sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
                 .bind(terminal.source().run_id.as_slice())
@@ -6725,6 +6695,312 @@ mod tests {
             Err(CompactEvidenceError::Oversize),
             "V2 event-major construction uses the same bounded encoder"
         );
+    }
+
+    async fn snapshot_terminal_upgrade_rows(pool: &sqlx::SqlitePool) -> Vec<(String, Vec<String>)> {
+        let tables = [
+            ("native_outbox", "id"),
+            ("function_runs", "rowid"),
+            ("native_run_status", "run_id"),
+            ("events", "rowid"),
+            ("function_finishes", "rowid"),
+            ("native_finalizations", "rowid"),
+            ("native_terminal_links", "receipt_run_id,kind,role"),
+            ("native_terminal_anchors", "run_id"),
+            ("native_terminal_evidence_v2", "run_id"),
+        ];
+        let mut snapshots = Vec::with_capacity(tables.len());
+        for (table, order) in tables {
+            let columns: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                    .bind(table)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+            let quoted = columns
+                .iter()
+                .map(|column| format!("quote(\"{}\")", column.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(",");
+            let query = format!("SELECT json_array({quoted}) FROM \"{table}\" ORDER BY {order}");
+            let rows = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(query))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+            snapshots.push((table.to_owned(), rows));
+        }
+        snapshots
+    }
+
+    async fn snapshot_sqlite_schema(pool: &sqlx::SqlitePool) -> Vec<(String, String, String)> {
+        sqlx::query_as(
+            "SELECT type,name,sql FROM sqlite_master
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type,name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn snapshot_migration_ledgers(
+        pool: &sqlx::SqlitePool,
+    ) -> (Vec<(i64, i64, i64, Option<String>)>, Vec<(i64, String)>) {
+        let goose = sqlx::query_as(
+            "SELECT id,version_id,is_applied,tstamp FROM goose_db_version ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let native =
+            sqlx::query_as("SELECT version,applied_at FROM native_schema_version ORDER BY version")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        (goose, native)
+    }
+
+    #[tokio::test]
+    async fn registered_v32_upgrade_preserves_populated_v31_receipts_and_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("v31.sqlite");
+        let backup_path = directory.path().join("v31-before-upgrade.sqlite");
+        let restored_path = directory.path().join("restored-v31.sqlite");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&database_path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        crate::migrations::initialize_v31_schema_for_test(&pool).await;
+
+        let compact_terminal =
+            seed_v31_reader_fixture_on_pool(&pool, V31FixtureMutation::None, 1, None).await;
+        let legacy = seed_legacy_parent_for_mixed_batch(&pool).await;
+        let legacy_evidence = String::from_utf8(legacy.evidence.bounded_bytes().unwrap()).unwrap();
+        sqlx::query("UPDATE native_finalizations SET match_evidence=? WHERE run_id=?")
+            .bind(&legacy_evidence)
+            .bind(legacy.terminal.source().run_id.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let compact_evidence_before: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(compact_terminal.source().run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let compact_evidence = read_compact_fixture_evidence(&compact_evidence_before);
+        assert!(compact_evidence.matches.is_empty());
+        let stored_legacy_evidence: String =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=?")
+                .bind(legacy.terminal.source().run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored_legacy_evidence.as_bytes(),
+            legacy_evidence.as_bytes()
+        );
+        let rows_before = snapshot_terminal_upgrade_rows(&pool).await;
+        let schema_before = snapshot_sqlite_schema(&pool).await;
+        let (goose_before, native_before) = snapshot_migration_ledgers(&pool).await;
+        assert_eq!(native_before.len(), 31);
+        assert_eq!(native_before.last().map(|row| row.0), Some(31));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM native_terminal_evidence_v2_invalid",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            0,
+            "V31-valid V2 no-match sidecars must pass before upgrade"
+        );
+
+        // The connection is closed before taking the pre-upgrade file copy.
+        pool.close().await;
+        std::fs::copy(&database_path, &backup_path).unwrap();
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TRIGGER r008_test_reject_v32_record
+             BEFORE INSERT ON native_schema_version WHEN NEW.version=32
+             BEGIN SELECT RAISE(ABORT,'injected V32 ledger rejection'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let schema_with_failure = snapshot_sqlite_schema(&pool).await;
+        let failed_migration_rows = snapshot_terminal_upgrade_rows(&pool).await;
+        let failed_migration_ledgers = snapshot_migration_ledgers(&pool).await;
+
+        let error = crate::migrations::migrate(&pool)
+            .await
+            .expect_err("the ledger trigger must reject V32 after its SQL has executed");
+        assert!(
+            error.contains("could not record native SQLite migration 32"),
+            "unexpected migration failure: {error}"
+        );
+        assert_eq!(snapshot_sqlite_schema(&pool).await, schema_with_failure);
+        assert_eq!(
+            snapshot_terminal_upgrade_rows(&pool).await,
+            failed_migration_rows
+        );
+        assert_eq!(
+            snapshot_migration_ledgers(&pool).await,
+            failed_migration_ledgers
+        );
+        assert_eq!(
+            failed_migration_rows, rows_before,
+            "a late V32 failure must preserve V1 evidence and V31 sidecars"
+        );
+        assert_eq!(
+            failed_migration_ledgers,
+            (goose_before.clone(), native_before.clone())
+        );
+        sqlx::query("DROP TRIGGER r008_test_reject_v32_record")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(snapshot_sqlite_schema(&pool).await, schema_before);
+
+        crate::migrations::migrate(&pool).await.unwrap();
+        let schema_after_upgrade = snapshot_sqlite_schema(&pool).await;
+        let v31_insert_trigger = schema_before
+            .iter()
+            .find(|(kind, name, _)| {
+                kind == "trigger" && name == "native_terminal_evidence_v2_insert"
+            })
+            .map(|(_, _, sql)| sql)
+            .expect("V31 insert trigger is present before upgrade");
+        let v32_insert_trigger = schema_after_upgrade
+            .iter()
+            .find(|(kind, name, _)| {
+                kind == "trigger" && name == "native_terminal_evidence_v2_insert"
+            })
+            .map(|(_, _, sql)| sql)
+            .expect("V32 insert trigger is present after upgrade");
+        assert_ne!(v32_insert_trigger, v31_insert_trigger);
+        assert!(
+            v32_insert_trigger.contains("registration_stats"),
+            "registered V32 SQL must replace the V31 insert trigger with the registration-aware decision CTE"
+        );
+        let (goose_after, native_after) = snapshot_migration_ledgers(&pool).await;
+        assert_eq!(goose_after, goose_before);
+        assert_eq!(native_after.len(), 32);
+        assert_eq!(native_after.last().map(|row| row.0), Some(32));
+        assert_eq!(snapshot_terminal_upgrade_rows(&pool).await, rows_before);
+
+        let compact_evidence_after: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(compact_terminal.source().run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            compact_evidence_after.as_bytes(),
+            compact_evidence_before.as_bytes(),
+            "V32 must leave the V31 no-match sidecar bytes untouched"
+        );
+        let legacy_evidence_after: String =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=?")
+                .bind(legacy.terminal.source().run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            legacy_evidence_after.as_bytes(),
+            legacy_evidence.as_bytes(),
+            "V32 must leave the V1 evidence bytes untouched"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM native_terminal_v2_matches")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0,
+            "an empty V31 decision set remains empty"
+        );
+
+        let mut old_validator = pool.begin().await.unwrap();
+        let old_version_error = crate::migrations::validate_schema(
+            &mut old_validator,
+            crate::migrations::latest_goose_version(),
+            Some(31),
+        )
+        .await
+        .expect_err("the V31 schema validator must refuse the upgraded V32 schema");
+        old_validator.rollback().await.unwrap();
+        assert!(
+            old_version_error.contains("does not match its migration version"),
+            "unexpected V31 refusal: {old_version_error}"
+        );
+
+        crate::migrations::migrate(&pool)
+            .await
+            .expect("registered V32 migration is idempotent");
+        assert_eq!(snapshot_terminal_upgrade_rows(&pool).await, rows_before);
+        pool.close().await;
+
+        let reopened = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&database_path)
+                    .create_if_missing(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot_terminal_upgrade_rows(&reopened).await, rows_before);
+        let reopened_versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM native_schema_version ORDER BY version")
+                .fetch_all(&reopened)
+                .await
+                .unwrap();
+        assert_eq!(reopened_versions, (1..=32).collect::<Vec<_>>());
+        reopened.close().await;
+
+        // Restore the stopped-service pre-upgrade backup to another path and
+        // verify it still opens as the original V31 store.
+        std::fs::copy(&backup_path, &restored_path).unwrap();
+        let restored = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&restored_path)
+                    .create_if_missing(false),
+            )
+            .await
+            .unwrap();
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&restored)
+            .await
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        assert_eq!(snapshot_terminal_upgrade_rows(&restored).await, rows_before);
+        let restored_versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM native_schema_version ORDER BY version")
+                .fetch_all(&restored)
+                .await
+                .unwrap();
+        assert_eq!(restored_versions, (1..=31).collect::<Vec<_>>());
+        let mut restored_validator = restored.begin().await.unwrap();
+        crate::migrations::validate_schema(
+            &mut restored_validator,
+            crate::migrations::latest_goose_version(),
+            Some(31),
+        )
+        .await
+        .expect("the backup must retain a valid V31 schema");
+        restored_validator.rollback().await.unwrap();
+        restored.close().await;
     }
 
     #[tokio::test]
