@@ -5,78 +5,69 @@
 //! resolve targets and perform their external effects before issuing a separate
 //! fenced acknowledgement.
 
-use super::generated_delivery::{self, ClaimOutcome, DeliveryLease};
-use crate::postgres_terminal_store::{PostgresTerminalError, digest};
-use native_step_state::terminal::ProjectionEventV1;
+use super::{
+    authenticated_delivery::AuthenticatedDelivery,
+    generated_delivery::{self, AckOutcome, ClaimOutcome},
+};
+use crate::postgres_terminal_store::PostgresTerminalError;
 use sqlx::{Postgres, Transaction, postgres::PgPool};
-use ulid::Ulid;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AuthenticatedNoMatchDelivery {
-    account_id: String,
-    workspace_id: String,
-    parent_run_id: [u8; 16],
-    generated_index: u16,
-    lease: DeliveryLease,
-    event_json: String,
-    event: serde_json::Value,
-    event_internal_id: String,
-    event_external_id: String,
-    delivery_sha256: String,
-    event_ts_ms: i64,
+    delivery: AuthenticatedDelivery,
 }
 
 impl AuthenticatedNoMatchDelivery {
     pub(crate) fn account_id(&self) -> &str {
-        &self.account_id
+        self.delivery.account_id()
     }
 
     pub(crate) fn workspace_id(&self) -> &str {
-        &self.workspace_id
+        self.delivery.workspace_id()
     }
 
     pub(crate) fn parent_run_id(&self) -> [u8; 16] {
-        self.parent_run_id
+        self.delivery.parent_run_id()
     }
 
     pub(crate) fn generated_index(&self) -> u16 {
-        self.generated_index
+        self.delivery.generated_index()
     }
 
     pub(crate) fn lease_token(&self) -> uuid::Uuid {
-        self.lease.token
+        self.delivery.lease_token()
     }
 
     pub(crate) fn lease_generation(&self) -> i64 {
-        self.lease.generation
+        self.delivery.lease_generation()
     }
 
     pub(crate) fn lease_until_ms(&self) -> i64 {
-        self.lease.lease_until_ms
+        self.delivery.lease_until_ms()
     }
 
     pub(crate) fn event_json(&self) -> &str {
-        &self.event_json
+        self.delivery.event_json()
     }
 
     pub(crate) fn event(&self) -> &serde_json::Value {
-        &self.event
+        self.delivery.event()
     }
 
     pub(crate) fn event_internal_id(&self) -> &str {
-        &self.event_internal_id
+        self.delivery.event_internal_id()
     }
 
     pub(crate) fn event_external_id(&self) -> &str {
-        &self.event_external_id
+        self.delivery.event_external_id()
     }
 
     pub(crate) fn delivery_sha256(&self) -> &str {
-        &self.delivery_sha256
+        self.delivery.delivery_sha256()
     }
 
     pub(crate) fn event_ts_ms(&self) -> i64 {
-        self.event_ts_ms
+        self.delivery.event_ts_ms()
     }
 }
 
@@ -121,14 +112,15 @@ pub(crate) async fn claim_no_match_delivery(
             &now_ms,
         )
         .await?;
-        authenticated_from_payload(
+        let delivery = AuthenticatedDelivery::from_payload(
             lease,
             account_id,
             workspace_id,
             parent_run_id,
             generated_index,
             event_json,
-        )
+        )?;
+        Ok(AuthenticatedNoMatchDelivery { delivery })
     }
     .await;
 
@@ -152,30 +144,31 @@ pub(crate) async fn retry_and_prepare_no_match_delivery(
     let result = async {
         let receipt = generated_delivery::retry_in(
             &mut transaction,
-            &delivery.account_id,
-            &delivery.workspace_id,
-            delivery.parent_run_id,
-            delivery.generated_index,
-            delivery.lease.token,
-            delivery.lease.generation,
+            delivery.delivery.account_id(),
+            delivery.delivery.workspace_id(),
+            delivery.delivery.parent_run_id(),
+            delivery.delivery.generated_index(),
+            delivery.delivery.lease_token(),
+            delivery.delivery.lease_generation(),
             &now_ms,
         )
         .await?;
-        if receipt != delivery.lease.receipt {
+        if receipt != delivery.delivery.lease().receipt {
             return Err(PostgresTerminalError::Conflict);
         }
         let event_json = generated_delivery::read_claimed_payload_in(
             &mut transaction,
-            &delivery.account_id,
-            &delivery.workspace_id,
-            delivery.parent_run_id,
-            delivery.generated_index,
-            delivery.lease.token,
-            delivery.lease.generation,
+            delivery.delivery.account_id(),
+            delivery.delivery.workspace_id(),
+            delivery.delivery.parent_run_id(),
+            delivery.delivery.generated_index(),
+            delivery.delivery.lease_token(),
+            delivery.delivery.lease_generation(),
             &now_ms,
         )
         .await?;
-        validate_delivery_binding(&delivery, &event_json)
+        delivery.delivery.validate_binding(&event_json)?;
+        Ok(())
     }
     .await;
 
@@ -183,6 +176,34 @@ pub(crate) async fn retry_and_prepare_no_match_delivery(
         Ok(()) => {
             transaction.commit().await?;
             Ok(delivery)
+        }
+        Err(error) => rollback(transaction, error).await,
+    }
+}
+
+/// Fenced acknowledgement in a separate transaction after external effects.
+pub(crate) async fn acknowledge_no_match_delivery(
+    pool: &PgPool,
+    delivery: &AuthenticatedNoMatchDelivery,
+    now_ms: impl Fn() -> i64,
+) -> Result<AckOutcome, PostgresTerminalError> {
+    let mut transaction = pool.begin().await?;
+    let result = generated_delivery::ack_in(
+        &mut transaction,
+        delivery.delivery.account_id(),
+        delivery.delivery.workspace_id(),
+        delivery.delivery.parent_run_id(),
+        delivery.delivery.generated_index(),
+        delivery.delivery.lease_token(),
+        delivery.delivery.lease_generation(),
+        &now_ms,
+    )
+    .await;
+
+    match result {
+        Ok(outcome) => {
+            transaction.commit().await?;
+            Ok(outcome)
         }
         Err(error) => rollback(transaction, error).await,
     }
@@ -196,67 +217,4 @@ async fn rollback<T>(
         Ok(()) => Err(error),
         Err(rollback_error) => Err(PostgresTerminalError::Sql(rollback_error)),
     }
-}
-
-fn authenticated_from_payload(
-    lease: DeliveryLease,
-    account_id: &str,
-    workspace_id: &str,
-    parent_run_id: [u8; 16],
-    generated_index: u16,
-    event_json: String,
-) -> Result<AuthenticatedNoMatchDelivery, PostgresTerminalError> {
-    let parsed_event =
-        ProjectionEventV1::from_json(&event_json).map_err(|_| PostgresTerminalError::Conflict)?;
-    let event: serde_json::Value =
-        serde_json::from_str(&event_json).map_err(|_| PostgresTerminalError::Conflict)?;
-    if lease.receipt.generated_index != i32::from(generated_index)
-        || digest(event_json.as_bytes()) != lease.receipt.delivery_sha256
-        || parsed_event.id != lease.receipt.event_external_id
-    {
-        return Err(PostgresTerminalError::Conflict);
-    }
-    let event_internal_id = Ulid::from_bytes(lease.receipt.event_internal_id).to_string();
-    Ok(AuthenticatedNoMatchDelivery {
-        account_id: account_id.to_owned(),
-        workspace_id: workspace_id.to_owned(),
-        parent_run_id,
-        generated_index,
-        event_ts_ms: parsed_event.ts,
-        event_external_id: lease.receipt.event_external_id.clone(),
-        delivery_sha256: lease.receipt.delivery_sha256.clone(),
-        lease,
-        event_json,
-        event,
-        event_internal_id,
-    })
-}
-
-fn validate_delivery_binding(
-    delivery: &AuthenticatedNoMatchDelivery,
-    stored_event_json: &str,
-) -> Result<(), PostgresTerminalError> {
-    let parsed = ProjectionEventV1::from_json(&delivery.event_json)
-        .map_err(|_| PostgresTerminalError::Conflict)?;
-    let event: serde_json::Value =
-        serde_json::from_str(&delivery.event_json).map_err(|_| PostgresTerminalError::Conflict)?;
-    if stored_event_json != delivery.event_json
-        || delivery.lease.receipt.generated_index != i32::from(delivery.generated_index)
-        || delivery.lease.receipt.event_external_id != delivery.event_external_id
-        || delivery.lease.receipt.delivery_sha256 != delivery.delivery_sha256
-        || digest(delivery.event_json.as_bytes()) != delivery.delivery_sha256
-        || parsed.id != delivery.event_external_id
-        || parsed.ts != delivery.event_ts_ms
-        || event.get("id").and_then(serde_json::Value::as_str)
-            != Some(delivery.event_external_id.as_str())
-        || event != delivery.event
-        || Ulid::from_string(&delivery.event_internal_id)
-            .map(|id| id.to_bytes())
-            .ok()
-            .as_ref()
-            != Some(&delivery.lease.receipt.event_internal_id)
-    {
-        return Err(PostgresTerminalError::Conflict);
-    }
-    Ok(())
 }

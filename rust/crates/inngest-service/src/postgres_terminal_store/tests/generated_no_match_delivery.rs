@@ -11,7 +11,11 @@ use crate::{
         },
     },
     postgres_event_run_store::PostgresEventRunRepository,
-    postgres_history::no_match_delivery::{self, AuthenticatedNoMatchDelivery},
+    postgres_history::{
+        multiple_children_delivery::{self, AuthenticatedMultipleChildrenDelivery},
+        no_match_delivery::{self, AuthenticatedNoMatchDelivery},
+        single_child_delivery::{self, AuthenticatedSingleChildDelivery},
+    },
     postgres_terminal_store::PostgresTerminalError,
 };
 use native_step_state::{
@@ -24,7 +28,10 @@ use native_step_state::{
 };
 use redis::aio::MultiplexedConnection;
 use sdk_transport::sdk_response::GeneratorOpcode;
-use sqlx::{Acquire, Row, postgres::PgPool};
+use sqlx::{
+    Acquire, Row,
+    postgres::{PgConnection, PgPool},
+};
 use std::{
     collections::HashMap,
     net::TcpListener,
@@ -69,11 +76,49 @@ struct OwnedTargets {
     direct_targets: Vec<DirectTarget>,
 }
 
-struct PreparedDelivery {
-    delivery: AuthenticatedNoMatchDelivery,
+struct PreparedDelivery<T> {
+    delivery: T,
     targets: OwnedTargets,
     handling_now_ms: i64,
 }
+
+trait AuthenticatedDeliveryView {
+    fn account_id(&self) -> &str;
+    fn workspace_id(&self) -> &str;
+    fn event(&self) -> &serde_json::Value;
+    fn event_internal_id(&self) -> &str;
+    fn event_ts_ms(&self) -> i64;
+}
+
+macro_rules! impl_delivery_view {
+    ($delivery:ty) => {
+        impl AuthenticatedDeliveryView for $delivery {
+            fn account_id(&self) -> &str {
+                <$delivery>::account_id(self)
+            }
+
+            fn workspace_id(&self) -> &str {
+                <$delivery>::workspace_id(self)
+            }
+
+            fn event(&self) -> &serde_json::Value {
+                <$delivery>::event(self)
+            }
+
+            fn event_internal_id(&self) -> &str {
+                <$delivery>::event_internal_id(self)
+            }
+
+            fn event_ts_ms(&self) -> i64 {
+                <$delivery>::event_ts_ms(self)
+            }
+        }
+    };
+}
+
+impl_delivery_view!(AuthenticatedNoMatchDelivery);
+impl_delivery_view!(AuthenticatedSingleChildDelivery);
+impl_delivery_view!(AuthenticatedMultipleChildrenDelivery);
 
 struct TargetFixture {
     run_id: String,
@@ -327,15 +372,265 @@ async fn claim_authenticated_delivery(
     .map_err(|error| format!("could not authenticate no-match delivery claim: {error}"))
 }
 
+async fn project_single_child_delivery(
+    pool: &PgPool,
+    terminal: &TerminalPayload,
+    parent: &ScheduleSource,
+) {
+    add_valid_unrelated_registrations(pool, parent).await;
+    let generated = generated_event(terminal);
+    let event_name = ProjectionEventV1::from_json(&generated.delivery_event_json)
+        .unwrap()
+        .name;
+    super::add_matching_registration(pool, parent, &event_name, "delivery-single").await;
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    super::super::project_single_generated_child_for_test_in(&mut transaction, terminal)
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    super::super::lease::migrate(pool).await.unwrap();
+}
+
+async fn project_multiple_children_delivery(
+    pool: &PgPool,
+    terminal: &TerminalPayload,
+    parent: &ScheduleSource,
+) {
+    add_valid_unrelated_registrations(pool, parent).await;
+    let event_names = terminal
+        .payload()
+        .all_generated_events()
+        .map(|generated| {
+            ProjectionEventV1::from_json(&generated.delivery_event_json)
+                .unwrap()
+                .name
+        })
+        .collect::<Vec<_>>();
+    super::add_matching_registration_for_events(pool, parent, &event_names, "delivery-multiple")
+        .await;
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    super::super::project_multiple_generated_children_for_test_in(&mut transaction, terminal)
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    super::super::lease::migrate(pool).await.unwrap();
+}
+
+async fn claim_single_child_authenticated_delivery(
+    pool: &PgPool,
+    terminal: &TerminalPayload,
+    generated: &GeneratedEventV1,
+    now_ms: i64,
+) -> Result<AuthenticatedSingleChildDelivery, String> {
+    let parent = ScheduleSource::from_bytes(terminal.payload().source.source_payload.as_bytes())
+        .map_err(|error| format!("could not parse retained parent source: {error}"))?;
+    single_child_delivery::claim_single_child_delivery(
+        pool,
+        &parent.identity().account_id,
+        &parent.identity().env_id,
+        terminal.payload().source.run_id,
+        u16::from(generated.generated_index),
+        || now_ms,
+        LEASE_DURATION_MS,
+    )
+    .await
+    .map_err(|error| format!("could not authenticate single-child delivery claim: {error}"))
+}
+
+async fn claim_multiple_children_authenticated_delivery(
+    pool: &PgPool,
+    terminal: &TerminalPayload,
+    generated: &GeneratedEventV1,
+    now_ms: i64,
+) -> Result<AuthenticatedMultipleChildrenDelivery, String> {
+    let parent = ScheduleSource::from_bytes(terminal.payload().source.source_payload.as_bytes())
+        .map_err(|error| format!("could not parse retained parent source: {error}"))?;
+    multiple_children_delivery::claim_multiple_children_delivery(
+        pool,
+        &parent.identity().account_id,
+        &parent.identity().env_id,
+        terminal.payload().source.run_id,
+        u16::from(generated.generated_index),
+        || now_ms,
+        LEASE_DURATION_MS,
+    )
+    .await
+    .map_err(|error| format!("could not authenticate multiple-children delivery claim: {error}"))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct DeliverySideEffectCounts {
+    function_runs: i64,
+    outbox_rows: i64,
+    reservations: i64,
+}
+
+async fn delivery_side_effect_counts(pool: &PgPool) -> DeliverySideEffectCounts {
+    let function_runs: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM function_runs")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let outbox_rows: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM native_outbox")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let reservations: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM native_function_event_dedupe")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    DeliverySideEffectCounts {
+        function_runs,
+        outbox_rows,
+        reservations,
+    }
+}
+
+async fn assert_target_locks_are_released<T: AuthenticatedDeliveryView>(
+    observer: &mut PgConnection,
+    prepared: &PreparedDelivery<T>,
+) {
+    assert!(!prepared.targets.direct_targets.is_empty());
+    for target in &prepared.targets.direct_targets {
+        assert_eq!(target.account_id, prepared.delivery.account_id());
+        assert_eq!(target.workspace_id, prepared.delivery.workspace_id());
+        sqlx::query("SELECT run_id FROM native_run_status WHERE run_id=$1 FOR UPDATE NOWAIT")
+            .bind(target.run_bytes.as_slice())
+            .fetch_one(&mut *observer)
+            .await
+            .expect("target run status lock was released before Valkey");
+        sqlx::query("SELECT run_id FROM function_runs WHERE run_id=$1 FOR UPDATE NOWAIT")
+            .bind(target.run_bytes.as_slice())
+            .fetch_one(&mut *observer)
+            .await
+            .expect("function run lock was released before Valkey");
+        sqlx::query(
+            "SELECT run_id FROM native_pauses WHERE run_id=$1 AND step_id=$2 FOR UPDATE NOWAIT",
+        )
+        .bind(&target.run_id)
+        .bind(&target.pause_step_id)
+        .fetch_one(&mut *observer)
+        .await
+        .expect("pause lock was released before Valkey");
+        sqlx::query("SELECT run_id FROM native_run_owners WHERE run_id=$1 FOR UPDATE NOWAIT")
+            .bind(&target.run_id)
+            .fetch_one(&mut *observer)
+            .await
+            .expect("owner lock was released before Valkey");
+        sqlx::query("SELECT id FROM native_outbox WHERE id=$1 FOR UPDATE NOWAIT")
+            .bind(target.outbox_id)
+            .fetch_one(&mut *observer)
+            .await
+            .expect("outbox lock was released before Valkey");
+    }
+}
+
+async fn mark_target_wait_complete(pool: &PgPool, target: &TargetFixture) {
+    let updated = sqlx::query(
+        "UPDATE native_pauses SET state='consumed'
+         WHERE run_id=$1 AND step_id=$2 AND state='pending'",
+    )
+    .bind(&target.run_id)
+    .bind(&target.pause_step_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+}
+
+async fn replace_delivery_payload(
+    pool: &PgPool,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+    payload: &str,
+) {
+    sqlx::query(
+        "ALTER TABLE native_generated_event_deliveries
+         DISABLE TRIGGER native_generated_event_delivery_immutable",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE native_generated_event_deliveries SET delivery_payload=$1
+         WHERE parent_run_id=$2 AND generated_index=$3",
+    )
+    .bind(payload)
+    .bind(parent_run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "ALTER TABLE native_generated_event_deliveries
+         ENABLE TRIGGER native_generated_event_delivery_immutable",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn read_delivery_lease_state(
+    pool: &PgPool,
+    parent_run_id: [u8; 16],
+    generated_index: u16,
+) -> (Option<i64>, Option<Uuid>, i64, Option<i64>) {
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let state =
+        super::generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index)
+            .await;
+    transaction.commit().await.unwrap();
+    state
+}
+
 async fn prepare_delivery(
     pool: &PgPool,
     delivery: AuthenticatedNoMatchDelivery,
     lease_now_ms: i64,
-) -> Result<PreparedDelivery, String> {
+) -> Result<PreparedDelivery<AuthenticatedNoMatchDelivery>, String> {
     let delivery =
         no_match_delivery::retry_and_prepare_no_match_delivery(pool, delivery, || lease_now_ms)
             .await
             .map_err(|error| format!("no-match claim is no longer live: {error}"))?;
+    prepare_authenticated_delivery(pool, delivery).await
+}
+
+async fn prepare_single_child_delivery(
+    pool: &PgPool,
+    delivery: AuthenticatedSingleChildDelivery,
+    lease_now_ms: i64,
+) -> Result<PreparedDelivery<AuthenticatedSingleChildDelivery>, String> {
+    let delivery =
+        single_child_delivery::retry_and_prepare_single_child_delivery(pool, delivery, || {
+            lease_now_ms
+        })
+        .await
+        .map_err(|error| format!("single-child claim is no longer live: {error}"))?;
+    prepare_authenticated_delivery(pool, delivery).await
+}
+
+async fn prepare_multiple_children_delivery(
+    pool: &PgPool,
+    delivery: AuthenticatedMultipleChildrenDelivery,
+    lease_now_ms: i64,
+) -> Result<PreparedDelivery<AuthenticatedMultipleChildrenDelivery>, String> {
+    let delivery = multiple_children_delivery::retry_and_prepare_multiple_children_delivery(
+        pool,
+        delivery,
+        || lease_now_ms,
+    )
+    .await
+    .map_err(|error| format!("multiple-children claim is no longer live: {error}"))?;
+    prepare_authenticated_delivery(pool, delivery).await
+}
+
+async fn prepare_authenticated_delivery<T: AuthenticatedDeliveryView>(
+    pool: &PgPool,
+    delivery: T,
+) -> Result<PreparedDelivery<T>, String> {
     let targets = resolve_direct_owned_runs(pool, &delivery).await?;
     Ok(PreparedDelivery {
         handling_now_ms: delivery.event_ts_ms(),
@@ -344,9 +639,9 @@ async fn prepare_delivery(
     })
 }
 
-async fn resolve_direct_owned_runs(
+async fn resolve_direct_owned_runs<T: AuthenticatedDeliveryView>(
     pool: &PgPool,
-    delivery: &AuthenticatedNoMatchDelivery,
+    delivery: &T,
 ) -> Result<OwnedTargets, String> {
     let event_name = delivery
         .event()
@@ -515,9 +810,9 @@ async fn resolve_direct_owned_runs(
     Ok(targets)
 }
 
-async fn apply_prepared_delivery(
+async fn apply_prepared_delivery<T: AuthenticatedDeliveryView>(
     executor: &Executor<MultiplexedConnection>,
-    prepared: &PreparedDelivery,
+    prepared: &PreparedDelivery<T>,
 ) -> Result<usize, String> {
     executor
         .handle_event_for_owned_runs(
@@ -538,21 +833,24 @@ async fn ack_delivery(
     delivery: &AuthenticatedNoMatchDelivery,
     now_ms: i64,
 ) -> Result<super::super::lease::AckOutcome, PostgresTerminalError> {
-    let mut connection = pool.acquire().await?;
-    let mut transaction = connection.begin().await?;
-    let outcome = super::super::lease::ack_in(
-        &mut transaction,
-        delivery.account_id(),
-        delivery.workspace_id(),
-        delivery.parent_run_id(),
-        delivery.generated_index(),
-        delivery.lease_token(),
-        delivery.lease_generation(),
-        || now_ms,
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok(outcome)
+    no_match_delivery::acknowledge_no_match_delivery(pool, delivery, || now_ms).await
+}
+
+async fn ack_single_child_delivery(
+    pool: &PgPool,
+    delivery: &AuthenticatedSingleChildDelivery,
+    now_ms: i64,
+) -> Result<super::super::lease::AckOutcome, PostgresTerminalError> {
+    single_child_delivery::acknowledge_single_child_delivery(pool, delivery, || now_ms).await
+}
+
+async fn ack_multiple_children_delivery(
+    pool: &PgPool,
+    delivery: &AuthenticatedMultipleChildrenDelivery,
+    now_ms: i64,
+) -> Result<super::super::lease::AckOutcome, PostgresTerminalError> {
+    multiple_children_delivery::acknowledge_multiple_children_delivery(pool, delivery, || now_ms)
+        .await
 }
 
 async fn seed_wait_target(
@@ -3065,4 +3363,567 @@ async fn postgres_generated_delivery_payload_read_holds_authenticated_payload_ro
         "the blocked writer should reach the immutable delivery trigger, got: {update_error}"
     );
     writer_transaction.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_generated_single_child_delivery_to_valkey_wait_lost_ack_replays_once() {
+    let (pool, terminal, parent) = super::single_child_fixture().await;
+    project_single_child_delivery(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let expected_event_value: serde_json::Value =
+        serde_json::from_str(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    valkey
+        .save_wait_pause(&expected_event.name, expected_event.ts)
+        .await;
+    let side_effects = delivery_side_effect_counts(&pool).await;
+    let parent_run_id = terminal.payload().source.run_id;
+    let generated_index = u16::from(generated.generated_index);
+
+    let wrong_account_id = Uuid::new_v4().to_string();
+    assert!(matches!(
+        single_child_delivery::claim_single_child_delivery(
+            &pool,
+            &wrong_account_id,
+            &parent.identity().env_id,
+            parent_run_id,
+            generated_index,
+            || 1_000,
+            LEASE_DURATION_MS,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    assert!(matches!(
+        multiple_children_delivery::claim_multiple_children_delivery(
+            &pool,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            parent_run_id,
+            generated_index,
+            || 1_000,
+            LEASE_DURATION_MS,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    let lease_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM native_generated_event_delivery_leases
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(parent_run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        lease_rows, 0,
+        "wrong tenant and family must not create a lease"
+    );
+
+    let mut observer = pool.acquire().await.unwrap();
+    let first = claim_single_child_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let visible_generation: i64 = sqlx::query_scalar(
+        "SELECT generation FROM native_generated_event_delivery_leases
+         WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3 AND generated_index=$4",
+    )
+    .bind(first.account_id())
+    .bind(first.workspace_id())
+    .bind(first.parent_run_id().as_slice())
+    .bind(i32::from(first.generated_index()))
+    .fetch_one(&mut *observer)
+    .await
+    .unwrap();
+    assert_eq!(visible_generation, first.lease_generation());
+    assert_eq!(delivery_side_effect_counts(&pool).await, side_effects);
+    assert_no_effects(&valkey).await;
+
+    let prepared = prepare_single_child_delivery(&pool, first.clone(), 1_000)
+        .await
+        .unwrap();
+    assert!(
+        prepared
+            .targets
+            .direct_targets
+            .iter()
+            .any(|target| target.run_id == valkey.target.run_id)
+    );
+    assert_target_locks_are_released(&mut observer, &prepared).await;
+    assert_no_effects(&valkey).await;
+    assert_eq!(delivery_side_effect_counts(&pool).await, side_effects);
+
+    assert_eq!(
+        apply_prepared_delivery(&valkey.executor, &prepared)
+            .await
+            .unwrap(),
+        1
+    );
+    let saved_steps = valkey
+        .run_state
+        .load_steps(&valkey.target.function_id, &valkey.target.run_id)
+        .await
+        .unwrap();
+    assert_eq!(saved_steps.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&saved_steps[EVENT_PAUSE_STEP]).unwrap(),
+        expected_event_value
+    );
+    let expected_job_id = format!(
+        "{}:{}-{EVENT_PAUSE_STEP}-event",
+        valkey.target.function_id, valkey.target.run_id
+    );
+    let expected_queue_id = hash_id(&expected_job_id);
+    let jobs = valkey
+        .queue
+        .run_jobs(&valkey.target.run_id, &valkey.target.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, expected_queue_id);
+
+    let replay_now_ms = first.lease_until_ms();
+    let replay =
+        claim_single_child_authenticated_delivery(&pool, &terminal, &generated, replay_now_ms)
+            .await
+            .unwrap();
+    assert_eq!(replay.lease_generation(), first.lease_generation() + 1);
+    assert_eq!(
+        replay.event_json().as_bytes(),
+        first.event_json().as_bytes()
+    );
+    assert_eq!(replay.event_json(), generated.delivery_event_json);
+    assert_eq!(replay.delivery_sha256(), first.delivery_sha256());
+    assert_eq!(replay.event_internal_id(), first.event_internal_id());
+    assert_eq!(replay.event_external_id(), first.event_external_id());
+    assert_eq!(replay.account_id(), first.account_id());
+    assert_eq!(replay.workspace_id(), first.workspace_id());
+    assert!(matches!(
+        ack_single_child_delivery(&pool, &first, replay_now_ms).await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+
+    let replay_prepared = prepare_single_child_delivery(&pool, replay.clone(), replay_now_ms)
+        .await
+        .unwrap();
+    assert_eq!(
+        apply_prepared_delivery(&valkey.executor, &replay_prepared)
+            .await
+            .unwrap(),
+        1
+    );
+    let replay_steps = valkey
+        .run_state
+        .load_steps(&valkey.target.function_id, &valkey.target.run_id)
+        .await
+        .unwrap();
+    assert_eq!(replay_steps.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&replay_steps[EVENT_PAUSE_STEP]).unwrap(),
+        expected_event_value
+    );
+    let replay_jobs = valkey
+        .queue
+        .run_jobs(&valkey.target.run_id, &valkey.target.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(replay_jobs.len(), 1);
+    assert_eq!(replay_jobs[0].id, expected_queue_id);
+    assert_eq!(
+        ack_single_child_delivery(&pool, &replay, replay_now_ms)
+            .await
+            .unwrap(),
+        super::super::lease::AckOutcome::Acknowledged
+    );
+    assert_eq!(
+        ack_single_child_delivery(&pool, &replay, replay_now_ms + 1)
+            .await
+            .unwrap(),
+        super::super::lease::AckOutcome::AlreadyAcknowledged
+    );
+    assert_eq!(delivery_side_effect_counts(&pool).await, side_effects);
+    mark_target_wait_complete(&pool, &valkey.target).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_multiple_children_delivery_to_valkey_wait_lost_ack_replays_once() {
+    let (pool, terminal, parent) = super::fixture().await;
+    project_multiple_children_delivery(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let expected_event_value: serde_json::Value =
+        serde_json::from_str(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    valkey
+        .save_wait_pause(&expected_event.name, expected_event.ts)
+        .await;
+    let side_effects = delivery_side_effect_counts(&pool).await;
+    let parent_run_id = terminal.payload().source.run_id;
+    let generated_index = u16::from(generated.generated_index);
+
+    let wrong_account_id = Uuid::new_v4().to_string();
+    assert!(matches!(
+        multiple_children_delivery::claim_multiple_children_delivery(
+            &pool,
+            &wrong_account_id,
+            &parent.identity().env_id,
+            parent_run_id,
+            generated_index,
+            || 1_000,
+            LEASE_DURATION_MS,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    assert!(matches!(
+        single_child_delivery::claim_single_child_delivery(
+            &pool,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            parent_run_id,
+            generated_index,
+            || 1_000,
+            LEASE_DURATION_MS,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    let lease_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM native_generated_event_delivery_leases
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(parent_run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        lease_rows, 0,
+        "wrong tenant and family must not create a lease"
+    );
+
+    let mut observer = pool.acquire().await.unwrap();
+    let first = claim_multiple_children_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let visible_generation: i64 = sqlx::query_scalar(
+        "SELECT generation FROM native_generated_event_delivery_leases
+         WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3 AND generated_index=$4",
+    )
+    .bind(first.account_id())
+    .bind(first.workspace_id())
+    .bind(first.parent_run_id().as_slice())
+    .bind(i32::from(first.generated_index()))
+    .fetch_one(&mut *observer)
+    .await
+    .unwrap();
+    assert_eq!(visible_generation, first.lease_generation());
+    assert_eq!(delivery_side_effect_counts(&pool).await, side_effects);
+    assert_no_effects(&valkey).await;
+
+    let prepared = prepare_multiple_children_delivery(&pool, first.clone(), 1_000)
+        .await
+        .unwrap();
+    assert!(
+        prepared
+            .targets
+            .direct_targets
+            .iter()
+            .any(|target| target.run_id == valkey.target.run_id)
+    );
+    assert_target_locks_are_released(&mut observer, &prepared).await;
+    assert_no_effects(&valkey).await;
+    assert_eq!(delivery_side_effect_counts(&pool).await, side_effects);
+
+    assert_eq!(
+        apply_prepared_delivery(&valkey.executor, &prepared)
+            .await
+            .unwrap(),
+        1
+    );
+    let saved_steps = valkey
+        .run_state
+        .load_steps(&valkey.target.function_id, &valkey.target.run_id)
+        .await
+        .unwrap();
+    assert_eq!(saved_steps.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&saved_steps[EVENT_PAUSE_STEP]).unwrap(),
+        expected_event_value
+    );
+    let expected_job_id = format!(
+        "{}:{}-{EVENT_PAUSE_STEP}-event",
+        valkey.target.function_id, valkey.target.run_id
+    );
+    let expected_queue_id = hash_id(&expected_job_id);
+    let jobs = valkey
+        .queue
+        .run_jobs(&valkey.target.run_id, &valkey.target.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, expected_queue_id);
+
+    let replay_now_ms = first.lease_until_ms();
+    let replay =
+        claim_multiple_children_authenticated_delivery(&pool, &terminal, &generated, replay_now_ms)
+            .await
+            .unwrap();
+    assert_eq!(replay.lease_generation(), first.lease_generation() + 1);
+    assert_eq!(
+        replay.event_json().as_bytes(),
+        first.event_json().as_bytes()
+    );
+    assert_eq!(replay.event_json(), generated.delivery_event_json);
+    assert_eq!(replay.delivery_sha256(), first.delivery_sha256());
+    assert_eq!(replay.event_internal_id(), first.event_internal_id());
+    assert_eq!(replay.event_external_id(), first.event_external_id());
+    assert_eq!(replay.account_id(), first.account_id());
+    assert_eq!(replay.workspace_id(), first.workspace_id());
+    assert!(matches!(
+        ack_multiple_children_delivery(&pool, &first, replay_now_ms).await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+
+    let replay_prepared = prepare_multiple_children_delivery(&pool, replay.clone(), replay_now_ms)
+        .await
+        .unwrap();
+    assert_eq!(
+        apply_prepared_delivery(&valkey.executor, &replay_prepared)
+            .await
+            .unwrap(),
+        1
+    );
+    let replay_steps = valkey
+        .run_state
+        .load_steps(&valkey.target.function_id, &valkey.target.run_id)
+        .await
+        .unwrap();
+    assert_eq!(replay_steps.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&replay_steps[EVENT_PAUSE_STEP]).unwrap(),
+        expected_event_value
+    );
+    let replay_jobs = valkey
+        .queue
+        .run_jobs(&valkey.target.run_id, &valkey.target.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(replay_jobs.len(), 1);
+    assert_eq!(replay_jobs[0].id, expected_queue_id);
+    assert_eq!(
+        ack_multiple_children_delivery(&pool, &replay, replay_now_ms)
+            .await
+            .unwrap(),
+        super::super::lease::AckOutcome::Acknowledged
+    );
+    assert_eq!(
+        ack_multiple_children_delivery(&pool, &replay, replay_now_ms + 1)
+            .await
+            .unwrap(),
+        super::super::lease::AckOutcome::AlreadyAcknowledged
+    );
+    assert_eq!(delivery_side_effect_counts(&pool).await, side_effects);
+    mark_target_wait_complete(&pool, &valkey.target).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_multiple_children_delivery_claims_every_all_deduplicated_index() {
+    let (pool, terminal, parent) = super::fixture().await;
+    add_valid_unrelated_registrations(&pool, &parent).await;
+    let generated = terminal
+        .payload()
+        .all_generated_events()
+        .collect::<Vec<_>>();
+    let event_names = generated
+        .iter()
+        .map(|event| {
+            ProjectionEventV1::from_json(&event.delivery_event_json)
+                .unwrap()
+                .name
+        })
+        .collect::<Vec<_>>();
+    let function_id = super::add_matching_registration_for_events(
+        &pool,
+        &parent,
+        &event_names,
+        "delivery-all-deduplicated",
+    )
+    .await;
+    for event in &generated {
+        super::insert_live_reservation(
+            &pool,
+            &parent,
+            &function_id,
+            &event.external_id,
+            terminal.payload().finished_at_ms,
+        )
+        .await;
+    }
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    super::super::project_multiple_generated_children_for_test_in(&mut transaction, &terminal)
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    super::super::lease::migrate(&pool).await.unwrap();
+    let side_effects = delivery_side_effect_counts(&pool).await;
+
+    for event in &generated {
+        let delivery =
+            claim_multiple_children_authenticated_delivery(&pool, &terminal, event, 1_000)
+                .await
+                .unwrap();
+        assert_eq!(delivery.event_json(), event.delivery_event_json);
+        assert_eq!(delivery.event_external_id(), event.external_id);
+        assert_eq!(
+            ack_multiple_children_delivery(&pool, &delivery, 1_001)
+                .await
+                .unwrap(),
+            super::super::lease::AckOutcome::Acknowledged
+        );
+    }
+    let lease_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM native_generated_event_delivery_leases
+         WHERE parent_run_id=$1",
+    )
+    .bind(terminal.payload().source.run_id.as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lease_rows, i64::try_from(generated.len()).unwrap());
+    assert_eq!(delivery_side_effect_counts(&pool).await, side_effects);
+}
+
+#[tokio::test]
+async fn postgres_generated_single_child_delivery_rejects_bad_payload_and_rolls_back() {
+    let (pool, terminal, parent) = super::single_child_fixture().await;
+    project_single_child_delivery(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let parent_run_id = terminal.payload().source.run_id;
+    let generated_index = u16::from(generated.generated_index);
+    let mut tampered: serde_json::Value =
+        serde_json::from_str(&generated.delivery_event_json).unwrap();
+    tampered["name"] = serde_json::json!("tampered/single-child");
+    let tampered = tampered.to_string();
+
+    replace_delivery_payload(&pool, parent_run_id, generated_index, &tampered).await;
+    assert!(
+        claim_single_child_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+            .await
+            .is_err()
+    );
+    let lease_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM native_generated_event_delivery_leases
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(parent_run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        lease_rows, 0,
+        "invalid claim must roll its lease insert back"
+    );
+
+    replace_delivery_payload(
+        &pool,
+        parent_run_id,
+        generated_index,
+        &generated.delivery_event_json,
+    )
+    .await;
+    let delivery = claim_single_child_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let before = read_delivery_lease_state(&pool, parent_run_id, generated_index).await;
+    replace_delivery_payload(&pool, parent_run_id, generated_index, &tampered).await;
+    assert!(matches!(
+        single_child_delivery::retry_and_prepare_single_child_delivery(
+            &pool,
+            delivery.clone(),
+            || 1_001,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    let after = read_delivery_lease_state(&pool, parent_run_id, generated_index).await;
+    assert_eq!(after, before, "invalid retry must preserve the live claim");
+    replace_delivery_payload(
+        &pool,
+        parent_run_id,
+        generated_index,
+        &generated.delivery_event_json,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn postgres_generated_multiple_children_delivery_rejects_bad_payload_and_rolls_back() {
+    let (pool, terminal, parent) = super::fixture().await;
+    project_multiple_children_delivery(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let parent_run_id = terminal.payload().source.run_id;
+    let generated_index = u16::from(generated.generated_index);
+    let mut tampered: serde_json::Value =
+        serde_json::from_str(&generated.delivery_event_json).unwrap();
+    tampered["name"] = serde_json::json!("tampered/multiple-children");
+    let tampered = tampered.to_string();
+
+    replace_delivery_payload(&pool, parent_run_id, generated_index, &tampered).await;
+    assert!(
+        claim_multiple_children_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+            .await
+            .is_err()
+    );
+    let lease_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM native_generated_event_delivery_leases
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(parent_run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        lease_rows, 0,
+        "invalid claim must roll its lease insert back"
+    );
+
+    replace_delivery_payload(
+        &pool,
+        parent_run_id,
+        generated_index,
+        &generated.delivery_event_json,
+    )
+    .await;
+    let delivery =
+        claim_multiple_children_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+            .await
+            .unwrap();
+    let before = read_delivery_lease_state(&pool, parent_run_id, generated_index).await;
+    replace_delivery_payload(&pool, parent_run_id, generated_index, &tampered).await;
+    assert!(matches!(
+        multiple_children_delivery::retry_and_prepare_multiple_children_delivery(
+            &pool,
+            delivery.clone(),
+            || 1_001,
+        )
+        .await,
+        Err(PostgresTerminalError::Conflict)
+    ));
+    let after = read_delivery_lease_state(&pool, parent_run_id, generated_index).await;
+    assert_eq!(after, before, "invalid retry must preserve the live claim");
+    replace_delivery_payload(
+        &pool,
+        parent_run_id,
+        generated_index,
+        &generated.delivery_event_json,
+    )
+    .await;
 }

@@ -1809,3 +1809,27 @@ Validation used the exact approved patch `5fa0e631d1a1d007bc59836fdd32d05fe8a110
 ## 2026-12-31: transaction-owning PostgreSQL no-match delivery claim and retry
 
 Added postgres_history::no_match_delivery, compiled when postgres-history is enabled. Claim and retry preparation each own one PostgreSQL transaction spanning lease changes and exact stored-payload authentication, and return a delivery only after commit; failed validation rolls back. AuthenticatedNoMatchDelivery fields stay private and are exposed through accessors only after sealed receipt, digest, event identity, and payload binding validation. These APIs compile outside cfg(test), but the only callers are tests. This is validation and test-helper work; migration and service startup registration are unchanged, and generated-event delivery remains inactive.
+
+## 2026-12-31: transaction-owning PostgreSQL generated-child delivery preparation
+
+Added family-specific authenticated delivery helpers for single-child and
+multiple-child receipts. Each claim and retry owns one PostgreSQL transaction
+across lease mutation and authenticated exact-payload reading, returns only
+after commit, and rolls back invalid payload claims or retries. Acknowledgment
+owns a separate fenced transaction after external Valkey effects and is bound
+to the receipt, token, generation, and live lease deadline. The authenticated
+delivery exposes payload fields only after seal, digest, event identity, and
+stored-payload binding checks.
+
+PostgreSQL 17 coverage exercises single-child and multiple-children delivery to
+Valkey WaitForEvent, then reclaims at lease expiry after the acknowledgment was
+lost. Both tests verify byte-identical payload replay, generation fencing,
+rejection of the stale acknowledgment, idempotent Valkey effects (one pause and
+one queue item), and successful replay acknowledgment. Multiple-child coverage
+also claims and acknowledges every generated index when all child decisions
+were deduplicated. Cross-family claims and tampered payload claim/retry cases
+verify fail-closed behavior and rollback.
+
+The modules are available under `postgres-history`, but their callers are
+tests only. Generated-event delivery remains inactive; no startup migration
+registration, production routing, or runtime activation is added.
