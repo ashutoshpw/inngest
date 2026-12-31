@@ -752,9 +752,8 @@ fn schedule_payload(
         .map_err(|_| error(500, "could not encode schedule source"));
     }
     // Go executor.schedule: the factor is computed once from the trigger event.
-    let priority_factor =
-        Some(schedule.priority_factor(&event_map(event))).filter(|factor| *factor != 0);
     let event_map = event_map(event);
+    let priority_factor = Some(schedule.priority_factor(&event_map)).filter(|factor| *factor != 0);
     let constraints = crate::flow::schedule_constraints(
         &schedule.function_id,
         ACCOUNT_ID,
@@ -1775,6 +1774,39 @@ pub(crate) async fn schedule_started_batch_with_receipt(
             .await
             .map_err(|failed| format!("{label}: {}", failed.message));
     }
+    schedule_public_batch_with_receipt(transaction, schedule, started, now_ms, label).await
+}
+
+/// Schedules a public-only batch using a registration already selected in the
+/// caller's transaction. Terminal matching uses this after appending against
+/// that same registration and only when the taken batch has no internal members.
+pub(crate) async fn schedule_started_batch_with_resolved_schedule(
+    transaction: &mut SqliteConnection,
+    schedule: FunctionSchedule,
+    started: crate::batch::Started,
+    now_ms: i64,
+) -> Result<Option<ScheduledRun>, String> {
+    let label = format!("batch {} of {}", started.id, schedule.function_id);
+    if started.items.iter().any(|item| {
+        item.internal_member
+            .as_ref()
+            .is_some_and(|member| member.provenance.is_some())
+    }) {
+        return Err(format!(
+            "{label}: resolved public scheduler received an internal batch"
+        ));
+    }
+    schedule_public_batch_with_receipt(transaction, schedule, started, now_ms, label).await
+}
+
+async fn schedule_public_batch_with_receipt(
+    transaction: &mut SqliteConnection,
+    schedule: FunctionSchedule,
+    started: crate::batch::Started,
+    now_ms: i64,
+    label: String,
+) -> Result<Option<ScheduledRun>, String> {
+    let sql = |error: sqlx::Error| format!("{label}: {error}");
     sqlx::query("SAVEPOINT batch_fire")
         .execute(&mut *transaction)
         .await

@@ -1407,6 +1407,34 @@ async fn write_legacy_match_evidence(
     Ok(())
 }
 
+/// Test-only entry point for the production V1 match-evidence writer.
+#[cfg(test)]
+pub(crate) async fn write_legacy_match_evidence_for_test_in(
+    connection: &mut SqliteConnection,
+    terminal: &TerminalPayload,
+    transaction_now_ms: i64,
+) -> Result<(), StoreError> {
+    let parent_run = run_snapshot(connection, &terminal.payload().source.run_id).await?;
+    let parent_event = event_snapshot(connection, &parent_run.event_id).await?;
+    let finish = FinishSnapshot {
+        rowid: 0,
+        run_id: terminal.payload().source.run_id,
+        status: terminal.payload().status.as_str().into(),
+        completed_step_count: terminal.payload().completed_step_count,
+        created_at: terminal.payload().finished_at.clone(),
+        output: terminal.payload().finish_output.clone(),
+    };
+    write_legacy_match_evidence(
+        connection,
+        terminal,
+        transaction_now_ms,
+        parent_run,
+        parent_event,
+        finish,
+    )
+    .await
+}
+
 pub(crate) async fn arm_finalizing(
     pool: &SqlitePool,
     op: &StoredOperation,

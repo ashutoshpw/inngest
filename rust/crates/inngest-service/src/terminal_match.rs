@@ -1419,13 +1419,16 @@ pub(super) async fn match_generated(
                                         .as_ref()
                                         .is_some_and(|member| member.provenance.is_some())
                                 });
+                                // `schedule` came from the active registration inventory loaded
+                                // above in this same BEGIN IMMEDIATE transaction. Keep it for the
+                                // public overflow path instead of resolving that same config again.
                                 let scheduled = if has_deferred_member {
                                     intake::schedule_internal_batch(c, schedule, started, now)
                                         .await
                                         .map_err(|_| StoreError::InvariantConflict)?
                                 } else {
-                                    intake::schedule_started_batch_with_receipt(
-                                        c, &reg.id, started, now,
+                                    intake::schedule_started_batch_with_resolved_schedule(
+                                        c, schedule, started, now,
                                     )
                                     .await
                                     .map_err(|_| StoreError::InvariantConflict)?
@@ -2132,11 +2135,402 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn v1_public_batch_overflow_production_seal_rejection_rolls_back_generated_effects() {
+        let (_directory, pool) = super::super::super::tests::database().await;
+        let op = super::super::super::tests::fixture(&pool, 1, true).await;
+        let facts = op.envelope().source.clone();
+        let parent_outbox_id = sql_schedule_id(&facts.authority).unwrap();
+
+        let prepared_json: String =
+            sqlx::query_scalar("SELECT prepared_payload FROM native_outbox WHERE id=?")
+                .bind(parent_outbox_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let prepared =
+            PreparedScheduleV1::from_bytes(prepared_json.as_bytes(), &facts.schedule_sha256)
+                .unwrap();
+        let binding =
+            TerminalBinding::from_data(facts.clone(), prepared.metadata()["id"].clone()).unwrap();
+        let now = 1_800_000_000_000;
+        let (terminal, generated_ids) = deferred_terminal_for_test(
+            &facts,
+            &binding,
+            now,
+            &["public-overflow-rollback"],
+            38_000,
+        );
+        let app_id = "00000000-0000-4000-c000-000000000092";
+        let function_id = "11111111-1111-4111-a111-111111111192";
+        insert_v2_test_function(
+            &pool,
+            app_id,
+            function_id,
+            "serve",
+            "svc/public",
+            "overflow-handler",
+            Some(serde_json::json!({"maxSize": 5, "timeout": "30s"})),
+        )
+        .await;
+        let function_config_json: String =
+            sqlx::query_scalar("SELECT config FROM functions WHERE id = ?")
+                .bind(function_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut function_config: serde_json::Value =
+            serde_json::from_str(&function_config_json).unwrap();
+        function_config["triggers"]
+            .as_array_mut()
+            .expect("test function triggers")
+            .push(serde_json::json!({"event": "inngest/deferred.schedule"}));
+        sqlx::query("UPDATE functions SET config = ? WHERE id = ?")
+            .bind(function_config.to_string())
+            .bind(function_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let parent = native_step_state::schedule::ScheduleSource::from_bytes(
+            facts.source_payload.as_bytes(),
+        )
+        .unwrap();
+        let parent_event = parent.event().unwrap();
+        let parent_internal_id = crate::run_status::ulid_bytes(parent.internal_event_id()).unwrap();
+        let parent_identity = parent.identity().clone();
+        let parent_received_at_ms = parent.received_at_ms();
+        // A direct owner in the same tenant causes V1 generated events to enqueue delivery rows.
+        let direct_run_id = intake::ulid_string(&intake::random_ulid(now).unwrap());
+        let mut direct_source = match parent {
+            native_step_state::schedule::ScheduleSource::PublicV1(source) => source,
+            _ => panic!("the test parent uses a public schedule source"),
+        };
+        direct_source.identity.run_id = direct_run_id.clone();
+        direct_source.internal_event_id = intake::ulid_string(&intake::random_ulid(now).unwrap());
+        let direct_source_payload = String::from_utf8(direct_source.to_bytes().unwrap()).unwrap();
+        let direct_outbox_id = sqlx::query(
+            "INSERT INTO native_outbox(account_id,workspace_id,dedupe_key,kind,payload)
+             VALUES(?,?,?,'schedule_run',?)",
+        )
+        .bind(&parent_identity.account_id)
+        .bind(&parent_identity.env_id)
+        .bind(format!("schedule:{direct_run_id}"))
+        .bind(direct_source_payload)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query("UPDATE native_run_owners SET owner='direct' WHERE outbox_id=?")
+            .bind(direct_outbox_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO events(internal_id,event_id,event_name,event_data,event_user,event_v,event_ts,received_at)
+             VALUES(?,?,?,?,?,?,?,?)",
+        )
+        .bind(parent_internal_id.as_slice())
+        .bind(&parent_event.id)
+        .bind(&parent_event.name)
+        .bind(native_step_state::go_json::go_json(&parent_event.data).unwrap())
+        .bind(native_step_state::go_json::go_json(&parent_event.user).unwrap())
+        .bind(&parent_event.v)
+        .bind(intake::sqlite_timestamp(parent_event.ts))
+        .bind(intake::sqlite_timestamp(parent_received_at_ms))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let public_event = serde_json::json!({
+            "id": "public-overflow-event",
+            "name": "svc/public",
+            "data": {"payload": "p".repeat(61_000)},
+            "user": {},
+            "ts": now,
+        });
+        let public_internal_id = intake::random_ulid(now).unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let mut setup = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let selected_schedule = intake::current_schedule(&mut setup, function_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let batch = selected_schedule.batch.as_ref().unwrap();
+        assert!(matches!(
+            crate::batch::append(
+                &mut setup,
+                function_id,
+                batch,
+                &public_event,
+                &public_internal_id,
+                now,
+            )
+            .await
+            .unwrap(),
+            crate::batch::Appended::Held
+        ));
+        setup.commit().await.unwrap();
+
+        let old_batch_id: String =
+            sqlx::query_scalar("SELECT batch_id FROM native_batches WHERE function_id=?")
+                .bind(function_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let before_items: Vec<String> = sqlx::query_scalar(
+            "SELECT json_array(seq,event_id,hex(event_internal_id),event,source_provenance)
+             FROM native_batch_items WHERE batch_id=? ORDER BY seq",
+        )
+        .bind(&old_batch_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(before_items.len(), 1);
+        let first_item: serde_json::Value = serde_json::from_str(&before_items[0]).unwrap();
+        assert!(
+            first_item[4].is_null(),
+            "the open batch contains only public members"
+        );
+        let before_bytes: i64 =
+            sqlx::query_scalar("SELECT event_bytes FROM native_batches WHERE batch_id=?")
+                .bind(&old_batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let before_outboxes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let before_child_runs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE function_id=?")
+                .bind(function_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let before_child_links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links WHERE receipt_run_id=? AND role=?",
+        )
+        .bind(facts.run_id.as_slice())
+        .bind(format!("child:2:{function_id}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let before_generated_events =
+            generated_event_row_count(&mut connection, &generated_ids).await;
+        let before_generated_deliveries =
+            generated_event_delivery_row_count(&mut connection, &generated_ids).await;
+        assert_eq!(before_generated_events, 0);
+        assert_eq!(before_generated_deliveries, 0);
+        sqlx::query(
+            "CREATE TRIGGER reject_v1_batch_match_seal
+             BEFORE UPDATE OF match_evidence ON native_finalizations
+             BEGIN SELECT RAISE(ABORT,'injected V1 batch seal rejection'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("INSERT INTO native_finalizations(run_id,payload) VALUES(?,?)")
+            .bind(facts.run_id.as_slice())
+            .bind(std::str::from_utf8(terminal.as_bytes()).unwrap())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let seal_error =
+            crate::operation_store::terminal_store::write_legacy_match_evidence_for_test_in(
+                &mut transaction,
+                &terminal,
+                now,
+            )
+            .await
+            .expect_err(
+                "the production V1 evidence writer must propagate the injected seal rejection",
+            );
+        match seal_error {
+            StoreError::Sqlite(sqlx::Error::Database(database_error)) => {
+                assert_eq!(database_error.message(), "injected V1 batch seal rejection")
+            }
+            other => panic!("expected the injected SQLite seal trigger error, got {other:?}"),
+        }
+
+        let generated_events_in_failed_transaction =
+            generated_event_row_count(&mut transaction, &generated_ids).await;
+        assert_eq!(
+            generated_events_in_failed_transaction,
+            before_generated_events + generated_ids.len() as i64,
+            "the V1 wrapper wrote every generated event before seal rejection"
+        );
+        let generated_deliveries_in_failed_transaction =
+            generated_event_delivery_row_count(&mut transaction, &generated_ids).await;
+        assert_eq!(
+            generated_deliveries_in_failed_transaction,
+            before_generated_deliveries + generated_ids.len() as i64,
+            "the V1 wrapper enqueued every direct delivery before seal rejection"
+        );
+        let match_evidence: Option<String> =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=?")
+                .bind(facts.run_id.as_slice())
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert!(
+            match_evidence.is_none(),
+            "the rejected receipt was not sealed"
+        );
+
+        let taken_old_batch: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_batches WHERE batch_id=?")
+                .bind(&old_batch_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert_eq!(taken_old_batch, 0, "overflow took the old public batch");
+        let held_batch: (String, i64) =
+            sqlx::query_as("SELECT batch_id,event_bytes FROM native_batches WHERE function_id=?")
+                .bind(function_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert_ne!(held_batch.0, old_batch_id);
+        let held_generated_members: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_batch_items
+             WHERE batch_id=? AND event_id=? AND source_provenance IS NOT NULL",
+        )
+        .bind(&held_batch.0)
+        .bind(&generated_ids[0])
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+        assert_eq!(
+            held_generated_members, 1,
+            "the deferred event is held in the new batch"
+        );
+        let after_outboxes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert_eq!(after_outboxes, before_outboxes + 1);
+        let latest_outbox_payload: String = sqlx::query_scalar(
+            "SELECT payload FROM native_outbox WHERE kind='schedule_run' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+        let latest_schedule = native_step_state::schedule::ScheduleSource::from_bytes(
+            latest_outbox_payload.as_bytes(),
+        )
+        .unwrap();
+        let native_step_state::schedule::ScheduleSource::PublicV1(latest_schedule) =
+            latest_schedule
+        else {
+            panic!("the overflow receipt keeps its public V1 schedule source");
+        };
+        assert_eq!(latest_schedule.batch.as_ref().unwrap().id, old_batch_id);
+        let after_child_runs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE function_id=?")
+                .bind(function_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert_eq!(after_child_runs, before_child_runs + 1);
+        let after_child_links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links WHERE receipt_run_id=? AND role=?",
+        )
+        .bind(facts.run_id.as_slice())
+        .bind(format!("child:2:{function_id}"))
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+        assert_eq!(after_child_links, before_child_links + 3);
+
+        transaction.rollback().await.unwrap();
+        let after_items: Vec<String> = sqlx::query_scalar(
+            "SELECT json_array(seq,event_id,hex(event_internal_id),event,source_provenance)
+             FROM native_batch_items WHERE batch_id=? ORDER BY seq",
+        )
+        .bind(&old_batch_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let after_bytes: i64 =
+            sqlx::query_scalar("SELECT event_bytes FROM native_batches WHERE batch_id=?")
+                .bind(&old_batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let remaining_batches: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_batches WHERE function_id=?")
+                .bind(function_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let rolled_back_outboxes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_outbox WHERE kind='schedule_run'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let rolled_back_child_runs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM function_runs WHERE function_id=?")
+                .bind(function_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let rolled_back_child_links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM native_terminal_links WHERE receipt_run_id=? AND role=?",
+        )
+        .bind(facts.run_id.as_slice())
+        .bind(format!("child:2:{function_id}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let rolled_back_receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_finalizations WHERE run_id=?")
+                .bind(facts.run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let rolled_back_generated_events =
+            generated_event_row_count(&mut connection, &generated_ids).await;
+        let rolled_back_generated_deliveries =
+            generated_event_delivery_row_count(&mut connection, &generated_ids).await;
+        assert_eq!(
+            after_items, before_items,
+            "the original public batch is restored"
+        );
+        assert_eq!(after_bytes, before_bytes);
+        assert_eq!(remaining_batches, 1, "the newly held batch is removed");
+        assert_eq!(rolled_back_outboxes, before_outboxes);
+        assert_eq!(rolled_back_child_runs, before_child_runs);
+        assert_eq!(rolled_back_child_links, before_child_links);
+        assert_eq!(
+            rolled_back_generated_events, before_generated_events,
+            "generated event rows are rolled back"
+        );
+        assert_eq!(
+            rolled_back_generated_deliveries, before_generated_deliveries,
+            "generated direct delivery rows are rolled back"
+        );
+        assert_eq!(
+            rolled_back_receipts, 0,
+            "the rejected terminal receipt is rolled back"
+        );
+        sqlx::query("DROP TRIGGER reject_v1_batch_match_seal")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
     fn deferred_terminal_for_test(
         facts: &native_step_state::operation::SourceFacts,
         binding: &native_step_state::terminal::TerminalBinding,
         now: i64,
         tokens: &[&str],
+        payload_size: usize,
     ) -> (TerminalPayload, Vec<String>) {
         let parent = VersionedScheduleSource::from_bytes(facts.source_payload.as_bytes()).unwrap();
         let identity = parent.identity();
@@ -2156,7 +2550,7 @@ mod tests {
                 let span_id = crate::run_trace::defer_span_id(&identity.run_id, &deferred_hash);
                 let trace_id = crate::run_trace::trace_id(&identity.run_id);
                 let root_span_id = crate::run_trace::root_span_id(&identity.run_id);
-                let data = json!({
+                let mut data = json!({
                     "_inngest": {
                         "fn_slug": "handler",
                         "parent_app_id": identity.app_id,
@@ -2170,6 +2564,11 @@ mod tests {
                         "parent_run_id": identity.run_id
                     }
                 });
+                if payload_size > 0 {
+                    data.as_object_mut()
+                        .expect("test deferred data is an object")
+                        .insert("payload".into(), json!("d".repeat(payload_size)));
+                }
                 let delivery_event_json = format!(
                     "{{\"id\":\"{external_id}\",\"name\":\"inngest/deferred.schedule\",\"data\":{},\"ts\":{now}}}",
                     serde_json::to_string(&data).unwrap()
@@ -2428,7 +2827,7 @@ mod tests {
         .unwrap();
         let binding =
             TerminalBinding::from_data(facts.clone(), witness.metadata()["id"].clone()).unwrap();
-        let (terminal, _) = deferred_terminal_for_test(&facts, &binding, now, tokens);
+        let (terminal, _) = deferred_terminal_for_test(&facts, &binding, now, tokens, 0);
         let terminal_view = compact_view_for_terminal_v2_test(&terminal, &binding);
         let generated_ids: Vec<String> = terminal
             .payload()
@@ -2691,6 +3090,24 @@ mod tests {
                 .fetch_one(&mut *connection)
                 .await
                 .unwrap();
+        }
+        count
+    }
+
+    async fn generated_event_delivery_row_count(
+        connection: &mut SqliteConnection,
+        ids: &[String],
+    ) -> i64 {
+        let mut count = 0;
+        for id in ids {
+            count += sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM native_direct_event_deliveries d
+                 JOIN events e ON e.rowid=d.event_rowid WHERE e.event_id=?",
+            )
+            .bind(id)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
         }
         count
     }
