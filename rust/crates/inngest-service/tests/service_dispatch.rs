@@ -2309,6 +2309,32 @@ async fn graphql_data(addr: std::net::SocketAddr, query: String) -> serde_json::
     body["data"].clone()
 }
 
+async fn assert_finish_timeout_cancelled_run(harness: &Harness, run_id: &str) {
+    harness.assert_cancelled_once(run_id).await;
+    let run_id_bytes = ulid::Ulid::from_string(run_id).unwrap().to_bytes();
+    let finishes: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM function_finishes WHERE run_id = ? ORDER BY rowid")
+            .bind(run_id_bytes.as_slice())
+            .fetch_all(&harness.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        finishes,
+        ["Cancelled"],
+        "run {run_id} finalized more than once"
+    );
+
+    let data = graphql_data(
+        harness.addr,
+        format!("{{ runTrace(runID: \"{run_id}\") {{ runID name status }} }}"),
+    )
+    .await;
+    let trace = &data["runTrace"];
+    assert_eq!(trace["runID"], run_id);
+    assert_eq!(trace["name"], "executor.run");
+    assert_eq!(trace["status"], "CANCELLED");
+}
+
 async fn assert_step_trace_outputs(harness: &Harness, expected: &[(&str, &str)]) {
     let data = graphql_data(
         harness.addr,
@@ -4004,9 +4030,11 @@ async fn cancelled_invoked_run_resumes_the_invoking_step() {
 struct Flight {
     total: AtomicUsize,
     peak_total: AtomicUsize,
+    completed: AtomicUsize,
     per_user: std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
     begun: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
     started: tokio::sync::Notify,
+    completed_notify: tokio::sync::Notify,
 }
 
 /// Holds every call for `hold`, then finishes the function. Records overlap.
@@ -4042,6 +4070,90 @@ fn flight_stub(flight: Arc<Flight>, hold: Duration) -> Router {
             }
         }),
     )
+}
+
+/// Holds SDK-side work at an explicit release gate. The detached task survives
+/// the service cancelling its HTTP future, then records completion on release.
+fn gated_flight_stub(flight: Arc<Flight>, release: Arc<tokio::sync::Semaphore>) -> Router {
+    Router::new().route(
+        "/serve",
+        post(move |body: axum::body::Bytes| {
+            let (flight, release) = (flight.clone(), release.clone());
+            async move {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let user = request["event"]["data"]["user"]
+                    .as_str()
+                    .expect("gated SDK request has a distinct event user")
+                    .to_owned();
+                flight
+                    .begun
+                    .lock()
+                    .unwrap()
+                    .push((user.clone(), std::time::Instant::now()));
+                let total = flight.total.fetch_add(1, Ordering::SeqCst) + 1;
+                flight.peak_total.fetch_max(total, Ordering::SeqCst);
+                {
+                    let mut users = flight.per_user.lock().unwrap();
+                    let entry = users.entry(user.clone()).or_default();
+                    entry.0 += 1;
+                    entry.1 = entry.1.max(entry.0);
+                }
+                flight.started.notify_one();
+
+                let (released, wait_for_release) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    release
+                        .acquire()
+                        .await
+                        .expect("the test keeps the SDK release gate open")
+                        .forget();
+                    flight.total.fetch_sub(1, Ordering::SeqCst);
+                    flight.per_user.lock().unwrap().get_mut(&user).unwrap().0 -= 1;
+                    flight.completed.fetch_add(1, Ordering::SeqCst);
+                    flight.completed_notify.notify_one();
+                    let _ = released.send(());
+                });
+                wait_for_release
+                    .await
+                    .expect("the detached SDK-side task releases the HTTP handler");
+                (axum::http::StatusCode::OK, SDK_HEADERS, r#"{"done":true}"#)
+            }
+        }),
+    )
+}
+
+async fn wait_for_flight_total(flight: &Flight, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if flight.total.load(Ordering::SeqCst) == expected {
+            return;
+        }
+        tokio::time::timeout_at(deadline, flight.started.notified())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "only {} of {expected} SDK requests entered the release gate",
+                    flight.total.load(Ordering::SeqCst)
+                )
+            });
+    }
+}
+
+async fn wait_for_flight_completions(flight: &Flight, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if flight.completed.load(Ordering::SeqCst) == expected {
+            return;
+        }
+        tokio::time::timeout_at(deadline, flight.completed_notify.notified())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "only {} of {expected} released SDK-side tasks completed",
+                    flight.completed.load(Ordering::SeqCst)
+                )
+            });
+    }
 }
 
 async fn wait_for_flight_user(flight: &Flight, user: &str) {
@@ -5113,6 +5225,105 @@ async fn finish_timeout_cancels_a_run_that_is_still_sleeping() {
         .await
         .unwrap();
     assert_eq!(rows, 0, "the run's timeouts are removed when it ends");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn finish_timeout_cancels_ten_in_flight_runs_without_late_overwrite() {
+    let flight: Arc<Flight> = Default::default();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let harness = Harness::start_custom(
+        gated_flight_stub(flight.clone(), release.clone()),
+        None,
+        1,
+        16,
+        json!({"timeouts": {"finish": "3s"}}),
+        serde_json::Value::Null,
+        |_| vec![],
+    )
+    .await;
+
+    let event_ids: Vec<String> = (0..10)
+        .map(|index| format!("finish-timeout-event-{index}"))
+        .collect();
+    let users: Vec<String> = (0..10)
+        .map(|index| format!("finish-timeout-user-{index}"))
+        .collect();
+    for (event_id, user) in event_ids.iter().zip(&users) {
+        http_post(
+            harness.addr,
+            "/e/event-key",
+            json!({
+                "id": event_id,
+                "name": "svc/event",
+                "data": {"user": user},
+            }),
+        )
+        .await;
+    }
+
+    let runs = wait_runs(&harness, 10).await;
+    assert_eq!(runs.len(), 10, "each distinct event schedules one run");
+    assert_eq!(
+        runs.iter().collect::<std::collections::HashSet<_>>().len(),
+        10
+    );
+    let events = harness.events_named("svc/event").await;
+    assert_eq!(events.len(), 10);
+    assert_eq!(
+        events
+            .iter()
+            .map(|(event_id, _)| event_id.clone())
+            .collect::<std::collections::HashSet<_>>(),
+        event_ids.iter().cloned().collect()
+    );
+
+    wait_for_flight_total(&flight, 10).await;
+    let entered_users = flight
+        .begun
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(user, _)| user.clone())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(entered_users, users.iter().cloned().collect());
+    assert_eq!(flight.peak_total.load(Ordering::SeqCst), 10);
+    for run_id in &runs {
+        let run_id_bytes = ulid::Ulid::from_string(run_id).unwrap().to_bytes();
+        let finish_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM function_finishes WHERE run_id = ?")
+                .bind(run_id_bytes.as_slice())
+                .fetch_one(&harness.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            finish_count, 0,
+            "run {run_id} finalized before the gate release"
+        );
+    }
+
+    let timeout_started = tokio::time::Instant::now();
+    for run_id in &runs {
+        harness.wait_run_status(run_id, "cancelled").await;
+    }
+    assert!(
+        timeout_started.elapsed() < Duration::from_secs(10),
+        "finish timeout cancellation took {:?}",
+        timeout_started.elapsed()
+    );
+    for run_id in &runs {
+        assert_finish_timeout_cancelled_run(&harness, run_id).await;
+    }
+
+    // Release each detached SDK-side task after its run's terminal cancellation.
+    release.add_permits(10);
+    wait_for_flight_completions(&flight, 10).await;
+    assert_eq!(flight.total.load(Ordering::SeqCst), 0);
+    for run_id in &runs {
+        harness.wait_run_status(run_id, "cancelled").await;
+        assert_finish_timeout_cancelled_run(&harness, run_id).await;
+    }
+    assert_eq!(scheduled_runs(&harness).await, runs);
     harness.shutdown().await;
 }
 

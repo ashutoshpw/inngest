@@ -1704,3 +1704,27 @@ correlation, missing or expired waiter evidence, and rollback after an injected
 late trace update failure. The typed waiter is test evidence only: Valkey
 remains the live invoke/WaitForEvent pause authority, PostgreSQL does not
 acknowledge the delivery receipt, and no runtime routing was added.
+
+## 2026-12-31: finish-timeout cancellation and detached SDK work
+
+Added `finish_timeout_cancels_ten_in_flight_runs_without_late_overwrite` to
+`service_dispatch.rs`. Ten distinct SDK requests wait behind a test release
+gate while the 3s finish timeout cancels each run. The test verifies one
+`Cancelled` finish and a `CANCELLED` trace for every run, then releases the
+SDK-side tasks after the service's HTTP futures have been dropped and verifies
+that late SDK completion does not overwrite cancellation. This covers the
+cancellation boundary while leaving production dispatch code unchanged.
+
+The earlier strict Go SDK run against `ec82ee767` failed
+`TestFinishTimeoutEagerCancellation` on its trace-data condition. Three focused
+follow-ups passed; the unchanged full strict run passed 86 active tests and
+skipped one benchmark-only test across 44 files. The artifacts are recorded in
+`/tmp/inngest-go-sdk-auto-ec82ee7.obMsMN/go-sdk-auto/results.tsv` and
+`files.tsv`; the earlier validation record is
+`/tmp/inngest-validation-ec82ee7-8klbpyjV/VALIDATION-ec82ee7.md`.
+
+Validation on the isolated export of the exact approved test patch passed:
+`service_dispatch` 87/87, `cargo +1.94.0 fmt --all -- --check`,
+`git diff --cached --check`, and strict service Clippy with all features and
+targets plus `-D warnings`. Logs are in
+`/tmp/inngest-service-dispatch-candidate-W6c8jd/logs/`.
