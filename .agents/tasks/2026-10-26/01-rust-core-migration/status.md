@@ -1690,3 +1690,15 @@ and runtime behavior are unchanged.
 Validation commands on the isolated alternate-index candidate:
 `cargo +1.94.0 fmt --all -- --check`, `git diff --cached --check`, the full
 serial service suite (`NATIVE_SCHEDULE_VALKEY=/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server flock --close /tmp/inngest-rust-core-01-cargo.lock cargo +1.94.0 test --locked --offline -p inngest-service -- --test-threads=1`), and strict serialized service Clippy with all features and targets (`NATIVE_SCHEDULE_VALKEY=/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server flock --close /tmp/inngest-rust-core-01-cargo.lock cargo +1.94.0 clippy --locked --offline -p inngest-service --all-features --all-targets -- -D warnings`). Per-command logs are saved in this candidate directory.
+
+## 2026-12-31: test-only PostgreSQL generated invoke caller proof
+
+Added a test-only proof for routing a sealed generated `inngest/function.finished`
+receipt to its separately retained direct-owned invoke caller. It authenticates
+the caller schedule, tenant, completion correlation, canonical trace root, and
+pending invoke span before projecting the completion. Coverage checks exact
+completion replay, conflicting output, legacy ownership, wrong tenant or
+correlation, missing or expired waiter evidence, and rollback after an injected
+late trace update failure. The typed waiter is test evidence only: Valkey
+remains the live invoke/WaitForEvent pause authority, PostgreSQL does not
+acknowledge the delivery receipt, and no runtime routing was added.

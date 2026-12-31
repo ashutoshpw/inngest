@@ -28,6 +28,10 @@ const MAX_INVENTORY_COUNT: i64 = MAX_INVENTORY_BYTES / 128;
 #[path = "generated_no_match_lease.rs"]
 mod lease;
 
+#[cfg(test)]
+#[path = "generated_no_match_invoke_caller.rs"]
+mod invoke_caller_proof;
+
 #[derive(Clone, Debug)]
 struct Registration {
     function_id: String,
@@ -4299,7 +4303,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn add_valid_unrelated_registrations(pool: &PgPool, parent: &ScheduleSource) {
+    pub(super) async fn add_valid_unrelated_registrations(pool: &PgPool, parent: &ScheduleSource) {
         let identity = parent.identity();
         sqlx::query(
             "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url,method)

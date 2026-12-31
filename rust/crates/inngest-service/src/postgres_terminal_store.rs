@@ -2906,6 +2906,7 @@ pub(crate) mod tests {
         postgres::{PgPool, PgPoolOptions},
     };
     use std::{collections::BTreeMap, env, time::Duration};
+    use uuid::Uuid;
 
     pub(crate) async fn database(uri: &str) -> PgPool {
         PgPoolOptions::new()
@@ -2979,6 +2980,191 @@ pub(crate) mod tests {
             .execute(pool)
             .await
             .unwrap();
+    }
+
+    pub(crate) struct InvokeCallerDraft {
+        pub(crate) event: crate::event_run_store::EventRow,
+        pub(crate) reservation: crate::event_run_store::FunctionEventReservation,
+        pub(crate) run: ScheduledRunRow,
+        pub(crate) source: ScheduleSource,
+    }
+
+    pub(crate) fn invoke_caller_draft() -> InvokeCallerDraft {
+        let (mut event, reservation, mut run) = crate::event_run_store::tests::fixture();
+        let mut public: ScheduleSourceV1 = serde_json::from_str(&run.source_payload).unwrap();
+        public.event.name = "sample/caller".to_owned();
+        event.event_name = public.event.name.clone();
+        run.source_payload =
+            String::from_utf8(ScheduleSource::PublicV1(public.clone()).to_bytes().unwrap())
+                .unwrap();
+        let source = ScheduleSource::PublicV1(public);
+        event.event_data = source.event().unwrap().data.to_string();
+        InvokeCallerDraft {
+            event,
+            reservation,
+            run,
+            source,
+        }
+    }
+
+    pub(crate) async fn persist_invoke_caller_draft(
+        pool: &PgPool,
+        draft: InvokeCallerDraft,
+        direct_owner: bool,
+    ) -> ScheduleSource {
+        let repository = PostgresEventRunRepository;
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        repository
+            .insert_event(&mut transaction, &draft.event)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO apps(id,name,sdk_language,sdk_version,status,checksum,url,method)
+             VALUES($1,$2,'go','test','ACTIVE','test-checksum','http://127.0.0.1:9999','serve')",
+        )
+        .bind(&draft.source.identity().app_id)
+        .bind(format!("invoke-caller-app-{}", Uuid::new_v4()))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO functions(id,app_id,name,slug,config)
+             VALUES ($1,$2,$3,$4,'{}')",
+        )
+        .bind(&draft.source.identity().function_id)
+        .bind(&draft.source.identity().app_id)
+        .bind(&draft.source.function().name)
+        .bind(&draft.source.function().slug)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        assert!(
+            repository
+                .reserve_function_event(&mut transaction, &draft.reservation)
+                .await
+                .unwrap()
+        );
+        repository
+            .persist_scheduled_run(&mut transaction, &draft.run)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        if direct_owner {
+            let store = PostgresScheduleStore::new(pool.clone());
+            let sampled = draft.source.scheduled_at_ms() + 1_000;
+            let claim = store.claim_next_direct(sampled).await.unwrap().unwrap();
+            let prepared = prepare_source(&draft.source, sampled).unwrap();
+            let candidate =
+                PreparedWitness::new(String::from_utf8(prepared.as_bytes().to_vec()).unwrap());
+            let saved = store
+                .persist_prepared(&claim, sampled, &candidate)
+                .await
+                .unwrap()
+                .unwrap();
+            let witness = match saved {
+                PersistedScheduleWitness::Inserted(value)
+                | PersistedScheduleWitness::Existing(value) => value,
+            };
+            store
+                .settle_receipt(
+                    &claim,
+                    sampled + 1,
+                    witness.sha256(),
+                    &draft.source,
+                    false,
+                    Some(&scheduled_history(&draft.source)),
+                )
+                .await
+                .unwrap();
+        } else {
+            sqlx::query("UPDATE native_run_status SET status='running' WHERE run_id=$1")
+                .bind(draft.run.run_id.as_slice())
+                .execute(pool)
+                .await
+                .unwrap();
+            let affected = sqlx::query(
+                "UPDATE native_outbox AS outbox
+                 SET available_at=clock_timestamp() + INTERVAL '100 years'
+                 FROM native_run_owners AS owner
+                 WHERE owner.outbox_id=outbox.id AND owner.run_id=$1 AND owner.owner='legacy'",
+            )
+            .bind(&draft.source.identity().run_id)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected();
+            assert_eq!(affected, 1);
+        }
+        seed_running_trace(pool, &draft.source).await;
+        draft.source
+    }
+
+    pub(crate) async fn generated_invoke_terminal_fixture(
+        pool: &PgPool,
+        correlation_id: &str,
+    ) -> (TerminalPayload, ScheduleSource) {
+        let (mut event, reservation, mut run) = crate::event_run_store::tests::fixture();
+        let mut public: ScheduleSourceV1 = serde_json::from_str(&run.source_payload).unwrap();
+        public.event.name = native_step_state::schedule::INVOKE_EVENT_NAME.to_owned();
+        public.event.data = serde_json::json!({
+            "_inngest": { "correlation_id": correlation_id },
+            "value": 1
+        });
+        event.event_name = public.event.name.clone();
+        event.event_data = public.event.data.to_string();
+        let source = ScheduleSource::PublicV1(public);
+        run.source_payload = String::from_utf8(source.to_bytes().unwrap()).unwrap();
+
+        let repository = PostgresEventRunRepository;
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        repository
+            .insert_event(&mut transaction, &event)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO functions(id,app_id,name,slug,config)
+             VALUES ($1,$2,$3,$4,'{}')",
+        )
+        .bind(&source.identity().function_id)
+        .bind(&source.identity().app_id)
+        .bind(&source.function().name)
+        .bind(&source.function().slug)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        assert!(
+            repository
+                .reserve_function_event(&mut transaction, &reservation)
+                .await
+                .unwrap()
+        );
+        repository
+            .persist_scheduled_run(&mut transaction, &run)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        let finished_at_ms = source.scheduled_at_ms() + 3_000;
+        let random_part = Uuid::new_v4().as_u128() & ((1_u128 << 80) - 1);
+        let pins = vec![PinnedEventIdentityV1 {
+            external_id: Ulid::from_parts(finished_at_ms as u64, random_part).to_string(),
+            internal_id: Ulid::new().to_string(),
+        }];
+        let terminal = settle_and_build_terminal_with_pins(
+            pool,
+            &source,
+            &run,
+            TerminalStatus::Completed,
+            false,
+            pins,
+        )
+        .await;
+        (terminal, source)
     }
 
     async fn seed_cancellable_run(pool: &PgPool) -> (ScheduleSource, ScheduledRunRow) {
