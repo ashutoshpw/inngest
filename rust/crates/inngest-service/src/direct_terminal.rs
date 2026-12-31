@@ -6,7 +6,9 @@
 //! the bounded recovery index after the SQL receipt has been confirmed.
 
 #[cfg(test)]
-use native_step_state::terminal::TerminalPayloadView;
+use native_step_state::terminal::{
+    CompactDeferredEventV2, CompactTerminalInputV2, TerminalHistoryResultV1, TerminalPayloadView,
+};
 use native_step_state::{
     pause_store::PauseKeys,
     queue_consumer::RunInfo,
@@ -1071,8 +1073,106 @@ where
         let (terminal, replayed) = self
             .persist_receipt_v2_for_test(info, item, proposed, &binding)
             .await?;
-        self.project_and_mark_v2_for_test(&terminal).await?;
+        self.project_and_mark_v2_for_test(&terminal, None).await?;
         Ok(replayed)
+    }
+
+    /// Loads and validates the retained V2 source before SDK dispatch.
+    /// Call before starting the queue consumer so the test completion deadline
+    /// covers only the SDK response and lease-fenced terminal write.
+    #[cfg(test)]
+    pub(crate) async fn retain_versioned_v2_for_test(
+        &self,
+        facts: &crate::operation_store::SourceFacts,
+    ) -> Result<crate::operation_store::RetainedSource, DirectTerminalError> {
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(crate::operation_store::StoreError::from)
+            .map_err(DirectTerminalError::Sql)?;
+        let retained = crate::operation_store::retained_source_versioned_v2_for_test_in(
+            &mut connection,
+            facts,
+        )
+        .await
+        .map_err(DirectTerminalError::Sql)?;
+        drop(connection);
+        require_direct_owner(&self.pool, &retained.facts).await?;
+        Ok(retained)
+    }
+
+    /// Finalizes one completed versioned child after its SDK response has
+    /// already been handled. Its exact source was retained before SDK dispatch;
+    /// defers come from direct run state, the receipt is fenced by
+    /// the live queue lease, and V2 projection runs after receipt persistence.
+    #[cfg(test)]
+    pub(crate) async fn finish_versioned_v2_claimed_for_test(
+        &self,
+        info: &RunInfo,
+        item: &Item,
+        retained: &crate::operation_store::RetainedSource,
+        output: TerminalOutputV1,
+        history_result: Option<TerminalHistoryResultV1>,
+    ) -> Result<TerminalPayloadView, DirectTerminalError> {
+        verify_item_source(item, &retained.source)?;
+        let binding = terminal_binding(&retained.facts, retained.witness.metadata())?;
+        require_direct_owner(&self.pool, &retained.facts).await?;
+
+        let now = self.identity.now_ms().ok_or(DirectTerminalError::Invalid(
+            "terminal clock is unavailable",
+        ))?;
+        let finished_at = format!(
+            "{}Z",
+            crate::intake::sqlite_timestamp(now).replace(' ', "T")
+        );
+        let run_state = native_step_state::run_state::RunStateStore::new_direct(
+            self.connection.clone(),
+            self.state_keys.clone(),
+        );
+        let defers = tokio::time::timeout(
+            REDIS_DEADLINE,
+            run_state.load_defers(&item.identifier.function_id, &item.identifier.run_id),
+        )
+        .await
+        .map_err(|_| DirectTerminalError::RedisDeadline)?
+        .map_err(|_| DirectTerminalError::Invalid("persisted terminal defers could not be read"))?;
+        let deferred_events = build_deferred_events(&retained.source, &defers, now, 0)
+            .into_iter()
+            .map(|event| CompactDeferredEventV2 {
+                external_id: event.external_id,
+                internal_id: event.internal_id,
+                publication_json: event.publication_json,
+                delivery_event_json: event.delivery_event_json,
+                sql_data_json: event.sql_data_json,
+                sql_user_json: event.sql_user_json,
+            })
+            .collect();
+        let group_id = uuid::Uuid::parse_str(&item.group_id)
+            .ok()
+            .map(|group| group.to_string());
+        let proposed = TerminalPayloadView::new_compact_v2(
+            &binding,
+            CompactTerminalInputV2 {
+                status: TerminalStatus::Completed,
+                finished_at_ms: now,
+                finished_at,
+                output,
+                error_json: None,
+                lifecycle_ids: Vec::new(),
+                deferred_events,
+                attempt: item.attempt,
+                group_id,
+                history_result,
+            },
+        )
+        .map_err(|_| DirectTerminalError::Invalid("compact V2 terminal failed validation"))?;
+        let (terminal, _) = self
+            .persist_receipt_v2_for_test(info, item, &proposed, &binding)
+            .await?;
+        self.project_and_mark_v2_for_test(&terminal, Some(retained))
+            .await?;
+        Ok(terminal)
     }
 
     #[cfg(test)]
@@ -1089,7 +1189,7 @@ where
         let Some(terminal) = self.read_receipt_v2_for_test(&run, &binding).await? else {
             return Ok(None);
         };
-        self.project_and_mark_v2_for_test(&terminal).await?;
+        self.project_and_mark_v2_for_test(&terminal, None).await?;
         Ok(Some(terminal))
     }
 
@@ -1097,11 +1197,14 @@ where
     async fn project_and_mark_v2_for_test(
         &self,
         terminal: &TerminalPayloadView,
+        prevalidated: Option<&crate::operation_store::RetainedSource>,
     ) -> Result<(), DirectTerminalError> {
         tokio::time::timeout(
             SQL_DEADLINE,
             crate::operation_store::terminal_store::project_direct_v2_for_test(
-                &self.pool, terminal,
+                &self.pool,
+                terminal,
+                prevalidated,
             ),
         )
         .await
@@ -3108,6 +3211,7 @@ mod tests {
             crate::operation_store::terminal_store::project_direct_v2_for_test(
                 &fixture.pool,
                 &terminal,
+                None,
             )
             .await,
             Err(crate::operation_store::StoreError::InvalidSource)
@@ -3134,6 +3238,7 @@ mod tests {
             crate::operation_store::terminal_store::project_direct_v2_for_test(
                 &fixture.pool,
                 &terminal,
+                None,
             )
             .await,
             Err(crate::operation_store::StoreError::InvalidSource)
@@ -3203,6 +3308,7 @@ mod tests {
             crate::operation_store::terminal_store::project_direct_v2_for_test(
                 &fixture.pool,
                 &changed_source_terminal,
+                None,
             )
             .await,
             Err(crate::operation_store::StoreError::InvalidSource)
@@ -3217,6 +3323,7 @@ mod tests {
             crate::operation_store::terminal_store::project_direct_v2_for_test(
                 &fixture.pool,
                 &changed_witness_terminal,
+                None,
             )
             .await,
             Err(crate::operation_store::StoreError::InvalidSource)
@@ -3234,6 +3341,7 @@ mod tests {
             crate::operation_store::terminal_store::project_direct_v2_for_test(
                 &fixture.pool,
                 &changed_tenant_terminal,
+                None,
             )
             .await,
             Err(crate::operation_store::StoreError::InvalidSource)
@@ -3277,6 +3385,7 @@ mod tests {
             crate::operation_store::terminal_store::project_direct_v2_for_test(
                 &fixture.pool,
                 &terminal,
+                None,
             )
             .await,
             Err(crate::operation_store::StoreError::InvalidSource)

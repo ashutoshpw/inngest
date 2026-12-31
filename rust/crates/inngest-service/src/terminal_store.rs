@@ -819,6 +819,7 @@ pub(crate) async fn project_direct(
 pub(crate) async fn project_direct_v2_for_test(
     pool: &SqlitePool,
     terminal: &native_step_state::terminal::TerminalPayloadView,
+    prevalidated: Option<&crate::operation_store::RetainedSource>,
 ) -> Result<(), StoreError> {
     if terminal.version() != 2 {
         return Err(StoreError::InvalidSource);
@@ -865,7 +866,30 @@ pub(crate) async fn project_direct_v2_for_test(
         return Err(StoreError::InvalidSource);
     }
 
-    let retained = retained_source_in(&mut tx, run).await?;
+    let retained = match prevalidated {
+        Some(prevalidated) => {
+            if prevalidated.facts != *terminal.source()
+                || prevalidated.internal.is_none()
+                || prevalidated.versioned.is_none()
+            {
+                return Err(StoreError::InvalidSource);
+            }
+            let current = crate::operation_store::retained_source_versioned_v2_receipt_for_test_in(
+                &mut tx,
+                terminal.source(),
+            )
+            .await?;
+            if current.facts != prevalidated.facts
+                || current.witness.as_bytes() != prevalidated.witness.as_bytes()
+                || current.witness.digest() != prevalidated.witness.digest()
+                || current.versioned.is_none()
+            {
+                return Err(StoreError::InvalidSource);
+            }
+            current
+        }
+        None => retained_source_in(&mut tx, run).await?,
+    };
     if retained.facts != *terminal.source() {
         return Err(StoreError::InvalidSource);
     }
@@ -896,7 +920,8 @@ pub(crate) async fn project_direct_v2_for_test(
         if existing.as_bytes() != terminal.as_bytes() {
             return Err(StoreError::InvariantConflict);
         }
-        crate::compact_terminal_evidence::verify_v32_receipt_in(&mut tx, &terminal).await?;
+        crate::compact_terminal_evidence::verify_v32_receipt_nested_for_test_in(&mut tx, &terminal)
+            .await?;
         crate::terminal_retention::validate_receipt_storage(&mut tx, &run)
             .await
             .map_err(|_| StoreError::InvalidSnapshot)?;
@@ -905,19 +930,21 @@ pub(crate) async fn project_direct_v2_for_test(
     }
 
     let transaction_now_ms = crate::intake::now_millis().ok_or(StoreError::InvariantConflict)?;
-    let mut projection = project_terminal_data_in(
+    let mut projection = project_terminal_data_with_retained_in(
         &mut tx,
         TerminalProjection::from_view(&terminal),
         transaction_now_ms,
         false,
         TerminalMatchMode::CompactV2,
         None,
+        retained,
     )
     .await?;
     projection.validate_storage().await?;
     drop(projection);
 
-    crate::compact_terminal_evidence::verify_v32_receipt_in(&mut tx, &terminal).await?;
+    crate::compact_terminal_evidence::verify_v32_receipt_nested_for_test_in(&mut tx, &terminal)
+        .await?;
     crate::terminal_retention::validate_receipt_storage(&mut tx, &run)
         .await
         .map_err(|_| StoreError::InvalidSnapshot)?;
@@ -976,19 +1003,18 @@ async fn project_terminal_data_in<'tx, 'db>(
     matcher_mode: TerminalMatchMode,
     legacy_terminal: Option<&TerminalPayload>,
 ) -> Result<ProjectedFirstWrite<'tx, 'db>, StoreError> {
-    let t = terminal;
-    let run = t.source.run_id;
+    let run = terminal.source.run_id;
     #[cfg(test)]
     let retained = {
         let source_version =
-            serde_json::from_slice::<serde_json::Value>(t.source.source_payload.as_bytes())
+            serde_json::from_slice::<serde_json::Value>(terminal.source.source_payload.as_bytes())
                 .ok()
                 .and_then(|value| value.get("v").and_then(serde_json::Value::as_u64));
         let nested_v2 = matches!(&matcher_mode, TerminalMatchMode::CompactV2)
             && source_version == Some(2)
             && native_step_state::terminal::InternalSourceVersionedV2::from_bytes(
-                t.source.source_payload.as_bytes(),
-                &digest(t.source.source_payload.as_bytes()),
+                terminal.source.source_payload.as_bytes(),
+                &digest(terminal.source.source_payload.as_bytes()),
             )
             .is_ok_and(|source| {
                 matches!(
@@ -997,13 +1023,38 @@ async fn project_terminal_data_in<'tx, 'db>(
                 )
             });
         if nested_v2 {
-            crate::operation_store::retained_source_versioned_v2_for_test_in(tx, t.source).await?
+            crate::operation_store::retained_source_versioned_v2_for_test_in(tx, terminal.source)
+                .await?
         } else {
             retained_source_in(tx, run).await?
         }
     };
     #[cfg(not(test))]
     let retained = retained_source_in(tx, run).await?;
+
+    project_terminal_data_with_retained_in(
+        tx,
+        terminal,
+        transaction_now_ms,
+        allow_blocked_cancel,
+        matcher_mode,
+        legacy_terminal,
+        retained,
+    )
+    .await
+}
+
+async fn project_terminal_data_with_retained_in<'tx, 'db>(
+    tx: &'tx mut sqlx::Transaction<'db, sqlx::Sqlite>,
+    terminal: TerminalProjection<'_>,
+    transaction_now_ms: i64,
+    allow_blocked_cancel: bool,
+    matcher_mode: TerminalMatchMode,
+    legacy_terminal: Option<&TerminalPayload>,
+    retained: crate::operation_store::RetainedSource,
+) -> Result<ProjectedFirstWrite<'tx, 'db>, StoreError> {
+    let t = terminal;
+    let run = t.source.run_id;
     if retained.facts != *t.source {
         return Err(StoreError::InvalidSource);
     }

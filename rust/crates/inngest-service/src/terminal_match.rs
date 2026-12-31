@@ -1701,11 +1701,10 @@ mod tests {
             VersionedScheduleSource,
         },
         terminal::{
-            CompactDeferredEventV2, CompactGeneratedRefV2, CompactLifecycleKindV2,
-            CompactProjectionV2, CompactProjectionV2Input, CompactTerminalInputV2,
-            InternalSourceVersionedV2, PinnedEventIdentityV1, ProjectionEventV1, TerminalBinding,
-            TerminalInputV1, TerminalOutputV1, TerminalPayload, TerminalProvenanceWire,
-            TerminalStatus,
+            CompactGeneratedRefV2, CompactLifecycleKindV2, CompactProjectionV2,
+            CompactProjectionV2Input, InternalSourceVersionedV2, PinnedEventIdentityV1,
+            ProjectionEventV1, TerminalBinding, TerminalInputV1, TerminalOutputV1, TerminalPayload,
+            TerminalProvenanceWire, TerminalStatus,
         },
     };
     use serde::Serialize;
@@ -2217,100 +2216,6 @@ mod tests {
         )
         .unwrap();
         (terminal, external_ids)
-    }
-
-    fn compact_terminal_v2_with_deferred_for_test(
-        facts: &SourceFacts,
-        binding: &TerminalBinding,
-        now: i64,
-        tokens: &[&str],
-    ) -> (TerminalPayloadView, Vec<String>) {
-        let source = VersionedScheduleSource::from_bytes(facts.source_payload.as_bytes()).unwrap();
-        let identity = source.identity();
-        let mut external_ids = Vec::with_capacity(tokens.len());
-        let deferred_events = tokens
-            .iter()
-            .map(|token| {
-                let deferred_hash = format!("nested-compact-{token}");
-                let external_id =
-                    crate::run_trace::defer_event_id(&identity.run_id, &deferred_hash).unwrap();
-                let internal_id = crate::run_trace::defer_internal_event_id(
-                    &identity.run_id,
-                    &deferred_hash,
-                )
-                .unwrap();
-                let span_id = crate::run_trace::defer_span_id(&identity.run_id, &deferred_hash);
-                let trace_id = crate::run_trace::trace_id(&identity.run_id);
-                let root_span_id = crate::run_trace::root_span_id(&identity.run_id);
-                let data = json!({
-                    "_inngest": {
-                        "fn_slug": "handler",
-                        "parent_app_id": identity.app_id,
-                        "parent_defer_span": {
-                            "tp": format!("00-{trace_id}-{span_id}-00"),
-                            "dsid": span_id,
-                            "dstp": format!("00-{trace_id}-{root_span_id}-00")
-                        },
-                        "parent_fn_id": identity.function_id,
-                        "parent_fn_slug": source.function().slug,
-                        "parent_run_id": identity.run_id
-                    }
-                });
-                let delivery_event_json = format!(
-                    "{{\"id\":\"{external_id}\",\"name\":\"inngest/deferred.schedule\",\"data\":{},\"ts\":{now}}}",
-                    serde_json::to_string(&data).unwrap()
-                );
-                let event = CompactDeferredEventV2 {
-                    external_id: external_id.clone(),
-                    internal_id: internal_id.clone(),
-                    publication_json: format!(
-                        "{{\"internal_id\":\"{internal_id}\",\"account_id\":\"00000000-0000-0000-0000-000000000000\",\"workspace_id\":\"00000000-0000-0000-0000-000000000000\",\"event\":{delivery_event_json}}}"
-                    ),
-                    delivery_event_json,
-                    sql_data_json: native_step_state::go_json::go_json(&data).unwrap(),
-                    sql_user_json: "null".into(),
-                };
-                external_ids.push(external_id);
-                event
-            })
-            .collect::<Vec<_>>();
-        let lifecycle_ids = if matches!(
-            source.event().unwrap().name.as_str(),
-            "inngest/function.finished" | "inngest/function.failed"
-        ) {
-            Vec::new()
-        } else {
-            (0..2)
-                .map(|index| PinnedEventIdentityV1 {
-                    external_id: if index == 0 {
-                        ulid::Ulid::from_parts(now as u64, 700).to_string()
-                    } else {
-                        intake::ulid_string(&facts.run_id)
-                    },
-                    internal_id: ulid::Ulid::from_parts(now as u64, 701 + index * 2).to_string(),
-                })
-                .collect()
-        };
-        let finished_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now)
-            .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let view = TerminalPayloadView::new_compact_v2(
-            binding,
-            CompactTerminalInputV2 {
-                status: TerminalStatus::Failed,
-                finished_at_ms: now,
-                finished_at,
-                output: TerminalOutputV1::RawJson("null".into()),
-                error_json: None,
-                lifecycle_ids,
-                deferred_events,
-                attempt: 0,
-                group_id: None,
-                history_result: None,
-            },
-        )
-        .unwrap();
-        (view, external_ids)
     }
 
     #[derive(serde::Serialize)]
@@ -3505,6 +3410,31 @@ mod tests {
         );
     }
 
+    #[derive(Clone)]
+    struct NestedLineageSdkState {
+        requests: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    async fn nested_lineage_sdk(
+        axum::extract::State(state): axum::extract::State<NestedLineageSdkState>,
+        body: axum::body::Bytes,
+    ) -> axum::http::Response<axum::body::Body> {
+        state
+            .requests
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(&body).unwrap());
+        axum::http::Response::builder()
+            .status(axum::http::StatusCode::PARTIAL_CONTENT)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header("x-inngest-sdk", "inngest-js:v4.3.0")
+            .header("x-inngest-req-version", "2")
+            .body(axum::body::Body::from(
+                r#"[{"op":"DeferAdd","id":"nested-lineage-deferred","userland":{"id":"scheduleLater"},"opts":{"fn_slug":"nested-grandchild","input":{"value":73},"meta":{"sessions":{"tenant":"session-1"}}}},{"op":"RunComplete","data":{"ok":true,"value":73}}]"#,
+            ))
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn nested_v2_lineage_streams_lifecycle_and_deferred_events_without_rematching() {
         let (_dir, pool) = super::super::super::tests::database().await;
@@ -3522,6 +3452,10 @@ mod tests {
         let dispatch_queue_keys = native_step_state::queue_store::QueueKeys {
             prefix: "r008-versioned-dispatch".into(),
         };
+        let dispatch_queue = native_step_state::queue_store::QueueStore::new_direct(
+            dispatch_connection.clone(),
+            dispatch_queue_keys.clone(),
+        );
         let dispatch_consumer =
             crate::schedule_dispatch::direct::DirectScheduleConsumer::new_with_keys(
                 pool.clone(),
@@ -3529,7 +3463,23 @@ mod tests {
                 dispatch_state_keys.clone(),
                 dispatch_queue_keys.clone(),
             );
-        let root_now = 1_800_000_000_000;
+        let sdk_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sdk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sdk_address = sdk_listener.local_addr().unwrap();
+        let sdk_app = axum::Router::new()
+            .route("/serve", axum::routing::post(nested_lineage_sdk))
+            .with_state(NestedLineageSdkState {
+                requests: sdk_requests.clone(),
+            });
+        let sdk_server = tokio::spawn(async move {
+            axum::serve(sdk_listener, sdk_app).await.unwrap();
+        });
+        let mut root_clock = dispatch_connection.clone();
+        let (root_seconds, root_micros): (i64, i64) = redis::cmd("TIME")
+            .query_async(&mut root_clock)
+            .await
+            .unwrap();
+        let root_now = root_seconds * 1_000 + root_micros / 1_000 - 60_000;
         let (_root_terminal, root_view) = wide_terminal_v2_fixture(&pool, 129, root_now).await;
         let root_run = root_view.source().run_id;
         assert_eq!(root_view.generated_count(), 258);
@@ -3570,6 +3520,7 @@ mod tests {
             serde_json::from_str(&child_function_config).unwrap();
         child_function_config["triggers"][0]["expression"] =
             json!("event.data.event.data.ordinal == 128");
+        child_function_config["steps"][0]["uri"] = json!(format!("http://{sdk_address}/serve"));
         sqlx::query("UPDATE functions SET config=? WHERE id=?")
             .bind(child_function_config.to_string())
             .bind(child_function)
@@ -3877,6 +3828,32 @@ mod tests {
             witness_before_dispatch.is_some(),
             "the rejected claim cannot replace the sealed witness"
         );
+        assert!(
+            sdk_requests.lock().unwrap().is_empty(),
+            "tampered claims do not reach the pinned child SDK"
+        );
+
+        // The legacy ownership proof above leaves its real start item queued;
+        // remove that unrelated fixture work so this consumer leases the V2 child.
+        let (legacy_prepared_payload, legacy_prepared_sha256): (String, String) =
+            sqlx::query_as("SELECT prepared_payload,prepared_sha256 FROM native_outbox WHERE id=?")
+                .bind(legacy_outbox_id)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let legacy_witness = PreparedScheduleV1::from_bytes_versioned(
+            legacy_prepared_payload.as_bytes(),
+            &legacy_prepared_sha256,
+        )
+        .unwrap();
+        dispatch_queue
+            .remove_item(
+                &legacy_source.identity.function_id,
+                legacy_witness.item_id(),
+            )
+            .await
+            .unwrap();
+        assert!(dispatch_queue.load(legacy_witness.item_id()).await.is_err());
 
         sqlx::query("UPDATE native_outbox SET claim_until_ms=0 WHERE id=?")
             .bind(child_outbox_id)
@@ -3911,10 +3888,6 @@ mod tests {
                 .load_state(&intake::ulid_string(&child_run))
                 .await
                 .is_ok()
-        );
-        let dispatch_queue = native_step_state::queue_store::QueueStore::new_direct(
-            dispatch_connection.clone(),
-            dispatch_queue_keys.clone(),
         );
         assert!(dispatch_queue.load(&adopted_item_id).await.is_err());
         sqlx::query("UPDATE native_outbox SET claim_until_ms=0 WHERE id=?")
@@ -4020,6 +3993,11 @@ mod tests {
         .await
         .unwrap();
         let child_source = VersionedScheduleSource::from_bytes(child_payload.as_bytes()).unwrap();
+        assert_eq!(
+            child_source.function().step_uri,
+            format!("http://{sdk_address}/serve"),
+            "the SDK URI is pinned before the child source is projected"
+        );
         let child_witness = PreparedScheduleV1::from_bytes_versioned(
             child_prepared_payload.as_bytes(),
             &child_prepared_sha256,
@@ -4034,18 +4012,166 @@ mod tests {
             source_sha256: digest(child_payload.as_bytes()),
             schedule_sha256: child_witness.digest().to_owned(),
         };
-        let child_binding = TerminalBinding::from_data(
-            child_facts.clone(),
-            child_witness.metadata().get("id").unwrap().clone(),
-        )
-        .unwrap();
-        let child_finished_at = root_now + 1_000;
-        let (child_view, deferred_ids) = compact_terminal_v2_with_deferred_for_test(
-            &child_facts,
-            &child_binding,
-            child_finished_at,
-            &["nested-lineage-deferred"],
+        let child_run_id = intake::ulid_string(&child_run);
+        drop(connection);
+        let child_executor = crate::executor::Executor {
+            state: native_step_state::run_state::RunStateStore::new_direct(
+                dispatch_connection.clone(),
+                dispatch_state_keys.clone(),
+            ),
+            queue: dispatch_queue.clone(),
+            pauses: native_step_state::pause_store::PauseStore::new_direct(
+                dispatch_connection.clone(),
+                native_step_state::pause_store::PauseKeys::default(),
+            ),
+        };
+        let child_adapter = crate::direct_worker::DirectRequestAdapter::new(
+            pool.clone(),
+            child_executor,
+            sdk_transport::sdk_http::AddressPolicy::AllowLoopback,
+            b"r008-direct-worker-test-key",
         );
+        let child_finalizer =
+            crate::schedule_dispatch::effect_dispatch::direct_terminal::DirectTerminalFinalizer::new_with_keyspaces(
+                pool.clone(),
+                dispatch_connection.clone(),
+                dispatch_queue_keys.clone(),
+                dispatch_state_keys.clone(),
+                native_step_state::pause_store::PauseKeys::default(),
+            );
+        let child_retained = std::sync::Arc::new(
+            child_finalizer
+                .retain_versioned_v2_for_test(&child_facts)
+                .await
+                .unwrap(),
+        );
+        let child_facts_for_worker = child_retained.clone();
+        let (terminal_tx, mut terminal_rx) =
+            tokio::sync::mpsc::unbounded_channel::<Result<TerminalPayloadView, String>>();
+        let child_callback =
+            move |info: native_step_state::queue_consumer::RunInfo,
+                  item: native_step_state::queue_item::Item| {
+                let adapter = child_adapter.clone();
+                let finalizer = child_finalizer.clone();
+                let retained = child_facts_for_worker.clone();
+                let terminal_tx = terminal_tx.clone();
+                async move {
+                    use native_step_state::queue_consumer::{Retry, RunError};
+
+                    let result = match adapter
+                        .handle_versioned_for_test(info.clone(), item.clone())
+                        .await
+                    {
+                        Ok(crate::direct_worker::DirectRunOutcome::Completed {
+                            output,
+                            history_result,
+                            ..
+                        }) => {
+                            let output = match output {
+                                sdk_transport::sdk_response::ParsedOutput::Empty => {
+                                    TerminalOutputV1::Empty
+                                }
+                                sdk_transport::sdk_response::ParsedOutput::Object(raw) => {
+                                    match String::from_utf8(raw) {
+                                        Ok(raw) => TerminalOutputV1::Object(raw),
+                                        Err(_) => {
+                                            let error =
+                                                "SDK object output was not UTF-8".to_owned();
+                                            let _ = terminal_tx.send(Err(error.clone()));
+                                            return Err(RunError::new(Retry::Always, error));
+                                        }
+                                    }
+                                }
+                                sdk_transport::sdk_response::ParsedOutput::RawJson(raw) => {
+                                    match String::from_utf8(raw) {
+                                        Ok(raw) => TerminalOutputV1::RawJson(raw),
+                                        Err(_) => {
+                                            let error = "SDK JSON output was not UTF-8".to_owned();
+                                            let _ = terminal_tx.send(Err(error.clone()));
+                                            return Err(RunError::new(Retry::Always, error));
+                                        }
+                                    }
+                                }
+                                sdk_transport::sdk_response::ParsedOutput::Text(text) => {
+                                    TerminalOutputV1::Text(text)
+                                }
+                            };
+                            finalizer
+                                .finish_versioned_v2_claimed_for_test(
+                                    &info,
+                                    &item,
+                                    &retained,
+                                    output,
+                                    history_result,
+                                )
+                                .await
+                                .map_err(|error| error.to_string())
+                        }
+                        Ok(_) => Err("the child SDK request did not complete".into()),
+                        Err(error) => Err(error.message),
+                    };
+                    let callback_error = result
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .map(|message| RunError::new(Retry::Always, message));
+                    let _ = terminal_tx.send(result);
+                    callback_error.map_or(Ok(()), Err)
+                }
+            };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let child_consumer = tokio::spawn(native_step_state::queue_consumer::consume(
+            dispatch_queue.clone(),
+            native_step_state::queue_consumer::ConsumerOptions {
+                workers: 5,
+                partition_workers: 1,
+                poll_tick: std::time::Duration::from_millis(10),
+                peek_min: 10,
+                peek_max: 20,
+                sequential: false,
+                scavenger: false,
+                retry_interval: Some(std::time::Duration::from_millis(10)),
+                ..native_step_state::queue_consumer::ConsumerOptions::default()
+            },
+            child_callback,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+        let terminal_result =
+            tokio::time::timeout(std::time::Duration::from_secs(8), terminal_rx.recv()).await;
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(4), child_consumer)
+            .await
+            .expect("nested V2 queue consumer did not stop")
+            .unwrap()
+            .unwrap();
+        let child_view = terminal_result
+            .expect("the pinned child SDK did not return a terminal result")
+            .expect("the child worker or terminal finalizer failed")
+            .expect("the queue consumer closed before the child completed");
+        let child_finished_at = child_view.finished_at_ms();
+        assert_eq!(sdk_requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            sdk_requests.lock().unwrap()[0]["ctx"]["run_id"],
+            child_run_id
+        );
+        assert_eq!(
+            child_view.output(),
+            &TerminalOutputV1::RawJson(r#"{"ok":true,"value":73}"#.into())
+        );
+        assert!(child_view.history_result().is_some());
+        let deferred_ids = [child_view
+            .generated_at(0)
+            .unwrap()
+            .unwrap()
+            .external_id
+            .clone()];
+        assert_eq!(
+            deferred_ids[0],
+            crate::run_trace::defer_event_id(&child_run_id, "nested-lineage-deferred").unwrap()
+        );
+        let mut connection = pool.acquire().await.unwrap();
         let generated_names = (0..child_view.generated_count())
             .map(|index| {
                 let event = child_view
@@ -4059,7 +4185,6 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(generated_names, ["inngest/deferred.schedule"]);
-        let child_run_id = intake::ulid_string(&child_run);
         assert_eq!(child_source.identity().run_id, child_run_id);
         let retained_child_receipt =
             crate::operation_store::retained_source_versioned_v2_receipt_for_test_in(
@@ -4086,14 +4211,6 @@ mod tests {
         ));
         assert!(retained_child.versioned.is_some());
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
-            &mut tx,
-            &child_view,
-            child_finished_at,
-            false,
-        )
-        .await
-        .unwrap();
         let child_evidence_bytes: String =
             sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
                 .bind(child_run.as_slice())
@@ -4102,6 +4219,13 @@ mod tests {
                 .unwrap();
         let child_evidence =
             CompactMatchEvidenceV2::from_bounded_bytes(child_evidence_bytes.as_bytes()).unwrap();
+        let child_status: String =
+            sqlx::query_scalar("SELECT status FROM native_run_status WHERE run_id=?")
+                .bind(child_run.as_slice())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(child_status, "completed");
         assert_eq!(child_evidence.generated_events.len(), 1);
         let grandchild_decision = child_evidence
             .matches
@@ -4536,10 +4660,15 @@ mod tests {
             match case {
                 "parent_run_id" => {
                     let old_id = provenance.parent_run_id.clone();
-                    let new_id = intake::ulid_string(&root_run);
+                    let new_id = intake::ulid_string(
+                        &intake::random_ulid(child_finished_at.saturating_add(1)).unwrap(),
+                    );
+                    assert_ne!(old_id, new_id);
                     provenance.parent_run_id = new_id.clone();
+                    let old_metadata = format!(r#""parent_run_id":"{old_id}""#);
+                    assert!(changed.event_json.contains(&old_metadata));
                     changed.event_json = changed.event_json.replacen(
-                        &format!(r#""parent_run_id":"{old_id}""#),
+                        &old_metadata,
                         &format!(r#""parent_run_id":"{new_id}""#),
                         1,
                     );
@@ -4585,15 +4714,30 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            let changed_prepared = prepare_internal_child_versioned(&changed, child_finished_at)
-                .unwrap_or_else(|error| panic!("tampered {case} cannot be prepared: {error:?}"));
-            let changed_payload = changed_prepared.source_payload().to_owned();
+            let (changed_payload, changed_witness, changed_witness_sha256) =
+                match prepare_internal_child_versioned(&changed, child_finished_at) {
+                    Ok(changed_prepared) => (
+                        changed_prepared.source_payload().to_owned(),
+                        String::from_utf8(changed_prepared.witness().as_bytes().to_vec()).unwrap(),
+                        changed_prepared.witness().digest().to_owned(),
+                    ),
+                    Err(_) => {
+                        // Some mutations are invalid at source admission. Keep the
+                        // mutated source bytes and prior witness so the retained reader
+                        // proves it rejects the malformed source before ancestry replay.
+                        (
+                            String::from_utf8(serde_json::to_vec(&changed).unwrap()).unwrap(),
+                            grandchild_prepared_payload.clone(),
+                            grandchild_prepared_sha256.clone(),
+                        )
+                    }
+                };
             sqlx::query(
                 "UPDATE native_outbox SET payload=?,prepared_payload=?,prepared_sha256=? WHERE id=?",
             )
             .bind(&changed_payload)
-            .bind(changed_prepared.witness().as_bytes())
-            .bind(changed_prepared.witness().digest())
+            .bind(&changed_witness)
+            .bind(&changed_witness_sha256)
             .bind(grandchild_outbox_id)
             .execute(&mut *connection)
             .await
@@ -4681,6 +4825,7 @@ mod tests {
             1,
             "receipt replay does not rematch or duplicate the grandchild",
         );
+        sdk_server.abort();
     }
 
     #[tokio::test]

@@ -6,6 +6,8 @@
 - **Updated:** 2026-12-18
 
 ## Notes
+- **R008 test-only nested V2 child worker, 2026-12-31.** The nested V2 lineage integration test now leases its child through the direct queue consumer, retains the versioned source before SDK dispatch, makes one loopback SDK request, and persists the completed terminal receipt and deferred event through the direct finalizer. It verifies the nested grandchild lineage and receipt replay without rematching. The worker path and loopback SDK remain test-only; service startup and production dispatch are unchanged.
+
 
 - **Terminal child lifecycle migration v3, 2026-12-30.** Added the v3 terminal-store migration while retaining the existing v1/v2 SQL and checksum validation. Linked child rows keep immutable identity and allow only monotonic queued/running/terminal progress, with terminal status tied to its matching finish row. Generated child delivery lookup and replay remain test-only, including deduplicated deliveries; the PostgreSQL terminal adapter is still unwired from service startup, so this does not activate runtime behavior.
 
