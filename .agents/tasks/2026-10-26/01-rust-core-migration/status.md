@@ -1677,3 +1677,16 @@ reports no test failures or timeouts; npm emitted peer-dependency, deprecation,
 and install-script notices.
 
 - **Test-only PostgreSQL generated no-match WaitForEvent replay, 2026-12-30.** Added test coverage that delivers a sealed no-match generated event to a real Valkey WaitForEvent pause, replays the same resume after a PostgreSQL acknowledgment is lost, rejects the stale acknowledgment, and confirms the replay is idempotent before acknowledging it. The delivery module is included only under `#[cfg(test)]`; runtime delivery and startup migration activation remain inactive.
+
+## 2026-12-30: REST read and standalone startup shutdown regressions
+
+Updated the REST read fixture to wait for the persisted sleep queue job, derive
+sharded run-state keys from the stored native direct store, and assert that a
+pending sleep result is absent from SDK actions. Added startup/shutdown fixture
+coverage for the standalone primary handshake: authenticated PING, INFO,
+ROLE, and the health-check PING. These changes are test-only; service routing
+and runtime behavior are unchanged.
+
+Validation commands on the isolated alternate-index candidate:
+`cargo +1.94.0 fmt --all -- --check`, `git diff --cached --check`, the full
+serial service suite (`NATIVE_SCHEDULE_VALKEY=/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server flock --close /tmp/inngest-rust-core-01-cargo.lock cargo +1.94.0 test --locked --offline -p inngest-service -- --test-threads=1`), and strict serialized service Clippy with all features and targets (`NATIVE_SCHEDULE_VALKEY=/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server flock --close /tmp/inngest-rust-core-01-cargo.lock cargo +1.94.0 clippy --locked --offline -p inngest-service --all-features --all-targets -- -D warnings`). Per-command logs are saved in this candidate directory.

@@ -452,12 +452,14 @@ async fn sleeping_run_lists_its_queued_job() {
         let jobs = reply.body["data"].as_array().unwrap().clone();
         // Wait until the sleep edge replaced the start job.
         if jobs.iter().any(|job| {
-            job["at"].as_str().is_some_and(|at| {
-                chrono::DateTime::parse_from_rfc3339(at)
-                    .unwrap()
-                    .timestamp()
-                    > chrono::Utc::now().timestamp() + 3_000
-            })
+            job["kind"] == "sleep"
+                && job["Raw"]["data"]["kind"] == "sleep"
+                && job["at"].as_str().is_some_and(|at| {
+                    chrono::DateTime::parse_from_rfc3339(at)
+                        .unwrap()
+                        .timestamp()
+                        > chrono::Utc::now().timestamp() + 3_000
+                })
         }) {
             break jobs;
         }
@@ -474,7 +476,8 @@ async fn sleeping_run_lists_its_queued_job() {
         keys(job),
         set(["JobID", "at", "position", "kind", "attempt", "Raw"])
     );
-    assert_eq!(job["kind"], "edge");
+    assert_eq!(job["kind"], "sleep");
+    assert_eq!(job["Raw"]["data"]["kind"], "sleep");
     assert_eq!(job["attempt"], 0);
     assert_eq!(job["JobID"], job["Raw"]["id"]);
     assert_eq!(
@@ -502,7 +505,13 @@ async fn v0_run_routes_serve_live_state() {
 
     // The run is listed before its state exists; wait for the sleep.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while get(addr, &format!("/v1/runs/{run_id}/jobs")).await.body["data"][0]["kind"] != "edge" {
+    loop {
+        let reply = get(addr, &format!("/v1/runs/{run_id}/jobs")).await;
+        let job = &reply.body["data"][0];
+        if job["kind"] == "sleep" {
+            assert_eq!(job["Raw"]["data"]["kind"], "sleep");
+            break;
+        }
         assert!(tokio::time::Instant::now() < deadline, "no sleep job");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -528,15 +537,29 @@ async fn v0_run_routes_serve_live_state() {
 
     // Go state.Actions(): inputs are stored as bytes and JSON encodes those
     // input-only entries as base64; decoded outputs override their inputs.
+    let store_id: String =
+        sqlx::query_scalar("SELECT store_id FROM native_direct_store WHERE singleton = 1")
+            .fetch_one(&service.pool)
+            .await
+            .unwrap();
+    let state_keys = native_step_state::run_state::RunStateKeys {
+        prefix: format!("rust-direct:{store_id}:estate"),
+        sharded: true,
+    };
+    let function = runs["data"][0]["function_id"].as_str().unwrap();
     let mut connection = service.store.connection().await;
     for (kind, step, value) in [
         ("inputs", "a", "[1]"),
         ("inputs", "b", "[2]"),
         ("actions", "b", r#"{"data":2.50}"#),
     ] {
-        let function = runs["data"][0]["function_id"].as_str().unwrap();
+        let key = match kind {
+            "inputs" => state_keys.inputs(function, &run_id),
+            "actions" => state_keys.actions(function, &run_id),
+            _ => unreachable!("unknown run state kind: {kind}"),
+        };
         redis::cmd("HSET")
-            .arg(format!("{{estate:{run_id}}}:{kind}:{function}:{run_id}"))
+            .arg(key)
             .arg(step)
             .arg(value)
             .query_async::<i64>(&mut connection)
@@ -546,11 +569,23 @@ async fn v0_run_routes_serve_live_state() {
     // The ULID is read in either case.
     let actions = get(addr, &format!("/v0/runs/{}/actions", run_id.to_lowercase())).await;
     assert_eq!(actions.status, 200, "{}", actions.text);
+    // Go saves the sleep's null result only when its timer resumes the run
+    // (executor.go:2140); the pending placeholder stays hidden from SDK actions.
     assert_eq!(
         actions.text,
-        // The first entry is the sleep's result, saved ahead of the wake.
-        "{\"1bf3a0f1c5e2e7d4a9c85d1b6a3e9d2f7c4b8a0e\":{\"data\":null},\
-         \"a\":\"eyJpbnB1dCI6WzFdfQ==\",\"b\":{\"data\":2.5}}\n"
+        "{\"a\":\"eyJpbnB1dCI6WzFdfQ==\",\"b\":{\"data\":2.5}}\n"
+    );
+    assert_eq!(
+        actions.body,
+        json!({"a": "eyJpbnB1dCI6WzFdfQ==", "b": {"data": 2.5}})
+    );
+    assert!(
+        actions
+            .body
+            .get("1bf3a0f1c5e2e7d4a9c85d1b6a3e9d2f7c4b8a0e")
+            .is_none(),
+        "pending sleep result must be absent from SDK actions: {}",
+        actions.text
     );
 
     // Go only marks the run; cancelling twice is still a 204.

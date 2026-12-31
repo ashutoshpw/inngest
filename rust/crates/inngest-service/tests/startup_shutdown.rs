@@ -185,6 +185,51 @@ fn stall(peer: &mut BufReader<TcpStream>, at: &str) {
     }
 }
 
+fn startup_command(peer: &mut BufReader<TcpStream>, authenticated: &mut bool) -> Vec<String> {
+    loop {
+        let request = command(peer);
+        match request[0].as_str() {
+            "AUTH" => {
+                assert!(!*authenticated, "startup must authenticate once");
+                assert_eq!(request, ["AUTH", "default", "startup-test-password"]);
+                *authenticated = true;
+                peer.get_mut().write_all(b"+OK\r\n").unwrap();
+            }
+            "CLIENT" => {
+                assert!(*authenticated, "CLIENT setup must follow AUTH");
+                peer.get_mut().write_all(b"+OK\r\n").unwrap();
+            }
+            other => {
+                assert!(*authenticated, "{other} must follow AUTH");
+                return request;
+            }
+        }
+    }
+}
+
+fn standalone_primary(peer: &mut BufReader<TcpStream>) {
+    let mut authenticated = false;
+
+    assert_eq!(startup_command(peer, &mut authenticated), ["PING"]);
+    peer.get_mut().write_all(b"+PONG\r\n").unwrap();
+
+    assert_eq!(
+        startup_command(peer, &mut authenticated),
+        ["INFO", "cluster"]
+    );
+    peer.get_mut()
+        .write_all(b"$17\r\ncluster_enabled:0\r\n")
+        .unwrap();
+
+    assert_eq!(startup_command(peer, &mut authenticated), ["ROLE"]);
+    peer.get_mut()
+        .write_all(b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n")
+        .unwrap();
+
+    assert_eq!(startup_command(peer, &mut authenticated), ["PING"]);
+    peer.get_mut().write_all(b"+PONG\r\n").unwrap();
+}
+
 fn assert_eof(peer: &mut BufReader<TcpStream>) {
     peer.get_ref().set_read_timeout(Some(EXIT_BUDGET)).unwrap();
     assert_eq!(peer.read(&mut [0]).unwrap(), 0, "startup socket must close");
@@ -285,8 +330,7 @@ fn sqlite_open_shutdown(hold_past_cutoff: bool) {
         hold_past_cutoff,
     );
     let mut peer = accept(&listener, &mut service);
-    stall(&mut peer, "PING");
-    peer.get_mut().write_all(b"+PONG\r\n").unwrap();
+    standalone_primary(&mut peer);
 
     let deadline = Instant::now() + IO_BUDGET;
     let descriptors = format!("/proc/{}/fd", service.child.id());
