@@ -2864,3 +2864,301 @@ async fn postgres_generated_delivery_payload_read_fails_closed_for_tampering_mis
         "a missing delivery row must not create lease state"
     );
 }
+
+async fn backend_waits_on_backend(
+    observer: &mut sqlx::PgConnection,
+    waiting_pid: i32,
+    blocking_pid: i32,
+) -> bool {
+    sqlx::query_scalar(
+        "SELECT COALESCE(activity.wait_event_type = 'Lock'
+                            AND $2 = ANY(pg_blocking_pids(activity.pid)), FALSE)
+         FROM pg_stat_activity AS activity
+         WHERE activity.pid = $1",
+    )
+    .bind(waiting_pid)
+    .bind(blocking_pid)
+    .fetch_one(&mut *observer)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_generated_delivery_payload_read_holds_lease_lock_until_caller_transaction_ends() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let generated_index = u16::from(generated.generated_index);
+    let lease = claim_no_match_payload_lease(
+        &pool,
+        &terminal,
+        &parent,
+        generated_index,
+        100,
+        LEASE_DURATION_MS,
+    )
+    .await;
+
+    let mut reader_connection = pool.acquire().await.unwrap();
+    let mut reader_transaction = reader_connection.begin().await.unwrap();
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reader_transaction)
+        .await
+        .unwrap();
+    let payload = super::super::lease::read_claimed_payload_in(
+        &mut reader_transaction,
+        &parent.identity().account_id,
+        &parent.identity().env_id,
+        terminal.payload().source.run_id,
+        generated_index,
+        lease.token,
+        lease.generation,
+        || 110,
+    )
+    .await
+    .unwrap();
+    assert_eq!(payload.as_bytes(), generated.delivery_event_json.as_bytes());
+
+    let mut writer_connection = pool.acquire().await.unwrap();
+    let mut writer_transaction = writer_connection.begin().await.unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer_transaction)
+        .await
+        .unwrap();
+    let mut update = Box::pin(
+        sqlx::query(
+            "UPDATE native_generated_event_delivery_leases
+             SET lease_until_ms=$1
+             WHERE parent_run_id=$2 AND generated_index=$3",
+        )
+        .bind(lease.lease_until_ms + 1)
+        .bind(terminal.payload().source.run_id.as_slice())
+        .bind(i32::from(generated_index))
+        .execute(&mut *writer_transaction),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut update => {
+                    panic!("writer completed before caller transaction ended (ok={})", result.is_ok());
+                }
+                _ = tokio::task::yield_now() => {}
+            }
+            if backend_waits_on_backend(&mut reader_transaction, writer_pid, reader_pid).await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("writer should wait on the payload reader's lease lock");
+
+    reader_transaction.commit().await.unwrap();
+    let updated = update.await.unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    writer_transaction.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_generated_delivery_payload_read_samples_expiry_after_waiting_for_lease_lock() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let generated_index = u16::from(generated.generated_index);
+    let lease = claim_no_match_payload_lease(
+        &pool,
+        &terminal,
+        &parent,
+        generated_index,
+        100,
+        LEASE_DURATION_MS,
+    )
+    .await;
+
+    for sampled_now_ms in [lease.lease_until_ms, lease.lease_until_ms + 1] {
+        let mut blocker_connection = pool.acquire().await.unwrap();
+        let mut blocker_transaction = blocker_connection.begin().await.unwrap();
+        let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker_transaction)
+            .await
+            .unwrap();
+        sqlx::query(
+            "SELECT receipt_id FROM native_generated_event_delivery_leases
+             WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3
+               AND generated_index=$4 FOR UPDATE",
+        )
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .bind(terminal.payload().source.run_id.as_slice())
+        .bind(i32::from(generated_index))
+        .fetch_one(&mut *blocker_transaction)
+        .await
+        .unwrap();
+
+        let mut reader_connection = pool.acquire().await.unwrap();
+        let mut reader_transaction = reader_connection.begin().await.unwrap();
+        let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *reader_transaction)
+            .await
+            .unwrap();
+        let clock = Arc::new(AtomicI64::new(lease.lease_until_ms - 1));
+        let sampled_clock = Arc::clone(&clock);
+        let mut payload_read = Box::pin(super::super::lease::read_claimed_payload_in(
+            &mut reader_transaction,
+            &parent.identity().account_id,
+            &parent.identity().env_id,
+            terminal.payload().source.run_id,
+            generated_index,
+            lease.token,
+            lease.generation,
+            move || sampled_clock.load(Ordering::SeqCst),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut payload_read => {
+                        panic!("payload read completed before its lease lock was released (ok={})", result.is_ok());
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if backend_waits_on_backend(&mut blocker_transaction, reader_pid, blocker_pid).await {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("payload read should wait on the lease lock");
+
+        clock.store(sampled_now_ms, Ordering::SeqCst);
+        blocker_transaction.commit().await.unwrap();
+        assert!(matches!(
+            payload_read.await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        reader_transaction.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn postgres_generated_delivery_payload_read_holds_authenticated_payload_row_lock_until_caller_transaction_ends()
+ {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let generated_index = u16::from(generated.generated_index);
+    let lease = claim_no_match_payload_lease(
+        &pool,
+        &terminal,
+        &parent,
+        generated_index,
+        100,
+        LEASE_DURATION_MS,
+    )
+    .await;
+
+    let mut reader_connection = pool.acquire().await.unwrap();
+    let mut reader_transaction = reader_connection.begin().await.unwrap();
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reader_transaction)
+        .await
+        .unwrap();
+    let payload = super::super::lease::read_claimed_payload_in(
+        &mut reader_transaction,
+        &parent.identity().account_id,
+        &parent.identity().env_id,
+        terminal.payload().source.run_id,
+        generated_index,
+        lease.token,
+        lease.generation,
+        || 110,
+    )
+    .await
+    .unwrap();
+    assert_eq!(payload.as_bytes(), generated.delivery_event_json.as_bytes());
+
+    let mut writer_connection = pool.acquire().await.unwrap();
+    let mut writer_transaction = writer_connection.begin().await.unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer_transaction)
+        .await
+        .unwrap();
+    let authenticated_rows = sqlx::query(
+        "SELECT id FROM native_generated_event_deliveries
+         WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3
+           AND generated_index=$4 AND event_row_id=$5 AND event_internal_id=$6
+           AND event_external_id=$7 AND delivery_sha256=$8",
+    )
+    .bind(&parent.identity().account_id)
+    .bind(&parent.identity().env_id)
+    .bind(terminal.payload().source.run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .bind(lease.receipt.event_row_id)
+    .bind(lease.receipt.event_internal_id.as_slice())
+    .bind(&lease.receipt.event_external_id)
+    .bind(&lease.receipt.delivery_sha256)
+    .fetch_all(&mut *writer_transaction)
+    .await
+    .unwrap();
+    assert_eq!(
+        authenticated_rows.len(),
+        1,
+        "the authenticated delivery identity must resolve to exactly one payload row"
+    );
+    let delivery_id: i64 = authenticated_rows[0].try_get("id").unwrap();
+
+    // The immutable trigger rejects even a no-op UPDATE. Matching the primary
+    // key plus authenticated identity keeps this probe scoped to the one row.
+    let mut update = Box::pin(
+        sqlx::query(
+            "UPDATE native_generated_event_deliveries
+             SET delivery_payload=delivery_payload
+             WHERE id=$1 AND account_id=$2 AND workspace_id=$3 AND parent_run_id=$4
+               AND generated_index=$5 AND event_row_id=$6 AND event_internal_id=$7
+               AND event_external_id=$8 AND delivery_sha256=$9",
+        )
+        .bind(delivery_id)
+        .bind(&parent.identity().account_id)
+        .bind(&parent.identity().env_id)
+        .bind(terminal.payload().source.run_id.as_slice())
+        .bind(i32::from(generated_index))
+        .bind(lease.receipt.event_row_id)
+        .bind(lease.receipt.event_internal_id.as_slice())
+        .bind(&lease.receipt.event_external_id)
+        .bind(&lease.receipt.delivery_sha256)
+        .execute(&mut *writer_transaction),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut update => {
+                    panic!("payload-row writer completed before caller transaction ended (ok={})", result.is_ok());
+                }
+                _ = tokio::task::yield_now() => {}
+            }
+            if backend_waits_on_backend(&mut reader_transaction, writer_pid, reader_pid).await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("payload-row writer should wait on the payload reader's row lock");
+
+    reader_transaction.commit().await.unwrap();
+    let update_error = update
+        .await
+        .expect_err("immutable delivery trigger should reject the no-op payload update");
+    assert!(
+        update_error.as_database_error().is_some_and(|error| error
+            .message()
+            .contains("native generated event deliveries are immutable")),
+        "the blocked writer should reach the immutable delivery trigger, got: {update_error}"
+    );
+    writer_transaction.rollback().await.unwrap();
+}
