@@ -47,6 +47,14 @@ use uuid::Uuid;
 const EVENT_PAUSE_STEP: &str = "wait-for-generated-event";
 const LEASE_DURATION_MS: i64 = 100;
 
+fn wait_pause_id(run_id: &str, step_id: &str) -> String {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_OID,
+        format!("{run_id}{step_id}").as_bytes(),
+    )
+    .to_string()
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -227,22 +235,73 @@ impl ValkeyFixture {
     }
 
     async fn save_wait_pause(&self, event_name: &str, event_ts_ms: i64) {
-        let created_at_ms = event_ts_ms.saturating_sub(1_000);
+        self.save_wait_pause_at_step(event_name, event_ts_ms, EVENT_PAUSE_STEP)
+            .await;
+    }
+
+    async fn save_wait_pause_at_step(&self, event_name: &str, event_ts_ms: i64, step_id: &str) {
+        self.save_wait_pause_at_step_with_expression(event_name, event_ts_ms, step_id, None)
+            .await;
+    }
+
+    async fn save_wait_pause_at_step_with_expression(
+        &self,
+        event_name: &str,
+        event_ts_ms: i64,
+        step_id: &str,
+        expression: Option<&str>,
+    ) {
+        self.save_wait_pause_at_times_with_expression(
+            event_name,
+            event_ts_ms.saturating_sub(1_000),
+            event_ts_ms.saturating_add(60_000),
+            step_id,
+            expression,
+        )
+        .await;
+    }
+
+    async fn save_wait_pause_at_times(
+        &self,
+        event_name: &str,
+        created_at_ms: i64,
+        expires_at_ms: i64,
+        step_id: &str,
+    ) {
+        self.save_wait_pause_at_times_with_expression(
+            event_name,
+            created_at_ms,
+            expires_at_ms,
+            step_id,
+            None,
+        )
+        .await;
+    }
+
+    async fn save_wait_pause_at_times_with_expression(
+        &self,
+        event_name: &str,
+        created_at_ms: i64,
+        expires_at_ms: i64,
+        step_id: &str,
+        expression: Option<&str>,
+    ) {
         let pause = Pause {
-            id: self.target.pause_step_id.clone(),
+            id: wait_pause_id(&self.target.run_id, step_id),
             workspace_id: self.target.workspace_id.clone(),
             identifier: PauseIdentifier {
                 run_id: self.target.run_id.clone(),
                 function_id: self.target.function_id.clone(),
                 account_id: self.target.pause_account_id.clone(),
             },
-            outgoing: "wait".into(),
+            outgoing: step_id.into(),
             incoming: "step".into(),
             step_name: "wait for generated event".into(),
             opcode: Some("WaitForEvent".into()),
-            expires_ms: event_ts_ms + 60_000,
+            expires_ms: expires_at_ms,
             event: Some(event_name.into()),
-            data_key: EVENT_PAUSE_STEP.into(),
+            expression: expression.map(str::to_owned),
+            data_key: step_id.into(),
             created_at: chrono::DateTime::from_timestamp_millis(created_at_ms)
                 .unwrap()
                 .to_rfc3339(),
@@ -622,7 +681,7 @@ async fn seed_wait_target(
     let source = ScheduleSource::from_bytes(run.source_payload.as_bytes()).unwrap();
     let identity = source.identity().clone();
     let pause_account_id = pause_account_id.unwrap_or(&identity.account_id).to_owned();
-    let pause_step_id = format!("{}-wait", identity.run_id);
+    let pause_step_id = EVENT_PAUSE_STEP.to_owned();
     let repository = PostgresEventRunRepository;
     let mut connection = pool.acquire().await.unwrap();
     let mut transaction = connection.begin().await.unwrap();
@@ -1997,6 +2056,288 @@ async fn postgres_generated_no_match_delivery_to_valkey_wait_lost_ack_replays_on
             .unwrap(),
         super::super::lease::AckOutcome::AlreadyAcknowledged
     );
+    let completed_pause = valkey
+        .executor
+        .pauses
+        .by_id(&wait_pause_id(&valkey.target.run_id, EVENT_PAUSE_STEP))
+        .await
+        .unwrap()
+        .expect("the receipt path leaves pause cleanup to its caller");
+    valkey
+        .executor
+        .pauses
+        .delete(&completed_pause)
+        .await
+        .unwrap();
+    assert!(
+        apply_prepared_delivery(&valkey.executor, &replay_prepared)
+            .await
+            .unwrap()
+            .is_empty(),
+        "an already-saved exact step with a settled pause is a legitimate no-op"
+    );
+    assert_eq!(
+        valkey
+            .queue
+            .run_jobs(&valkey.target.run_id, &valkey.target.workspace_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_z_false_expression_is_a_noop_for_exact_pause() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    valkey
+        .save_wait_pause_at_step_with_expression(
+            &expected_event.name,
+            expected_event.ts,
+            EVENT_PAUSE_STEP,
+            Some("false"),
+        )
+        .await;
+    let pause_id = wait_pause_id(&valkey.target.run_id, EVENT_PAUSE_STEP);
+    let live_pause = valkey
+        .executor
+        .pauses
+        .by_id(&pause_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live_pause.identifier.run_id, valkey.target.run_id);
+    assert_eq!(live_pause.identifier.function_id, valkey.target.function_id);
+    assert_eq!(live_pause.identifier.account_id, valkey.target.account_id);
+    assert_eq!(live_pause.workspace_id, valkey.target.workspace_id);
+    assert_eq!(live_pause.data_key, EVENT_PAUSE_STEP);
+    assert!(live_pause.expires_ms >= expected_event.ts);
+    assert_eq!(live_pause.expression.as_deref(), Some("false"));
+
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
+    assert!(
+        prepared.direct_targets().iter().any(|direct| {
+            direct.run_id() == valkey.target.run_id
+                && direct.function_id() == valkey.target.function_id
+                && direct.account_id() == valkey.target.account_id
+                && direct.workspace_id() == valkey.target.workspace_id
+                && direct.pause_step_id() == EVENT_PAUSE_STEP
+        }),
+        "the PostgreSQL lookup must authenticate this run's exact pause identity"
+    );
+    let resumed =
+        apply_prepared_delivery_with_clock(&valkey.executor, &prepared, || expected_event.ts)
+            .await
+            .unwrap();
+
+    assert!(
+        resumed.is_empty(),
+        "a false expression is a successful no-op"
+    );
+    assert_no_effects(&valkey).await;
+    let pause_after = valkey.executor.pauses.by_id(&pause_id).await.unwrap();
+    assert_eq!(
+        pause_after,
+        Some(live_pause),
+        "the unmatched pause must remain live"
+    );
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_only_resumes_the_exact_step_for_a_run() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    valkey
+        .save_wait_pause(&expected_event.name, expected_event.ts)
+        .await;
+    let wrong_step = "another-wait-step";
+    valkey
+        .save_wait_pause_at_step(&expected_event.name, expected_event.ts, wrong_step)
+        .await;
+
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
+    let resumed = apply_prepared_delivery(&valkey.executor, &prepared)
+        .await
+        .unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].data_key, EVENT_PAUSE_STEP);
+
+    let saved_steps = valkey
+        .run_state
+        .load_steps(&valkey.target.function_id, &valkey.target.run_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_steps.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec![EVENT_PAUSE_STEP]
+    );
+    let jobs = valkey
+        .queue
+        .run_jobs(&valkey.target.run_id, &valkey.target.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        valkey
+            .executor
+            .pauses
+            .by_id(&wait_pause_id(&valkey.target.run_id, wrong_step))
+            .await
+            .unwrap()
+            .as_ref()
+            .map(|pause| pause.data_key.as_str()),
+        Some(wrong_step),
+        "a same-run pause outside the authorized step set must not be deleted"
+    );
+    assert!(
+        valkey
+            .executor
+            .pauses
+            .by_id(&wait_pause_id(&valkey.target.run_id, EVENT_PAUSE_STEP))
+            .await
+            .unwrap()
+            .is_some(),
+        "the direct receipt path leaves pause cleanup to its caller"
+    );
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_rejects_a_missing_exact_step_mismatch() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    let wrong_step = "another-wait-step";
+    valkey
+        .save_wait_pause_at_step(&expected_event.name, expected_event.ts, wrong_step)
+        .await;
+
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
+    let error = apply_prepared_delivery(&valkey.executor, &prepared)
+        .await
+        .expect_err("a still-live SQL target missing from Valkey must remain unacknowledged");
+    assert!(error.contains("missing from Valkey"), "{error}");
+    assert_no_effects(&valkey).await;
+    assert!(
+        valkey
+            .executor
+            .pauses
+            .by_id(&wait_pause_id(&valkey.target.run_id, wrong_step))
+            .await
+            .unwrap()
+            .is_some(),
+        "a mismatched same-run pause must not be deleted"
+    );
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_rejects_changed_still_eligible_pause() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    valkey
+        .save_wait_pause(&expected_event.name, expected_event.ts)
+        .await;
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
+
+    let pause_id = wait_pause_id(&valkey.target.run_id, EVENT_PAUSE_STEP);
+    let mut changed = valkey
+        .executor
+        .pauses
+        .by_id(&pause_id)
+        .await
+        .unwrap()
+        .unwrap();
+    changed.step_name.push_str(" changed while still eligible");
+    let mut connection = valkey._server.connection().await;
+    redis::cmd("SET")
+        .arg(valkey.executor.pauses.keys().pause(&pause_id))
+        .arg(serde_json::to_string(&changed).unwrap())
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+
+    let error = apply_prepared_delivery(&valkey.executor, &prepared)
+        .await
+        .expect_err("a changed but still-eligible target must remain unacknowledged");
+    assert!(error.contains("changed while still eligible"), "{error}");
+    assert_no_effects(&valkey).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_rejects_pause_disappearance_before_mutation() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    valkey
+        .save_wait_pause(&expected_event.name, expected_event.ts)
+        .await;
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
+
+    // Keep the event-index payload to model a pause disappearing after the
+    // executor's candidate read but before its immediate by-ID recheck.
+    let mut connection = valkey._server.connection().await;
+    let deleted: i64 = redis::cmd("DEL")
+        .arg(
+            valkey
+                .executor
+                .pauses
+                .keys()
+                .pause(&wait_pause_id(&valkey.target.run_id, EVENT_PAUSE_STEP)),
+        )
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let error = apply_prepared_delivery(&valkey.executor, &prepared)
+        .await
+        .expect_err("the vanished, still-live target must not be acknowledged");
+    assert!(error.contains("disappeared before mutation"), "{error}");
+    assert_no_effects(&valkey).await;
+    assert_eq!(
+        valkey
+            .executor
+            .pauses
+            .by_event(&valkey.target.workspace_id, &expected_event.name)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the stale event index demonstrates the read/delete race without removing another pause"
+    );
 }
 
 #[tokio::test]
@@ -2163,7 +2504,13 @@ async fn postgres_generated_no_match_delivery_rejects_finalized_or_finished_targ
     let finalized_prepared = prepare_delivery(&pool, delivery.clone(), 1_000)
         .await
         .unwrap();
-    assert!(finalized_prepared.direct_targets().is_empty());
+    assert!(
+        finalized_prepared
+            .direct_targets()
+            .iter()
+            .all(|candidate| candidate.run_id() != finalized_valkey.target.run_id),
+        "a finalized run must not appear among live delivery targets"
+    );
     assert!(
         apply_prepared_delivery(&finalized_valkey.executor, &finalized_prepared)
             .await
@@ -2173,7 +2520,13 @@ async fn postgres_generated_no_match_delivery_rejects_finalized_or_finished_targ
     assert_no_effects(&finalized_valkey).await;
 
     let finished_prepared = prepare_delivery(&pool, delivery, 1_000).await.unwrap();
-    assert!(finished_prepared.direct_targets().is_empty());
+    assert!(
+        finished_prepared
+            .direct_targets()
+            .iter()
+            .all(|candidate| candidate.run_id() != finished_valkey.target.run_id),
+        "a finished run must not appear among live delivery targets"
+    );
     assert!(
         apply_prepared_delivery(&finished_valkey.executor, &finished_prepared)
             .await
@@ -2228,6 +2581,123 @@ async fn postgres_generated_no_match_delivery_uses_processing_time_for_expiry() 
         "apply samples the injected clock once"
     );
     assert_no_effects(&valkey).await;
+}
+
+#[tokio::test]
+async fn postgres_generated_no_match_delivery_uses_receipt_time_for_creation_grace() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+
+    let receipt_received_at_ms = expected_event.ts + 20_000;
+    let processing_now_ms = receipt_received_at_ms + 20_000;
+    let late_step_id = "wait-for-generated-event-late";
+    let expiry_ms = processing_now_ms + 1_000;
+    sqlx::query(
+        "UPDATE events
+         SET received_at = TIMESTAMP 'epoch'
+             + (INTERVAL '1 day' * (($4::bigint / 86400000)::integer))
+             + (INTERVAL '1 millisecond' * (($4::bigint % 86400000)::integer))
+         WHERE rust_row_id=$1 AND account_id=$2 AND workspace_id=$3",
+    )
+    .bind(delivery.event_row_id())
+    .bind(delivery.account_id())
+    .bind(delivery.workspace_id())
+    .bind(receipt_received_at_ms)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE native_pauses SET created_at_ms=$3,expires_at_ms=$4
+         WHERE run_id=$1 AND step_id=$2",
+    )
+    .bind(&target.run_id)
+    .bind(&target.pause_step_id)
+    .bind(receipt_received_at_ms + 5_000)
+    .bind(expiry_ms)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO native_pauses
+         (run_id,step_id,function_id,account_id,workspace_id,event_name,expression,
+          trigger_event,created_at_ms,expires_at_ms,state,resume_data,opcode,cancel,signal_id)
+         SELECT run_id,$3,function_id,account_id,workspace_id,event_name,expression,
+                trigger_event,$4,$5,state,resume_data,opcode,cancel,signal_id
+         FROM native_pauses WHERE run_id=$1 AND step_id=$2",
+    )
+    .bind(&target.run_id)
+    .bind(&target.pause_step_id)
+    .bind(late_step_id)
+    .bind(receipt_received_at_ms + 5_001)
+    .bind(expiry_ms)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let valkey = ValkeyFixture::new(target, expected_event.ts).await;
+    valkey
+        .save_wait_pause_at_times(
+            &expected_event.name,
+            receipt_received_at_ms + 5_000,
+            expiry_ms,
+            EVENT_PAUSE_STEP,
+        )
+        .await;
+    valkey
+        .save_wait_pause_at_times(
+            &expected_event.name,
+            receipt_received_at_ms + 5_001,
+            expiry_ms,
+            late_step_id,
+        )
+        .await;
+
+    let prepared = generated_event_consumer::prepare_authenticated_delivery(&pool, delivery)
+        .await
+        .unwrap();
+    assert_eq!(prepared.received_at_ms(), receipt_received_at_ms);
+    assert_ne!(prepared.delivery().event_ts_ms(), prepared.received_at_ms());
+    assert_ne!(processing_now_ms, prepared.received_at_ms());
+    assert_eq!(
+        prepared
+            .delivery()
+            .event()
+            .get("ts")
+            .and_then(serde_json::Value::as_i64),
+        Some(expected_event.ts),
+        "the original payload timestamp stays intact"
+    );
+
+    assert_eq!(
+        apply_prepared_delivery_with_clock(&valkey.executor, &prepared, || processing_now_ms)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the exact +5000 ms creation boundary is eligible"
+    );
+    let steps = valkey
+        .run_state
+        .load_steps(&valkey.target.function_id, &valkey.target.run_id)
+        .await
+        .unwrap();
+    assert!(steps.contains_key(EVENT_PAUSE_STEP));
+    assert!(!steps.contains_key(late_step_id));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&steps[EVENT_PAUSE_STEP]).unwrap(),
+        *prepared.delivery().event()
+    );
+    sqlx::query("UPDATE native_pauses SET state='consumed' WHERE run_id=$1 AND state='pending'")
+        .bind(&valkey.target.run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -3013,6 +3483,90 @@ async fn backend_waits_on_backend(
     .fetch_one(&mut *observer)
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_generated_delivery_resolver_leaves_pause_unlocked_while_waiting_on_status() {
+    let (pool, terminal, parent) = fixture().await;
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let expected_event = ProjectionEventV1::from_json(&generated.delivery_event_json).unwrap();
+    let target = seed_wait_target(&pool, &expected_event.name, expected_event.ts, true, None).await;
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let run_bytes = Ulid::from_string(&target.run_id).unwrap().to_bytes();
+
+    let mut blocker_connection = pool.acquire().await.unwrap();
+    let mut blocker_transaction = blocker_connection.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker_transaction)
+        .await
+        .unwrap();
+    sqlx::query("SELECT run_id FROM native_run_status WHERE run_id=$1 FOR UPDATE")
+        .bind(run_bytes.as_slice())
+        .fetch_one(&mut *blocker_transaction)
+        .await
+        .unwrap();
+
+    let resolver_pool = pool.clone();
+    let mut resolver = Box::pin(generated_event_consumer::prepare_authenticated_delivery(
+        &resolver_pool,
+        delivery,
+    ));
+    let mut observer = pool.acquire().await.unwrap();
+    let resolver_pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(pid) = sqlx::query_scalar::<_, i32>(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE wait_event_type='Lock'
+                   AND $1 = ANY(pg_blocking_pids(pid))
+                   AND POSITION('status_function_id' IN query) > 0
+                 ORDER BY query_start DESC LIMIT 1",
+            )
+            .bind(blocker_pid)
+            .fetch_optional(&mut *observer)
+            .await
+            .unwrap()
+            {
+                break pid;
+            }
+            tokio::select! {
+                biased;
+                result = &mut resolver => match result {
+                    Ok(_) => panic!("resolver finished before reaching the blocked status lock"),
+                    Err(error) => panic!("resolver failed before reaching the blocked status lock: {error}"),
+                },
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    })
+    .await
+    .expect("resolver should reach the held run-status lock");
+    assert!(backend_waits_on_backend(&mut observer, resolver_pid, blocker_pid).await);
+
+    let pause_lock = sqlx::query(
+        "SELECT run_id FROM native_pauses WHERE run_id=$1 AND step_id=$2 FOR UPDATE NOWAIT",
+    )
+    .bind(&target.run_id)
+    .bind(&target.pause_step_id)
+    .fetch_one(&mut *observer)
+    .await;
+    assert!(
+        pause_lock.is_ok(),
+        "resolver must not hold its pause lock while waiting for status: {:?}",
+        pause_lock.err()
+    );
+
+    blocker_transaction.commit().await.unwrap();
+    let prepared = resolver.await.unwrap();
+    assert!(
+        prepared
+            .direct_targets()
+            .iter()
+            .any(|candidate| candidate.run_id() == target.run_id)
+    );
+    mark_target_wait_complete(&pool, &target).await;
 }
 
 #[tokio::test]

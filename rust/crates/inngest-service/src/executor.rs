@@ -59,6 +59,53 @@ const SEMAPHORE_RELEASE_AUTO: i64 = 0;
 const SIGNAL_CONFLICT_MESSAGE: &str = "Signal conflict; signal wait already exists for another run";
 pub(crate) const STEP_ERROR_RETRY_REASON: &str = "handled step error";
 
+#[cfg(feature = "postgres-history")]
+/// PostgreSQL-authenticated WaitForEvent steps, grouped by the direct-owned
+/// run whose account, function, and workspace must still match in Valkey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedWaitForEventRun {
+    account_id: String,
+    function_id: String,
+    workspace_id: String,
+    /// Pause expiry by `Pause.data_key` / `Pause.outgoing` step ID.
+    step_expiries_ms: HashMap<String, i64>,
+}
+
+#[cfg(feature = "postgres-history")]
+impl OwnedWaitForEventRun {
+    pub(crate) fn new(account_id: String, function_id: String, workspace_id: String) -> Self {
+        Self {
+            account_id,
+            function_id,
+            workspace_id,
+            step_expiries_ms: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn identity_matches(
+        &self,
+        account_id: &str,
+        function_id: &str,
+        workspace_id: &str,
+    ) -> bool {
+        self.account_id == account_id
+            && self.function_id == function_id
+            && self.workspace_id == workspace_id
+    }
+
+    pub(crate) fn add_step_expiry(&mut self, step_id: String, expires_ms: i64) {
+        self.step_expiries_ms.insert(step_id, expires_ms);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EventPauseTarget<'a> {
+    All,
+    OwnedRuns(&'a HashMap<String, (String, String)>),
+    #[cfg(feature = "postgres-history")]
+    ExactWaitForEventSteps(&'a HashMap<String, OwnedWaitForEventRun>),
+}
+
 /// Go `runInstance`: what the SDK request and its response need.
 #[derive(Debug)]
 pub struct Run {
@@ -1834,7 +1881,7 @@ where
             event_internal_id,
             received_at_ms,
             now_ms,
-            None,
+            EventPauseTarget::All,
         )
         .await
         .map(|resumed| resumed.len())
@@ -1858,7 +1905,49 @@ where
             event_internal_id,
             received_at_ms,
             now_ms,
-            Some(owned_runs),
+            EventPauseTarget::OwnedRuns(owned_runs),
+        )
+        .await
+    }
+
+    #[cfg(feature = "postgres-history")]
+    async fn owned_wait_step_is_settled(
+        &self,
+        function_id: &str,
+        run_id: &str,
+        step_id: &str,
+    ) -> Result<bool, RunError> {
+        match self.state.load_metadata(run_id).await {
+            Err(RunStateError::RunNotFound) => return Ok(true),
+            Err(error) => return Err(failed(error)),
+            Ok(_) => {}
+        }
+        self.state
+            .load_step_outputs(function_id, run_id)
+            .await
+            .map(|steps| steps.contains_key(step_id))
+            .map_err(failed)
+    }
+
+    /// PostgreSQL-only adapter for pauses authenticated by exact persisted step
+    /// IDs. The older SQLite adapter remains run-scoped for compatibility.
+    #[cfg(feature = "postgres-history")]
+    pub(crate) async fn handle_event_for_owned_wait_for_event_steps(
+        &self,
+        workspace_id: &str,
+        incoming: &Value,
+        event_internal_id: &str,
+        received_at_ms: i64,
+        now_ms: i64,
+        targets: &HashMap<String, OwnedWaitForEventRun>,
+    ) -> Result<Vec<Pause>, RunError> {
+        self.handle_event_filtered(
+            workspace_id,
+            incoming,
+            event_internal_id,
+            received_at_ms,
+            now_ms,
+            EventPauseTarget::ExactWaitForEventSteps(targets),
         )
         .await
     }
@@ -1870,7 +1959,7 @@ where
         event_internal_id: &str,
         received_at_ms: i64,
         now_ms: i64,
-        owned_runs: Option<&HashMap<String, (String, String)>>,
+        target_filter: EventPauseTarget<'_>,
     ) -> Result<Vec<Pause>, RunError> {
         let Some(event_name) = incoming.get("name").and_then(Value::as_str) else {
             return Ok(Vec::new());
@@ -1883,54 +1972,63 @@ where
             .map_err(|error| {
                 retry_always_message(format!("error loading event pauses: {error}"))
             })?;
+        #[cfg(feature = "postgres-history")]
+        let mut present_exact_steps = std::collections::HashSet::new();
+        #[cfg(feature = "postgres-history")]
+        if let EventPauseTarget::ExactWaitForEventSteps(targets) = target_filter {
+            for pause in &pauses {
+                if exact_pause_target_matches(pause, targets, now_ms) {
+                    present_exact_steps
+                        .insert((pause.identifier.run_id.clone(), pause.data_key.clone()));
+                }
+            }
+            for (run_id, target) in targets {
+                for (step_id, expires_ms) in &target.step_expiries_ms {
+                    if present_exact_steps.contains(&(run_id.clone(), step_id.clone()))
+                        || *expires_ms < now_ms
+                        || self
+                            .owned_wait_step_is_settled(&target.function_id, run_id, step_id)
+                            .await?
+                    {
+                        continue;
+                    }
+                    return Err(retry_always_message(format!(
+                        "resolved direct WaitForEvent pause {run_id}/{step_id} is missing from Valkey"
+                    )));
+                }
+            }
+        }
+
         let mut matching = Vec::new();
 
         for pause in pauses {
             // This route only resumes normal event waits. Cancellation,
             // invoke, signal, and timeout records may share the event index.
             if pause.workspace_id != workspace_id
-                || owned_runs.is_some_and(|runs| {
-                    runs.get(&pause.identifier.run_id)
+                || match target_filter {
+                    EventPauseTarget::All => false,
+                    EventPauseTarget::OwnedRuns(runs) => runs
+                        .get(&pause.identifier.run_id)
                         .is_none_or(|(account_id, function_id)| {
                             account_id != &pause.identifier.account_id
                                 || function_id != &pause.identifier.function_id
-                        })
-                })
-                || pause.event.as_deref() != Some(event_name)
-                || pause.opcode.as_deref() != Some("WaitForEvent")
-                || pause.cancel
-                || pause.on_timeout
-                || pause.invoke_correlation_id.is_some()
-                || pause.signal_id.is_some()
-                || pause
-                    .triggering_event_id
-                    .as_deref()
-                    .is_some_and(|id| id == event_internal_id)
-            {
-                continue;
-            }
-            let created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
-                .map_err(|error| retry_always_message(format!("invalid pause createdAt: {error}")))?
-                .timestamp_millis();
-            if created_at_ms > received_at_ms.saturating_add(PAUSE_CREATED_AFTER_GRACE_MS)
-                || pause.expires_ms < now_ms
-            {
-                continue;
-            }
-            if let Some(expression) = pause.expression.as_deref().filter(|text| !text.is_empty()) {
-                let result = crate::expression::Expression::parse(expression)
-                    .and_then(|parsed| parsed.matches(&Value::Null, incoming));
-                match result {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(error) => {
-                        eprintln!(
-                            "inngest-service: run {} step {}: {error}",
-                            pause.identifier.run_id, pause.data_key
-                        );
-                        continue;
+                        }),
+                    #[cfg(feature = "postgres-history")]
+                    EventPauseTarget::ExactWaitForEventSteps(targets) => {
+                        !exact_pause_target_matches(&pause, targets, now_ms)
                     }
                 }
+                || !event_pause_matches(
+                    &pause,
+                    workspace_id,
+                    event_name,
+                    event_internal_id,
+                    incoming,
+                    received_at_ms,
+                    now_ms,
+                )?
+            {
+                continue;
             }
             matching.push(pause);
         }
@@ -1942,6 +2040,54 @@ where
                 Err(RunStateError::RunNotFound) => continue,
                 Err(error) => return Err(failed(error)),
             };
+            #[cfg(feature = "postgres-history")]
+            if let EventPauseTarget::ExactWaitForEventSteps(targets) = target_filter {
+                let current = self.pauses.by_id(&pause.id).await.map_err(|error| {
+                    retry_always_message(format!(
+                        "error re-reading exact event pause before mutation: {error}"
+                    ))
+                })?;
+                let Some(current) = current else {
+                    if self
+                        .owned_wait_step_is_settled(
+                            &pause.identifier.function_id,
+                            &pause.identifier.run_id,
+                            &pause.data_key,
+                        )
+                        .await?
+                    {
+                        continue;
+                    }
+                    let expired = targets
+                        .get(&pause.identifier.run_id)
+                        .and_then(|target| target.step_expiries_ms.get(&pause.data_key))
+                        .is_some_and(|expires_ms| *expires_ms < now_ms);
+                    if expired {
+                        continue;
+                    }
+                    return Err(retry_always_message(format!(
+                        "exact direct WaitForEvent pause {}/{} disappeared before mutation",
+                        pause.identifier.run_id, pause.data_key
+                    )));
+                };
+                if current != pause {
+                    if !event_pause_matches(
+                        &current,
+                        workspace_id,
+                        event_name,
+                        event_internal_id,
+                        incoming,
+                        received_at_ms,
+                        now_ms,
+                    )? {
+                        continue;
+                    }
+                    return Err(retry_always_message(format!(
+                        "exact direct WaitForEvent pause {}/{} changed while still eligible",
+                        pause.identifier.run_id, pause.data_key
+                    )));
+                }
+            }
             let saved = self
                 .state
                 .save_step(
@@ -1970,7 +2116,7 @@ where
                 self.enqueue_resume_discovery(&metadata, &pause, mode, now_ms)
                     .await?;
             }
-            if owned_runs.is_none() {
+            if matches!(target_filter, EventPauseTarget::All) {
                 match self.pauses.delete(&pause).await {
                     Ok(()) | Err(PauseStoreError::NotInBuffer) => {}
                     Err(error) => {
@@ -2481,6 +2627,73 @@ fn retry_always(error: QueueError) -> RunError {
     retry_always_message(format!("error enqueueing discovery step: {error}"))
 }
 
+#[cfg(feature = "postgres-history")]
+fn exact_pause_target_matches(
+    pause: &Pause,
+    targets: &HashMap<String, OwnedWaitForEventRun>,
+    now_ms: i64,
+) -> bool {
+    targets.get(&pause.identifier.run_id).is_some_and(|target| {
+        target.account_id == pause.identifier.account_id
+            && target.function_id == pause.identifier.function_id
+            && target.workspace_id == pause.workspace_id
+            && pause.data_key == pause.outgoing
+            && target
+                .step_expiries_ms
+                .get(&pause.data_key)
+                .is_some_and(|expires_ms| *expires_ms >= now_ms)
+    })
+}
+
+fn event_pause_matches(
+    pause: &Pause,
+    workspace_id: &str,
+    event_name: &str,
+    event_internal_id: &str,
+    incoming: &Value,
+    received_at_ms: i64,
+    now_ms: i64,
+) -> Result<bool, RunError> {
+    // Cancellation, invoke, signal, and timeout records may share the event index.
+    if pause.workspace_id != workspace_id
+        || pause.event.as_deref() != Some(event_name)
+        || pause.opcode.as_deref() != Some("WaitForEvent")
+        || pause.cancel
+        || pause.on_timeout
+        || pause.invoke_correlation_id.is_some()
+        || pause.signal_id.is_some()
+        || pause
+            .triggering_event_id
+            .as_deref()
+            .is_some_and(|id| id == event_internal_id)
+    {
+        return Ok(false);
+    }
+    let created_at_ms = chrono::DateTime::parse_from_rfc3339(&pause.created_at)
+        .map_err(|error| retry_always_message(format!("invalid pause createdAt: {error}")))?
+        .timestamp_millis();
+    if created_at_ms > received_at_ms.saturating_add(PAUSE_CREATED_AFTER_GRACE_MS)
+        || pause.expires_ms < now_ms
+    {
+        return Ok(false);
+    }
+    if let Some(expression) = pause.expression.as_deref().filter(|text| !text.is_empty()) {
+        let result = crate::expression::Expression::parse(expression)
+            .and_then(|parsed| parsed.matches(&Value::Null, incoming));
+        match result {
+            Ok(matched) => return Ok(matched),
+            Err(error) => {
+                eprintln!(
+                    "inngest-service: run {} step {}: {error}",
+                    pause.identifier.run_id, pause.data_key
+                );
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn retry_always_message(message: impl Into<String>) -> RunError {
     RunError::new(Retry::Always, message)
 }
@@ -2570,6 +2783,50 @@ fn step_scheduled_history_fact(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn event_wait_creation_grace_uses_receipt_time_and_processing_expiry_clock() {
+        let event_ts_ms = 12_345;
+        let received_at_ms = 20_000;
+        let processing_now_ms = 50_000;
+        let incoming = serde_json::json!({
+            "id": "generated-event",
+            "name": "sample/generated",
+            "ts": event_ts_ms,
+            "data": {},
+        });
+        let mut pause = native_step_state::pause_store::Pause {
+            workspace_id: "workspace".to_owned(),
+            event: Some("sample/generated".to_owned()),
+            opcode: Some("WaitForEvent".to_owned()),
+            expires_ms: processing_now_ms + 1_000,
+            ..Default::default()
+        };
+        let event_internal_id = "01JTEST00000000000000000000";
+
+        for (created_at_ms, expected) in [
+            (received_at_ms + 5_000, true),
+            (received_at_ms + 5_001, false),
+        ] {
+            pause.created_at = chrono::DateTime::from_timestamp_millis(created_at_ms)
+                .unwrap()
+                .to_rfc3339();
+            assert_eq!(
+                super::event_pause_matches(
+                    &pause,
+                    "workspace",
+                    "sample/generated",
+                    event_internal_id,
+                    &incoming,
+                    received_at_ms,
+                    processing_now_ms,
+                )
+                .unwrap(),
+                expected,
+                "pause created at {created_at_ms} with event ts {event_ts_ms}, receipt {received_at_ms}, and processing time {processing_now_ms}",
+            );
+        }
+    }
+
     #[test]
     fn coalesce_key_is_gos_and_ignores_order() {
         // Recorded from Go's computeParallelCoalesceKey.

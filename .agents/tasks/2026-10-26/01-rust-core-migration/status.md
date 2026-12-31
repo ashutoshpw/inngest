@@ -1867,3 +1867,15 @@ and lock ordering. No startup migration registration or runtime activation was
 added; event delivery and recovery remain pending activation.
 
 Rollback: revert this commit. No schema or runtime rollback is needed.
+
+## 2026-12-31: inactive PostgreSQL exact WaitForEvent delivery targets
+
+The `postgres-history` gated generated-event consumer resolves an authenticated generated event to exact direct-owned `WaitForEvent` steps. Each target carries its run account/function/workspace identity and pause expiry; in Valkey, the target step is the pause's exact `data_key`/`outgoing` ID. The executor re-reads each exact pause before mutation and retries if an eligible pause changed or disappeared. Expired and already-settled steps are ignored.
+
+The resolver validates the generated event against its persisted `events` row and reads durable `received_at`. Pause-creation grace is evaluated against that receipt time; payload `event_ts` remains the event timestamp. Pause expiry is evaluated using a separately sampled processing clock after PostgreSQL target resolution commits.
+
+Lock order: discover candidate run/step IDs without row locks, sort/deduplicate them, then for each target take `FOR SHARE` on direct owner/outbox, run status/function-run/function, and the exact pause, in that order. This avoids holding pause locks during candidate discovery while a terminal writer waits on run status. The read-only PostgreSQL transaction commits before Valkey writes, and the apply helper does not acknowledge the PostgreSQL receipt.
+
+The finish/Valkey race remains: the status lock is released before Valkey apply, so a terminal finish can race the Valkey pause re-read/resume. This path has no cross-store finish fence and does not add trace projection or cleanup recovery. It remains `postgres-history` gated and test-called; no startup migration or production routing is added.
+
+Integration manifest: `/tmp/inngest-luna-reconciliation-report.KT7vLw/integration-manifest.txt`; per-command logs are under `integration-logs/`.

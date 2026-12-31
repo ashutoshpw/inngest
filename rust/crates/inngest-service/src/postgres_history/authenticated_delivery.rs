@@ -16,6 +16,7 @@ pub(super) struct AuthenticatedDelivery {
     event: serde_json::Value,
     event_internal_id: String,
     event_external_id: String,
+    event_row_id: i64,
     delivery_sha256: String,
     event_ts_ms: i64,
 }
@@ -47,6 +48,7 @@ impl AuthenticatedDelivery {
             generated_index,
             event_ts_ms: parsed_event.ts,
             event_external_id: lease.receipt.event_external_id.clone(),
+            event_row_id: lease.receipt.event_row_id,
             delivery_sha256: lease.receipt.delivery_sha256.clone(),
             lease,
             event_json,
@@ -108,6 +110,10 @@ impl AuthenticatedDelivery {
 
     pub(super) fn event_external_id(&self) -> &str {
         &self.event_external_id
+    }
+
+    pub(super) fn event_row_id(&self) -> i64 {
+        self.event_row_id
     }
 
     pub(super) fn delivery_sha256(&self) -> &str {

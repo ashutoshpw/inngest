@@ -57,6 +57,10 @@ impl AuthenticatedMultipleChildrenDelivery {
         self.delivery.event_external_id()
     }
 
+    pub(crate) fn event_row_id(&self) -> i64 {
+        self.delivery.event_row_id()
+    }
+
     pub(crate) fn delivery_sha256(&self) -> &str {
         self.delivery.delivery_sha256()
     }
