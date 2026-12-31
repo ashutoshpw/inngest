@@ -11,6 +11,7 @@ use crate::{
         },
     },
     postgres_event_run_store::PostgresEventRunRepository,
+    postgres_history::no_match_delivery::{self, AuthenticatedNoMatchDelivery},
     postgres_terminal_store::PostgresTerminalError,
 };
 use native_step_state::{
@@ -23,7 +24,6 @@ use native_step_state::{
 };
 use redis::aio::MultiplexedConnection;
 use sdk_transport::sdk_response::GeneratorOpcode;
-use sha2::{Digest, Sha256};
 use sqlx::{Acquire, Row, postgres::PgPool};
 use std::{
     collections::HashMap,
@@ -53,23 +53,6 @@ async fn wait_until_ms(target_ms: i64) {
     }
 }
 
-/// The fields that can cause Valkey writes are private and can only be
-/// constructed by authenticating a sealed generated-event receipt in PG.
-#[derive(Clone)]
-struct AuthenticatedDelivery {
-    account_id: String,
-    workspace_id: String,
-    parent_run_id: [u8; 16],
-    generated_index: u16,
-    lease: super::super::lease::DeliveryLease,
-    event_json: String,
-    event: serde_json::Value,
-    event_internal_id: String,
-    event_external_id: String,
-    delivery_sha256: String,
-    event_ts_ms: i64,
-}
-
 struct DirectTarget {
     run_id: String,
     run_bytes: [u8; 16],
@@ -87,7 +70,7 @@ struct OwnedTargets {
 }
 
 struct PreparedDelivery {
-    delivery: AuthenticatedDelivery,
+    delivery: AuthenticatedNoMatchDelivery,
     targets: OwnedTargets,
     handling_now_ms: i64,
 }
@@ -328,184 +311,45 @@ async fn claim_authenticated_delivery(
     terminal: &TerminalPayload,
     generated: &GeneratedEventV1,
     now_ms: i64,
-) -> Result<AuthenticatedDelivery, String> {
+) -> Result<AuthenticatedNoMatchDelivery, String> {
     let parent = ScheduleSource::from_bytes(terminal.payload().source.source_payload.as_bytes())
         .map_err(|error| format!("could not parse retained parent source: {error}"))?;
-    let account_id = parent.identity().account_id.clone();
-    let workspace_id = parent.identity().env_id.clone();
-    let parent_run_id = terminal.payload().source.run_id;
-    let generated_index = u16::from(generated.generated_index);
-    let mut connection = pool
-        .acquire()
-        .await
-        .map_err(|error| format!("could not acquire no-match claim connection: {error}"))?;
-    let mut transaction = connection
-        .begin()
-        .await
-        .map_err(|error| format!("could not begin no-match claim: {error}"))?;
-    let outcome = super::super::lease::claim_in(
-        &mut transaction,
-        &account_id,
-        &workspace_id,
-        parent_run_id,
-        generated_index,
+    no_match_delivery::claim_no_match_delivery(
+        pool,
+        &parent.identity().account_id,
+        &parent.identity().env_id,
+        terminal.payload().source.run_id,
+        u16::from(generated.generated_index),
         || now_ms,
         LEASE_DURATION_MS,
     )
     .await
-    .map_err(|error| format!("could not authenticate no-match claim: {error}"))?;
-    let lease = match outcome {
-        super::super::lease::ClaimOutcome::Claimed(lease) => lease,
-        other => return Err(format!("expected a fresh no-match claim, got {other:?}")),
-    };
-    let event_json = super::super::lease::read_claimed_payload_in(
-        &mut transaction,
-        &account_id,
-        &workspace_id,
-        parent_run_id,
-        generated_index,
-        lease.token,
-        lease.generation,
-        || now_ms,
-    )
-    .await
-    .map_err(|error| format!("could not authenticate claimed no-match payload: {error}"))?;
-    let delivery = authenticated_from_payload(
-        lease,
-        &account_id,
-        &workspace_id,
-        parent_run_id,
-        generated_index,
-        event_json,
-    )?;
-    transaction
-        .commit()
-        .await
-        .map_err(|error| format!("could not commit no-match claim: {error}"))?;
-    Ok(delivery)
-}
-
-fn authenticated_from_payload(
-    lease: super::super::lease::DeliveryLease,
-    account_id: &str,
-    workspace_id: &str,
-    parent_run_id: [u8; 16],
-    generated_index: u16,
-    event_json: String,
-) -> Result<AuthenticatedDelivery, String> {
-    let parsed_event = ProjectionEventV1::from_json(&event_json)
-        .map_err(|error| format!("stored generated event is invalid: {error}"))?;
-    let event_value: serde_json::Value = serde_json::from_str(&event_json)
-        .map_err(|error| format!("stored generated event is invalid JSON: {error}"))?;
-    if digest(event_json.as_bytes()) != lease.receipt.delivery_sha256
-        || parsed_event.id != lease.receipt.event_external_id
-    {
-        return Err("stored generated event did not match its authenticated receipt".into());
-    }
-    let event_internal_id = Ulid::from_bytes(lease.receipt.event_internal_id).to_string();
-    Ok(AuthenticatedDelivery {
-        account_id: account_id.to_owned(),
-        workspace_id: workspace_id.to_owned(),
-        parent_run_id,
-        generated_index,
-        event_ts_ms: parsed_event.ts,
-        event_external_id: lease.receipt.event_external_id.clone(),
-        delivery_sha256: lease.receipt.delivery_sha256.clone(),
-        lease,
-        event_json,
-        event: event_value,
-        event_internal_id,
-    })
+    .map_err(|error| format!("could not authenticate no-match delivery claim: {error}"))
 }
 
 async fn prepare_delivery(
     pool: &PgPool,
-    delivery: AuthenticatedDelivery,
+    delivery: AuthenticatedNoMatchDelivery,
     lease_now_ms: i64,
 ) -> Result<PreparedDelivery, String> {
-    let mut connection = pool
-        .acquire()
-        .await
-        .map_err(|error| format!("could not acquire claim validation connection: {error}"))?;
-    let mut transaction = connection
-        .begin()
-        .await
-        .map_err(|error| format!("could not begin claim validation: {error}"))?;
-    let current_receipt = super::super::lease::retry_in(
-        &mut transaction,
-        &delivery.account_id,
-        &delivery.workspace_id,
-        delivery.parent_run_id,
-        delivery.generated_index,
-        delivery.lease.token,
-        delivery.lease.generation,
-        || lease_now_ms,
-    )
-    .await
-    .map_err(|error| format!("no-match claim is no longer live: {error}"))?;
-    if current_receipt != delivery.lease.receipt {
-        return Err("no-match claim receipt changed".into());
-    }
-    let event_json = super::super::lease::read_claimed_payload_in(
-        &mut transaction,
-        &delivery.account_id,
-        &delivery.workspace_id,
-        delivery.parent_run_id,
-        delivery.generated_index,
-        delivery.lease.token,
-        delivery.lease.generation,
-        || lease_now_ms,
-    )
-    .await
-    .map_err(|error| format!("could not authenticate claimed no-match payload: {error}"))?;
-    validate_delivery_binding(&delivery, &event_json)?;
-    transaction
-        .commit()
-        .await
-        .map_err(|error| format!("could not release no-match claim locks: {error}"))?;
-
+    let delivery =
+        no_match_delivery::retry_and_prepare_no_match_delivery(pool, delivery, || lease_now_ms)
+            .await
+            .map_err(|error| format!("no-match claim is no longer live: {error}"))?;
     let targets = resolve_direct_owned_runs(pool, &delivery).await?;
     Ok(PreparedDelivery {
-        handling_now_ms: delivery.event_ts_ms,
+        handling_now_ms: delivery.event_ts_ms(),
         delivery,
         targets,
     })
 }
 
-fn validate_delivery_binding(
-    delivery: &AuthenticatedDelivery,
-    stored_event_json: &str,
-) -> Result<(), String> {
-    let parsed = ProjectionEventV1::from_json(&delivery.event_json)
-        .map_err(|error| format!("authenticated event body was tampered: {error}"))?;
-    if stored_event_json != delivery.event_json
-        || delivery.lease.receipt.event_external_id != delivery.event_external_id
-        || delivery.lease.receipt.delivery_sha256 != delivery.delivery_sha256
-        || digest(delivery.event_json.as_bytes()) != delivery.delivery_sha256
-        || parsed.id != delivery.event_external_id
-        || parsed.ts != delivery.event_ts_ms
-        || delivery.event.get("id").and_then(serde_json::Value::as_str)
-            != Some(delivery.event_external_id.as_str())
-        || serde_json::from_str::<serde_json::Value>(&delivery.event_json)
-            .map_err(|error| format!("authenticated event body was tampered: {error}"))?
-            != delivery.event
-        || Ulid::from_string(&delivery.event_internal_id)
-            .map(|id| id.to_bytes())
-            .ok()
-            .as_ref()
-            != Some(&delivery.lease.receipt.event_internal_id)
-    {
-        return Err("authenticated no-match delivery binding was tampered".into());
-    }
-    Ok(())
-}
-
 async fn resolve_direct_owned_runs(
     pool: &PgPool,
-    delivery: &AuthenticatedDelivery,
+    delivery: &AuthenticatedNoMatchDelivery,
 ) -> Result<OwnedTargets, String> {
     let event_name = delivery
-        .event
+        .event()
         .get("name")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "authenticated generated event has no name".to_owned())?;
@@ -531,8 +375,8 @@ async fn resolve_direct_owned_runs(
            AND o.dedupe_key='schedule:' || p.run_id
          FOR SHARE OF p,ro,o",
     )
-    .bind(&delivery.account_id)
-    .bind(&delivery.workspace_id)
+    .bind(delivery.account_id())
+    .bind(delivery.workspace_id())
     .bind(event_name)
     .fetch_all(&mut *transaction)
     .await
@@ -590,15 +434,15 @@ async fn resolve_direct_owned_runs(
             Err(_) => continue,
         };
         let source_identity = source.identity();
-        if source_account != delivery.account_id
-            || source_workspace != delivery.workspace_id
-            || pause_account != delivery.account_id
-            || pause_workspace != delivery.workspace_id
+        if source_account != delivery.account_id()
+            || source_workspace != delivery.workspace_id()
+            || pause_account != delivery.account_id()
+            || pause_workspace != delivery.workspace_id()
             || dedupe_key != format!("schedule:{}", run_id.trim())
             || source_kind != "schedule_run"
             || source_identity.run_id != run_id.trim()
-            || source_identity.account_id != delivery.account_id
-            || source_identity.env_id != delivery.workspace_id
+            || source_identity.account_id != delivery.account_id()
+            || source_identity.env_id != delivery.workspace_id()
             || source_identity.function_id != function_id
         {
             continue;
@@ -643,7 +487,7 @@ async fn resolve_direct_owned_runs(
             .map_err(|error: sqlx::Error| error.to_string())?;
         if status_function != function_id
             || run_function != function_id
-            || run_workspace.as_deref() != Some(delivery.workspace_id.as_str())
+            || run_workspace.as_deref() != Some(delivery.workspace_id())
             || !matches!(run_status.as_str(), "queued" | "running")
             || blocked_reason.is_some()
             || status_event != function_run_event
@@ -652,14 +496,14 @@ async fn resolve_direct_owned_runs(
         }
         targets.runs.insert(
             run_id.trim().to_owned(),
-            (delivery.account_id.clone(), function_id.clone()),
+            (delivery.account_id().to_owned(), function_id.clone()),
         );
         targets.direct_targets.push(DirectTarget {
             run_id: run_id.trim().to_owned(),
             run_bytes,
             function_id,
-            account_id: delivery.account_id.clone(),
-            workspace_id: delivery.workspace_id.clone(),
+            account_id: delivery.account_id().to_owned(),
+            workspace_id: delivery.workspace_id().to_owned(),
             outbox_id,
             pause_step_id,
         });
@@ -677,10 +521,10 @@ async fn apply_prepared_delivery(
 ) -> Result<usize, String> {
     executor
         .handle_event_for_owned_runs(
-            &prepared.delivery.workspace_id,
-            &prepared.delivery.event,
-            &prepared.delivery.event_internal_id,
-            prepared.delivery.event_ts_ms,
+            prepared.delivery.workspace_id(),
+            prepared.delivery.event(),
+            prepared.delivery.event_internal_id(),
+            prepared.delivery.event_ts_ms(),
             prepared.handling_now_ms,
             &prepared.targets.runs,
         )
@@ -691,19 +535,19 @@ async fn apply_prepared_delivery(
 
 async fn ack_delivery(
     pool: &PgPool,
-    delivery: &AuthenticatedDelivery,
+    delivery: &AuthenticatedNoMatchDelivery,
     now_ms: i64,
 ) -> Result<super::super::lease::AckOutcome, PostgresTerminalError> {
     let mut connection = pool.acquire().await?;
     let mut transaction = connection.begin().await?;
     let outcome = super::super::lease::ack_in(
         &mut transaction,
-        &delivery.account_id,
-        &delivery.workspace_id,
-        delivery.parent_run_id,
-        delivery.generated_index,
-        delivery.lease.token,
-        delivery.lease.generation,
+        delivery.account_id(),
+        delivery.workspace_id(),
+        delivery.parent_run_id(),
+        delivery.generated_index(),
+        delivery.lease_token(),
+        delivery.lease_generation(),
         || now_ms,
     )
     .await?;
@@ -805,10 +649,6 @@ async fn seed_wait_target(
         pause_account_id,
         pause_step_id,
     }
-}
-
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 async fn assert_no_effects(fixture: &ValkeyFixture) {
@@ -1932,14 +1772,14 @@ async fn postgres_generated_no_match_delivery_to_valkey_wait_lost_ack_replays_on
         "SELECT generation FROM native_generated_event_delivery_leases
          WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3 AND generated_index=$4",
     )
-    .bind(&first.account_id)
-    .bind(&first.workspace_id)
-    .bind(first.parent_run_id.as_slice())
-    .bind(i32::from(first.generated_index))
+    .bind(first.account_id())
+    .bind(first.workspace_id())
+    .bind(first.parent_run_id().as_slice())
+    .bind(i32::from(first.generated_index()))
     .fetch_one(&mut *observer)
     .await
     .unwrap();
-    assert_eq!(visible_generation, first.lease.generation);
+    assert_eq!(visible_generation, first.lease_generation());
 
     let prepared = prepare_delivery(&pool, first.clone(), 1_000).await.unwrap();
     assert!(prepared.targets.runs.contains_key(&valkey.target.run_id));
@@ -1950,8 +1790,8 @@ async fn postgres_generated_no_match_delivery_to_valkey_wait_lost_ack_replays_on
     // wait, direct owner, outbox source, run status, and function_runs workspace.
     // A second connection must acquire conflicting row locks before Valkey runs.
     for target in &prepared.targets.direct_targets {
-        assert_eq!(target.account_id, first.account_id);
-        assert_eq!(target.workspace_id, first.workspace_id);
+        assert_eq!(target.account_id, first.account_id());
+        assert_eq!(target.workspace_id, first.workspace_id());
         sqlx::query("SELECT run_id FROM native_run_status WHERE run_id=$1 FOR UPDATE NOWAIT")
             .bind(target.run_bytes.as_slice())
             .fetch_one(&mut *observer)
@@ -2037,17 +1877,17 @@ async fn postgres_generated_no_match_delivery_to_valkey_wait_lost_ack_replays_on
 
     // The Valkey effect committed, then the acknowledgement response was lost.
     // At lease expiry a new generation authenticates and replays the same body.
-    let replay_now_ms = first.lease.lease_until_ms;
+    let replay_now_ms = first.lease_until_ms();
     let replay = claim_authenticated_delivery(&pool, &terminal, &generated, replay_now_ms)
         .await
         .unwrap();
-    assert_eq!(replay.lease.generation, first.lease.generation + 1);
-    assert_eq!(replay.event_json, first.event_json);
-    assert_eq!(replay.delivery_sha256, first.delivery_sha256);
-    assert_eq!(replay.event_internal_id, first.event_internal_id);
-    assert_eq!(replay.event_external_id, first.event_external_id);
-    assert_eq!(replay.account_id, first.account_id);
-    assert_eq!(replay.workspace_id, first.workspace_id);
+    assert_eq!(replay.lease_generation(), first.lease_generation() + 1);
+    assert_eq!(replay.event_json(), first.event_json());
+    assert_eq!(replay.delivery_sha256(), first.delivery_sha256());
+    assert_eq!(replay.event_internal_id(), first.event_internal_id());
+    assert_eq!(replay.event_external_id(), first.event_external_id());
+    assert_eq!(replay.account_id(), first.account_id());
+    assert_eq!(replay.workspace_id(), first.workspace_id());
 
     assert!(matches!(
         ack_delivery(&pool, &first, replay_now_ms).await,
@@ -2177,11 +2017,18 @@ async fn postgres_generated_no_match_delivery_rejects_tampered_body_and_tenant()
     let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
         .await
         .unwrap();
-    let mut tampered_body = delivery.clone();
-    tampered_body.event_json = r#"{"id":"forged","name":"forged/event","data":{},"ts":1}"#.into();
-    tampered_body.event = serde_json::from_str(&tampered_body.event_json).unwrap();
-    assert!(prepare_delivery(&pool, tampered_body, 1_000).await.is_err());
-    assert_no_effects(&valkey).await;
+    let wrong_account_id = Uuid::new_v4().to_string();
+    let wrong_tenant = no_match_delivery::claim_no_match_delivery(
+        &pool,
+        &wrong_account_id,
+        delivery.workspace_id(),
+        delivery.parent_run_id(),
+        delivery.generated_index(),
+        || 1_000,
+        LEASE_DURATION_MS,
+    )
+    .await;
+    assert!(matches!(wrong_tenant, Err(PostgresTerminalError::Conflict)));
 
     sqlx::query(
         "ALTER TABLE native_generated_event_deliveries
@@ -2196,8 +2043,8 @@ async fn postgres_generated_no_match_delivery_rejects_tampered_body_and_tenant()
              to_jsonb('tampered/event'::text))::text
          WHERE parent_run_id=$1 AND generated_index=$2",
     )
-    .bind(delivery.parent_run_id.as_slice())
-    .bind(i32::from(delivery.generated_index))
+    .bind(delivery.parent_run_id().as_slice())
+    .bind(i32::from(delivery.generated_index()))
     .execute(&pool)
     .await
     .unwrap();
@@ -2218,24 +2065,83 @@ async fn postgres_generated_no_match_delivery_rejects_tampered_body_and_tenant()
         "SELECT generation FROM native_generated_event_delivery_leases
          WHERE account_id=$1 AND workspace_id=$2 AND parent_run_id=$3 AND generated_index=$4",
     )
-    .bind(&delivery.account_id)
-    .bind(&delivery.workspace_id)
-    .bind(delivery.parent_run_id.as_slice())
-    .bind(i32::from(delivery.generated_index))
+    .bind(delivery.account_id())
+    .bind(delivery.workspace_id())
+    .bind(delivery.parent_run_id().as_slice())
+    .bind(i32::from(delivery.generated_index()))
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(generation, delivery.lease.generation);
+    assert_eq!(generation, delivery.lease_generation());
     assert_no_effects(&valkey).await;
+}
 
-    let mut tampered_tenant = delivery;
-    tampered_tenant.account_id = Uuid::new_v4().to_string();
+#[tokio::test]
+async fn postgres_generated_no_match_failed_retry_rolls_back_without_changing_claim() {
+    let (pool, terminal, _) = fixture().await;
+    let parent =
+        ScheduleSource::from_bytes(terminal.payload().source.source_payload.as_bytes()).unwrap();
+    project_no_match(&pool, &terminal, &parent).await;
+    let generated = generated_event(&terminal);
+    let delivery = claim_authenticated_delivery(&pool, &terminal, &generated, 1_000)
+        .await
+        .unwrap();
+    let parent_run_id = delivery.parent_run_id();
+    let generated_index = delivery.generated_index();
+
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let before =
+        super::generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index)
+            .await;
+    transaction.commit().await.unwrap();
+
+    sqlx::query(
+        "ALTER TABLE native_generated_event_deliveries
+         DISABLE TRIGGER native_generated_event_delivery_immutable",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE native_generated_event_deliveries
+         SET delivery_payload=jsonb_set(delivery_payload::jsonb, '{name}',
+             to_jsonb('tampered/retry'::text))::text
+         WHERE parent_run_id=$1 AND generated_index=$2",
+    )
+    .bind(parent_run_id.as_slice())
+    .bind(i32::from(generated_index))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "ALTER TABLE native_generated_event_deliveries
+         ENABLE TRIGGER native_generated_event_delivery_immutable",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(
-        prepare_delivery(&pool, tampered_tenant, 1_000)
+        prepare_delivery(&pool, delivery.clone(), 1_000)
             .await
-            .is_err()
+            .is_err(),
+        "a retry with a changed stored body must fail"
     );
-    assert_no_effects(&valkey).await;
+
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    let after =
+        super::generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index)
+            .await;
+    transaction.rollback().await.unwrap();
+    assert_eq!(
+        after, before,
+        "failed retry must leave the live claim unchanged"
+    );
+    assert_eq!(after.0, Some(delivery.lease_until_ms()));
+    assert_eq!(after.1, Some(delivery.lease_token()));
+    assert_eq!(after.2, delivery.lease_generation());
+    assert_eq!(after.3, None);
 }
 
 #[tokio::test]

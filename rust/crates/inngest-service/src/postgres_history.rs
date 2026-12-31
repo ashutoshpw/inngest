@@ -13,6 +13,7 @@ use ulid::Ulid;
 
 #[path = "postgres_history/generated_delivery.rs"]
 pub(crate) mod generated_delivery;
+pub(crate) mod no_match_delivery;
 
 use crate::history_store::{
     HistoryFact, HistoryRepositoryError, HistoryTerminalRepository, PersistedFact, TerminalWrite,
