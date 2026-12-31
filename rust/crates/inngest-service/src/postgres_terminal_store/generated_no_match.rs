@@ -8733,4 +8733,251 @@ mod tests {
         );
         transaction.commit().await.unwrap();
     }
+
+    async fn sealed_multiple_children_lease_fixture() -> (PgPool, TerminalPayload, ScheduleSource) {
+        let (pool, terminal, parent) = fixture().await;
+        let generated = terminal
+            .payload()
+            .all_generated_events()
+            .collect::<Vec<_>>();
+        assert_eq!(generated.len(), 2);
+        add_valid_unrelated_registrations(&pool, &parent).await;
+        let names = generated_event_names(&terminal);
+        add_matching_registration_for_events(
+            &pool,
+            &parent,
+            &names,
+            "event-lease-multiple-renewal",
+        )
+        .await;
+        super::lease::migrate(&pool).await.unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let confirmed =
+            project_multiple_generated_children_for_test_in(&mut transaction, &terminal)
+                .await
+                .unwrap();
+        assert!(!confirmed.replayed);
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        let evidence_bytes: Vec<u8> =
+            sqlx::query_scalar("SELECT match_evidence FROM native_finalizations WHERE run_id=$1")
+                .bind(terminal.payload().source.run_id.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let evidence: GeneratedMultipleChildrenEvidenceV2 =
+            serde_json::from_slice(&evidence_bytes).unwrap();
+        assert_eq!(evidence.children.len(), generated.len());
+        (pool, terminal, parent)
+    }
+
+    async fn generated_delivery_lease_state(
+        connection: &mut sqlx::postgres::PgConnection,
+        parent_run_id: [u8; 16],
+        generated_index: u16,
+    ) -> (Option<i64>, Option<Uuid>, i64, Option<i64>) {
+        sqlx::query_as(
+            "SELECT lease_until_ms, lease_token, generation, acknowledged_at_ms
+             FROM native_generated_event_delivery_leases
+             WHERE parent_run_id=$1 AND generated_index=$2",
+        )
+        .bind(parent_run_id.as_slice())
+        .bind(i32::from(generated_index))
+        .fetch_one(connection)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn postgres_single_child_delivery_renewal_preserves_identity_and_rejects_wrong_family_and_stale_generation()
+     {
+        let (pool, terminal, parent, child) = sealed_single_child_lease_fixture().await;
+        let identity = parent.identity();
+        let generated_index = child.generated_index;
+        let parent_run_id = terminal.payload().source.run_id;
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(first) = super::lease::claim_single_child_delivery_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            parent_run_id,
+            generated_index,
+            || 100,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("single-child fixture receipt should be claimable");
+        };
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let renewed = super::lease::renew_single_child_delivery_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            parent_run_id,
+            generated_index,
+            first.token,
+            first.generation,
+            || 110,
+            50,
+        )
+        .await
+        .unwrap();
+        assert_eq!(renewed.receipt, first.receipt);
+        assert_eq!(renewed.token, first.token);
+        assert_eq!(renewed.generation, first.generation);
+        assert_eq!(renewed.lease_until_ms, 160);
+
+        let after_renewal =
+            generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index).await;
+        assert_eq!(
+            after_renewal,
+            (Some(160), Some(first.token), first.generation, None)
+        );
+        assert!(matches!(
+            super::lease::renew_multiple_children_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                parent_run_id,
+                generated_index,
+                first.token,
+                first.generation,
+                || 115,
+                50,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert_eq!(
+            generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index).await,
+            after_renewal,
+            "wrong-family renewal must not mutate the lease"
+        );
+        assert!(matches!(
+            super::lease::renew_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                parent_run_id,
+                generated_index,
+                first.token,
+                first.generation - 1,
+                || 115,
+                50,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert_eq!(
+            generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index).await,
+            after_renewal,
+            "stale-generation renewal must not mutate the lease"
+        );
+        transaction.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_multiple_children_delivery_renewal_preserves_identity_and_rejects_wrong_family_and_stale_generation()
+     {
+        let (pool, terminal, parent) = sealed_multiple_children_lease_fixture().await;
+        let identity = parent.identity();
+        let generated_index = 0;
+        let parent_run_id = terminal.payload().source.run_id;
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let ClaimOutcome::Claimed(first) = super::lease::claim_multiple_children_delivery_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            parent_run_id,
+            generated_index,
+            || 100,
+            20,
+        )
+        .await
+        .unwrap() else {
+            panic!("multiple-child fixture receipt should be claimable");
+        };
+        transaction.commit().await.unwrap();
+        drop(connection);
+
+        let mut connection = pool.acquire().await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        let renewed = super::lease::renew_multiple_children_delivery_in(
+            &mut transaction,
+            &identity.account_id,
+            &identity.env_id,
+            parent_run_id,
+            generated_index,
+            first.token,
+            first.generation,
+            || 110,
+            50,
+        )
+        .await
+        .unwrap();
+        assert_eq!(renewed.receipt, first.receipt);
+        assert_eq!(renewed.token, first.token);
+        assert_eq!(renewed.generation, first.generation);
+        assert_eq!(renewed.lease_until_ms, 160);
+
+        let after_renewal =
+            generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index).await;
+        assert_eq!(
+            after_renewal,
+            (Some(160), Some(first.token), first.generation, None)
+        );
+        assert!(matches!(
+            super::lease::renew_single_child_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                parent_run_id,
+                generated_index,
+                first.token,
+                first.generation,
+                || 115,
+                50,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert_eq!(
+            generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index).await,
+            after_renewal,
+            "wrong-family renewal must not mutate the lease"
+        );
+        assert!(matches!(
+            super::lease::renew_multiple_children_delivery_in(
+                &mut transaction,
+                &identity.account_id,
+                &identity.env_id,
+                parent_run_id,
+                generated_index,
+                first.token,
+                first.generation - 1,
+                || 115,
+                50,
+            )
+            .await,
+            Err(PostgresTerminalError::Conflict)
+        ));
+        assert_eq!(
+            generated_delivery_lease_state(&mut transaction, parent_run_id, generated_index).await,
+            after_renewal,
+            "stale-generation renewal must not mutate the lease"
+        );
+        transaction.commit().await.unwrap();
+    }
 }

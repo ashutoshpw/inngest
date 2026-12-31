@@ -3,6 +3,7 @@
 pub(super) use crate::postgres_history::generated_delivery::{
     AckOutcome, ClaimOutcome, DeliveryLease, ack_in, ack_multiple_children_delivery_in,
     ack_single_child_delivery_in, claim_in, claim_multiple_children_delivery_in,
-    claim_single_child_delivery_in, migrate, renew_in, retry_in,
-    retry_multiple_children_delivery_in, retry_single_child_delivery_in,
+    claim_single_child_delivery_in, migrate, renew_in, renew_multiple_children_delivery_in,
+    renew_single_child_delivery_in, retry_in, retry_multiple_children_delivery_in,
+    retry_single_child_delivery_in,
 };

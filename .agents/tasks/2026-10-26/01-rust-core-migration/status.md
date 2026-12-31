@@ -1766,3 +1766,12 @@ and are applied only by an explicit migration call. They are not registered in
 service startup or invoked by a consumer. Enabling `postgres-history` makes the
 implementation available to compile; it does not apply migrations, select
 PostgreSQL at startup, or activate generated-event delivery.
+
+## 2026-12-31: test-only PostgreSQL generated-child delivery lease renewal coverage
+
+Added PostgreSQL integration regressions for single-child and multiple-children
+delivery lease renewal. Both verify renewal preserves receipt identity, token,
+and generation while extending the lease deadline. Cross-family and
+stale-generation renewal attempts return conflicts and leave the lease row
+unchanged. The migration and lease operations remain test-invoked; generated-
+event delivery remains inactive at startup.
