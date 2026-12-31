@@ -757,6 +757,69 @@ async fn matcher_v2_byte_overflow_keeps_old_receipt_distinct_from_current_hold()
     .unwrap();
     assert_eq!((batch_rows, held_event_rows), (1, 1));
     transaction.commit().await.unwrap();
+
+    // This compact V2 fixture has no legacy terminal intent; bind its sealed
+    // parent receipt to the direct owner contract before ancestry replay.
+    let parent_outbox_id = match &terminal_view.source().authority {
+        native_step_state::operation::SourceAuthority::Schedule { outbox_id } => *outbox_id,
+        _ => panic!("the terminal fixture uses a scheduled parent source"),
+    };
+    sqlx::query("DROP TRIGGER native_run_owners_owner_guard")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let direct_owner_rows =
+        sqlx::query("UPDATE native_run_owners SET owner='direct' WHERE run_id=? AND outbox_id=?")
+            .bind(crate::intake::ulid_string(&terminal_view.source().run_id))
+            .bind(parent_outbox_id)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+    assert_eq!(direct_owner_rows, 1);
+
+    assert_eq!(
+        crate::batch::fire_due_versioned(&pool, now + 5_000)
+            .await
+            .unwrap(),
+        1,
+        "the held batch is taken into a second V4 schedule"
+    );
+    let (held_outbox_id, held_payload, _, _, held_run_id) = batch_source_and_witness(&pool).await;
+    let held_source = InternalScheduleBatchVersionedV4::from_bytes(
+        held_payload.as_bytes(),
+        &crate::operation_store::terminal_store::digest(held_payload.as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(
+        held_source.schedule.batch.as_ref().unwrap().id,
+        held_batch_id
+    );
+    let member_provenance = held_source.members[0]
+        .provenance
+        .as_ref()
+        .expect("the taken held event retains its original V2 proof");
+    let TerminalProvenanceWire::V2(member_provenance) = member_provenance else {
+        panic!("the taken held member keeps full-width V2 provenance")
+    };
+    assert_eq!(member_provenance.generated_index, 3);
+    assert_eq!(receipt_batch_id, old_batch_id);
+    assert_ne!(receipt_batch_id, held_batch_id);
+    let mut connection = pool.acquire().await.unwrap();
+    let ancestry = crate::internal_source::verify_compact_parent_ancestry_v4_for_test(
+        &mut connection,
+        &held_payload,
+        held_outbox_id,
+        1,
+    )
+    .await
+    .expect("the sealed BatchStartedAndHeld decision replays after take");
+    assert_eq!(ancestry.len(), 1);
+    assert_eq!(ancestry[0].generated_index, 3);
+    assert_eq!(
+        ancestry[0].selected_run_id,
+        crate::run_status::ulid_bytes(&held_run_id).unwrap()
+    );
 }
 
 #[tokio::test]

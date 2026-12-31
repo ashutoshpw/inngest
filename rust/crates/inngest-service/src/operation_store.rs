@@ -544,19 +544,45 @@ async fn validate_source_facts(
 /// compact-V2 fixture keeps exact versioned source and witness bytes; a legacy
 /// shell carries only fields needed by older helpers and never validates lineage.
 #[cfg(test)]
+pub(crate) async fn retained_source_versioned_for_test_in(
+    connection: &mut SqliteConnection,
+    facts: &SourceFacts,
+) -> Result<RetainedSource, StoreError> {
+    retained_source_versioned_v2_with_generated_proofs_for_test_in(connection, facts, &[]).await
+}
+
+#[cfg(test)]
+pub(crate) async fn retained_source_versioned_v2_with_generated_proofs_for_test_in(
+    connection: &mut SqliteConnection,
+    facts: &SourceFacts,
+    cached_proofs: &[crate::compact_terminal_evidence::GeneratedReceiptProofV2],
+) -> Result<RetainedSource, StoreError> {
+    let internal = Box::pin(
+        crate::internal_source::load_source_versioned_nested_with_generated_proofs_for_test(
+            connection,
+            &facts.source_payload,
+            sql_schedule_id(&facts.authority)?,
+            cached_proofs,
+        ),
+    )
+    .await?;
+    retained_source_versioned_inner_for_test(connection, facts, Some(internal)).await
+}
+
+#[cfg(test)]
+pub(crate) async fn retained_source_versioned_receipt_for_test_in(
+    connection: &mut SqliteConnection,
+    facts: &SourceFacts,
+) -> Result<RetainedSource, StoreError> {
+    retained_source_versioned_inner_for_test(connection, facts, None).await
+}
+
+#[cfg(test)]
 pub(crate) async fn retained_source_versioned_v2_for_test_in(
     connection: &mut SqliteConnection,
     facts: &SourceFacts,
 ) -> Result<RetainedSource, StoreError> {
-    let internal = Box::pin(
-        crate::internal_source::load_source_versioned_nested_for_test(
-            connection,
-            &facts.source_payload,
-            sql_schedule_id(&facts.authority)?,
-        ),
-    )
-    .await?;
-    retained_source_versioned_v2_inner_for_test(connection, facts, Some(internal)).await
+    retained_source_versioned_for_test_in(connection, facts).await
 }
 
 #[cfg(test)]
@@ -564,25 +590,26 @@ pub(crate) async fn retained_source_versioned_v2_receipt_for_test_in(
     connection: &mut SqliteConnection,
     facts: &SourceFacts,
 ) -> Result<RetainedSource, StoreError> {
-    retained_source_versioned_v2_inner_for_test(connection, facts, None).await
+    retained_source_versioned_receipt_for_test_in(connection, facts).await
 }
 
 #[cfg(test)]
-async fn retained_source_versioned_v2_inner_for_test(
+async fn retained_source_versioned_inner_for_test(
     connection: &mut SqliteConnection,
     facts: &SourceFacts,
     internal: Option<crate::internal_source::InternalSourceSnapshot>,
 ) -> Result<RetainedSource, StoreError> {
     use native_step_state::terminal::{
-        InternalSourceV2, InternalSourceVersionedV2, TerminalProvenanceV1, TerminalProvenanceWire,
+        InternalScheduleBatchVersionedV4, InternalSourceV2, InternalSourceVersionedV2,
+        TerminalProvenanceV1, TerminalProvenanceWire,
     };
     use sha2::{Digest, Sha256};
 
     let bad = || StoreError::InvalidSource;
-    let source =
+    let versioned =
         VersionedScheduleSource::from_bytes(facts.source_payload.as_bytes()).map_err(|_| bad())?;
-    if source.to_bytes().map_err(|_| bad())?.as_slice() != facts.source_payload.as_bytes()
-        || source.identity().run_id != crate::intake::ulid_string(&facts.run_id)
+    if versioned.to_bytes().map_err(|_| bad())?.as_slice() != facts.source_payload.as_bytes()
+        || versioned.identity().run_id != crate::intake::ulid_string(&facts.run_id)
         || facts.source_sha256 != format!("{:x}", Sha256::digest(facts.source_payload.as_bytes()))
     {
         return Err(bad());
@@ -592,7 +619,7 @@ async fn retained_source_versioned_v2_inner_for_test(
         .get("v")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(bad)?;
-    if version != 2 {
+    if !matches!(version, 2 | 4) {
         return Err(StoreError::UnsupportedSource);
     }
     let outbox_id = sql_schedule_id(&facts.authority)?;
@@ -605,8 +632,8 @@ async fn retained_source_versioned_v2_inner_for_test(
     .fetch_all(&mut *connection)
     .await?;
     if row.len() != 1
-        || row[0].try_get::<String, _>("account_id")? != source.identity().account_id
-        || row[0].try_get::<String, _>("workspace_id")? != source.identity().env_id
+        || row[0].try_get::<String, _>("account_id")? != versioned.identity().account_id
+        || row[0].try_get::<String, _>("workspace_id")? != versioned.identity().env_id
         || row[0].try_get::<String, _>("kind")? != "schedule_run"
         || row[0].try_get::<String, _>("payload")? != facts.source_payload
         || row[0]
@@ -636,77 +663,102 @@ async fn retained_source_versioned_v2_inner_for_test(
     )
     .map_err(|_| bad())?;
     if versioned_witness.source_digest() != facts.source_sha256
-        || versioned_witness.run_id() != source.identity().run_id
+        || versioned_witness.run_id() != versioned.identity().run_id
     {
         return Err(bad());
     }
+    if version == 4 {
+        let queue_item: native_step_state::queue_item::QueueItem =
+            serde_json::from_str(versioned_witness.queue_item()).map_err(|_| bad())?;
+        if queue_item.data.identifier.event_ids != versioned.internal_event_ids() {
+            return Err(bad());
+        }
+    }
     let association = sqlx::query(
-        "SELECT f.function_id,f.function_version,f.event_id,f.workspace_id,
-                n.event_internal_id,n.function_id AS native_function
+        "SELECT f.run_id,f.function_id,f.function_version,f.event_id,f.batch_id,f.workspace_id,
+                n.run_id AS native_run,n.event_internal_id,n.function_id AS native_function
          FROM function_runs f JOIN native_run_status n ON n.run_id=f.run_id
          WHERE f.run_id=? LIMIT 2",
     )
     .bind(facts.run_id.as_slice())
     .fetch_all(&mut *connection)
     .await?;
+    let expected_batch_id = versioned
+        .batch_id()
+        .map(|id| crate::run_status::ulid_bytes(id).ok_or_else(bad))
+        .transpose()?;
     if association.len() != 1
-        || association[0].try_get::<String, _>("function_id")? != source.identity().function_id
-        || association[0].try_get::<String, _>("native_function")? != source.identity().function_id
+        || association[0].try_get::<Vec<u8>, _>("run_id")? != facts.run_id.as_slice()
+        || association[0].try_get::<Vec<u8>, _>("native_run")? != facts.run_id.as_slice()
+        || association[0].try_get::<String, _>("function_id")? != versioned.identity().function_id
+        || association[0].try_get::<String, _>("native_function")?
+            != versioned.identity().function_id
         || association[0].try_get::<i64, _>("function_version")?
-            != i64::from(source.function().version)
-        || association[0].try_get::<String, _>("workspace_id")? != source.identity().env_id
+            != i64::from(versioned.function().version)
+        || association[0].try_get::<String, _>("workspace_id")? != versioned.identity().env_id
         || association[0].try_get::<Vec<u8>, _>("event_id")?
-            != crate::run_status::ulid_bytes(source.internal_event_id()).ok_or_else(bad)?
+            != crate::run_status::ulid_bytes(versioned.internal_event_id()).ok_or_else(bad)?
         || association[0].try_get::<Vec<u8>, _>("event_internal_id")?
-            != crate::run_status::ulid_bytes(source.internal_event_id()).ok_or_else(bad)?
+            != crate::run_status::ulid_bytes(versioned.internal_event_id()).ok_or_else(bad)?
+        || association[0].try_get::<Option<Vec<u8>>, _>("batch_id")?
+            != expected_batch_id.map(|id| id.to_vec())
     {
         return Err(bad());
     }
 
-    let versioned_source = InternalSourceVersionedV2::from_bytes(
-        facts.source_payload.as_bytes(),
-        &facts.source_sha256,
-    )
-    .map_err(|_| bad())?;
-    let TerminalProvenanceWire::V2(provenance) = versioned_source.provenance else {
-        return Err(bad());
+    // These compatibility values only support old APIs that read common
+    // identity/event fields. Versioned source bytes and provenance remain the
+    // authority for every V2/V4 receipt and ancestry check.
+    let compatibility_source = match version {
+        2 => {
+            let versioned_source = InternalSourceVersionedV2::from_bytes(
+                facts.source_payload.as_bytes(),
+                &facts.source_sha256,
+            )
+            .map_err(|_| bad())?;
+            let TerminalProvenanceWire::V2(provenance) = &versioned_source.provenance else {
+                return Err(bad());
+            };
+            ScheduleSource::InternalV2(InternalSourceV2 {
+                v: versioned_source.v,
+                identity: versioned_source.identity.clone(),
+                internal_event_id: versioned_source.internal_event_id.clone(),
+                function: versioned_source.function.clone(),
+                event_json: versioned_source.event_json.clone(),
+                received_at_ms: versioned_source.received_at_ms,
+                scheduled_at_ms: versioned_source.scheduled_at_ms,
+                provenance: TerminalProvenanceV1 {
+                    v: 1,
+                    parent_run_id: provenance.parent_run_id.clone(),
+                    parent_outbox_id: provenance.parent_outbox_id,
+                    parent_source_sha256: provenance.parent_source_sha256.clone(),
+                    parent_schedule_sha256: provenance.parent_schedule_sha256.clone(),
+                    terminal_sha256: provenance.terminal_sha256.clone(),
+                    status: provenance.status,
+                    generated_index: 0,
+                    event_rowid: provenance.event_rowid,
+                    external_event_id: provenance.external_event_id.clone(),
+                    internal_event_id: provenance.internal_event_id.clone(),
+                },
+            })
+        }
+        4 => {
+            let batch = InternalScheduleBatchVersionedV4::from_bytes(
+                facts.source_payload.as_bytes(),
+                &facts.source_sha256,
+            )
+            .map_err(|_| bad())?;
+            ScheduleSource::PublicV1(batch.schedule)
+        }
+        _ => return Err(StoreError::UnsupportedSource),
     };
-    // Older test-only helpers still accept ScheduleSource. Keep their
-    // representational V1 view separate from `versioned`, which retains the
-    // authoritative full-width V2 provenance used by every nested check.
-    // This legacy shell is only for APIs that still read identity and function
-    // fields. Its provenance is never used to validate nested lineage; the
-    // versioned source and witness below remain authoritative at full width.
-    let compatibility_generated_index = 0;
-    let compatibility_source = ScheduleSource::InternalV2(InternalSourceV2 {
-        v: versioned_source.v,
-        identity: versioned_source.identity,
-        internal_event_id: versioned_source.internal_event_id,
-        function: versioned_source.function,
-        event_json: versioned_source.event_json,
-        received_at_ms: versioned_source.received_at_ms,
-        scheduled_at_ms: versioned_source.scheduled_at_ms,
-        provenance: TerminalProvenanceV1 {
-            v: 1,
-            parent_run_id: provenance.parent_run_id,
-            parent_outbox_id: provenance.parent_outbox_id,
-            parent_source_sha256: provenance.parent_source_sha256,
-            parent_schedule_sha256: provenance.parent_schedule_sha256,
-            terminal_sha256: provenance.terminal_sha256,
-            status: provenance.status,
-            generated_index: compatibility_generated_index,
-            event_rowid: provenance.event_rowid,
-            external_event_id: provenance.external_event_id,
-            internal_event_id: provenance.internal_event_id,
-        },
-    });
     Ok(RetainedSource {
         internal,
         facts: facts.clone(),
         source: compatibility_source,
         witness: RetainedWitness::Versioned(versioned_witness),
         outcome,
-        versioned: Some(source),
+        versioned: Some(versioned),
     })
 }
 
@@ -720,6 +772,75 @@ pub(crate) async fn retained_source(
     let mut connection = pool.acquire().await?;
     let mut tx = connection.begin().await?;
     let retained = retained_source_in(&mut tx, run).await?;
+    tx.commit().await?;
+    Ok(retained)
+}
+
+/// Test-only pending recovery adapter that keeps a validated immediate-parent
+/// receipt proof available to the projection transaction. The transaction still
+/// rechecks that proof against current source, witness, rows, links, evidence,
+/// and match decisions before it accepts a receipt.
+#[cfg(test)]
+pub(crate) async fn retained_source_for_pending_recovery_with_proofs_for_test(
+    pool: &SqlitePool,
+    run: [u8; 16],
+) -> Result<RetainedSource, StoreError> {
+    let retained = retained_source_for_pending_recovery_for_test(pool, run).await?;
+    let version =
+        serde_json::from_slice::<serde_json::Value>(retained.facts.source_payload.as_bytes())
+            .map_err(|_| StoreError::InvalidSource)?
+            .get("v")
+            .and_then(serde_json::Value::as_u64);
+    if matches!(version, Some(2 | 4)) {
+        let mut connection = pool.acquire().await?;
+        retained_source_versioned_v2_for_test_in(&mut connection, &retained.facts).await
+    } else {
+        Ok(retained)
+    }
+}
+
+/// Version-aware source binding for test-only pending-receipt recovery. V2
+/// and V4 receipt parsing need their exact versioned source and witness, while
+/// the direct projection transaction performs the authoritative nested-lineage
+/// check.
+#[cfg(test)]
+pub(crate) async fn retained_source_for_pending_recovery_for_test(
+    pool: &SqlitePool,
+    run: [u8; 16],
+) -> Result<RetainedSource, StoreError> {
+    let mut connection = pool.acquire().await?;
+    let mut tx = connection.begin().await?;
+    let locator = format!("schedule:{}", crate::intake::ulid_string(&run));
+    let rows = sqlx::query(
+        "SELECT id,payload,prepared_sha256 FROM native_outbox WHERE dedupe_key=? LIMIT 2",
+    )
+    .bind(locator)
+    .fetch_all(&mut *tx)
+    .await?;
+    if rows.len() != 1 {
+        return Err(StoreError::InvalidSource);
+    }
+    let payload: String = rows[0].try_get("payload")?;
+    let source_version = serde_json::from_slice::<serde_json::Value>(payload.as_bytes())
+        .map_err(|_| StoreError::InvalidSource)?
+        .get("v")
+        .and_then(serde_json::Value::as_u64);
+    let retained = if matches!(source_version, Some(2 | 4)) {
+        let facts = SourceFacts {
+            authority: SourceAuthority::Schedule {
+                outbox_id: rows[0].try_get("id")?,
+            },
+            run_id: run,
+            source_sha256: crate::operation_store::terminal_store::digest(payload.as_bytes()),
+            source_payload: payload,
+            schedule_sha256: rows[0]
+                .try_get::<Option<String>, _>("prepared_sha256")?
+                .ok_or(StoreError::InvalidSource)?,
+        };
+        retained_source_versioned_receipt_for_test_in(&mut tx, &facts).await?
+    } else {
+        retained_source_in(&mut tx, run).await?
+    };
     tx.commit().await?;
     Ok(retained)
 }

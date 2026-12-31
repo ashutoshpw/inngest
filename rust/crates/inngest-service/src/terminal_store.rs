@@ -164,9 +164,30 @@ async fn source_event_matches_versioned(
     source: &native_step_state::schedule::VersionedScheduleSource,
 ) -> Result<bool, StoreError> {
     let event = source.event().map_err(|_| StoreError::InvalidSource)?;
-    snapshot
-        .matches_event(c, source.internal_event_id(), &event)
-        .await
+    let payload = source.to_bytes().map_err(|_| StoreError::InvalidSource)?;
+    let generated_batch_primary =
+        native_step_state::terminal::InternalScheduleBatchVersionedV4::from_bytes(
+            &payload,
+            &digest(&payload),
+        )
+        .is_ok_and(|batch| {
+            batch
+                .members
+                .first()
+                .is_some_and(|member| member.provenance.is_some())
+        }) && event
+            .user
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty);
+    if generated_batch_primary {
+        snapshot
+            .matches_generated_primary_event(c, source.internal_event_id(), &event)
+            .await
+    } else {
+        snapshot
+            .matches_event(c, source.internal_event_id(), &event)
+            .await
+    }
 }
 
 async fn source_event_matches(
@@ -811,6 +832,73 @@ pub(crate) async fn project_direct(
     Ok(confirmed)
 }
 
+/// Revalidate a direct compact receipt's versioned source in the projection
+/// transaction. V2 singles and V4 batches need their full-width witnesses and
+/// nested ancestry; ordinary V1 schedule sources keep the retained-source path.
+#[cfg(test)]
+async fn retained_direct_versioned_source_for_test_in(
+    connection: &mut SqliteConnection,
+    terminal: &native_step_state::terminal::TerminalPayloadView,
+    prevalidated_internal: Option<&crate::internal_source::InternalSourceSnapshot>,
+) -> Result<crate::operation_store::RetainedSource, StoreError> {
+    let source = terminal.source();
+    if is_versioned_direct_source_for_test(source) {
+        let cached_proofs = prevalidated_internal
+            .map(crate::internal_source::InternalSourceSnapshot::generated_receipt_proofs)
+            .unwrap_or(&[]);
+        crate::operation_store::retained_source_versioned_v2_with_generated_proofs_for_test_in(
+            connection,
+            source,
+            cached_proofs,
+        )
+        .await
+    } else {
+        retained_source_in(connection, source.run_id).await
+    }
+}
+
+/// Re-read only the child's exact durable source and witness after projection.
+/// The transaction already checked nested ancestry before writes, and these
+/// writes cannot mutate any ancestor source or receipt.
+#[cfg(test)]
+async fn retained_direct_receipt_source_for_test_in(
+    connection: &mut SqliteConnection,
+    terminal: &native_step_state::terminal::TerminalPayloadView,
+) -> Result<crate::operation_store::RetainedSource, StoreError> {
+    let source = terminal.source();
+    if is_versioned_direct_source_for_test(source) {
+        crate::operation_store::retained_source_versioned_receipt_for_test_in(connection, source)
+            .await
+    } else {
+        retained_source_in(connection, source.run_id).await
+    }
+}
+
+#[cfg(test)]
+fn is_versioned_direct_source_for_test(source: &native_step_state::operation::SourceFacts) -> bool {
+    let version = serde_json::from_slice::<serde_json::Value>(source.source_payload.as_bytes())
+        .ok()
+        .and_then(|value| value.get("v").and_then(serde_json::Value::as_u64));
+    match version {
+        Some(2) => native_step_state::terminal::InternalSourceVersionedV2::from_bytes(
+            source.source_payload.as_bytes(),
+            &digest(source.source_payload.as_bytes()),
+        )
+        .is_ok_and(|versioned| {
+            matches!(
+                versioned.provenance,
+                native_step_state::terminal::TerminalProvenanceWire::V2(_)
+            )
+        }),
+        Some(4) => native_step_state::terminal::InternalScheduleBatchVersionedV4::from_bytes(
+            source.source_payload.as_bytes(),
+            &digest(source.source_payload.as_bytes()),
+        )
+        .is_ok(),
+        _ => false,
+    }
+}
+
 /// Test-only direct-owner projection for an exact compact V2 receipt. The
 /// source, witness, ownership, journal inventory, and first-write active-state
 /// checks all stay inside the immediate SQLite transaction. Existing receipts
@@ -874,9 +962,10 @@ pub(crate) async fn project_direct_v2_for_test(
             {
                 return Err(StoreError::InvalidSource);
             }
-            let current = crate::operation_store::retained_source_versioned_v2_receipt_for_test_in(
+            let current = retained_direct_versioned_source_for_test_in(
                 &mut tx,
-                terminal.source(),
+                terminal,
+                prevalidated.internal.as_ref(),
             )
             .await?;
             if current.facts != prevalidated.facts
@@ -888,7 +977,7 @@ pub(crate) async fn project_direct_v2_for_test(
             }
             current
         }
-        None => retained_source_in(&mut tx, run).await?,
+        None => retained_direct_versioned_source_for_test_in(&mut tx, terminal, None).await?,
     };
     if retained.facts != *terminal.source() {
         return Err(StoreError::InvalidSource);
@@ -897,17 +986,8 @@ pub(crate) async fn project_direct_v2_for_test(
         .witness
         .metadata()
         .get("id")
-        .ok_or(StoreError::InvalidSource)?
-        .clone();
-    let binding = TerminalBinding::from_data(retained.facts.clone(), metadata_identifier)
-        .map_err(|_| StoreError::InvalidSource)?;
-    let terminal = native_step_state::terminal::TerminalPayloadView::from_bytes(
-        terminal.as_bytes(),
-        terminal.digest(),
-        &binding,
-    )
-    .map_err(|_| StoreError::InvalidSource)?;
-    if terminal.version() != 2 {
+        .ok_or(StoreError::InvalidSource)?;
+    if terminal.version() != 2 || terminal.metadata_identifier() != metadata_identifier.as_str() {
         return Err(StoreError::InvalidSource);
     }
 
@@ -920,8 +1000,10 @@ pub(crate) async fn project_direct_v2_for_test(
         if existing.as_bytes() != terminal.as_bytes() {
             return Err(StoreError::InvariantConflict);
         }
-        crate::compact_terminal_evidence::verify_v32_receipt_nested_for_test_in(&mut tx, &terminal)
-            .await?;
+        crate::compact_terminal_evidence::verify_v32_receipt_direct_test_in(
+            &mut tx, terminal, retained,
+        )
+        .await?;
         crate::terminal_retention::validate_receipt_storage(&mut tx, &run)
             .await
             .map_err(|_| StoreError::InvalidSnapshot)?;
@@ -932,7 +1014,7 @@ pub(crate) async fn project_direct_v2_for_test(
     let transaction_now_ms = crate::intake::now_millis().ok_or(StoreError::InvariantConflict)?;
     let mut projection = project_terminal_data_with_retained_in(
         &mut tx,
-        TerminalProjection::from_view(&terminal),
+        TerminalProjection::from_view(terminal),
         transaction_now_ms,
         false,
         TerminalMatchMode::CompactV2,
@@ -942,9 +1024,11 @@ pub(crate) async fn project_direct_v2_for_test(
     .await?;
     projection.validate_storage().await?;
     drop(projection);
-
-    crate::compact_terminal_evidence::verify_v32_receipt_nested_for_test_in(&mut tx, &terminal)
-        .await?;
+    let retained = retained_direct_receipt_source_for_test_in(&mut tx, terminal).await?;
+    crate::compact_terminal_evidence::verify_v32_receipt_direct_test_in(
+        &mut tx, terminal, retained,
+    )
+    .await?;
     crate::terminal_retention::validate_receipt_storage(&mut tx, &run)
         .await
         .map_err(|_| StoreError::InvalidSnapshot)?;
@@ -1010,20 +1094,29 @@ async fn project_terminal_data_in<'tx, 'db>(
             serde_json::from_slice::<serde_json::Value>(terminal.source.source_payload.as_bytes())
                 .ok()
                 .and_then(|value| value.get("v").and_then(serde_json::Value::as_u64));
-        let nested_v2 = matches!(&matcher_mode, TerminalMatchMode::CompactV2)
-            && source_version == Some(2)
-            && native_step_state::terminal::InternalSourceVersionedV2::from_bytes(
-                terminal.source.source_payload.as_bytes(),
-                &digest(terminal.source.source_payload.as_bytes()),
-            )
-            .is_ok_and(|source| {
-                matches!(
-                    source.provenance,
-                    native_step_state::terminal::TerminalProvenanceWire::V2(_)
+        let nested_internal = matches!(&matcher_mode, TerminalMatchMode::CompactV2)
+            && match source_version {
+                Some(2) => native_step_state::terminal::InternalSourceVersionedV2::from_bytes(
+                    terminal.source.source_payload.as_bytes(),
+                    &digest(terminal.source.source_payload.as_bytes()),
                 )
-            });
-        if nested_v2 {
-            crate::operation_store::retained_source_versioned_v2_for_test_in(tx, terminal.source)
+                .is_ok_and(|source| {
+                    matches!(
+                        source.provenance,
+                        native_step_state::terminal::TerminalProvenanceWire::V2(_)
+                    )
+                }),
+                Some(4) => {
+                    native_step_state::terminal::InternalScheduleBatchVersionedV4::from_bytes(
+                        terminal.source.source_payload.as_bytes(),
+                        &digest(terminal.source.source_payload.as_bytes()),
+                    )
+                    .is_ok()
+                }
+                _ => false,
+            };
+        if nested_internal {
+            crate::operation_store::retained_source_versioned_for_test_in(tx, terminal.source)
                 .await?
         } else {
             retained_source_in(tx, run).await?
@@ -1354,14 +1447,14 @@ async fn project_terminal_data_with_retained_in<'tx, 'db>(
             }
             let parent_event_facts =
                 crate::compact_terminal_evidence::EventRowFactsV2::from_snapshot(&parent_event);
-            matcher::match_terminal_v2(
+            Box::pin(matcher::match_terminal_v2(
                 &mut *tx,
                 view,
                 transaction_now_ms,
                 &parent_run,
                 &parent_event_facts,
                 &finish,
-            )
+            ))
             .await?;
         }
     }

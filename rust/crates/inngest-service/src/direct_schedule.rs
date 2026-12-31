@@ -216,7 +216,14 @@ where
         };
         #[cfg(not(test))]
         let source_mode = DirectScheduleSourceMode::Legacy;
-        self.dispatch_next_with_source_mode(source_mode).await
+        #[cfg(test)]
+        {
+            Box::pin(self.dispatch_next_with_source_mode(source_mode)).await
+        }
+        #[cfg(not(test))]
+        {
+            self.dispatch_next_with_source_mode(source_mode).await
+        }
     }
 
     async fn dispatch_next_with_source_mode(
@@ -227,8 +234,15 @@ where
         let Some(claim) = sql(self.authority.claim_next_direct(now)).await? else {
             return Ok(DirectScheduleOutcome::Idle);
         };
-        self.dispatch_claim_with_source_mode(claim, false, source_mode)
-            .await
+        #[cfg(test)]
+        {
+            Box::pin(self.dispatch_claim_with_source_mode(claim, false, source_mode)).await
+        }
+        #[cfg(not(test))]
+        {
+            self.dispatch_claim_with_source_mode(claim, false, source_mode)
+                .await
+        }
     }
 
     /// Opt in to V2 source validation for this test consumer. Calling
@@ -263,12 +277,18 @@ where
     ) -> Result<DirectScheduleOutcome, DirectScheduleError> {
         match source_mode {
             DirectScheduleSourceMode::Legacy => {
-                self.dispatch_claim_legacy(claim, cancel_only).await
+                #[cfg(test)]
+                {
+                    Box::pin(self.dispatch_claim_legacy(claim, cancel_only)).await
+                }
+                #[cfg(not(test))]
+                {
+                    self.dispatch_claim_legacy(claim, cancel_only).await
+                }
             }
             #[cfg(test)]
             DirectScheduleSourceMode::VersionedTest { crash_after_state } => {
-                self.dispatch_claim_versioned_inner(claim, crash_after_state)
-                    .await
+                Box::pin(self.dispatch_claim_versioned_inner(claim, crash_after_state)).await
             }
         }
     }
@@ -399,9 +419,11 @@ where
                 .acquire()
                 .await
                 .map_err(|error| DirectScheduleError::Sql(error.into()))?;
-            crate::operation_store::retained_source_versioned_v2_for_test_in(
-                &mut connection,
-                &facts,
+            Box::pin(
+                crate::operation_store::retained_source_versioned_v2_for_test_in(
+                    &mut connection,
+                    &facts,
+                ),
             )
             .await
             .map_err(|_| DirectScheduleError::InvalidSource)?
@@ -422,11 +444,13 @@ where
                 .acquire()
                 .await
                 .map_err(|error| DirectScheduleError::Sql(error.into()))?;
-            crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
-                &mut connection,
-                &claim.source_payload,
-                claim.id,
-                8,
+            Box::pin(
+                crate::internal_source::verify_compact_parent_ancestry_v2_for_test(
+                    &mut connection,
+                    &claim.source_payload,
+                    claim.id,
+                    8,
+                ),
             )
             .await
             .map_err(|_| DirectScheduleError::InvalidSource)?;
@@ -437,20 +461,19 @@ where
             stored.payload().as_bytes(),
             stored.sha256(),
         )?;
-        match self
-            .dispatch_native_schedule(
-                &claim,
-                NativeSchedulePlan {
-                    identity: source.identity(),
-                    scheduled_at_ms: source.scheduled_at_ms(),
-                    create,
-                    expected_item,
-                    job_id,
-                    witness_item_id: witness.item_id(),
-                },
-                crash_after_state,
-            )
-            .await?
+        match Box::pin(self.dispatch_native_schedule(
+            &claim,
+            NativeSchedulePlan {
+                identity: source.identity(),
+                scheduled_at_ms: source.scheduled_at_ms(),
+                create,
+                expected_item,
+                job_id,
+                witness_item_id: witness.item_id(),
+            },
+            crash_after_state,
+        ))
+        .await?
         {
             NativeScheduleDispatch::Settle { skipped } => {
                 self.settle_versioned_for_test(&claim, &retained.source, &source, &witness, skipped)

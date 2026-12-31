@@ -219,6 +219,8 @@ pub struct DirectRequestAdapter<C> {
     signing_key: Vec<u8>,
     run_limits: crate::run_limits::SharedRunLimitOverrides,
     connect_dispatcher: Option<Arc<dyn crate::connect_api::ConnectDispatcher>>,
+    #[cfg(test)]
+    cached_generated_proofs: Arc<Vec<crate::compact_terminal_evidence::GeneratedReceiptProofV2>>,
 }
 
 impl<C> DirectRequestAdapter<C>
@@ -238,6 +240,8 @@ where
             signing_key: signing_key.to_vec(),
             run_limits: std::sync::Arc::new(crate::run_limits::RunLimitOverrides::default()),
             connect_dispatcher: None,
+            #[cfg(test)]
+            cached_generated_proofs: Arc::new(Vec::new()),
         }
     }
 
@@ -273,6 +277,18 @@ where
     ) -> Result<DirectRunOutcome, RunError> {
         self.handle_with_source_lookup(info, item, SourceLookup::Versioned)
             .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_versioned_with_generated_proofs_for_test(
+        &self,
+        info: RunInfo,
+        item: Item,
+        cached_proofs: &[crate::compact_terminal_evidence::GeneratedReceiptProofV2],
+    ) -> Result<DirectRunOutcome, RunError> {
+        let mut adapter = (*self).clone();
+        adapter.cached_generated_proofs = Arc::new(cached_proofs.to_vec());
+        adapter.handle_versioned_for_test(info, item).await
     }
 
     async fn handle_with_source_lookup(
@@ -2032,9 +2048,13 @@ where
                 .await
                 .map(|loaded| ValidatedScheduleSource::Legacy(Box::new(loaded))),
             #[cfg(test)]
-            SourceLookup::Versioned => lookup_source_versioned(&self.pool, item)
-                .await
-                .map(|loaded| ValidatedScheduleSource::Versioned(Box::new(loaded))),
+            SourceLookup::Versioned => lookup_source_versioned_with_generated_proofs_for_test(
+                &self.pool,
+                item,
+                &self.cached_generated_proofs,
+            )
+            .await
+            .map(|loaded| ValidatedScheduleSource::Versioned(Box::new(loaded))),
         }
     }
 
@@ -2362,6 +2382,15 @@ pub(crate) async fn lookup_source_versioned(
     pool: &SqlitePool,
     item: &Item,
 ) -> Result<VersionedLoadedScheduleSource, RunError> {
+    lookup_source_versioned_with_generated_proofs_for_test(pool, item, &[]).await
+}
+
+#[cfg(test)]
+pub(crate) async fn lookup_source_versioned_with_generated_proofs_for_test(
+    pool: &SqlitePool,
+    item: &Item,
+    cached_proofs: &[crate::compact_terminal_evidence::GeneratedReceiptProofV2],
+) -> Result<VersionedLoadedScheduleSource, RunError> {
     let row = retained_schedule_row(pool, &item.identifier.run_id).await?;
     let outbox_id = row
         .try_get::<i64, _>("id")
@@ -2445,7 +2474,13 @@ pub(crate) async fn lookup_source_versioned(
         .await
         .map_err(|_| retry_always("could not begin internal schedule source check"))?;
     let evidence =
-        crate::internal_source::load_source_versioned(&mut transaction, &payload, outbox_id).await;
+        crate::internal_source::load_source_versioned_nested_with_generated_proofs_for_test(
+            &mut transaction,
+            &payload,
+            outbox_id,
+            cached_proofs,
+        )
+        .await;
     transaction
         .rollback()
         .await

@@ -13,7 +13,10 @@ use native_step_state::{
     },
 };
 use redis::aio::MultiplexedConnection;
-use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use std::{
     net::TcpListener,
     path::PathBuf,
@@ -102,6 +105,48 @@ impl Valkey {
             .await
             .unwrap()
     }
+
+    async fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = Command::new(
+            std::env::var_os("NATIVE_SCHEDULE_VALKEY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from("/home/ashutosh/.cache/valkey-8.0.11/source/src/valkey-server")
+                }),
+        )
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &self.address.port().to_string(),
+            "--requirepass",
+            &self.password,
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            "always",
+            "--save",
+            "",
+            "--dir",
+            self._dir.path().to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+        let client =
+            redis::Client::open(format!("redis://:{}@{}/", self.password, self.address)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if client.get_multiplexed_async_connection().await.is_ok() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Valkey did not restart from AOF");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 pub struct Fixture {
@@ -113,11 +158,59 @@ pub struct Fixture {
     pub event_internal_id: [u8; 16],
     pub now_ms: i64,
     _valkey: Valkey,
+    _sqlite_dir: Option<TempDir>,
+    sqlite_path: Option<PathBuf>,
 }
 
 impl Fixture {
+    pub(crate) async fn restart_valkey(&mut self) {
+        self._valkey.restart().await;
+    }
+
+    pub(crate) async fn reopened_valkey_connection(&self) -> MultiplexedConnection {
+        self._valkey.connection().await
+    }
+
+    pub(crate) async fn reopen_sqlite(&mut self) {
+        let path = self
+            .sqlite_path
+            .as_ref()
+            .expect("persistent SQLite fixture has a path");
+        self.pool.close().await;
+        self.pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+    }
+
+    pub(crate) async fn sqlite_blocker_pool(&self) -> SqlitePool {
+        let path = self
+            .sqlite_path
+            .as_ref()
+            .expect("persistent SQLite fixture has a path");
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true)
+                    .busy_timeout(Duration::from_secs(30)),
+            )
+            .await
+            .unwrap()
+    }
+
     pub async fn new() -> Self {
         Self::new_with_rerun_source(false).await
+    }
+
+    pub async fn new_persistent() -> Self {
+        Self::new_with_options(false, true).await
     }
 
     pub async fn new_rerun_v3() -> Self {
@@ -125,12 +218,32 @@ impl Fixture {
     }
 
     async fn new_with_rerun_source(rerun_v3: bool) -> Self {
+        Self::new_with_options(rerun_v3, false).await
+    }
+
+    async fn new_with_options(rerun_v3: bool, persistent_sqlite: bool) -> Self {
         let valkey = Valkey::start().await;
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let sqlite_dir = persistent_sqlite.then(|| tempfile::tempdir().unwrap());
+        let sqlite_path = sqlite_dir
+            .as_ref()
+            .map(|dir| dir.path().join("direct-delivery-test.sqlite"));
+        let pool = if let Some(path) = &sqlite_path {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(path)
+                        .create_if_missing(true),
+                )
+                .await
+                .unwrap()
+        } else {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap()
+        };
         crate::migrations::migrate(&pool).await.unwrap();
 
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -309,6 +422,8 @@ impl Fixture {
             event_internal_id,
             now_ms,
             _valkey: valkey,
+            _sqlite_dir: sqlite_dir,
+            sqlite_path,
         }
     }
 

@@ -1833,3 +1833,17 @@ verify fail-closed behavior and rollback.
 The modules are available under `postgres-history`, but their callers are
 tests only. Generated-event delivery remains inactive; no startup migration
 registration, production routing, or runtime activation is added.
+
+## 2026-12-31: inactive V2/V4 compact ancestry recovery verification
+
+Integrated only approved patch `a7632f5ec77ba722e9af2c02ee0c6a5adb43419315879277481736308b45f140`, followed by approved patch `83037ce5f3eb8f2da16de5dce8591e872a8cfa4b5efd56cc25ae1bca7a9870f9`, on base `409e3d37284f8d3f06d15381a73f7fd60ae1f3eb`.
+
+The nested V2/V4 full-ancestry verifier and its boxing are confined to `#[cfg(test)]`. Production V2/V4 full ancestry recovery remains inactive and pending. The verifier follows persisted selected-match evidence and does not rematch the current registration set.
+
+Parent receipts are cached by parent run only after the source node has been fully expanded. A cached generated proof must match the run ID, terminal digest, compact evidence, generated-row snapshot, generated-link snapshot, and generated-event count. Each incoming member edge is still checked independently against terminal provenance, the selected persisted decision, the generated index and function, delivery bytes, generated event row and internal/external IDs, child or batch identity, and the child source/outbox binding. A shared parent therefore does not skip sibling proof checks.
+
+The ancestry guard counts at most eight global parent edges, including sibling member edges; nine is rejected. This is separate from the V4 codec limit of 1,000 ordered batch members. Coverage exercises an eight-edge chain, rejection at nine edges, eight sibling proofs in a 1,000-member V4 batch, rejection of a ninth sibling proof, and a tampered in-budget proof.
+
+Rollback: revert the integration commit. No schema, database, or Valkey rollback is needed because this change does not register a migration or activate runtime recovery.
+
+The exact candidate tree, validation commands, and per-command logs are recorded in `/tmp/inngest-r008-candidate.2DRqqK/manifest.txt` and the adjacent `logs/` directory. This entry is part of the tree that is validated.

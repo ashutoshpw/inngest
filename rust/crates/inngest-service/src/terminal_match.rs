@@ -173,7 +173,7 @@ pub(super) async fn match_terminal_v2(
         .execute(&mut *c)
         .await?;
     let result = async {
-        let handoff = prepare_terminal_match_v2(c, terminal).await?;
+        let handoff = Box::pin(prepare_terminal_match_v2(c, terminal)).await?;
         let builder = crate::compact_terminal_evidence::CompactMatchEvidenceV2Builder::new(
             terminal,
             parent_run,
@@ -181,7 +181,10 @@ pub(super) async fn match_terminal_v2(
             finish,
         )
         .map_err(compact_store_error)?;
-        match_terminal_v2_in_savepoint(c, terminal, now, handoff, builder).await
+        Box::pin(match_terminal_v2_in_savepoint(
+            c, terminal, now, handoff, builder,
+        ))
+        .await
     }
     .await;
     match result {
@@ -330,7 +333,7 @@ async fn match_terminal_v2_in_savepoint(
                     {
                         batch_v2::BatchDecision::Disposition(disposition) => *disposition,
                         batch_v2::BatchDecision::Unbatched => {
-                            schedule_internal_child_v2(
+                            Box::pin(schedule_internal_child_v2(
                                 c,
                                 ScheduleInternalChildV2Context {
                                     terminal,
@@ -345,7 +348,7 @@ async fn match_terminal_v2_in_savepoint(
                                     schedule,
                                     now,
                                 },
-                            )
+                            ))
                             .await?
                         }
                     }
@@ -3154,6 +3157,32 @@ mod tests {
         assert_eq!(receipts, 0);
     }
 
+    async fn drop_sqlite_table_triggers(pool: &sqlx::SqlitePool, table: &str) -> Vec<String> {
+        let triggers: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? ORDER BY name",
+        )
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        for (name, _) in &triggers {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TRIGGER \"{name}\"")))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        triggers.into_iter().map(|(_, sql)| sql).collect()
+    }
+
+    async fn restore_sqlite_table_triggers(pool: &sqlx::SqlitePool, triggers: Vec<String>) {
+        for trigger in triggers {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(trigger))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
     #[derive(Serialize)]
     struct CompactTerminalWireTestV2 {
         v: u32,
@@ -3853,6 +3882,13 @@ mod tests {
 
     #[tokio::test]
     async fn nested_v2_lineage_streams_lifecycle_and_deferred_events_without_rematching() {
+        let inner =
+            nested_v2_lineage_streams_lifecycle_and_deferred_events_without_rematching_inner();
+        // Keep the wide nested-lineage integration future off the test thread stack.
+        Box::pin(inner).await;
+    }
+
+    async fn nested_v2_lineage_streams_lifecycle_and_deferred_events_without_rematching_inner() {
         let (_dir, pool) = super::super::super::tests::database().await;
         crate::compact_terminal_evidence::apply_v32_test_migration(&pool).await;
         let dispatch_valkey = TerminalJournalValkey::start().await;
@@ -3946,8 +3982,10 @@ mod tests {
 
         let mut connection = pool.acquire().await.unwrap();
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
-            &mut tx, &root_view, root_now, false,
+        Box::pin(
+            crate::operation_store::terminal_store::project_terminal_v2_for_test_in(
+                &mut tx, &root_view, root_now, false,
+            ),
         )
         .await
         .unwrap();
@@ -4071,7 +4109,7 @@ mod tests {
         .unwrap()
         .last_insert_rowid();
         assert_eq!(
-            dispatch_consumer.dispatch_next().await.unwrap(),
+            Box::pin(dispatch_consumer.dispatch_next()).await.unwrap(),
             crate::schedule_dispatch::direct::DirectScheduleOutcome::Applied {
                 outbox_id: legacy_outbox_id,
             }
@@ -4462,6 +4500,7 @@ mod tests {
                 .unwrap(),
         );
         let child_facts_for_worker = child_retained.clone();
+        let pending_finalizer = child_finalizer.clone();
         let (terminal_tx, mut terminal_rx) =
             tokio::sync::mpsc::unbounded_channel::<Result<TerminalPayloadView, String>>();
         let child_callback =
@@ -4474,10 +4513,19 @@ mod tests {
                 async move {
                     use native_step_state::queue_consumer::{Retry, RunError};
 
-                    let result = match adapter
-                        .handle_versioned_for_test(info.clone(), item.clone())
-                        .await
-                    {
+                    let cached_proofs = retained
+                        .internal
+                        .as_ref()
+                        .map(|internal| internal.generated_receipt_proofs())
+                        .unwrap_or(&[]);
+                    let adapter_result = adapter
+                        .handle_versioned_with_generated_proofs_for_test(
+                            info.clone(),
+                            item.clone(),
+                            cached_proofs,
+                        )
+                        .await;
+                    let result = match adapter_result {
                         Ok(crate::direct_worker::DirectRunOutcome::Completed {
                             output,
                             history_result,
@@ -4512,16 +4560,15 @@ mod tests {
                                     TerminalOutputV1::Text(text)
                                 }
                             };
-                            finalizer
-                                .finish_versioned_v2_claimed_for_test(
-                                    &info,
-                                    &item,
-                                    &retained,
-                                    output,
-                                    history_result,
-                                )
-                                .await
-                                .map_err(|error| error.to_string())
+                            Box::pin(finalizer.finish_versioned_v2_claimed_for_test(
+                                &info,
+                                &item,
+                                &retained,
+                                output,
+                                history_result,
+                            ))
+                            .await
+                            .map_err(|error| error.to_string())
                         }
                         Ok(_) => Err("the child SDK request did not complete".into()),
                         Err(error) => Err(error.message),
@@ -5241,6 +5288,371 @@ mod tests {
             1,
             "receipt replay does not rematch or duplicate the grandchild",
         );
+
+        let retained_grandchild_facts = SourceFacts {
+            authority: SourceAuthority::Schedule {
+                outbox_id: grandchild_outbox_id,
+            },
+            run_id: grandchild_run,
+            source_payload: grandchild_payload.clone(),
+            source_sha256: digest(grandchild_payload.as_bytes()),
+            schedule_sha256: grandchild_prepared_sha256.clone(),
+        };
+        let retained_grandchild = crate::operation_store::retained_source_versioned_v2_for_test_in(
+            &mut connection,
+            &retained_grandchild_facts,
+        )
+        .await
+        .expect("the restored root-child-grandchild chain retains its exact source");
+        assert!(retained_grandchild.internal.is_some());
+        assert!(
+            retained_grandchild
+                .internal
+                .as_ref()
+                .is_some_and(|internal| {
+                    let proofs = internal.generated_receipt_proofs();
+                    proofs.iter().any(|proof| proof.matches_run(&child_run))
+                        && proofs.iter().any(|proof| proof.matches_run(&root_run))
+                }),
+            "retention keeps exact receipt proofs for both ancestors for projection recheck",
+        );
+        let grandchild_binding = TerminalBinding::from_data(
+            retained_grandchild.facts.clone(),
+            retained_grandchild.witness.metadata()["id"].clone(),
+        )
+        .unwrap();
+        let grandchild_finished_at_ms = retained_grandchild.source.scheduled_at_ms() + 100;
+        let grandchild_finished_at =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(grandchild_finished_at_ms)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let lifecycle_event_count =
+            serde_json::from_str::<Vec<Value>>(retained_grandchild.witness.events())
+                .expect("the retained witness has a canonical event list")
+                .len();
+        let lifecycle_ids = (0..lifecycle_event_count)
+            .map(|index| native_step_state::terminal::PinnedEventIdentityV1 {
+                external_id: ulid::Ulid::from_parts(
+                    grandchild_finished_at_ms as u64,
+                    900 + u128::try_from(index).expect("lifecycle index fits u128"),
+                )
+                .to_string(),
+                internal_id: ulid::Ulid::from_parts(
+                    grandchild_finished_at_ms as u64,
+                    1_000 + u128::try_from(index).expect("lifecycle index fits u128"),
+                )
+                .to_string(),
+            })
+            .collect();
+        let grandchild_terminal = TerminalPayloadView::new_compact_v2(
+            &grandchild_binding,
+            native_step_state::terminal::CompactTerminalInputV2 {
+                status: TerminalStatus::Completed,
+                finished_at_ms: grandchild_finished_at_ms,
+                finished_at: grandchild_finished_at,
+                output: TerminalOutputV1::RawJson("null".into()),
+                error_json: None,
+                lifecycle_ids,
+                deferred_events: vec![],
+                attempt: 0,
+                group_id: None,
+                history_result: None,
+            },
+        )
+        .unwrap();
+        let grandchild_generated_ids = (0..grandchild_terminal.generated_count())
+            .map(|index| {
+                grandchild_terminal
+                    .generated_at(u16::try_from(index).expect("generated index fits u16"))
+                    .unwrap()
+                    .unwrap()
+                    .external_id
+            })
+            .collect::<Vec<_>>();
+
+        // The pre-retained proof cache can skip decoding generated views only
+        // after every current row, link, evidence blob, source, and witness has
+        // been compared inside the projection transaction.
+        let child_generated_rowid = child_evidence.generated_events[0].rowid;
+        let child_generated_event_data: String =
+            sqlx::query_scalar("SELECT event_data FROM events WHERE rowid=?")
+                .bind(child_generated_rowid)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let event_triggers = drop_sqlite_table_triggers(&pool, "events").await;
+        sqlx::query("UPDATE events SET event_data=event_data || ' ' WHERE rowid=?")
+            .bind(child_generated_rowid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            crate::operation_store::terminal_store::project_direct_v2_for_test(
+                &pool,
+                &grandchild_terminal,
+                Some(&retained_grandchild),
+            )
+            .await
+            .is_err(),
+            "a changed immediate-parent generated row invalidates the cached proof",
+        );
+        sqlx::query("UPDATE events SET event_data=? WHERE rowid=?")
+            .bind(&child_generated_event_data)
+            .bind(child_generated_rowid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        restore_sqlite_table_triggers(&pool, event_triggers).await;
+
+        let (child_generated_link_rowid, child_generated_link_id): (Option<i64>, Option<Vec<u8>>) =
+            sqlx::query_as(
+                "SELECT target_rowid,target_id FROM native_terminal_links
+                 WHERE receipt_run_id=? AND kind='event' AND role='generated:0'",
+            )
+            .bind(child_run.as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let link_triggers = drop_sqlite_table_triggers(&pool, "native_terminal_links").await;
+        sqlx::query(
+            "UPDATE native_terminal_links SET target_rowid=?
+             WHERE receipt_run_id=? AND kind='event' AND role='generated:0'",
+        )
+        .bind(child_generated_link_rowid.unwrap() + 100_000)
+        .bind(child_run.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            crate::operation_store::terminal_store::project_direct_v2_for_test(
+                &pool,
+                &grandchild_terminal,
+                Some(&retained_grandchild),
+            )
+            .await
+            .is_err(),
+            "a changed immediate-parent terminal link invalidates the cached proof",
+        );
+        sqlx::query(
+            "UPDATE native_terminal_links SET target_rowid=?,target_id=?
+             WHERE receipt_run_id=? AND kind='event' AND role='generated:0'",
+        )
+        .bind(child_generated_link_rowid)
+        .bind(child_generated_link_id)
+        .bind(child_run.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        restore_sqlite_table_triggers(&pool, link_triggers).await;
+
+        let child_evidence_before_cache_mutation: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(child_run.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut changed_child_evidence = CompactMatchEvidenceV2::from_bounded_bytes(
+            child_evidence_before_cache_mutation.as_bytes(),
+        )
+        .unwrap();
+        let grandchild_decision_index = changed_child_evidence
+            .matches
+            .iter()
+            .position(|decision| {
+                decision.function_id == grandchild_function && decision.generated_index == 0
+            })
+            .expect("the immediate parent's selected decision remains retained");
+        changed_child_evidence.matches[grandchild_decision_index].configuration_sha256 =
+            "0".repeat(64);
+        let changed_child_evidence =
+            String::from_utf8(changed_child_evidence.bounded_bytes().unwrap()).unwrap();
+        let evidence_triggers =
+            drop_sqlite_table_triggers(&pool, "native_terminal_evidence_v2").await;
+        sqlx::query("UPDATE native_terminal_evidence_v2 SET evidence=? WHERE run_id=?")
+            .bind(&changed_child_evidence)
+            .bind(child_run.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            crate::operation_store::terminal_store::project_direct_v2_for_test(
+                &pool,
+                &grandchild_terminal,
+                Some(&retained_grandchild),
+            )
+            .await
+            .is_err(),
+            "a changed immediate-parent match decision invalidates the cached proof",
+        );
+        sqlx::query("UPDATE native_terminal_evidence_v2 SET evidence=? WHERE run_id=?")
+            .bind(&child_evidence_before_cache_mutation)
+            .bind(child_run.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        restore_sqlite_table_triggers(&pool, evidence_triggers).await;
+
+        let outbox_triggers = drop_sqlite_table_triggers(&pool, "native_outbox").await;
+        sqlx::query("UPDATE native_outbox SET payload=? WHERE id=?")
+            .bind(format!("{child_payload} "))
+            .bind(child_outbox_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            crate::operation_store::terminal_store::project_direct_v2_for_test(
+                &pool,
+                &grandchild_terminal,
+                Some(&retained_grandchild),
+            )
+            .await
+            .is_err(),
+            "a changed immediate-parent source invalidates the cached proof",
+        );
+        sqlx::query("UPDATE native_outbox SET payload=? WHERE id=?")
+            .bind(&child_payload)
+            .bind(child_outbox_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        restore_sqlite_table_triggers(&pool, outbox_triggers).await;
+
+        let outbox_triggers = drop_sqlite_table_triggers(&pool, "native_outbox").await;
+        sqlx::query("UPDATE native_outbox SET prepared_sha256=? WHERE id=?")
+            .bind("0".repeat(64))
+            .bind(child_outbox_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            crate::operation_store::terminal_store::project_direct_v2_for_test(
+                &pool,
+                &grandchild_terminal,
+                Some(&retained_grandchild),
+            )
+            .await
+            .is_err(),
+            "a changed immediate-parent witness invalidates the cached proof",
+        );
+        sqlx::query("UPDATE native_outbox SET prepared_payload=?,prepared_sha256=? WHERE id=?")
+            .bind(&child_prepared_payload)
+            .bind(&child_prepared_sha256)
+            .bind(child_outbox_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        restore_sqlite_table_triggers(&pool, outbox_triggers).await;
+
+        let root_evidence_before_pending: String =
+            sqlx::query_scalar("SELECT evidence FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(root_run.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut changed_root_evidence =
+            CompactMatchEvidenceV2::from_bounded_bytes(root_evidence_before_pending.as_bytes())
+                .unwrap();
+        changed_root_evidence.generated_events[256].rowid += 100_000;
+        let changed_root_evidence =
+            String::from_utf8(changed_root_evidence.bounded_bytes().unwrap()).unwrap();
+        let evidence_triggers =
+            drop_sqlite_table_triggers(&pool, "native_terminal_evidence_v2").await;
+        sqlx::query("UPDATE native_terminal_evidence_v2 SET evidence=? WHERE run_id=?")
+            .bind(&changed_root_evidence)
+            .bind(root_run.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let terminal_receipts_key = format!(
+            "{{{}}}:direct:terminal:receipts",
+            dispatch_queue_keys.prefix
+        );
+        let terminal_pending_key =
+            format!("{{{}}}:direct:terminal:pending", dispatch_queue_keys.prefix);
+        let mut terminal_queue_connection = dispatch_connection.clone();
+        redis::cmd("HSET")
+            .arg(&terminal_receipts_key)
+            .arg(intake::ulid_string(&grandchild_run))
+            .arg(grandchild_terminal.as_bytes())
+            .query_async::<()>(&mut terminal_queue_connection)
+            .await
+            .unwrap();
+        redis::cmd("ZADD")
+            .arg(&terminal_pending_key)
+            .arg(grandchild_finished_at_ms)
+            .arg(intake::ulid_string(&grandchild_run))
+            .query_async::<()>(&mut terminal_queue_connection)
+            .await
+            .unwrap();
+        assert!(
+            pending_finalizer
+                .recover_v2_run_for_test(&intake::ulid_string(&grandchild_run))
+                .await
+                .is_err(),
+            "single-run pending replay rechecks the full root-child-grandchild ancestry",
+        );
+        assert!(
+            pending_finalizer
+                .recover_pending_page_for_test(64)
+                .await
+                .is_err(),
+            "page pending replay rechecks the full root-child-grandchild ancestry",
+        );
+        let pending_after_root_mutation: i64 = redis::cmd("ZCARD")
+            .arg(&terminal_pending_key)
+            .query_async(&mut terminal_queue_connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending_after_root_mutation, 1,
+            "failed ancestry preserves pending receipt"
+        );
+        assert_no_v2_terminal_projection(&pool, &grandchild_run, &grandchild_generated_ids).await;
+
+        sqlx::query("UPDATE native_terminal_evidence_v2 SET evidence=? WHERE run_id=?")
+            .bind(&root_evidence_before_pending)
+            .bind(root_run.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        restore_sqlite_table_triggers(&pool, evidence_triggers).await;
+        assert_eq!(
+            pending_finalizer
+                .recover_pending_page_for_test(64)
+                .await
+                .unwrap(),
+            1,
+            "restored root evidence allows exactly one pending replay",
+        );
+        assert_eq!(
+            pending_finalizer
+                .recover_pending_page_for_test(64)
+                .await
+                .unwrap(),
+            0
+        );
+        let projected_receipt_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_finalizations WHERE run_id=?")
+                .bind(grandchild_run.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let projected_evidence_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_terminal_evidence_v2 WHERE run_id=?")
+                .bind(grandchild_run.as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(projected_receipt_count, 1);
+        assert_eq!(projected_evidence_count, 1);
+        let pending_after_restore: i64 = redis::cmd("ZCARD")
+            .arg(&terminal_pending_key)
+            .query_async(&mut terminal_queue_connection)
+            .await
+            .unwrap();
+        assert_eq!(pending_after_restore, 0);
+
         sdk_server.abort();
     }
 
