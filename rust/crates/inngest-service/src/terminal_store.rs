@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 pub(crate) mod matcher;
 #[path = "terminal_match.rs"]
 #[cfg(not(test))]
-mod matcher;
+pub(crate) mod matcher;
 
 pub(crate) struct ConfirmedT2 {
     terminal: TerminalPayload,

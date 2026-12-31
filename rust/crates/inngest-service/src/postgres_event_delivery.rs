@@ -47,7 +47,6 @@ pub(crate) struct GeneratedEventDeliveryCandidatePage {
     pub(crate) next_cursor: i64,
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GeneratedEventDeliveryReceipt {
     pub(crate) generated_index: i32,
@@ -262,7 +261,6 @@ impl PostgresGeneratedEventDeliveryRepository {
     }
 
     /// Verifies an existing complete delivery set without inserting or repairing rows.
-    #[cfg(test)]
     pub(crate) async fn verify_terminal_in(
         connection: &mut PgConnection,
         terminal: &TerminalPayload,
@@ -548,7 +546,6 @@ async fn enqueue_delivery_intents(
     Ok(EnqueueOutcome::Inserted)
 }
 
-#[cfg(test)]
 async fn verify_delivery_intents(
     connection: &mut PgConnection,
     intents: &[DeliveryIntent],

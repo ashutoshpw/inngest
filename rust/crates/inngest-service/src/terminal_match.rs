@@ -27,7 +27,6 @@ struct Registration {
     raw: Vec<u8>,
 }
 
-#[cfg(test)]
 pub(crate) const MAX_TERMINAL_MATCH_PAIRS_V2: usize = 32_768;
 
 #[cfg(test)]

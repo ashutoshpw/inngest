@@ -160,55 +160,55 @@ pub(crate) type PostgresConfirmedCancellation = PostgresConfirmedTerminal;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CancelPauseEvidence {
-    step_id: String,
-    trigger_sha256: String,
-    resume_sha256: Option<String>,
-    created_at_ms: i64,
-    expires_at_ms: i64,
+pub(crate) struct CancelPauseEvidence {
+    pub(crate) step_id: String,
+    pub(crate) trigger_sha256: String,
+    pub(crate) resume_sha256: Option<String>,
+    pub(crate) created_at_ms: i64,
+    pub(crate) expires_at_ms: i64,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct TerminalProjectionEvidenceV1 {
-    v: u32,
-    terminal_sha256: String,
-    source_sha256: String,
-    schedule_sha256: String,
-    outbox_id: i64,
-    run_id: String,
-    function_run_row_id: i64,
-    event_row_id: i64,
-    finish_row_id: i64,
-    cancel_pauses: Vec<CancelPauseEvidence>,
-    trace_id: String,
-    root_span_id: String,
+pub(crate) struct TerminalProjectionEvidenceV1 {
+    pub(crate) v: u32,
+    pub(crate) terminal_sha256: String,
+    pub(crate) source_sha256: String,
+    pub(crate) schedule_sha256: String,
+    pub(crate) outbox_id: i64,
+    pub(crate) run_id: String,
+    pub(crate) function_run_row_id: i64,
+    pub(crate) event_row_id: i64,
+    pub(crate) finish_row_id: i64,
+    pub(crate) cancel_pauses: Vec<CancelPauseEvidence>,
+    pub(crate) trace_id: String,
+    pub(crate) root_span_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    trace_output_span_id: Option<String>,
+    pub(crate) trace_output_span_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Link {
-    kind: String,
-    role: String,
-    source_outbox_id: Option<i64>,
-    status_run_id: Option<Vec<u8>>,
-    run_row_id: Option<i64>,
-    event_row_id: Option<i64>,
-    finish_row_id: Option<i64>,
-    pause_run_id: Option<String>,
-    pause_step_id: Option<String>,
-    trace_run_id: Option<String>,
-    trace_id: Option<String>,
-    span_id: Option<String>,
+pub(crate) struct Link {
+    pub(crate) kind: String,
+    pub(crate) role: String,
+    pub(crate) source_outbox_id: Option<i64>,
+    pub(crate) status_run_id: Option<Vec<u8>>,
+    pub(crate) run_row_id: Option<i64>,
+    pub(crate) event_row_id: Option<i64>,
+    pub(crate) finish_row_id: Option<i64>,
+    pub(crate) pause_run_id: Option<String>,
+    pub(crate) pause_step_id: Option<String>,
+    pub(crate) trace_run_id: Option<String>,
+    pub(crate) trace_id: Option<String>,
+    pub(crate) span_id: Option<String>,
 }
 
-struct RetainedParent {
-    source: ScheduleSource,
-    facts: SourceFacts,
-    witness: PreparedScheduleV1,
-    run_row_id: i64,
-    event_row_id: i64,
+pub(crate) struct RetainedParent {
+    pub(crate) source: ScheduleSource,
+    pub(crate) facts: SourceFacts,
+    pub(crate) witness: PreparedScheduleV1,
+    pub(crate) run_row_id: i64,
+    pub(crate) event_row_id: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -539,11 +539,11 @@ impl PostgresTerminalStore {
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn source_outbox_id(facts: &SourceFacts) -> Result<i64, PostgresTerminalError> {
+pub(crate) fn source_outbox_id(facts: &SourceFacts) -> Result<i64, PostgresTerminalError> {
     match facts.authority {
         SourceAuthority::Schedule { outbox_id } if outbox_id > 0 => Ok(outbox_id),
         _ => Err(PostgresTerminalError::InvalidSource),
@@ -1330,7 +1330,7 @@ async fn load_parent(
     load_retained_parent(tx, terminal.payload().source.clone(), Some(terminal)).await
 }
 
-async fn load_retained_parent(
+pub(crate) async fn load_retained_parent(
     tx: &mut PgConnection,
     facts: SourceFacts,
     terminal_to_validate: Option<&TerminalPayload>,
@@ -1516,7 +1516,7 @@ fn terminal_binding_from_witness(
     TerminalBinding::from_data(facts, metadata_id).map_err(|_| PostgresTerminalError::InvalidSource)
 }
 
-fn retained_parent_terminal_binding(
+pub(crate) fn retained_parent_terminal_binding(
     parent: &RetainedParent,
 ) -> Result<TerminalBinding, PostgresTerminalError> {
     terminal_binding_from_witness(parent.facts.clone(), &parent.witness)
@@ -1543,7 +1543,7 @@ pub(crate) async fn load_generated_event_parent(
     })
 }
 
-async fn consumed_cancel_rows(
+pub(crate) async fn consumed_cancel_rows(
     tx: &mut PgConnection,
     parent: &RetainedParent,
 ) -> Result<Vec<CancelPauseEvidence>, PostgresTerminalError> {
@@ -1596,7 +1596,7 @@ async fn consumed_cancel_rows(
         .collect()
 }
 
-fn terminal_write(
+pub(crate) fn terminal_write(
     source: &ScheduleSource,
     witness: &PreparedScheduleV1,
     terminal: &TerminalPayload,
@@ -1688,10 +1688,10 @@ fn terminal_write(
 }
 
 #[derive(Clone, Debug)]
-struct TraceRef {
-    trace_id: String,
-    root_span_id: String,
-    output_span_id: Option<String>,
+pub(crate) struct TraceRef {
+    pub(crate) trace_id: String,
+    pub(crate) root_span_id: String,
+    pub(crate) output_span_id: Option<String>,
 }
 
 async fn project_cancelled_trace(
@@ -2304,7 +2304,7 @@ fn cancelled_trace_attributes(
     })
 }
 
-fn expected_links(
+pub(crate) fn expected_links(
     parent: &RetainedParent,
     finish_row_id: i64,
     pauses: &[CancelPauseEvidence],
@@ -2454,7 +2454,7 @@ async fn insert_links(
     Ok(())
 }
 
-async fn read_links(
+pub(crate) async fn read_links(
     tx: &mut PgConnection,
     run_id: &[u8; 16],
 ) -> Result<Vec<Link>, PostgresTerminalError> {
@@ -2631,7 +2631,7 @@ async fn verify_replay(
     })
 }
 
-async fn verify_finished_trace(
+pub(crate) async fn verify_finished_trace(
     tx: &mut PgConnection,
     parent: &RetainedParent,
     terminal: &TerminalPayload,
